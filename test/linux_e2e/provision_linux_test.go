@@ -56,12 +56,18 @@ const (
 	vethHashBytes  = 5
 )
 
-// TestMain 在特权主机触发 /proc/self/exe __container-init__ 自举时优先接管初始化流程，
-// 防止子进程进入 go test 参数解析阶段而破坏 syncPipe/configPipe/readyPipe 三管道握手。
+// TestMain 在特权主机触发 /proc/self/exe __container-init__ 或 __container-exec__ 自举时优先接管初始化流程，
+// 防止子进程进入 go test 参数解析阶段而破坏管道握手。
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == linux.InitSentinel {
-		linux.RunContainerInit()
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case linux.InitSentinel:
+			linux.RunContainerInit()
+			return
+		case linux.ExecSentinel:
+			linux.RunContainerExec()
+			return
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -213,6 +219,11 @@ func TestLinuxE2EFullStackProvisionAndFailover(t *testing.T) {
 		assertHTTPServeIsolated(t, c.AssignedPorts[0].HostPort, c.ID, wantPrefix)
 		assertStartupLogViaGRPC(t, client, c.ID)
 	}
+
+	// 验证 Phase 3 原生容器命名空间 Exec（CGO nsexec / !cgo nsenter）与 cgroup 非零内存采样。
+	assertExecEchoInContainer(t, client, c1.ID)
+	assertNonZeroCgroupStats(t, client, c1.ID)
+	assertNonZeroCgroupStats(t, client, c2.ID)
 
 	migrating := c1
 	if c1.NodeID != "node-1" {
@@ -560,6 +571,85 @@ func assertStartupLogViaGRPC(t *testing.T, client apiv1.ControlPlaneServiceClien
 			return true, ""
 		}
 		return false, fmt.Sprintf("logs=%q", joined)
+	})
+}
+
+// assertExecEchoInContainer 经控制面 gRPC 双向流在已隔离容器的命名空间内执行 /bin/app -mode=echo，
+// 校验 stdin 注入、自定义环境变量透传、stdout 回显以及非零退出码 5 准确返回。
+func assertExecEchoInContainer(t *testing.T, client apiv1.ControlPlaneServiceClient, containerID string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	stream, err := client.ExecContainer(ctx)
+	if err != nil {
+		t.Fatalf("ExecContainer(%s) open failed: %v", containerID, err)
+	}
+	if err := stream.Send(&apiv1.ExecFrame{
+		Init: &apiv1.ExecInit{
+			ContainerID: containerID,
+			Command:     []string{"/bin/app", "-mode=echo", "-code=5", "-env=RAIL_E2E_ENV"},
+			Env:         map[string]string{"RAIL_E2E_ENV": "isolated-ok"},
+		},
+	}); err != nil {
+		t.Fatalf("ExecContainer(%s) send init failed: %v", containerID, err)
+	}
+	if err := stream.Send(&apiv1.ExecFrame{
+		Stream:     "stdin",
+		Data:       []byte("hello-linux-exec\n"),
+		CloseStdin: true,
+	}); err != nil {
+		t.Fatalf("ExecContainer(%s) send stdin failed: %v", containerID, err)
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("ExecContainer(%s) CloseSend failed: %v", containerID, err)
+	}
+
+	var out strings.Builder
+	var sawExited bool
+	var exitCode int32
+	for {
+		fr, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("ExecContainer(%s) recv failed: %v", containerID, recvErr)
+		}
+		if len(fr.Data) > 0 && fr.Stream != "stderr" {
+			out.Write(fr.Data)
+		}
+		if fr.Exited {
+			sawExited = true
+			exitCode = fr.ExitCode
+			if fr.Error != "" {
+				t.Fatalf("ExecContainer(%s) returned error frame: %s", containerID, fr.Error)
+			}
+		}
+	}
+	if !sawExited || exitCode != 5 {
+		t.Fatalf("ExecContainer(%s) exit mismatch: sawExited=%v code=%d out=%q", containerID, sawExited, exitCode, out.String())
+	}
+	got := out.String()
+	if !strings.Contains(got, "ECHO:hello-linux-exec") || !strings.Contains(got, "ENV:RAIL_E2E_ENV=isolated-ok") {
+		t.Fatalf("ExecContainer(%s) unexpected stdout: %q", containerID, got)
+	}
+}
+
+// assertNonZeroCgroupStats 等待控制面心跳汇集到容器来自真实 cgroup v1/v2 的非零内存占用指标。
+func assertNonZeroCgroupStats(t *testing.T, client apiv1.ControlPlaneServiceClient, containerID string) {
+	t.Helper()
+	waitUntil(t, 8*time.Second, fmt.Sprintf("non-zero cgroup stats for %s", containerID), func() (bool, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		resp, err := client.GetContainerStats(ctx, &apiv1.GetContainerStatsReq{ContainerID: containerID})
+		if err != nil {
+			return false, fmt.Sprintf("GetContainerStats err=%v", err)
+		}
+		if len(resp.Stats) != 1 || resp.Stats[0].MemoryBytes <= 0 {
+			return false, fmt.Sprintf("stats=%+v", resp.Stats)
+		}
+		return true, ""
 	})
 }
 

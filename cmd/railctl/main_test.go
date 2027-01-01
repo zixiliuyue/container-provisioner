@@ -2,11 +2,20 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
+	"io"
+	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // TestRunFailsFastWithoutDialingMaster 验证在控制面不可达（-master 127.0.0.1:1）时，
@@ -146,6 +155,76 @@ func TestRunFailsFastWithoutDialingMaster(t *testing.T) {
 			args:      []string{"-master", "127.0.0.1:1", "uncordon", "-h"},
 			wantErrIs: flag.ErrHelp,
 		},
+		{
+			name:      "events help",
+			args:      []string{"-master", "127.0.0.1:1", "events", "-h"},
+			wantErrIs: flag.ErrHelp,
+		},
+		{
+			name:       "events negative limit",
+			args:       []string{"-master", "127.0.0.1:1", "events", "-limit", "-1"},
+			wantErrSub: "limit",
+		},
+		{
+			name:      "exec help",
+			args:      []string{"-master", "127.0.0.1:1", "exec", "-h"},
+			wantErrIs: flag.ErrHelp,
+		},
+		{
+			name:       "exec missing args",
+			args:       []string{"-master", "127.0.0.1:1", "exec"},
+			wantErrSub: "usage: railctl exec",
+		},
+		{
+			name:       "exec missing command separator",
+			args:       []string{"-master", "127.0.0.1:1", "exec", "ctr-1"},
+			wantErrSub: "usage: railctl exec",
+		},
+		{
+			name:       "exec empty command after separator",
+			args:       []string{"-master", "127.0.0.1:1", "exec", "ctr-1", "--"},
+			wantErrSub: "usage: railctl exec",
+		},
+		{
+			name:       "exec invalid env",
+			args:       []string{"-master", "127.0.0.1:1", "exec", "-env", "BROKEN", "ctr-1", "--", "/bin/sh"},
+			wantErrSub: "invalid key=value",
+		},
+		{
+			name:      "top help",
+			args:      []string{"-master", "127.0.0.1:1", "top", "-h"},
+			wantErrIs: flag.ErrHelp,
+		},
+		{
+			name:       "top invalid interval",
+			args:       []string{"-master", "127.0.0.1:1", "top", "-interval", "0s"},
+			wantErrSub: "interval",
+		},
+		{
+			name:       "list invalid output",
+			args:       []string{"-master", "127.0.0.1:1", "list", "-output", "yaml"},
+			wantErrSub: "invalid -output",
+		},
+		{
+			name:       "get invalid output",
+			args:       []string{"-master", "127.0.0.1:1", "get", "ctr-1", "-output", "yaml"},
+			wantErrSub: "invalid -output",
+		},
+		{
+			name:       "create conflicting liveness probes",
+			args:       []string{"-master", "127.0.0.1:1", "create", "-image", "busybox", "-liveness-http", ":8080/healthz", "-liveness-tcp", ":8080"},
+			wantErrSub: "mutually exclusive",
+		},
+		{
+			name:       "create invalid readiness http probe",
+			args:       []string{"-master", "127.0.0.1:1", "create", "-image", "busybox", "-readiness-http", "http://127.0.0.1:8080/healthz"},
+			wantErrSub: "scheme",
+		},
+		{
+			name:       "create negative probe period",
+			args:       []string{"-master", "127.0.0.1:1", "create", "-image", "busybox", "-liveness-tcp", ":8080", "-probe-period", "-1s"},
+			wantErrSub: "period",
+		},
 	}
 
 	for _, tc := range tests {
@@ -175,4 +254,331 @@ func TestRunFailsFastWithoutDialingMaster(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestParseProbeArgs 验证 HTTP/TCP 探针参数解析支持带/不带前导冒号与默认根路径，并拒绝非法端口与 URL scheme。
+func TestParseProbeArgs(t *testing.T) {
+	httpCases := []struct {
+		name     string
+		raw      string
+		wantPort int32
+		wantPath string
+		wantErr  bool
+	}{
+		{name: "colon port and path", raw: ":8080/healthz", wantPort: 8080, wantPath: "/healthz"},
+		{name: "port and path", raw: "8080/ready/v1", wantPort: 8080, wantPath: "/ready/v1"},
+		{name: "colon port only", raw: ":8080", wantPort: 8080, wantPath: "/"},
+		{name: "port only", raw: "80", wantPort: 80, wantPath: "/"},
+		{name: "reject http scheme", raw: "http://8080/healthz", wantErr: true},
+		{name: "reject https scheme", raw: "https://:8080/healthz", wantErr: true},
+		{name: "reject port zero", raw: ":0/healthz", wantErr: true},
+		{name: "reject port overflow", raw: ":70000/healthz", wantErr: true},
+		{name: "reject non numeric port", raw: ":abc/healthz", wantErr: true},
+		{name: "reject host prefix", raw: "127.0.0.1:8080/healthz", wantErr: true},
+		{name: "reject empty", raw: "   ", wantErr: true},
+	}
+	for _, tc := range httpCases {
+		t.Run("http/"+tc.name, func(t *testing.T) {
+			port, path, err := parseHTTPProbeArg(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got port=%d path=%q", tc.raw, port, path)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.raw, err)
+			}
+			if port != tc.wantPort || path != tc.wantPath {
+				t.Fatalf("parseHTTPProbeArg(%q) = (%d, %q), want (%d, %q)", tc.raw, port, path, tc.wantPort, tc.wantPath)
+			}
+		})
+	}
+
+	tcpCases := []struct {
+		name     string
+		raw      string
+		wantPort int32
+		wantErr  bool
+	}{
+		{name: "colon port", raw: ":6379", wantPort: 6379},
+		{name: "plain port", raw: "5432", wantPort: 5432},
+		{name: "reject scheme", raw: "tcp://6379", wantErr: true},
+		{name: "reject path", raw: ":6379/ping", wantErr: true},
+		{name: "reject port zero", raw: "0", wantErr: true},
+		{name: "reject port overflow", raw: "65536", wantErr: true},
+		{name: "reject non numeric", raw: ":redis", wantErr: true},
+		{name: "reject empty", raw: "", wantErr: true},
+	}
+	for _, tc := range tcpCases {
+		t.Run("tcp/"+tc.name, func(t *testing.T) {
+			port, err := parseTCPProbeArg(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got port=%d", tc.raw, port)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.raw, err)
+			}
+			if port != tc.wantPort {
+				t.Fatalf("parseTCPProbeArg(%q) = %d, want %d", tc.raw, port, tc.wantPort)
+			}
+		})
+	}
+}
+
+// TestBuildProbeSpec 验证同槽位互斥检查、命令切分及负值拒绝。
+func TestBuildProbeSpec(t *testing.T) {
+	p, err := buildProbeSpec("readiness", ":8080/ready", "", "", time.Second, 2*time.Second, 500*time.Millisecond, 3, 2)
+	if err != nil {
+		t.Fatalf("buildProbeSpec http: %v", err)
+	}
+	if p == nil || p.Type != domain.ProbeHTTP || p.Port != 8080 || p.Path != "/ready" || p.FailureThreshold != 3 || p.SuccessThreshold != 2 {
+		t.Fatalf("unexpected http probe: %+v", p)
+	}
+
+	cp, err := buildProbeSpec("liveness", "", "", "/bin/sh -c 'test -f /tmp/ok'", 0, 0, 0, 0, 0)
+	if err != nil {
+		t.Fatalf("buildProbeSpec cmd: %v", err)
+	}
+	if cp == nil || cp.Type != domain.ProbeExec || len(cp.Command) != 3 || cp.Command[2] != "test -f /tmp/ok" {
+		t.Fatalf("unexpected exec probe: %+v", cp)
+	}
+
+	none, err := buildProbeSpec("liveness", "", "", "", 0, 0, 0, 0, 0)
+	if err != nil || none != nil {
+		t.Fatalf("expected (nil, nil) when unset, got (%+v, %v)", none, err)
+	}
+
+	if _, err := buildProbeSpec("liveness", ":80/h", ":80", "", 0, 0, 0, 0, 0); err == nil {
+		t.Fatal("expected error for mutually exclusive http+tcp")
+	}
+	if _, err := buildProbeSpec("liveness", "", ":80", "", -time.Second, 0, 0, 0, 0); err == nil {
+		t.Fatal("expected error for negative initial delay")
+	}
+	if _, err := buildProbeSpec("liveness", "", ":80", "", 0, 0, 0, -1, 0); err == nil {
+		t.Fatal("expected error for negative failure threshold")
+	}
+}
+
+// TestParseExecArgs 验证 exec 参数切分（含 flag 在 ID 前后、env 值包含逗号/-- 以及缺失分隔符/命令拦截）。
+func TestParseExecArgs(t *testing.T) {
+	got, err := parseExecArgs([]string{"-i", "-t", "-workdir", "/app", "-env", "FOO=a,b", "-env", "BAR=--x", "ctr-1", "--", "/bin/sh", "-c", "echo hi"})
+	if err != nil {
+		t.Fatalf("parseExecArgs flags-before-id: %v", err)
+	}
+	if !got.stdin || !got.tty || got.workDir != "/app" || got.containerID != "ctr-1" {
+		t.Fatalf("unexpected execArgs: %+v", got)
+	}
+	if got.env["FOO"] != "a,b" || got.env["BAR"] != "--x" {
+		t.Fatalf("unexpected env map: %+v", got.env)
+	}
+	if len(got.command) != 3 || got.command[0] != "/bin/sh" || got.command[2] != "echo hi" {
+		t.Fatalf("unexpected command: %+v", got.command)
+	}
+
+	gotAfter, err := parseExecArgs([]string{"ctr-2", "-i", "--", "ls", "-la"})
+	if err != nil {
+		t.Fatalf("parseExecArgs id-before-flags: %v", err)
+	}
+	if gotAfter.containerID != "ctr-2" || !gotAfter.stdin || gotAfter.tty || len(gotAfter.command) != 2 || gotAfter.command[1] != "-la" {
+		t.Fatalf("unexpected execArgs id-before-flags: %+v", gotAfter)
+	}
+
+	if _, err := parseExecArgs([]string{"-env", "A=1", "ctr-1", "--", "   "}); err == nil {
+		t.Fatal("expected error for blank command")
+	}
+	if _, err := parseExecArgs([]string{"ctr-1", "echo", "hi"}); err == nil {
+		t.Fatal("expected error when '--' delimiter is missing")
+	}
+}
+
+// TestRenderContainersTable 验证 -output table 渲染 READY 与 RESTARTS 列及缺失名称/节点兜底。
+func TestRenderContainersTable(t *testing.T) {
+	var buf bytes.Buffer
+	items := []domain.ContainerRecord{
+		{
+			ID:            "ctr-1",
+			Name:          "web",
+			NodeID:        "node-1",
+			DesiredState:  domain.DesiredRunning,
+			ActualState:   domain.ActualRunning,
+			Ready:         true,
+			RestartCount:  2,
+			AssignedPorts: []domain.PortMapping{{HostPort: 20001, ContainerPort: 8080, Protocol: "tcp"}},
+		},
+		{
+			ID:           "ctr-2",
+			DesiredState: domain.DesiredRunning,
+			ActualState:  domain.ActualPending,
+			Ready:        false,
+			RestartCount: 0,
+		},
+	}
+	if err := renderContainersTable(&buf, items); err != nil {
+		t.Fatalf("renderContainersTable: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{"ID", "NAME", "NODE", "DESIRED", "ACTUAL", "READY", "RESTARTS", "PORTS", "ctr-1", "web", "node-1", "true", "2", "20001->8080/tcp", "ctr-2", "false"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("table output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// fakeExecControlPlane 提供内存态 gRPC ExecContainer 服务，用于测试非零退出码透传与双向流关闭语义。
+type fakeExecControlPlane struct {
+	mu           sync.Mutex
+	lastInit     *apiv1.ExecInit
+	lastStdin    []byte
+	closeStdinAt bool
+	replyErr     string
+	replyCode    int32
+}
+
+func (f *fakeExecControlPlane) CreateContainer(context.Context, *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) GetContainer(context.Context, *apiv1.GetContainerReq) (*apiv1.ContainerResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ListContainers(context.Context, *apiv1.ListContainersReq) (*apiv1.ListContainersResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) StopContainer(context.Context, *apiv1.StopContainerReq) (*apiv1.ContainerResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) StartContainer(context.Context, *apiv1.StartContainerReq) (*apiv1.ContainerResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) DeleteContainer(context.Context, *apiv1.DeleteContainerReq) (*apiv1.ContainerResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) StreamContainerLogs(*apiv1.StreamLogsReq, apiv1.ControlPlaneService_StreamContainerLogsServer) error {
+	return errors.New("unused")
+}
+func (f *fakeExecControlPlane) ListNodes(context.Context, *apiv1.ListNodesReq) (*apiv1.ListNodesResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) DrainNode(context.Context, *apiv1.DrainNodeReq) (*apiv1.NodeResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) UncordonNode(context.Context, *apiv1.UncordonNodeReq) (*apiv1.NodeResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ListEvents(context.Context, *apiv1.ListEventsReq) (*apiv1.ListEventsResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) StreamEvents(*apiv1.ListEventsReq, apiv1.ControlPlaneService_StreamEventsServer) error {
+	return errors.New("unused")
+}
+func (f *fakeExecControlPlane) GetContainerStats(context.Context, *apiv1.GetContainerStatsReq) (*apiv1.GetContainerStatsResp, error) {
+	return nil, errors.New("unused")
+}
+
+func (f *fakeExecControlPlane) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
+	first, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.lastInit = first.Init
+	f.closeStdinAt = first.CloseStdin
+	f.mu.Unlock()
+
+	if !first.CloseStdin {
+		for {
+			fr, recvErr := stream.Recv()
+			if errors.Is(recvErr, io.EOF) {
+				break
+			}
+			if recvErr != nil {
+				return recvErr
+			}
+			if len(fr.Data) > 0 {
+				f.mu.Lock()
+				f.lastStdin = append(f.lastStdin, fr.Data...)
+				f.mu.Unlock()
+			}
+			if fr.CloseStdin {
+				f.mu.Lock()
+				f.closeStdinAt = true
+				f.mu.Unlock()
+				break
+			}
+		}
+	}
+
+	if err := stream.Send(&apiv1.ExecFrame{Stream: "stdout", Data: []byte("out-ok\n")}); err != nil {
+		return err
+	}
+	if err := stream.Send(&apiv1.ExecFrame{Stream: "stderr", Data: []byte("err-ok\n")}); err != nil {
+		return err
+	}
+	return stream.Send(&apiv1.ExecFrame{Exited: true, ExitCode: f.replyCode, Error: f.replyErr})
+}
+
+// TestRunExecSessionPropagatesExitCodeAndCloseStdin 验证未传 -i/-t 时立即发送 CloseStdin，
+// 交互输入可正常回传，远端非零退出码经 exitError{code} 透传且不退出测试进程。
+func TestRunExecSessionPropagatesExitCodeAndCloseStdin(t *testing.T) {
+	fake := &fakeExecControlPlane{replyCode: 7}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	gs := grpc.NewServer()
+	apiv1.RegisterControlPlaneServiceServer(gs, fake)
+	go func() { _ = gs.Serve(lis) }()
+	t.Cleanup(gs.Stop)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cc, err := apiv1.Dial(ctx, lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
+	if err != nil {
+		t.Fatalf("dial fake server: %v", err)
+	}
+	t.Cleanup(func() { _ = cc.Close() })
+	client := apiv1.NewControlPlaneServiceClient(cc)
+
+	// 无 -i 且无 -t：首帧应携带 CloseStdin=true。
+	var stdout, stderr bytes.Buffer
+	err = runExecSession(ctx, client, execArgs{
+		containerID: "ctr-1",
+		command:     []string{"/bin/echo", "hi"},
+	}, strings.NewReader("should-not-send"), &stdout, &stderr)
+	var ee exitError
+	if !errors.As(err, &ee) || ee.code != 7 {
+		t.Fatalf("expected exitError{code:7}, got %v", err)
+	}
+	if stdout.String() != "out-ok\n" || stderr.String() != "err-ok\n" {
+		t.Fatalf("unexpected outputs stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	fake.mu.Lock()
+	if !fake.closeStdinAt || len(fake.lastStdin) != 0 {
+		t.Fatalf("expected CloseStdin=true with empty stdin, got close=%v stdin=%q", fake.closeStdinAt, string(fake.lastStdin))
+	}
+	fake.mu.Unlock()
+
+	// 带 -i：应发送 stdin 内容并在 EOF 后置位 CloseStdin。
+	fake.mu.Lock()
+	fake.lastStdin = nil
+	fake.closeStdinAt = false
+	fake.replyCode = 0
+	fake.mu.Unlock()
+	stdout.Reset()
+	stderr.Reset()
+	if err := runExecSession(ctx, client, execArgs{
+		containerID: "ctr-1",
+		command:     []string{"/bin/cat"},
+		stdin:       true,
+	}, strings.NewReader("hello-pipe\n"), &stdout, &stderr); err != nil {
+		t.Fatalf("expected nil error on exit code 0, got %v", err)
+	}
+	fake.mu.Lock()
+	if !fake.closeStdinAt || string(fake.lastStdin) != "hello-pipe\n" {
+		t.Fatalf("expected stdin=%q close=true, got stdin=%q close=%v", "hello-pipe\n", string(fake.lastStdin), fake.closeStdinAt)
+	}
+	fake.mu.Unlock()
 }

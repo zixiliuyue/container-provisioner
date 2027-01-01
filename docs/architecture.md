@@ -133,6 +133,10 @@ Pure-Go persistence using two files inside the master data directory:
 - `Inspect(ctx context.Context, id string) (RuntimeStatus, error)`
 - `List(ctx context.Context) ([]RuntimeStatus, error)`
 - `StreamLogs(ctx context.Context, id string, follow bool) (<-chan LogLine, error)`
+- `Stats(ctx context.Context, id string) (domain.ContainerStats, error)`
+- `Exec(ctx context.Context, id string, opts ExecOptions) (int, error)`
+
+Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind, spec)`) allows `SimDriver` to inject deterministic probe results without network sockets.
 
 ### 7.2 `LinuxDriver` Components (`internal/runtime/linux`, `//go:build linux`)
 1. **3-Pipe Re-Exec Bootstrap (`init_linux.go`, `driver_linux.go`)**:
@@ -146,5 +150,44 @@ Pure-Go persistence using two files inside the master data directory:
 3. **Adaptive Cgroup v1/v2 (`cgroup_linux.go`)**:
    - Auto-detects unified v2 (`<CgroupRoot>/cgroup.controllers` regular file) vs. v1 multi-controller hierarchy (handling merged `cpu,cpuacct` directories; gracefully degrading when v1 `pids` is absent).
    - Applies limits before moving the container PID (two-phase binding with newly-created directory rollback on error).
+   - Exposes `ReadStats` for live CPU (`cpu.stat` / `cpuacct.usage`), memory (`memory.current` / `memory.usage_in_bytes`), and PIDs (`pids.current` / `pids.max`).
 4. **Netlink Bridge, IPAM & TCP Port Proxy (`network_linux.go`)**:
    - Ensures bridge (default `rail0`, `10.88.0.0/16`) via `vishvananda/netlink`, allocates unique container IPv4 via thread-safe bitmap IPAM, generates deterministic `IFNAMSIZ`-safe `veth` names (`vh<10hex>` / `vc<10hex>` scoped by bridge + container ID), moves container veth into target netns as `eth0`, enables `lo`, sets default route, and starts user-space TCP proxies for mapped ports (UDP is explicitly unsupported).
+5. **Dual-Build Container Namespace `Exec` (`exec_cgo_linux.go`, `exec_nocgo_linux.go`)**:
+   - `cgo` builds embed a single-threaded C `__attribute__((constructor))` (`nsexec`) that runs before Go runtime startup, calls `setns` on `/proc/<pid>/ns/{ipc,uts,net,pid,mnt}`, forks into the target PID namespace, and hands off to `RunContainerExec()` via `__container-exec__`.
+   - `!cgo` builds preserve zero-CGO compilation by delegating namespace entry to `nsenter` while sharing the same 3-pipe handshake, cgroup attachment, and PTY forwarding.
+
+---
+
+## 8. Phase 3 Observability, Probes, Telemetry, Exec & Web UI
+
+### 8.1 Health Probes (`internal/domain`, `internal/agent/probe.go`)
+- `ContainerSpec` supports optional `LivenessProbe` and `ReadinessProbe` (`http`, `tcp`, or `exec`), validated before normalization (`Period=5s`, `Timeout=1s`, `FailureThreshold=3`, `SuccessThreshold=1`, HTTP `Path="/"`).
+- Specs without probes keep `Ready = (ActualState == ActualRunning)`.
+- Each running generation spawns a serialized probe loop canceled on stop/restart/fence so stale results cannot overwrite a newer generation (`runGeneration` guard).
+- Readiness transitions emit `ReadinessPassed` / `ReadinessFailed` edge events without killing the container; liveness exhaustion feeds through the existing `ShouldRestart` + exponential backoff state machine and reports `LivenessFailed`.
+
+### 8.2 Bounded Event Ledger & Sub-Heartbeat Accuracy (`internal/store`, `internal/controlplane`)
+- `Store` persists a bounded `EventRecord` list (`MaxEvents` default `1000`) with monotonic `Seq` across `state.wal` and `state.snap`, notifying live subscribers without blocking `Store.mu`.
+- `ListEvents` returns the latest `Limit` matching records when `SinceSeq == 0` (tail window) and forward ascending pages when `SinceSeq > 0`.
+- `StreamEvents` replays history (`SinceSeq > 0` or `Limit > 0`) and transitions seamlessly to live delivery using `lastSentSeq` deduplication.
+- Node Agents buffer critical sub-heartbeat edge transitions in `HeartbeatReq.Events` and clear only acknowledged batches; Control Plane filters fenced `(NodeID, Epoch)` events and syncs `ContainerStatusReport.RestartCount`.
+
+### 8.3 Telemetry Cache (Zero WAL Write Amplification)
+- `SimDriver` synthesizes deterministic metrics (with test override support), `ProcDriver` reads `/proc/<pid>/{stat,statm}` plus PGID process counts, and `LinuxDriver` reads cgroup v1/v2 counters.
+- Heartbeat `ContainerStatusReport.Stats` feeds an in-memory map on `controlplane.Server` (`SnapshotStats` / `GetContainerStats`) guarded by fencing checks and evicted on stop/fail/delete/node loss. Stats are never written to `state.wal`.
+
+### 8.4 Bidirectional Streaming `Exec` & PTY Handling
+- `ControlPlaneService.ExecContainer` transparently proxies bidi `ExecFrame` streams to `NodeAgentService.Exec`.
+- Handshake requires non-empty `Init{ContainerID, Command}` on the first frame; `Exec` on non-`Running` containers returns `codes.FailedPrecondition`.
+- `internal/runtime/pty_linux.go` allocates non-blocking `/dev/ptmx` masters paired with blocking `/dev/pts/<n>` slaves and updates window size via `TIOCSWINSZ`.
+- `railctl exec` serializes all `Send`/`CloseSend` calls under `sendMu`, enables raw termios via `golang.org/x/sys/unix` only when `-t` is attached to a real TTY (ignoring `ENOTTY` cleanly), watches `SIGWINCH`, sends `CloseStdin: true` immediately when neither `-i` nor `-t` is set, and returns remote non-zero `ExitCode` via `exitError{code}`.
+
+### 8.5 Embedded Web Dashboard & Prometheus `/metrics` (`internal/webui`)
+- Opt-in via `rail-master -http-listen <addr>` (empty disables HTTP server). Graceful shutdown drains HTTP/SSE before closing the Store.
+- Endpoints:
+  - `GET /`: zero-build `go:embed` dashboard (`static/index.html`, pure HTML/CSS/JS using `textContent` escaping).
+  - `GET /api/v1/overview`: cluster KPIs, nodes, containers, live stats, recent events, and `latest_seq`.
+  - `GET /api/v1/events`: event filtering + SSE `?follow=1` (subscribes before writing headers and replays safely).
+  - `GET /api/v1/containers/{id}/logs`: log tail JSON or SSE `?follow=1` (headers deferred until first line/EOF so errors return proper 404/409/503 status codes).
+  - `GET /metrics`: Prometheus text v0.0.4 exposition (`rail_nodes_total`, `rail_node_{cpu,memory,disk}_{capacity,allocated}_*`, `rail_containers_total`, `rail_container_cpu_percent`, `rail_container_memory_bytes`, `rail_container_restarts_total`, `rail_events_total`).

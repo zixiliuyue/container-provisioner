@@ -10,34 +10,38 @@
 
 - **Phase 1（已完成）**：纯 Go 控制面（强一致 WAL/Snapshot 存储、多维资源与端口调度器、节点租约心跳、期望/实际双状态机对账、`PlacementEpoch` 脑裂围栏）、Node Agent（局部指数退避重启与 Fence 清理）、`SimDriver` / `ProcDriver` 双执行驱动、`rail-master` / `rail-agent` / `railctl` 三大 CLI 与端到端混沌验收套件。
 - **Phase 2（已完成核心实现与验收套件）**：在完全不变更控制面与 `RuntimeDriver` 契约的前提下，挂载原生 Linux 隔离执行驱动 `LinuxDriver`（`PID/UTS/IPC/Mount/Net` Namespaces、三管道自举、`pivot_root`、cgroup v1/v2 自适应限额、`vishvananda/netlink` `rail0` 网桥/IPAM/纯 Go TCP 端口代理）；真实隔离验证需在具备 `CAP_SYS_ADMIN`/`CAP_NET_ADMIN` 的特权 Linux 主机执行。
+- **Phase 3（已完成）**：健康探针（`http`/`tcp`/`exec` `LivenessProbe` 与 `ReadinessProbe`）、有界集群事件账本（`ListEvents` / `StreamEvents`）、三驱动统一 `Stats` 指标采集（`Sim` / `/proc` / cgroup v1&v2）与内存态汇总缓存（零 WAL 写放大）、双向流式 `Exec`（PTY 伪终端 + CGO `nsexec` / `!cgo` `nsenter`）、可选内置零构建 Web 监控看板与 Prometheus `/metrics`（`-http-listen`），以及 `railctl` `events` / `exec` / `top` / 探针参数与 `-output table` 输出。
 
 ---
 
 ## 1. 总体架构
 
 ```text
-[CLI: railctl]
-      │  gRPC (ControlPlaneService: Create/Get/List/Start/Stop/Delete/Logs/ListNodes/Drain/Uncordon)
-      ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│ Control Plane (cmd/rail-master -> internal/controlplane)             │
-│  ├─ API Server   规格校验、幂等键重放/墓碑防复活、gRPC Status 映射    │
-│  ├─ Store        CRC32 WAL + 原子快照压缩 + Version CAS 乐观并发      │
-│  ├─ Scheduler    Filter(Ready/!Draining/资源/端口/Labels) -> Score    │
-│  └─ Reconciler   周期对账、租约超时重调度、Drain 驱逐、Fence 下发     │
-└──────────────▲──────────────────────────────────▲────────────────────┘
+[CLI: railctl]                                        [浏览器 / Prometheus]
+      │  gRPC (ControlPlaneService)                         │ HTTP（可选 -http-listen）
+      ▼                                                     ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Control Plane (cmd/rail-master -> internal/controlplane + webui)        │
+│  ├─ API Server   规格校验、幂等重放/墓碑、事件/Stats 查询、Exec 代理     │
+│  ├─ Store        CRC32 WAL + 原子快照 + 有界 EventRecord 事件账本       │
+│  ├─ Telemetry    内存态 Stats 缓存（仅随心跳更新，不写 WAL）             │
+│  ├─ Scheduler    Filter(Ready/!Draining/资源/端口/Labels) -> Score      │
+│  ├─ Reconciler   周期对账、租约超时重调度、Drain 驱逐、Fence 下发       │
+│  └─ Web UI       go:embed 只读看板、SSE 事件与日志流、/metrics          │
+└──────────────▲──────────────────────────────────▲───────────────────────┘
                │ gRPC (AgentControlService)       │ gRPC (NodeAgentService)
-     Register / Heartbeat / Deregister     Dispatch / Stop / StreamLogs
+     Register / Heartbeat(Stats+Events)     Dispatch / Stop / Logs / Exec / Stats
                │                                  │
-┌──────────────┴──────────────────────────────────┴────────────────────┐
-│ Node Agent (cmd/rail-agent -> internal/agent)                        │
-│  ├─ Heartbeat Loop    定时上报运行态快照与动态分配端口                │
-│  ├─ Reconcile Worker  执行启停、FenceStops 强制清理与指数退避重启     │
-│  └─ RuntimeDriver     统一容器运行时抽象边界                          │
-│       ├─ [Phase 1] SimDriver   内存确定性模拟 + 故障注入 + 端口记账   │
-│       ├─ [Phase 1] ProcDriver  宿主机独立进程组子进程 + 真实端口探测  │
-│       └─ [Phase 2] LinuxDriver Namespaces + pivot_root + cgroup/net   │
-└──────────────────────────────────────────────────────────────────────┘
+┌──────────────┴──────────────────────────────────┴───────────────────────┐
+│ Node Agent (cmd/rail-agent -> internal/agent)                           │
+│  ├─ Probe Runner      HTTP / TCP / Exec 存活与就绪探针                  │
+│  ├─ Heartbeat Loop    上报运行态、Ready、RestartCount、Stats 与事件批次 │
+│  ├─ Reconcile Worker  执行启停、FenceStops 强制清理与指数退避重启       │
+│  └─ RuntimeDriver     统一容器运行时抽象边界（含 Stats 与 Exec）        │
+│       ├─ [Phase 1] SimDriver   内存确定性模拟 + 故障注入 + 端口记账     │
+│       ├─ [Phase 1] ProcDriver  宿主机进程组子进程 + /proc 采样 + PTY    │
+│       └─ [Phase 2/3] LinuxDriver Namespaces + cgroup v1/v2 + nsexec     │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
 完整架构与设计取舍详见 [docs/architecture.md](docs/architecture.md)。
@@ -97,8 +101,12 @@
 | `ControlPlaneService` | `DeleteContainer` | 标记删除并在 Agent 确认/节点离线后终结写入墓碑 |
 | `ControlPlaneService` | `StreamContainerLogs` | 服务端流式透明代理对应 Node Agent 日志 |
 | `ControlPlaneService` | `ListNodes` / `DrainNode` / `UncordonNode` | 查询节点账本、排空（可选驱逐重调度）与恢复调度 |
-| `AgentControlService` | `RegisterNode` / `Heartbeat` / `DeregisterNode` | 节点注册（保留账本与 Draining）、心跳上报与下发 `FenceStops`、优雅下线 |
+| `ControlPlaneService` | `ListEvents` / `StreamEvents` | 查询有界事件账本或实时流式订阅（支持游标 `SinceSeq` 与回放 `Limit`） |
+| `ControlPlaneService` | `GetContainerStats` | 查询控制面内存态汇总的容器 CPU/内存/PID 指标 |
+| `ControlPlaneService` | `ExecContainer` | 双向流式透明代理到目标节点 `NodeAgentService.Exec` |
+| `AgentControlService` | `RegisterNode` / `Heartbeat` / `DeregisterNode` | 节点注册、心跳上报（含 `Ready`/`RestartCount`/`Stats`/`Events`）与下发 `FenceStops`、优雅下线 |
 | `NodeAgentService` | `DispatchContainer` / `StopContainer` / `StreamLogs` | 控制面主动推送容器分配、停止清理与拉取日志流 |
+| `NodeAgentService` | `Exec` / `GetStats` | 本地驱动双向流式命令执行（支持 PTY 与 resize）及实时按需指标采集 |
 
 ---
 
@@ -125,9 +133,10 @@ make demo-cluster
 ### 5.2 本地多进程集群演示（1 Master + 2 Agent + railctl）
 
 ```bash
-# 终端 1：启动控制面（可选 -strategy BinPack 或 Spread）
+# 终端 1：启动控制面（可选 -strategy BinPack 或 Spread；可选 -http-listen 开启内置 Web 看板与 /metrics）
 ./bin/rail-master \
   -listen 127.0.0.1:9090 \
+  -http-listen 127.0.0.1:8080 \
   -data-dir /tmp/rail-master-data \
   -strategy BinPack
 
@@ -158,7 +167,14 @@ make demo-cluster
   -port 8080 -restart Always \
   -selector driver=proc -idempotency-key demo-1 -name demo-app
 ./bin/railctl -master 127.0.0.1:9090 list
+./bin/railctl -master 127.0.0.1:9090 list -output table
+./bin/railctl -master 127.0.0.1:9090 get <container-id> -output table
 ./bin/railctl -master 127.0.0.1:9090 logs <container-id> -tail 20
+./bin/railctl -master 127.0.0.1:9090 events -resource-id <container-id> -limit 20
+./bin/railctl -master 127.0.0.1:9090 events -follow
+./bin/railctl -master 127.0.0.1:9090 exec -i <container-id> -- /bin/sh -c 'echo hello-exec'
+./bin/railctl -master 127.0.0.1:9090 exec -i -t <container-id> -- /bin/sh
+./bin/railctl -master 127.0.0.1:9090 top -once
 ./bin/railctl -master 127.0.0.1:9090 drain node-1 -evict=true
 ./bin/railctl -master 127.0.0.1:9090 uncordon node-1
 ./bin/railctl -master 127.0.0.1:9090 stop <container-id> -grace 5
@@ -166,13 +182,23 @@ make demo-cluster
 ./bin/railctl -master 127.0.0.1:9090 delete <container-id>
 ```
 
+`railctl create` 现支持健康探针参数：`-liveness-http`、`-liveness-tcp`、`-liveness-cmd`、`-readiness-http`、`-readiness-tcp`、`-readiness-cmd`（支持 `:8080/healthz`、`8080/healthz`、`:8080`、`8080` 及引号命令字符串），以及 `-probe-initial-delay`、`-probe-period`、`-probe-timeout`、`-probe-failure-threshold`、`-probe-success-threshold`。
+
+内置 Web 监控看板与指标端点（`rail-master -http-listen 127.0.0.1:8080`，默认禁用）：
+- `GET /`：零构建嵌入的单页监控看板（节点容量、容器就绪态、CPU/内存/PID 实时指标、事件过滤与日志抽屉）。
+- `GET /api/v1/overview`：一次返回 `summary`、`nodes`、`containers`、`stats`、`events` 与 `latest_seq`。
+- `GET /api/v1/events`：支持 `resource_kind`、`resource_id`、`node_id`、`reason`、`since_seq`、`limit` 及 SSE `?follow=1`。
+- `GET /api/v1/containers/{id}/logs`：支持 `tail` 与 SSE `?follow=1`。
+- `GET /metrics`：Prometheus v0.0.4 文本指标导出。
+
 ### 5.3 混沌验收测试套件
 
 `test/chaos/cluster_chaos_test.go` 在真实本地 TCP `:0` 端口上覆盖：
 1. `TestChaosConcurrentOversubscription`：20 路并发争抢超集群容量 3 倍的资源与冲突静态端口 `25001`，校验零超卖、同节点无端口碰撞、溢出 `Pending` 及 `FailFast` 返回 `ResourceExhausted`。
 2. `TestChaosNodePartitionFailoverAndSplitBrainFence`：经可断开 TCP 代理制造 `node-1` 网络分区，验证租约过期后自动迁移至备节点（`Epoch=2`），重连后旧 `Epoch=1` 真实子进程被 `Fence` 强制清理并退出，全集群仅留 1 个运行实例。
 3. `TestChaosMasterCrashRestartWALRecovery`：停机重启 `rail-master` 复用同一 `DataDir` 与监听地址，验证节点资源账本、已占用端口、容器 `Epoch` 与幂等键活跃重放/删除墓碑无损恢复。
-4. `TestChaosCLIBinariesSmoke`：真实构建并拉起 `rail-master`、`rail-agent`（`proc` + `sim`）与 `railctl`，端到端验证全部 10 个子命令。
+4. `TestChaosCLIBinariesSmoke`：真实构建并拉起 `rail-master`、`rail-agent`（`proc` + `sim`）与 `railctl`，端到端验证全部基础子命令与 JSON 默认输出兼容性。
+5. `TestChaosPhase3ProbesEventsExecStatsAndWebUI`：拉起真实 `rail-master`（含 Web HTTP 服务）及 `ProcDriver`/`SimDriver` 双节点，验证 HTTP 就绪/TCP 存活探针、非零内存 `Stats`、真实 TCP gRPC 双向流 `ExecContainer`、事件账本（`Created`/`Scheduled`/`Started`/`ReadinessPassed`）以及 `/metrics` 与 `/api/v1/overview`。
 
 ---
 

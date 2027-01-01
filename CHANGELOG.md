@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
+### Added
+- Health probes (`LivenessProbe` & `ReadinessProbe` supporting `http`, `tcp`, and `exec`) with normalized defaults, `ProbeExecutor` hook for `SimDriver`, generation-guarded agent probe loops, readiness edge events, and `RestartPolicy`-consistent liveness recovery.
+- Bounded persistent cluster event ledger (`EventRecord`, `MaxEvents=1000`) in `internal/store`, agent edge-event batching (`HeartbeatReq.Events`), and Control Plane `ListEvents` / `StreamEvents` RPCs with cursor pagination and `lastSentSeq` deduplication.
+- Live container resource `Stats` across `SimDriver`, `ProcDriver` (`/proc/<pid>/{stat,statm}` + PGID count), and `LinuxDriver` (cgroup v1/v2 `ReadStats`), aggregated in-memory on Control Plane (`GetContainerStats` + `RestartCount` heartbeat sync) with zero WAL write amplification.
+- Bidirectional streaming interactive `Exec` (`ControlPlaneService.ExecContainer`, `NodeAgentService.Exec`) with non-blocking Linux PTY allocation (`/dev/ptmx`), `SIGWINCH` resizing, CGO `nsexec` constructor (`__container-exec__`), and `!cgo` `nsenter` fallback.
+- Opt-in embedded zero-build Web monitoring dashboard and Prometheus `/metrics` endpoint (`rail-master -http-listen`), serving `/`, `/api/v1/overview`, `/api/v1/events` (JSON & SSE), `/api/v1/containers/{id}/logs` (JSON & SSE), and `/metrics`.
+- `railctl` extensions: `create` probe flags, `-output json|table` on `list`/`get` (JSON default preserved), `events`, `exec` (raw TTY + `SIGWINCH` + `sendMu` + exit code propagation), and `top`.
+- Phase 3 end-to-end chaos test (`TestChaosPhase3ProbesEventsExecStatsAndWebUI`) and Linux E2E coverage for `ExecContainer`, `linux.ExecSentinel`, and non-zero cgroup `GetContainerStats`.
+- `cmd/testworkload` `-mode=echo` support for interactive stdin/env/exit-code verification.
+
 ### Changed
 - Standardized Go module path to `github.com/zixiliuyue/container-provisioner`.
 - Switched default `Makefile` build directory `BIN_DIR` from `/tmp/container-provisioner-bin` to `./bin`.

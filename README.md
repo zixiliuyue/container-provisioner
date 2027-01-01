@@ -10,34 +10,39 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 
 - **Phase 1 — Distributed Control Plane & Scheduler**: Crash-safe CRC32 WAL & atomic snapshot store, multi-dimensional resource/port scheduler (`BinPack` / `Spread`), lease-based heartbeat reconciler, `PlacementEpoch` split-brain fencing, Node Agent with exponential-backoff restart policies, `SimDriver` / `ProcDriver`, `rail-master` / `rail-agent` / `railctl` CLIs, and cluster chaos suite. Runs 100% with `go test -race ./...` in unprivileged environments.
 - **Phase 2 — Native Linux Runtime (`LinuxDriver`)**: Pure-Go OS-primitives runtime (`//go:build linux`) behind the exact same `RuntimeDriver` contract — `/proc/self/exe` 3-pipe namespace bootstrap (`PID/UTS/IPC/Mount/Net`), `pivot_root` rootfs isolation, adaptive cgroup v1/v2 limits, and `vishvananda/netlink` bridge/IPAM/`veth` + user-space TCP port proxy.
+- **Phase 3 — Observability, Health Probes, Stats & Interactive Exec**: `http`/`tcp`/`exec` `LivenessProbe` and `ReadinessProbe`, bounded cluster `EventRecord` ledger (`ListEvents` / `StreamEvents`), live CPU/Memory/PID `Stats` across `Sim`/`Proc`/`Linux` drivers (`GetContainerStats` + heartbeat telemetry cache), bidirectional streaming `Exec` (PTY + CGO `nsexec` / `!cgo` `nsenter`), opt-in embedded Web dashboard & Prometheus `/metrics` (`-http-listen`), and `railctl` `events` / `exec` / `top` / `-output table` extensions.
 
 ---
 
 ## Architecture Overview
 
 ```text
-[CLI: railctl]
-      │  gRPC (ControlPlaneService: Create/Get/List/Start/Stop/Delete/Logs/ListNodes/Drain/Uncordon)
-      ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│ Control Plane (cmd/rail-master -> internal/controlplane)             │
-│  ├─ API Server   Spec validation, idempotency replay & tombstones    │
-│  ├─ Store        CRC32 WAL + atomic snapshot compaction + Version CAS│
-│  ├─ Scheduler    Filter(Ready/!Draining/Resources/Ports/Labels)      │
-│  └─ Reconciler   Reconciliation, lease failover, Drain, Fencing      │
-└──────────────▲──────────────────────────────────▲────────────────────┘
+[CLI: railctl]                                        [Browser / Prometheus]
+      │  gRPC (ControlPlaneService)                         │ HTTP (optional -http-listen)
+      ▼                                                     ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Control Plane (cmd/rail-master -> internal/controlplane + webui)        │
+│  ├─ API Server   Create/Get/List/Start/Stop/Delete/Logs/Nodes/Drain     │
+│  │               Events(List/Stream), GetContainerStats, ExecContainer  │
+│  ├─ Store        CRC32 WAL + atomic snapshot + bounded EventRecord log  │
+│  ├─ Telemetry    In-memory Stats cache (zero WAL write amplification)   │
+│  ├─ Scheduler    Filter(Ready/!Draining/Resources/Ports/Labels)         │
+│  ├─ Reconciler   Reconciliation, lease failover, Drain, Fencing         │
+│  └─ Web UI       go:embed dashboard, SSE /api/v1/events & logs, /metrics│
+└──────────────▲──────────────────────────────────▲───────────────────────┘
                │ gRPC (AgentControlService)       │ gRPC (NodeAgentService)
-     Register / Heartbeat / Deregister     Dispatch / Stop / StreamLogs
+     Register / Heartbeat(Stats+Events)     Dispatch / Stop / Logs / Exec / Stats
                │                                  │
-┌──────────────┴──────────────────────────────────┴────────────────────┐
-│ Node Agent (cmd/rail-agent -> internal/agent)                        │
-│  ├─ Heartbeat Loop    Reports runtime snapshots & dynamic ports      │
-│  ├─ Reconcile Worker  Executes start/stop, FenceStops & backoff      │
-│  └─ RuntimeDriver     Unified execution driver boundary              │
-│       ├─ [Phase 1] SimDriver   In-memory simulation + fault inject   │
-│       ├─ [Phase 1] ProcDriver  Process-group subprocesses + ports    │
-│       └─ [Phase 2] LinuxDriver Namespaces + pivot_root + cgroup/net  │
-└──────────────────────────────────────────────────────────────────────┘
+┌──────────────┴──────────────────────────────────┴───────────────────────┐
+│ Node Agent (cmd/rail-agent -> internal/agent)                           │
+│  ├─ Probe Runner      HTTP / TCP / Exec liveness & readiness probes     │
+│  ├─ Heartbeat Loop    Reports runtime snapshots, Ready, Restarts, Stats │
+│  ├─ Reconcile Worker  Executes start/stop, FenceStops & backoff         │
+│  └─ RuntimeDriver     Unified execution driver boundary (+ Stats/Exec)  │
+│       ├─ [Phase 1] SimDriver   In-memory simulation + fault inject      │
+│       ├─ [Phase 1] ProcDriver  Process-group subprocesses + /proc/PTY   │
+│       └─ [Phase 2/3] LinuxDriver Namespaces + cgroup v1/v2 + nsexec     │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Repository Layout
@@ -45,19 +50,20 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 | Path | Description |
 | --- | --- |
 | `api/proto/v1`, `api/v1` | Canonical `.proto` IDL + zero-`protoc` HTTP/2 JSON gRPC codec & `ServiceDesc` |
-| `cmd/rail-master` | Control Plane daemon entrypoint |
-| `cmd/rail-agent` | Node Agent entrypoint (`-driver=sim\|proc\|linux`) |
-| `cmd/railctl` | Interactive CLI for containers, logs, nodes, draining, and uncordoning |
-| `cmd/testworkload` | Zero-CGO static test workload for minimal Linux container rootfs |
-| `internal/domain` | Core types, dual state machine (`DesiredState`/`ActualState`), transition rules |
-| `internal/store` | CRC32 WAL, atomic `state.snap` compaction, CAS transactions, tombstones |
+| `cmd/rail-master` | Control Plane daemon entrypoint (optional `-http-listen` dashboard & `/metrics`) |
+| `cmd/rail-agent` | Node Agent entrypoint (`-driver=sim\|proc\|linux`, init/exec sentinels) |
+| `cmd/railctl` | CLI for containers, probes, logs, events, interactive exec, top, nodes, drain & uncordon |
+| `cmd/testworkload` | Zero-CGO static test workload (`info`, `serve`, `exit`, `alloc`, `echo`) |
+| `internal/domain` | Core types (`ProbeSpec`, `EventRecord`, `ContainerStats`), dual state machine & rules |
+| `internal/store` | CRC32 WAL, atomic `state.snap` compaction, bounded event ledger, CAS transactions |
 | `internal/scheduler` | `BinPack` / `Spread` placement, port & label filtering |
-| `internal/controlplane` | gRPC API handlers, cluster reconciler, lease expiry, `PlacementEpoch` fence |
-| `internal/agent` | Heartbeat/reconcile loops, local backoff restarts, gRPC log streaming |
-| `internal/runtime/...` | `RuntimeDriver`, `PortAllocator`, `sim`, `proc`, and native `linux` driver |
-| `test/chaos` | Multi-node oversubscription, network partition fencing & WAL crash chaos tests |
-| `test/linux_e2e` | Full-stack `LinuxDriver` E2E test suite (auto-skips without privileges) |
-| `docs/architecture.md` | Full architecture, WAL binary format, state machine & design rationale |
+| `internal/controlplane` | gRPC API handlers, reconciler, event stream, stats cache, bidi `Exec` proxy |
+| `internal/agent` | Heartbeat/reconcile loops, probe runner, stats sampler, event buffer, `Exec` server |
+| `internal/webui` | Embedded zero-build HTML/CSS/JS dashboard, JSON/SSE APIs & Prometheus `/metrics` |
+| `internal/runtime/...` | `RuntimeDriver` (`Stats`/`Exec`), `PortAllocator`, `pty_linux`, `sim`, `proc`, `linux` |
+| `test/chaos` | Oversubscription, partition fencing, WAL recovery, CLI smoke & Phase 3 full-stack chaos tests |
+| `test/linux_e2e` | Full-stack `LinuxDriver` E2E test suite incl. `Exec` & cgroup stats (auto-skips unprivileged) |
+| `docs/architecture.md` | Full architecture, WAL format, probes/events/exec/webui design & rationale |
 
 For deep dives on dual-state separation, WAL frame layout, and `PlacementEpoch` fencing semantics, see [`docs/architecture.md`](docs/architecture.md).
 
@@ -95,9 +101,10 @@ make demo-cluster
 ### Local Multi-Process Cluster Demo (1 Master + 2 Agents + `railctl`)
 
 ```bash
-# Terminal 1: Start Control Plane (supports -strategy BinPack or Spread)
+# Terminal 1: Start Control Plane (supports -strategy BinPack or Spread; optional -http-listen for Web UI & /metrics)
 ./bin/rail-master \
   -listen 127.0.0.1:9090 \
+  -http-listen 127.0.0.1:8080 \
   -data-dir /tmp/rail-master-data \
   -strategy BinPack
 
@@ -128,13 +135,32 @@ make demo-cluster
   -port 8080 -restart Always \
   -selector driver=proc -idempotency-key demo-1 -name demo-app
 ./bin/railctl -master 127.0.0.1:9090 list
+./bin/railctl -master 127.0.0.1:9090 list -output table
+./bin/railctl -master 127.0.0.1:9090 get <container-id> -output table
 ./bin/railctl -master 127.0.0.1:9090 logs <container-id> -tail 20
+./bin/railctl -master 127.0.0.1:9090 events -resource-id <container-id> -limit 20
+./bin/railctl -master 127.0.0.1:9090 events -follow
+./bin/railctl -master 127.0.0.1:9090 exec -i <container-id> -- /bin/sh -c 'echo hello-exec'
+./bin/railctl -master 127.0.0.1:9090 exec -i -t <container-id> -- /bin/sh
+./bin/railctl -master 127.0.0.1:9090 top -once
 ./bin/railctl -master 127.0.0.1:9090 drain node-1 -evict=true
 ./bin/railctl -master 127.0.0.1:9090 uncordon node-1
 ./bin/railctl -master 127.0.0.1:9090 stop <container-id> -grace 5
 ./bin/railctl -master 127.0.0.1:9090 start <container-id>
 ./bin/railctl -master 127.0.0.1:9090 delete <container-id>
 ```
+
+`railctl create` also accepts optional health probe flags: `-liveness-http`, `-liveness-tcp`, `-liveness-cmd`, `-readiness-http`, `-readiness-tcp`, `-readiness-cmd` (supporting `:8080/healthz`, `8080/healthz`, `:8080`, `8080`, or quoted shell commands), plus `-probe-initial-delay`, `-probe-period`, `-probe-timeout`, `-probe-failure-threshold`, and `-probe-success-threshold`.
+
+### Embedded Web Dashboard & Prometheus `/metrics`
+
+When `rail-master` is started with `-http-listen 127.0.0.1:8080` (disabled by default when empty):
+
+- `GET /` — zero-build embedded single-page dashboard (`go:embed`) showing cluster KPIs, nodes, container readiness & live CPU/Mem/PID stats, filterable events, and container log tailing.
+- `GET /api/v1/overview` — consolidated JSON snapshot (`summary`, `nodes`, `containers`, `stats`, `events`, `latest_seq`).
+- `GET /api/v1/events` — query parameters `resource_kind`, `resource_id`, `node_id`, `reason`, `since_seq`, `limit`, and SSE `?follow=1`.
+- `GET /api/v1/containers/{id}/logs` — query parameters `tail` and SSE `?follow=1`.
+- `GET /metrics` — Prometheus text v0.0.4 metrics (`rail_nodes_total`, `rail_node_{cpu,memory,disk}_{capacity,allocated}_*`, `rail_containers_total`, `rail_container_cpu_percent`, `rail_container_memory_bytes`, `rail_container_restarts_total`, `rail_events_total`).
 
 ---
 
@@ -195,7 +221,7 @@ curl -i http://127.0.0.1:<assigned-host-port>/
 make test-linux-priv
 ```
 
-When run unprivileged, the 4 privileged tests (`TestLinuxDriverPrivilegedIsolation`, `TestNetworkSetupPrivileged`, `TestPivotRootAndMountPrivileged`, `TestLinuxE2EFullStackProvisionAndFailover`) automatically skip with `requires CAP_SYS_ADMIN`. On a privileged host, they assert real namespace, rootfs, cgroup, netlink bridge/port forwarding, and control-plane `DrainNode` failover.
+When run unprivileged, the 5 privileged tests (`TestLinuxDriverPrivilegedIsolation`, `TestLinuxDriverExecValidationAndPrivileged`, `TestNetworkSetupPrivileged`, `TestPivotRootAndMountPrivileged`, `TestLinuxE2EFullStackProvisionAndFailover`) automatically skip with `requires CAP_SYS_ADMIN`. On a privileged host, they assert real namespace, rootfs, cgroup limits/stats, netlink bridge/port forwarding, namespace `Exec`, and control-plane `DrainNode` failover.
 
 ### 4. Host Cleanup After Forced Termination (`SIGKILL`)
 

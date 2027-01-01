@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime/proc"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime/sim"
+	"github.com/zixiliuyue/container-provisioner/internal/webui"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -1177,4 +1179,296 @@ func TestChaosCLIBinariesSmoke(t *testing.T) {
 		_, getErr := runCTL("get", created.ID)
 		return getErr != nil, fmt.Sprintf("still exists (err=%v)", getErr)
 	})
+}
+
+// TestChaosPhase3ProbesEventsExecStatsAndWebUI 端到端验收 Phase 3 全链路：
+// 真实 rail-master（含内置 Web HTTP 服务）、ProcDriver 与 SimDriver 节点协同工作，
+// 覆盖 HTTP 就绪/TCP 存活探针、非零内存 Stats 采样、经真实 TCP gRPC 代理的交互式 ExecContainer、
+// 持久化事件账本（Created/Scheduled/Started/ReadinessPassed）及 Web UI /metrics 与 /api/v1/overview。
+func TestChaosPhase3ProbesEventsExecStatsAndWebUI(t *testing.T) {
+	// 编译纯 Go testworkload 以提供稳定的本地 HTTP/TCP 探测端点，避免测试依赖宿主机 python3 等外部工具。
+	workloadBin := filepath.Join(t.TempDir(), "testworkload")
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	buildCmd := exec.Command("go", "build", "-o", workloadBin, "./cmd/testworkload")
+	buildCmd.Dir = repoRoot
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build testworkload failed: %v\n%s", err, string(out))
+	}
+
+	master := startMaster(t, "127.0.0.1:0", t.TempDir(), func(cfg *controlplane.Config) {
+		cfg.Strategy = domain.StrategySpread
+		cfg.HeartbeatInterval = 120 * time.Millisecond
+		cfg.LeaseTTL = 3 * time.Second
+		cfg.ReconcileInterval = 120 * time.Millisecond
+	})
+	httpLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen webui http: %v", err)
+	}
+	httpSrv := &http.Server{
+		Handler:           webui.NewHandler(webui.NewControlPlaneAdapter(master.srv)),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	httpDone := make(chan struct{})
+	go func() {
+		defer close(httpDone)
+		_ = httpSrv.Serve(httpLis)
+	}()
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+		<-httpDone
+	})
+	webBaseURL := "http://" + httpLis.Addr().String()
+
+	client := dialControlPlane(t, master.addr)
+
+	procDrv, err := proc.NewDriver(t.TempDir(), runtime.NewPortAllocator(24600, 24699, true))
+	if err != nil {
+		t.Fatalf("init procDrv: %v", err)
+	}
+	simDrv := sim.NewDriver(sim.SimConfig{
+		PortAllocator: runtime.NewPortAllocator(24700, 24799, false),
+	})
+	startAgent(t, agent.Config{
+		NodeID:         "p3-node-proc",
+		MasterAddr:     master.addr,
+		Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 4096},
+		PortRangeStart: 24600,
+		PortRangeEnd:   24699,
+		Labels:         map[string]string{"driver": "proc"},
+	}, procDrv)
+	startAgent(t, agent.Config{
+		NodeID:         "p3-node-sim",
+		MasterAddr:     master.addr,
+		Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 4096},
+		PortRangeStart: 24700,
+		PortRangeEnd:   24799,
+		Labels:         map[string]string{"driver": "sim"},
+	}, simDrv)
+
+	waitUntil(t, 6*time.Second, "phase3 nodes ready", func() (bool, string) {
+		resp, listErr := client.ListNodes(context.Background(), &apiv1.ListNodesReq{})
+		if listErr != nil {
+			return false, listErr.Error()
+		}
+		nm := nodeMap(resp.Nodes)
+		return nm["p3-node-proc"].Connectivity == domain.NodeReady && nm["p3-node-sim"].Connectivity == domain.NodeReady,
+			fmt.Sprintf("nodes=%+v", resp.Nodes)
+	})
+
+	probePort := pickFreeTCPPort(t)
+	createResp, err := client.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		IdempotencyKey: "phase3-proc-1",
+		Name:           "phase3-probe-app",
+		Spec: domain.ContainerSpec{
+			Image:         "testworkload",
+			Command:       []string{workloadBin, "-mode=serve", fmt.Sprintf("-addr=127.0.0.1:%d", probePort)},
+			Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 512},
+			NodeSelector:  map[string]string{"driver": "proc"},
+			RestartPolicy: domain.RestartOnFailure,
+			MaxRestarts:   3,
+			LivenessProbe: &domain.ProbeSpec{
+				Type:             domain.ProbeTCP,
+				Port:             probePort,
+				InitialDelay:     50 * time.Millisecond,
+				Period:           100 * time.Millisecond,
+				Timeout:          500 * time.Millisecond,
+				FailureThreshold: 3,
+				SuccessThreshold: 1,
+			},
+			ReadinessProbe: &domain.ProbeSpec{
+				Type:             domain.ProbeHTTP,
+				Path:             "/",
+				Port:             probePort,
+				InitialDelay:     50 * time.Millisecond,
+				Period:           100 * time.Millisecond,
+				Timeout:          500 * time.Millisecond,
+				FailureThreshold: 3,
+				SuccessThreshold: 1,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer phase3-probe-app: %v", err)
+	}
+	cid := createResp.Container.ID
+
+	// 另在 SimDriver 节点创建第二个运行容器，以验证总览接口与 /metrics 统计跨双驱动节点准确汇总。
+	simCreateResp, err := client.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		IdempotencyKey: "phase3-sim-1",
+		Name:           "phase3-sim-app",
+		Spec: domain.ContainerSpec{
+			Image:         "sim:v1",
+			Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 512},
+			NodeSelector:  map[string]string{"driver": "sim"},
+			RestartPolicy: domain.RestartAlways,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer phase3-sim-app: %v", err)
+	}
+	simCID := simCreateResp.Container.ID
+
+	waitUntil(t, 8*time.Second, "proc container running and ready via HTTP/TCP probes", func() (bool, string) {
+		r1, e1 := client.GetContainer(context.Background(), &apiv1.GetContainerReq{ID: cid})
+		r2, e2 := client.GetContainer(context.Background(), &apiv1.GetContainerReq{ID: simCID})
+		if e1 != nil || e2 != nil {
+			return false, fmt.Sprintf("e1=%v e2=%v", e1, e2)
+		}
+		if r1.Container.ActualState != domain.ActualRunning || !r1.Container.Ready {
+			return false, fmt.Sprintf("proc actual=%s ready=%v probe=%q", r1.Container.ActualState, r1.Container.Ready, r1.Container.ProbeMessage)
+		}
+		if r2.Container.ActualState != domain.ActualRunning || !r2.Container.Ready {
+			return false, fmt.Sprintf("sim actual=%s ready=%v", r2.Container.ActualState, r2.Container.Ready)
+		}
+		return true, ""
+	})
+
+	// 等待心跳上报采集到真实 /proc/<pid>/statm 非零内存指标。
+	waitUntil(t, 6*time.Second, "non-zero memory stats for proc container", func() (bool, string) {
+		resp, sErr := client.GetContainerStats(context.Background(), &apiv1.GetContainerStatsReq{ContainerID: cid})
+		if sErr != nil {
+			return false, sErr.Error()
+		}
+		if len(resp.Stats) != 1 || resp.Stats[0].MemoryBytes <= 0 {
+			return false, fmt.Sprintf("stats=%+v", resp.Stats)
+		}
+		return true, ""
+	})
+
+	// 通过真实 TCP gRPC 执行双向流 ExecContainer，验证 stdin 写入、stdout 回传与退出码 3 透传。
+	execCtx, execCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer execCancel()
+	execStream, err := client.ExecContainer(execCtx)
+	if err != nil {
+		t.Fatalf("ExecContainer open stream: %v", err)
+	}
+	if err := execStream.Send(&apiv1.ExecFrame{
+		Init: &apiv1.ExecInit{
+			ContainerID: cid,
+			Command:     []string{"/bin/sh", "-c", "read line; echo exec:$line; exit 3"},
+		},
+	}); err != nil {
+		t.Fatalf("ExecContainer send init: %v", err)
+	}
+	if err := execStream.Send(&apiv1.ExecFrame{
+		Stream:     "stdin",
+		Data:       []byte("hello-phase3\n"),
+		CloseStdin: true,
+	}); err != nil {
+		t.Fatalf("ExecContainer send stdin: %v", err)
+	}
+	if err := execStream.CloseSend(); err != nil {
+		t.Fatalf("ExecContainer CloseSend: %v", err)
+	}
+
+	var execOut bytes.Buffer
+	var sawExited bool
+	var exitCode int32
+	for {
+		fr, recvErr := execStream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("ExecContainer recv: %v", recvErr)
+		}
+		if len(fr.Data) > 0 && fr.Stream != "stderr" {
+			execOut.Write(fr.Data)
+		}
+		if fr.Exited {
+			sawExited = true
+			exitCode = fr.ExitCode
+			if fr.Error != "" {
+				t.Fatalf("ExecContainer returned frame error: %s", fr.Error)
+			}
+		}
+	}
+	if !sawExited || exitCode != 3 {
+		t.Fatalf("ExecContainer exit mismatch: sawExited=%v exitCode=%d out=%q", sawExited, exitCode, execOut.String())
+	}
+	if !strings.Contains(execOut.String(), "exec:hello-phase3") {
+		t.Fatalf("ExecContainer stdout missing expected marker, got %q", execOut.String())
+	}
+
+	// 验证事件账本包含 Created / Scheduled / Started / ReadinessPassed 四类关键生命周期与探针事件。
+	waitUntil(t, 5*time.Second, "lifecycle and readiness events recorded", func() (bool, string) {
+		evResp, evErr := client.ListEvents(context.Background(), &apiv1.ListEventsReq{
+			ResourceID: cid,
+			Limit:      100,
+		})
+		if evErr != nil {
+			return false, evErr.Error()
+		}
+		seen := make(map[string]bool, len(evResp.Events))
+		for _, ev := range evResp.Events {
+			seen[ev.Reason] = true
+		}
+		for _, want := range []string{"Created", "Scheduled", "Started", "ReadinessPassed"} {
+			if !seen[want] {
+				return false, fmt.Sprintf("missing event %q (have=%v)", want, seen)
+			}
+		}
+		return true, ""
+	})
+
+	// 核验内置 Web UI 首页、Prometheus /metrics 与 /api/v1/overview 输出准确反映当前集群状态。
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	indexResp, err := httpClient.Get(webBaseURL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	_ = indexResp.Body.Close()
+	if indexResp.StatusCode != http.StatusOK || !strings.Contains(indexResp.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("unexpected GET / status=%d content-type=%q", indexResp.StatusCode, indexResp.Header.Get("Content-Type"))
+	}
+
+	metricsResp, err := httpClient.Get(webBaseURL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	metricsBody, _ := io.ReadAll(metricsResp.Body)
+	_ = metricsResp.Body.Close()
+	if metricsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status=%d body=%s", metricsResp.StatusCode, string(metricsBody))
+	}
+	metricsText := string(metricsBody)
+	for _, want := range []string{
+		`rail_nodes_total{connectivity="Ready",draining="false"} 2`,
+		`rail_containers_total{actual_state="Running",desired_state="Running",ready="true"} 2`,
+		fmt.Sprintf(`rail_container_memory_bytes{container_id="%s"`, cid),
+		`rail_events_total{reason="ReadinessPassed",type="Normal"}`,
+	} {
+		if !strings.Contains(metricsText, want) {
+			t.Fatalf("/metrics missing %q:\n%s", want, metricsText)
+		}
+	}
+
+	ovResp, err := httpClient.Get(webBaseURL + "/api/v1/overview")
+	if err != nil {
+		t.Fatalf("GET /api/v1/overview: %v", err)
+	}
+	ovBody, _ := io.ReadAll(ovResp.Body)
+	_ = ovResp.Body.Close()
+	if ovResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/overview status=%d body=%s", ovResp.StatusCode, string(ovBody))
+	}
+	var overview webui.OverviewResponse
+	if err := json.Unmarshal(ovBody, &overview); err != nil {
+		t.Fatalf("unmarshal overview: %v\nraw=%s", err, string(ovBody))
+	}
+	if overview.Summary.NodesTotal != 2 || overview.Summary.NodesReady != 2 {
+		t.Fatalf("unexpected overview node counts: %+v", overview.Summary)
+	}
+	if overview.Summary.ContainersTotal != 2 || overview.Summary.ContainersRunning != 2 || overview.Summary.ContainersReady != 2 {
+		t.Fatalf("unexpected overview container counts: %+v", overview.Summary)
+	}
+	if overview.Stats[cid].MemoryBytes <= 0 {
+		t.Fatalf("expected non-zero stats memory for %s in overview, got %+v", cid, overview.Stats[cid])
+	}
 }
