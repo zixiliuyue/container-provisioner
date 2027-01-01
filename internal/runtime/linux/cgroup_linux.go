@@ -217,6 +217,17 @@ func (m *FSGroupManager) ReadMemoryUsage(containerID string) (int64, error) {
 	return val, nil
 }
 
+type v1FileWrite struct {
+	name    string
+	content string
+}
+
+type v1ControllerPlan struct {
+	controller string
+	ctrlDir    string
+	files      []v1FileWrite
+}
+
 func (m *FSGroupManager) applyV2(containerID string, pid int, limits domain.ResourceSpec, cpuQuota, memBytes, pidsMax int64) (retErr error) {
 	parentDir := filepath.Join(m.baseRoot, m.groupPrefix)
 	groupDir := filepath.Join(parentDir, containerID)
@@ -231,18 +242,22 @@ func (m *FSGroupManager) applyV2(containerID string, pid int, limits domain.Reso
 	}
 	enableSubtreeControl(filepath.Join(parentDir, "cgroup.subtree_control"))
 
-	created := false
+	var createdDirs []string
+	// 仅回滚本次调用真正新建的 groupDir，防止失败时误删预先存在的容器 cgroup 目录。
 	defer func() {
-		if retErr != nil && created {
-			if dErr := m.Destroy(containerID); dErr != nil {
-				retErr = fmt.Errorf("%w (rollback destroy failed: %v)", retErr, dErr)
+		if retErr != nil && len(createdDirs) > 0 {
+			if rbErr := rollbackCreatedDirs(createdDirs); rbErr != nil {
+				retErr = fmt.Errorf("%w (rollback failed: %v)", retErr, rbErr)
 			}
 		}
 	}()
 
-	created = true
-	if err := os.MkdirAll(groupDir, 0o755); err != nil {
-		return fmt.Errorf("create v2 group %s: %w", groupDir, err)
+	created, err := ensureGroupDir(groupDir)
+	if err != nil {
+		return fmt.Errorf("prepare v2 group %s: %w", groupDir, err)
+	}
+	if created {
+		createdDirs = append(createdDirs, groupDir)
 	}
 
 	// 先写入全部限额文件再将 PID 迁入 cgroup.procs，避免进程在配额生效前短暂无限制运行。
@@ -272,110 +287,132 @@ func (m *FSGroupManager) applyV2(containerID string, pid int, limits domain.Reso
 
 func (m *FSGroupManager) applyV1(containerID string, pid int, limits domain.ResourceSpec, cpuQuota, memBytes, pidsMax int64) (retErr error) {
 	// 创建任何目录前先探测全部所需控制器，使缺少 cpu/memory 时快速失败而不留下半成品目录。
-	var cpuCtrlDir, memCtrlDir, pidsCtrlDir string
-	var err error
+	var plans []v1ControllerPlan
 	if limits.CPUMillis > 0 {
-		cpuCtrlDir, err = m.findV1ControllerDir("cpu")
+		cpuCtrlDir, err := m.findV1ControllerDir("cpu")
 		if err != nil {
 			return fmt.Errorf("lookup v1 cpu controller: %w", err)
 		}
 		if cpuCtrlDir == "" {
 			return fmt.Errorf("cgroup v1 cpu controller not found under %s", m.baseRoot)
 		}
+		plans = append(plans, v1ControllerPlan{
+			controller: "cpu",
+			ctrlDir:    cpuCtrlDir,
+			files: []v1FileWrite{
+				{name: "cpu.cfs_period_us", content: strconv.FormatInt(cpuPeriodUS, 10)},
+				{name: "cpu.cfs_quota_us", content: strconv.FormatInt(cpuQuota, 10)},
+			},
+		})
 	}
 	if limits.MemoryMB > 0 {
-		memCtrlDir, err = m.findV1ControllerDir("memory")
+		memCtrlDir, err := m.findV1ControllerDir("memory")
 		if err != nil {
 			return fmt.Errorf("lookup v1 memory controller: %w", err)
 		}
 		if memCtrlDir == "" {
 			return fmt.Errorf("cgroup v1 memory controller not found under %s", m.baseRoot)
 		}
+		plans = append(plans, v1ControllerPlan{
+			controller: "memory",
+			ctrlDir:    memCtrlDir,
+			files: []v1FileWrite{
+				{name: "memory.limit_in_bytes", content: strconv.FormatInt(memBytes, 10)},
+			},
+		})
 	}
 	if pidsMax > 0 {
-		pidsCtrlDir, err = m.findV1ControllerDir("pids")
+		pidsCtrlDir, err := m.findV1ControllerDir("pids")
 		if err != nil {
 			return fmt.Errorf("lookup v1 pids controller: %w", err)
 		}
 		// 较老的 Linux 3.10 或定制内核可能未启用 pids 控制器，记录告警并优雅降级而不阻断容器启动。
 		if pidsCtrlDir == "" {
 			log.Printf("[WARN] cgroup v1: pids controller not found under %s, degrading gracefully without pids.max=%d for container %s", m.baseRoot, pidsMax, containerID)
+		} else {
+			plans = append(plans, v1ControllerPlan{
+				controller: "pids",
+				ctrlDir:    pidsCtrlDir,
+				files: []v1FileWrite{
+					{name: "pids.max", content: strconv.FormatInt(pidsMax, 10)},
+				},
+			})
 		}
 	}
 
-	created := false
+	var createdDirs []string
+	// 仅按逆序回滚本次新建且未迁入进程的目录，既避免误删既有 cgroup，也避免真实 v1 因非空触发 EBUSY。
 	defer func() {
-		if retErr != nil && created {
-			if dErr := m.Destroy(containerID); dErr != nil {
-				retErr = fmt.Errorf("%w (rollback destroy failed: %v)", retErr, dErr)
+		if retErr != nil && len(createdDirs) > 0 {
+			if rbErr := rollbackCreatedDirs(createdDirs); rbErr != nil {
+				retErr = fmt.Errorf("%w (rollback failed: %v)", retErr, rbErr)
 			}
 		}
 	}()
 
-	if cpuCtrlDir != "" {
-		parentDir := filepath.Join(cpuCtrlDir, m.groupPrefix)
+	// 第一阶段：先完成全部启用控制器的目录准备与限额文件写入，绝不提前迁入 PID。
+	groupDirs := make([]string, 0, len(plans))
+	for _, plan := range plans {
+		parentDir := filepath.Join(plan.ctrlDir, m.groupPrefix)
 		groupDir := filepath.Join(parentDir, containerID)
 		if err := ensureDirectChild(parentDir, groupDir); err != nil {
 			return err
 		}
-		created = true
-		if err := os.MkdirAll(groupDir, 0o755); err != nil {
-			return fmt.Errorf("create v1 cpu group %s: %w", groupDir, err)
+		created, err := ensureGroupDir(groupDir)
+		if err != nil {
+			return fmt.Errorf("prepare v1 %s group %s: %w", plan.controller, groupDir, err)
 		}
-		if err := os.WriteFile(filepath.Join(groupDir, "cpu.cfs_period_us"), []byte(strconv.FormatInt(cpuPeriodUS, 10)), 0o644); err != nil {
-			return fmt.Errorf("write v1 cpu.cfs_period_us: %w", err)
+		if created {
+			createdDirs = append(createdDirs, groupDir)
 		}
-		if err := os.WriteFile(filepath.Join(groupDir, "cpu.cfs_quota_us"), []byte(strconv.FormatInt(cpuQuota, 10)), 0o644); err != nil {
-			return fmt.Errorf("write v1 cpu.cfs_quota_us: %w", err)
-		}
-		if pid > 0 {
-			if err := writeV1Procs(groupDir, pid); err != nil {
-				return fmt.Errorf("attach pid %d to v1 cpu group %s: %w", pid, groupDir, err)
+		for _, f := range plan.files {
+			if err := os.WriteFile(filepath.Join(groupDir, f.name), []byte(f.content), 0o644); err != nil {
+				return fmt.Errorf("write v1 %s: %w", f.name, err)
 			}
 		}
+		groupDirs = append(groupDirs, groupDir)
 	}
 
-	if memCtrlDir != "" {
-		parentDir := filepath.Join(memCtrlDir, m.groupPrefix)
-		groupDir := filepath.Join(parentDir, containerID)
-		if err := ensureDirectChild(parentDir, groupDir); err != nil {
-			return err
-		}
-		created = true
-		if err := os.MkdirAll(groupDir, 0o755); err != nil {
-			return fmt.Errorf("create v1 memory group %s: %w", groupDir, err)
-		}
-		if err := os.WriteFile(filepath.Join(groupDir, "memory.limit_in_bytes"), []byte(strconv.FormatInt(memBytes, 10)), 0o644); err != nil {
-			return fmt.Errorf("write v1 memory.limit_in_bytes: %w", err)
-		}
-		if pid > 0 {
+	// 第二阶段：全部控制器限额均生效后再统一写入 cgroup.procs（回退 tasks），
+	// 防止前序控制器已绑定进程导致后续写入失败时真实 cgroup v1 的 os.Remove 返回 EBUSY 泄露。
+	if pid > 0 {
+		for i, groupDir := range groupDirs {
 			if err := writeV1Procs(groupDir, pid); err != nil {
-				return fmt.Errorf("attach pid %d to v1 memory group %s: %w", pid, groupDir, err)
-			}
-		}
-	}
-
-	if pidsCtrlDir != "" {
-		parentDir := filepath.Join(pidsCtrlDir, m.groupPrefix)
-		groupDir := filepath.Join(parentDir, containerID)
-		if err := ensureDirectChild(parentDir, groupDir); err != nil {
-			return err
-		}
-		created = true
-		if err := os.MkdirAll(groupDir, 0o755); err != nil {
-			return fmt.Errorf("create v1 pids group %s: %w", groupDir, err)
-		}
-		if err := os.WriteFile(filepath.Join(groupDir, "pids.max"), []byte(strconv.FormatInt(pidsMax, 10)), 0o644); err != nil {
-			return fmt.Errorf("write v1 pids.max: %w", err)
-		}
-		if pid > 0 {
-			if err := writeV1Procs(groupDir, pid); err != nil {
-				return fmt.Errorf("attach pid %d to v1 pids group %s: %w", pid, groupDir, err)
+				return fmt.Errorf("attach pid %d to v1 %s group %s: %w", pid, plans[i].controller, groupDir, err)
 			}
 		}
 	}
 
 	return nil
+}
+
+// ensureGroupDir 在调用 os.MkdirAll 前探测目录是否已存在，仅当本次调用真正创建了目录时返回 created=true。
+func ensureGroupDir(groupDir string) (created bool, err error) {
+	info, statErr := os.Stat(groupDir)
+	if statErr == nil {
+		if !info.IsDir() {
+			return false, fmt.Errorf("cgroup path %s exists and is not a directory", groupDir)
+		}
+		return false, nil
+	}
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return false, fmt.Errorf("stat cgroup dir %s: %w", groupDir, statErr)
+	}
+	if err := os.MkdirAll(groupDir, 0o755); err != nil {
+		return false, fmt.Errorf("create cgroup dir %s: %w", groupDir, err)
+	}
+	return true, nil
+}
+
+// rollbackCreatedDirs 按创建逆序清理本次 Apply 新建的目录，避免误删预先存在的容器 cgroup。
+func rollbackCreatedDirs(dirs []string) error {
+	var errs []error
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := removeCgroupDir(dirs[i]); err != nil {
+			errs = append(errs, fmt.Errorf("rollback %s: %w", dirs[i], err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // findV1ControllerDir 在 baseRoot 下按优先级查找控制器目录：

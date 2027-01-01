@@ -356,6 +356,10 @@ func TestCgroupV1MissingRequiredControllersAndRollback(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(memGroup, "memory.limit_in_bytes"), 0o755); err != nil {
 			t.Fatalf("mkdir obstacle: %v", err)
 		}
+		sentinel := filepath.Join(memGroup, "existing.marker")
+		if err := os.WriteFile(sentinel, []byte("keep"), 0o644); err != nil {
+			t.Fatalf("write sentinel: %v", err)
+		}
 		mgr, err := NewCgroupManager(baseRoot, "rail")
 		if err != nil {
 			t.Fatalf("NewCgroupManager: %v", err)
@@ -364,6 +368,102 @@ func TestCgroupV1MissingRequiredControllersAndRollback(t *testing.T) {
 			t.Fatalf("expected error when writing memory.limit_in_bytes fails")
 		}
 		assertNotExist(t, filepath.Join(baseRoot, "cpu,cpuacct", "rail", "ctr-rb"))
+		// 预先存在的 memory 目录及其文件不得被回滚误删。
+		if got := readTrimmedFile(t, sentinel); got != "keep" {
+			t.Fatalf("pre-existing sentinel = %q, want %q", got, "keep")
+		}
+	})
+
+	t.Run("v1 does not bind pid early or remove pre-existing cpu dir on later failure", func(t *testing.T) {
+		baseRoot := t.TempDir()
+		cpuGroup := filepath.Join(baseRoot, "cpu,cpuacct", "rail", "ctr-pre")
+		memGroup := filepath.Join(baseRoot, "memory", "rail", "ctr-pre")
+		pidsDir := filepath.Join(baseRoot, "pids")
+		if err := os.MkdirAll(cpuGroup, 0o755); err != nil {
+			t.Fatalf("mkdir cpuGroup: %v", err)
+		}
+		cpuSentinel := filepath.Join(cpuGroup, "preexisting.marker")
+		if err := os.WriteFile(cpuSentinel, []byte("cpu-keep"), 0o644); err != nil {
+			t.Fatalf("write cpuSentinel: %v", err)
+		}
+		if err := os.MkdirAll(pidsDir, 0o755); err != nil {
+			t.Fatalf("mkdir pidsDir: %v", err)
+		}
+		// 预置 memory.limit_in_bytes 为目录触发第二控制器写入失败。
+		if err := os.MkdirAll(filepath.Join(memGroup, "memory.limit_in_bytes"), 0o755); err != nil {
+			t.Fatalf("mkdir mem obstacle: %v", err)
+		}
+		mgr, err := NewCgroupManager(baseRoot, "rail")
+		if err != nil {
+			t.Fatalf("NewCgroupManager: %v", err)
+		}
+		if err := mgr.Apply("ctr-pre", 123, domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64}, 16); err == nil {
+			t.Fatalf("expected error when writing memory.limit_in_bytes fails")
+		}
+		// 两阶段写入下，memory 失败时 cpu/cgroup.procs 必须尚未创建；预先存在的 cpu 目录与文件也不得被删除。
+		assertNotExist(t, filepath.Join(cpuGroup, "cgroup.procs"))
+		if got := readTrimmedFile(t, cpuSentinel); got != "cpu-keep" {
+			t.Fatalf("pre-existing cpu sentinel = %q, want %q", got, "cpu-keep")
+		}
+		assertNotExist(t, filepath.Join(pidsDir, "rail", "ctr-pre"))
+	})
+
+	t.Run("v1 preserves pre-existing cpu dir while rolling back newly created memory dir", func(t *testing.T) {
+		baseRoot := t.TempDir()
+		cpuGroup := filepath.Join(baseRoot, "cpu,cpuacct", "rail", "ctr-mix")
+		if err := os.MkdirAll(cpuGroup, 0o755); err != nil {
+			t.Fatalf("mkdir cpuGroup: %v", err)
+		}
+		cpuSentinel := filepath.Join(cpuGroup, "preexisting.marker")
+		if err := os.WriteFile(cpuSentinel, []byte("cpu-keep"), 0o644); err != nil {
+			t.Fatalf("write cpuSentinel: %v", err)
+		}
+		if err := os.Mkdir(filepath.Join(baseRoot, "memory"), 0o755); err != nil {
+			t.Fatalf("mkdir memory: %v", err)
+		}
+		pidsGroup := filepath.Join(baseRoot, "pids", "rail", "ctr-mix")
+		if err := os.MkdirAll(filepath.Join(pidsGroup, "pids.max"), 0o755); err != nil {
+			t.Fatalf("mkdir pids obstacle: %v", err)
+		}
+		mgr, err := NewCgroupManager(baseRoot, "rail")
+		if err != nil {
+			t.Fatalf("NewCgroupManager: %v", err)
+		}
+		if err := mgr.Apply("ctr-mix", 123, domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64}, 16); err == nil {
+			t.Fatalf("expected error when writing pids.max fails")
+		}
+		// 既有 cpu 目录必须保留且未绑定 pid；本次新建的 memory 目录必须被精确回滚删除。
+		if got := readTrimmedFile(t, cpuSentinel); got != "cpu-keep" {
+			t.Fatalf("pre-existing cpu sentinel = %q, want %q", got, "cpu-keep")
+		}
+		assertNotExist(t, filepath.Join(cpuGroup, "cgroup.procs"))
+		assertNotExist(t, filepath.Join(baseRoot, "memory", "rail", "ctr-mix"))
+	})
+
+	t.Run("v2 write failure preserves pre-existing group dir and files", func(t *testing.T) {
+		baseRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(baseRoot, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o644); err != nil {
+			t.Fatalf("write cgroup.controllers: %v", err)
+		}
+		groupDir := filepath.Join(baseRoot, "rail", "ctr-v2-pre")
+		if err := os.MkdirAll(filepath.Join(groupDir, "cpu.max"), 0o755); err != nil {
+			t.Fatalf("mkdir cpu.max obstacle: %v", err)
+		}
+		sentinel := filepath.Join(groupDir, "preexisting.marker")
+		if err := os.WriteFile(sentinel, []byte("v2-keep"), 0o644); err != nil {
+			t.Fatalf("write sentinel: %v", err)
+		}
+		mgr, err := NewCgroupManager(baseRoot, "rail")
+		if err != nil {
+			t.Fatalf("NewCgroupManager: %v", err)
+		}
+		if err := mgr.Apply("ctr-v2-pre", 123, domain.ResourceSpec{CPUMillis: 100}, 0); err == nil {
+			t.Fatalf("expected error when writing v2 cpu.max fails")
+		}
+		if got := readTrimmedFile(t, sentinel); got != "v2-keep" {
+			t.Fatalf("pre-existing v2 sentinel = %q, want %q", got, "v2-keep")
+		}
+		assertNotExist(t, filepath.Join(groupDir, "cgroup.procs"))
 	})
 }
 
