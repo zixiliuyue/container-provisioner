@@ -174,7 +174,7 @@ func TestLinuxE2EFullStackProvisionAndFailover(t *testing.T) {
 		PortRangeEnd:   e2ePortEnd1,
 		Labels:         map[string]string{"zone": "a", "driver": "linux"},
 		// BackoffBase 仅控制 CreateAndStart 失败后的重试退避间隔（首次拉起无退避）；
-		// 单机双 Agent 共享宿主 netns 且 vethPairNames 尚未按网桥/节点隔离时，仍可能存在迁移窗口同名 veth 冲突风险。
+		// 单机双 Agent 使用不同网桥时 veth 命名已按 bridgeName 隔离，不再存在迁移窗口同名 veth 碰撞风险。
 		BackoffBase: 400 * time.Millisecond,
 		BackoffMax:  1 * time.Second,
 	}, node1Drv)
@@ -594,9 +594,13 @@ func assertZeroLeaks(t *testing.T, containerIDs []string, pids map[int]struct{},
 		}
 	}
 	for _, id := range containerIDs {
-		hostVeth := expectedHostVeth(id)
-		if _, err := netlink.LinkByName(hostVeth); err == nil {
-			t.Errorf("leaked host veth %s for container %s", hostVeth, id)
+		for _, brName := range []string{e2eBridge1, e2eBridge2} {
+			hostVeth := expectedHostVeth(brName, id)
+			if _, err := netlink.LinkByName(hostVeth); err == nil {
+				t.Errorf("leaked host veth %s on bridge %s for container %s", hostVeth, brName, id)
+			} else if !isLinkNotFound(err) {
+				t.Errorf("check host veth %s on bridge %s for container %s failed: %v", hostVeth, brName, id, err)
+			}
 		}
 		for _, prefix := range []string{e2eCgroupPrefix1, e2eCgroupPrefix2} {
 			for _, dir := range findContainerCgroupDirs(prefix, id) {
@@ -617,9 +621,9 @@ func assertZeroLeaks(t *testing.T, containerIDs []string, pids map[int]struct{},
 }
 
 // expectedHostVeth 与 internal/runtime/linux/network_linux.go 中的 vethPairNames 保持一致，
-// 用于在外部测试包内精确定位容器对应的宿主机端 veth。
-func expectedHostVeth(containerID string) string {
-	sum := sha256.Sum256([]byte(containerID))
+// 使用 bridgeName + "\x00" + containerID 精确定位对应网桥上的宿主机端 veth。
+func expectedHostVeth(bridgeName, containerID string) string {
+	sum := sha256.Sum256([]byte(bridgeName + "\x00" + containerID))
 	return vethHostPrefix + hex.EncodeToString(sum[:vethHashBytes])
 }
 

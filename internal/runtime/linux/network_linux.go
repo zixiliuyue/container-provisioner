@@ -194,11 +194,12 @@ func uint32ToIP(v uint32) net.IP {
 	return net.IPv4(byte(v>>24), byte(v>>16), byte(v>>8), byte(v)).To4()
 }
 
-// vethPairNames 基于 containerID 的 SHA-256 前缀生成确定性且严格 <=15 字节的 veth 对名称，
-// 避免直接使用 "veth-<containerID>" 超出 Linux IFNAMSIZ 限制导致 netlink 返回 EINVAL。
-// 确定性命名同时支持 Teardown 在进程重启后定位并回收残留宿主机端 veth。
-func vethPairNames(containerID string) (hostName, peerName string) {
-	sum := sha256.Sum256([]byte(containerID))
+// vethPairNames 基于 bridgeName + "\x00" + containerID 的 SHA-256 前缀生成确定性且严格 <=15 字节的 veth 对名称：
+// 1. 纳入 bridgeName 可隔离单机多 Agent 使用不同网桥时的宿主机端 veth 命名，消除跨网桥 DrainNode 迁移窗口同名碰撞与误删；
+// 2. 使用 NUL 字节分隔（两端校验均已禁止 NUL），消除字符串直接拼接歧义（如 "ab"+"c" 与 "a"+"bc"）；
+// 3. 保持 vh<10hex> / vc<10hex>（共 12 字节 <= 15），既满足 Linux IFNAMSIZ 限制，也兼容重启后清理及 README 正则。
+func vethPairNames(bridgeName, containerID string) (hostName, peerName string) {
+	sum := sha256.Sum256([]byte(bridgeName + "\x00" + containerID))
 	suffix := hex.EncodeToString(sum[:vethHashBytes])
 	return vethHostPrefix + suffix, vethPeerPrefix + suffix
 }
@@ -437,8 +438,11 @@ type NetworkManager struct {
 	mu       sync.Mutex
 	// pending 记录在途 Setup 的取消函数与完成信号，供并发 Teardown 取消并等待其收敛后再清理，
 	// 防止 Teardown 提前释放资源而 Setup 随后写回损坏状态或遗留孤儿代理。
-	pending    map[string]*pendingSetup
-	containers map[string]*containerNetState
+	pending map[string]*pendingSetup
+	// tearingDown 记录正在锁外执行关闭代理/删 veth/释放租约的 Teardown 完成信号，
+	// 确保并发 Teardown 不会在首个未清理完前提前返回 nil，也确保新 Setup 不会与旧 Teardown 尾部释放发生竞态冲突。
+	tearingDown map[string]chan struct{}
+	containers  map[string]*containerNetState
 
 	// provisionNetFn 仅用于单测替代需要 CAP_NET_ADMIN/CAP_SYS_ADMIN 的网桥/veth/netns 步骤，
 	// 生产环境下为 nil。
@@ -470,8 +474,9 @@ func NewNetworkManager(bridgeName, cidr string, portAlloc *appruntime.PortAlloca
 		listenHost: defaultProxyListenHost,
 		ipam:       ipam,
 		portAlloc:  portAlloc,
-		pending:    make(map[string]*pendingSetup),
-		containers: make(map[string]*containerNetState),
+		pending:     make(map[string]*pendingSetup),
+		tearingDown: make(map[string]chan struct{}),
+		containers:  make(map[string]*containerNetState),
 	}, nil
 }
 
@@ -504,21 +509,40 @@ func (m *NetworkManager) Setup(ctx context.Context, containerID string, pid int,
 		done:   make(chan struct{}),
 	}
 
-	m.mu.Lock()
-	if _, exists := m.containers[containerID]; exists {
+	for {
+		m.mu.Lock()
+		if tdDone, busy := m.tearingDown[containerID]; busy {
+			// 等待在途 Teardown 完成尾部删网卡与释放 IP/端口后再重检，避免新 Setup 刚分配的资源被旧 Teardown 破坏。
+			m.mu.Unlock()
+			select {
+			case <-tdDone:
+				continue
+			case <-ctx.Done():
+				setupCancel()
+				return "", nil, ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			m.mu.Unlock()
+			setupCancel()
+			return "", nil, err
+		}
+		if _, exists := m.containers[containerID]; exists {
+			m.mu.Unlock()
+			setupCancel()
+			return "", nil, fmt.Errorf("network already set up for container %q", containerID)
+		}
+		if _, busy := m.pending[containerID]; busy {
+			m.mu.Unlock()
+			setupCancel()
+			return "", nil, fmt.Errorf("network setup already in progress for container %q", containerID)
+		}
+		m.pending[containerID] = entry
 		m.mu.Unlock()
-		setupCancel()
-		return "", nil, fmt.Errorf("network already set up for container %q", containerID)
+		break
 	}
-	if _, busy := m.pending[containerID]; busy {
-		m.mu.Unlock()
-		setupCancel()
-		return "", nil, fmt.Errorf("network setup already in progress for container %q", containerID)
-	}
-	m.pending[containerID] = entry
-	m.mu.Unlock()
 
-	hostName, peerName := vethPairNames(containerID)
+	hostName, peerName := vethPairNames(m.bridgeName, containerID)
 	var (
 		committed       bool
 		allocatedIP     bool
@@ -680,13 +704,17 @@ func (m *NetworkManager) attachVethAndNetNS(ctx context.Context, bridgeLink netl
 }
 
 // Teardown 幂等关闭容器对应的端口代理、删除宿主机端 veth 并释放端口与 IP 租约。
-// 若目标容器仍有在途 Setup，先触发其取消并在释放全局锁后等待其彻底收敛，避免并发状态错乱与孤儿代理。
+// 若目标容器仍有在途 Setup，先触发其取消并在释放全局锁后等待其彻底收敛；
+// 若已有并发 Teardown 正在锁外清理，则通过 tearingDown 屏障等待其完全结束后再重检，避免提前返回或并发冲突。
 func (m *NetworkManager) Teardown(containerID string) error {
 	if err := validateContainerID(containerID); err != nil {
 		return err
 	}
 
-	var state *containerNetState
+	var (
+		state  *containerNetState
+		tdDone chan struct{}
+	)
 	for {
 		m.mu.Lock()
 		if pending, ok := m.pending[containerID]; ok {
@@ -697,11 +725,30 @@ func (m *NetworkManager) Teardown(containerID string) error {
 			<-done
 			continue
 		}
+		if existingTD, ok := m.tearingDown[containerID]; ok {
+			// 已有并发 Teardown 正在锁外执行清理，等待其关闭屏障后再重检，
+			// 确保第二个并发 Teardown 绝不会在资源释放完之前提前返回 nil。
+			m.mu.Unlock()
+			<-existingTD
+			continue
+		}
 		state = m.containers[containerID]
 		delete(m.containers, containerID)
+		// 无论 state 是否存在，后续仍需执行 deleteLinkIfExists 与端口/IP 释放，均纳入 tearingDown 屏障保护。
+		tdDone = make(chan struct{})
+		m.tearingDown[containerID] = tdDone
 		m.mu.Unlock()
 		break
 	}
+	defer func() {
+		// 清理全部结束后再移除并关闭屏障，确保唤醒后的并发 Teardown/Setup 观察到完全收敛的状态。
+		m.mu.Lock()
+		if m.tearingDown[containerID] == tdDone {
+			delete(m.tearingDown, containerID)
+		}
+		close(tdDone)
+		m.mu.Unlock()
+	}()
 
 	var errs []error
 	if state != nil {
@@ -717,7 +764,7 @@ func (m *NetworkManager) Teardown(containerID string) error {
 	if state != nil && state.hostVeth != "" {
 		hostName = state.hostVeth
 	} else {
-		hostName, _ = vethPairNames(containerID)
+		hostName, _ = vethPairNames(m.bridgeName, containerID)
 	}
 	if err := deleteLinkIfExists(hostName); err != nil {
 		errs = append(errs, fmt.Errorf("delete host veth %s for %s: %w", hostName, containerID, err))

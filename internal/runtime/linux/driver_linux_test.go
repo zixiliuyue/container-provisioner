@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -262,11 +263,37 @@ func TestLinuxDriverValidationAndLifecycleUnprivileged(t *testing.T) {
 			name: "negative pids max",
 			spec: runtime.ContainerSpec{ID: "c-neg-pids", Image: imgDir, Command: []string{"/bin/app"}, PidsMax: -1},
 		},
+		{
+			name: "negative cpu millis",
+			spec: runtime.ContainerSpec{ID: "c-neg-cpu", Image: imgDir, Command: []string{"/bin/app"}, Resources: domain.ResourceSpec{CPUMillis: -1}},
+		},
+		{
+			name: "negative memory mb",
+			spec: runtime.ContainerSpec{ID: "c-neg-mem", Image: imgDir, Command: []string{"/bin/app"}, Resources: domain.ResourceSpec{MemoryMB: -1}},
+		},
+		{
+			name: "negative disk mb",
+			spec: runtime.ContainerSpec{ID: "c-neg-disk", Image: imgDir, Command: []string{"/bin/app"}, Resources: domain.ResourceSpec{DiskMB: -1}},
+		},
+		{
+			name: "overflow cpu millis",
+			spec: runtime.ContainerSpec{ID: "c-ovf-cpu", Image: imgDir, Command: []string{"/bin/app"}, Resources: domain.ResourceSpec{CPUMillis: math.MaxInt64/cpuQuotaMultiplier + 1}},
+		},
+		{
+			name: "overflow memory mb",
+			spec: runtime.ContainerSpec{ID: "c-ovf-mem", Image: imgDir, Command: []string{"/bin/app"}, Resources: domain.ResourceSpec{MemoryMB: math.MaxInt64/bytesPerMB + 1}},
+		},
 	}
 	for _, tc := range invalidSpecs {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := drv.CreateAndStart(ctx, tc.spec); err == nil {
 				t.Fatalf("expected validation error for %s", tc.name)
+			}
+			if tc.spec.ID != "" && !strings.Contains(tc.spec.ID, "..") {
+				containerDir := filepath.Join(stateDir, tc.spec.ID)
+				if _, err := os.Stat(containerDir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("invalid spec %s must not create containerDir %s (err=%v)", tc.name, containerDir, err)
+				}
 			}
 		})
 	}
@@ -440,7 +467,7 @@ func TestLinuxDriverPrivilegedIsolation(t *testing.T) {
 		t.Fatalf("expected positive serve container pid, got %d", st.Pid)
 	}
 	hostPort := st.AssignedPorts[0].HostPort
-	hostVeth, _ := vethPairNames(serveID)
+	hostVeth, _ := vethPairNames(bridgeName, serveID)
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/", hostPort)
 	httpClient := &http.Client{Timeout: time.Second}
@@ -810,4 +837,333 @@ func TestReapProcessDrainsIOBeforeClosingDone(t *testing.T) {
 	if len(got) != 1 || got[0] != "tail-output" {
 		t.Fatalf("expected captured tail-output, got %v", got)
 	}
+}
+
+func setupSimulatedV2CgroupRoot(t *testing.T) string {
+	t.Helper()
+	cgRoot := filepath.Join(t.TempDir(), "cgroup")
+	if err := os.MkdirAll(cgRoot, 0o755); err != nil {
+		t.Fatalf("mkdir simulated cgroup root: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cgRoot, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o644); err != nil {
+		t.Fatalf("write cgroup.controllers: %v", err)
+	}
+	return cgRoot
+}
+
+func TestCreateAndStartRollbackDoesNotDoubleTeardown(t *testing.T) {
+	ctx := context.Background()
+	imgDir := t.TempDir()
+
+	t.Run("cgroup apply failure skips both cgroup destroy and network teardown", func(t *testing.T) {
+		stateDir := t.TempDir()
+		cgRoot := setupSimulatedV2CgroupRoot(t)
+		const (
+			id     = "rb-cg-fail"
+			prefix = "rail-rb-cg"
+		)
+		// 预先建立 groupDir 并将 cpu.max 建为目录，使 WriteFile 在 root 下也确定性失败；
+		// 校验 Apply 失败回滚时既不调用 teardownNetwork，也不误删预先存在的 groupDir。
+		groupDir := filepath.Join(cgRoot, prefix, id)
+		if err := os.MkdirAll(filepath.Join(groupDir, "cpu.max"), 0o755); err != nil {
+			t.Fatalf("prepare failing cpu.max dir: %v", err)
+		}
+
+		drv, err := NewDriver(Config{
+			StateDir:      stateDir,
+			BridgeName:    "rlrbcg0",
+			BridgeCIDR:    "10.196.1.0/24",
+			CgroupRoot:    cgRoot,
+			CgroupPrefix:  prefix,
+			PortAllocator: runtime.NewPortAllocator(39200, 39210, false),
+		})
+		if err != nil {
+			t.Fatalf("NewDriver failed: %v", err)
+		}
+		var teardownCalls atomic.Int32
+		drv.hasPrivilegesFn = func() bool { return true }
+		drv.buildSysProcAttrFn = func() *syscall.SysProcAttr { return &syscall.SysProcAttr{Setpgid: true} }
+		drv.teardownNetworkFn = func(string) error {
+			teardownCalls.Add(1)
+			return nil
+		}
+
+		_, err = drv.CreateAndStart(ctx, runtime.ContainerSpec{
+			ID:        id,
+			Image:     imgDir,
+			Command:   []string{"/nonexistent/app"},
+			Resources: domain.ResourceSpec{CPUMillis: 100},
+		})
+		if err == nil || !strings.Contains(err.Error(), "apply cgroup") {
+			t.Fatalf("expected apply cgroup error, got %v", err)
+		}
+		if got := teardownCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 teardownNetwork calls on cgroup failure, got %d", got)
+		}
+		if _, statErr := os.Stat(groupDir); statErr != nil {
+			t.Fatalf("expected pre-existing groupDir %s to remain untouched (err=%v)", groupDir, statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(stateDir, id)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected containerDir removed after rollback, got %v", statErr)
+		}
+	})
+
+	t.Run("network setup failure skips secondary teardownNetwork and destroys cgroup", func(t *testing.T) {
+		stateDir := t.TempDir()
+		cgRoot := setupSimulatedV2CgroupRoot(t)
+		const (
+			id     = "rb-net-fail"
+			prefix = "rail-rb-net"
+		)
+		drv, err := NewDriver(Config{
+			StateDir:      stateDir,
+			BridgeName:    "rlrbnt0",
+			BridgeCIDR:    "10.196.2.0/24",
+			CgroupRoot:    cgRoot,
+			CgroupPrefix:  prefix,
+			PortAllocator: runtime.NewPortAllocator(39220, 39230, false),
+		})
+		if err != nil {
+			t.Fatalf("NewDriver failed: %v", err)
+		}
+		var teardownCalls atomic.Int32
+		drv.hasPrivilegesFn = func() bool { return true }
+		drv.buildSysProcAttrFn = func() *syscall.SysProcAttr { return &syscall.SysProcAttr{Setpgid: true} }
+		drv.teardownNetworkFn = func(string) error {
+			teardownCalls.Add(1)
+			return nil
+		}
+		drv.network.provisionNetFn = func(ctx context.Context, containerID string, pid int, hostName, peerName string, containerIPNet *net.IPNet) (bool, error) {
+			return false, errors.New("injected net setup failure")
+		}
+
+		_, err = drv.CreateAndStart(ctx, runtime.ContainerSpec{
+			ID:        id,
+			Image:     imgDir,
+			Command:   []string{"/nonexistent/app"},
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64},
+		})
+		if err == nil || !strings.Contains(err.Error(), "injected net setup failure") {
+			t.Fatalf("expected injected net setup failure, got %v", err)
+		}
+		if got := teardownCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 teardownNetwork calls when Setup fails, got %d", got)
+		}
+		groupDir := filepath.Join(cgRoot, prefix, id)
+		if _, statErr := os.Stat(groupDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected cgroup dir %s destroyed on network setup failure, got %v", groupDir, statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(stateDir, id)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected containerDir removed after rollback, got %v", statErr)
+		}
+	})
+
+	t.Run("failure after network setup succeeds invokes teardownNetwork hook once", func(t *testing.T) {
+		stateDir := t.TempDir()
+		cgRoot := setupSimulatedV2CgroupRoot(t)
+		const (
+			id     = "rb-post-net-fail"
+			prefix = "rail-rb-post"
+		)
+		drv, err := NewDriver(Config{
+			StateDir:      stateDir,
+			BridgeName:    "rlrbps0",
+			BridgeCIDR:    "10.196.3.0/24",
+			CgroupRoot:    cgRoot,
+			CgroupPrefix:  prefix,
+			PortAllocator: runtime.NewPortAllocator(39240, 39250, false),
+		})
+		if err != nil {
+			t.Fatalf("NewDriver failed: %v", err)
+		}
+		var teardownCalls atomic.Int32
+		drv.hasPrivilegesFn = func() bool { return true }
+		drv.buildSysProcAttrFn = func() *syscall.SysProcAttr { return &syscall.SysProcAttr{Setpgid: true} }
+		drv.teardownNetworkFn = func(gotID string) error {
+			teardownCalls.Add(1)
+			return drv.network.Teardown(gotID)
+		}
+		drv.network.provisionNetFn = func(ctx context.Context, containerID string, pid int, hostName, peerName string, containerIPNet *net.IPNet) (bool, error) {
+			return false, nil
+		}
+
+		// 空 imgDir 下无 /nonexistent/app（无特权下 sethostname/pivot_root 也会先失败），
+		// 因此放行 syncPipe 后 readyPipe 必然返回错误，覆盖 Setup 成功后的回滚路径。
+		_, err = drv.CreateAndStart(ctx, runtime.ContainerSpec{
+			ID:        id,
+			Image:     imgDir,
+			Command:   []string{"/nonexistent/app"},
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64},
+		})
+		if err == nil {
+			t.Fatal("expected init failure after network setup succeeded")
+		}
+		if got := teardownCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 teardownNetwork hook call after Setup succeeded, got %d", got)
+		}
+		groupDir := filepath.Join(cgRoot, prefix, id)
+		if _, statErr := os.Stat(groupDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected cgroup dir %s destroyed on post-setup failure, got %v", groupDir, statErr)
+		}
+	})
+}
+
+func TestSignalIfAliveAndStopEntryGuards(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("signalIfAlive skips underlying signal once entry is reaped", func(t *testing.T) {
+		drv, _ := newTestDriverForLifecycle(t)
+		var sigCalls atomic.Int32
+		drv.signalPGIDFn = func(pgid int, sig syscall.Signal) error {
+			sigCalls.Add(1)
+			return nil
+		}
+
+		entry := &linuxContainer{
+			pgid: 4242,
+			done: make(chan struct{}),
+			logs: newLogBuffer(4),
+		}
+		sent, err := drv.signalIfAlive(entry, entry.pgid, syscall.SIGTERM)
+		if err != nil || !sent || sigCalls.Load() != 1 {
+			t.Fatalf("alive entry should send signal: sent=%v err=%v calls=%d", sent, err, sigCalls.Load())
+		}
+
+		entry.sigMu.Lock()
+		entry.reaped = true
+		entry.sigMu.Unlock()
+
+		sent, err = drv.signalIfAlive(entry, entry.pgid, syscall.SIGKILL)
+		if err != nil || sent || sigCalls.Load() != 1 {
+			t.Fatalf("reaped entry must not send signal: sent=%v err=%v calls=%d", sent, err, sigCalls.Load())
+		}
+
+		// Stop 发现已 reaped 时不应发信号也不必等待 gracePeriod，应直接等待 entry.done 收敛。
+		drv.mu.Lock()
+		drv.containers["reaped-stop"] = entry
+		drv.mu.Unlock()
+		stopDone := make(chan error, 1)
+		go func() {
+			stopDone <- drv.Stop(ctx, "reaped-stop", 5*time.Second)
+		}()
+		time.Sleep(40 * time.Millisecond)
+		close(entry.done)
+		select {
+		case err := <-stopDone:
+			if err != nil {
+				t.Fatalf("Stop on reaped entry failed: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Stop did not return promptly after done closed")
+		}
+		if got := sigCalls.Load(); got != 1 {
+			t.Fatalf("Stop sent unexpected signal to reaped pgid: calls=%d", got)
+		}
+	})
+
+	t.Run("stopEntry ignores replacement container when target mismatches", func(t *testing.T) {
+		drv, _ := newTestDriverForLifecycle(t)
+		var sigCalls atomic.Int32
+		drv.signalPGIDFn = func(pgid int, sig syscall.Signal) error {
+			sigCalls.Add(1)
+			return nil
+		}
+
+		stale := &linuxContainer{pgid: 1111, done: make(chan struct{}), logs: newLogBuffer(4)}
+		replacement := &linuxContainer{pgid: 2222, done: make(chan struct{}), logs: newLogBuffer(4)}
+		drv.mu.Lock()
+		drv.containers["shared-id"] = replacement
+		drv.mu.Unlock()
+
+		if err := drv.stopEntry(ctx, "shared-id", stale, time.Second); err != nil {
+			t.Fatalf("stopEntry with stale target failed: %v", err)
+		}
+		if got := sigCalls.Load(); got != 0 {
+			t.Fatalf("stopEntry signaled replacement container: calls=%d", got)
+		}
+	})
+
+	t.Run("reapProcess marks reaped before slow teardown so concurrent Stop skips signal", func(t *testing.T) {
+		drv, stateDir := newTestDriverForLifecycle(t)
+		teardownEntered := make(chan struct{})
+		releaseTeardown := make(chan struct{})
+		drv.teardownNetworkFn = func(string) error {
+			close(teardownEntered)
+			<-releaseTeardown
+			return nil
+		}
+		var sigCalls atomic.Int32
+		drv.signalPGIDFn = func(pgid int, sig syscall.Signal) error {
+			sigCalls.Add(1)
+			return nil
+		}
+
+		stdoutR, stdoutW, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("stdout pipe: %v", err)
+		}
+		_ = stdoutW.Close()
+		stderrR, stderrW, err := os.Pipe()
+		if err != nil {
+			_ = stdoutR.Close()
+			t.Fatalf("stderr pipe: %v", err)
+		}
+		_ = stderrW.Close()
+
+		cmd := exec.Command("sh", "-c", "exit 0")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+			t.Fatalf("start child: %v", err)
+		}
+
+		const id = "reap-no-sig"
+		entry := &linuxContainer{
+			status: runtime.RuntimeStatus{
+				ID:        id,
+				State:     runtime.StateRunning,
+				Pid:       cmd.Process.Pid,
+				UpdatedAt: time.Now(),
+			},
+			containerDir: filepath.Join(stateDir, id),
+			pgid:         cmd.Process.Pid,
+			done:         make(chan struct{}),
+			logs:         newLogBuffer(8),
+		}
+		drv.mu.Lock()
+		drv.containers[id] = entry
+		drv.mu.Unlock()
+
+		var ioWG sync.WaitGroup
+		ioWG.Add(2)
+		go pumpStream(stdoutR, "stdout", entry.logs, &ioWG)
+		go pumpStream(stderrR, "stderr", entry.logs, &ioWG)
+		go drv.reapProcess(id, entry, cmd, cmd.Process.Pid, stdoutR, stderrR, &ioWG)
+
+		select {
+		case <-teardownEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reapProcess to enter teardown")
+		}
+		beforeStopCalls := sigCalls.Load()
+
+		stopDone := make(chan error, 1)
+		go func() {
+			stopDone <- drv.Stop(ctx, id, time.Second)
+		}()
+		select {
+		case err := <-stopDone:
+			t.Fatalf("Stop returned before teardown finished (err=%v)", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if after := sigCalls.Load(); after != beforeStopCalls {
+			t.Fatalf("Stop sent signal after cmd.Wait reaped process: before=%d after=%d", beforeStopCalls, after)
+		}
+
+		close(releaseTeardown)
+		if err := <-stopDone; err != nil {
+			t.Fatalf("Stop failed: %v", err)
+		}
+	})
 }

@@ -191,7 +191,7 @@ func TestVethInterfaceNamesWithinIFNAMSIZ(t *testing.T) {
 	}
 	seenHost := make(map[string]string)
 	for _, id := range ids {
-		hostName, peerName := vethPairNames(id)
+		hostName, peerName := vethPairNames("rail0", id)
 		if len(hostName) == 0 || len(hostName) > 15 {
 			t.Fatalf("host veth name %q for %q exceeds IFNAMSIZ-1 (len=%d)", hostName, id, len(hostName))
 		}
@@ -201,8 +201,8 @@ func TestVethInterfaceNamesWithinIFNAMSIZ(t *testing.T) {
 		if hostName == peerName {
 			t.Fatalf("host and peer veth names must differ for %q: %q", id, hostName)
 		}
-		// 同 ID 必须生成确定性名称，便于异常重启后清理残留宿主机 veth。
-		h2, p2 := vethPairNames(id)
+		// 同网桥同 ID 必须生成确定性名称，便于异常重启后清理残留宿主机 veth。
+		h2, p2 := vethPairNames("rail0", id)
 		if hostName != h2 || peerName != p2 {
 			t.Fatalf("vethPairNames not deterministic for %q: (%q,%q) vs (%q,%q)", id, hostName, peerName, h2, p2)
 		}
@@ -210,6 +210,21 @@ func TestVethInterfaceNamesWithinIFNAMSIZ(t *testing.T) {
 			t.Fatalf("host veth name collision %q between %q and %q", hostName, prevID, id)
 		}
 		seenHost[hostName] = id
+	}
+
+	// 相同 containerID 在不同网桥下必须生成互异的 vh/vc 名称，防止单机多网桥迁移窗口碰撞或误删。
+	const sharedID = "e2e-web-1"
+	hBr1, pBr1 := vethPairNames("raile2e1", sharedID)
+	hBr2, pBr2 := vethPairNames("raile2e2", sharedID)
+	if hBr1 == hBr2 || pBr1 == pBr2 {
+		t.Fatalf("expected distinct veth names across bridges for %q: br1=(%q,%q) br2=(%q,%q)",
+			sharedID, hBr1, pBr1, hBr2, pBr2)
+	}
+	// 使用 NUL 分隔符应消除简单拼接歧义（"ab"+"c" vs "a"+"bc"）。
+	hAmb1, pAmb1 := vethPairNames("ab", "c")
+	hAmb2, pAmb2 := vethPairNames("a", "bc")
+	if hAmb1 == hAmb2 || pAmb1 == pAmb2 {
+		t.Fatalf("expected separator to prevent ambiguity: (%q,%q) vs (%q,%q)", hAmb1, pAmb1, hAmb2, pAmb2)
 	}
 }
 
@@ -638,6 +653,193 @@ func TestNetworkManagerSetupTeardownConcurrency(t *testing.T) {
 			portAlloc.Release("verify-port")
 		}
 	})
+
+	t.Run("concurrent teardown waits for first teardown to complete", func(t *testing.T) {
+		nm, err := NewNetworkManager("rltdw", "10.93.0.0/30", appruntime.NewPortAllocator(29500, 29510, true))
+		if err != nil {
+			t.Fatalf("NewNetworkManager failed: %v", err)
+		}
+		const id = "ctr-td-wait"
+		if _, err := nm.ipam.Allocate(id); err != nil {
+			t.Fatalf("seed ipam failed: %v", err)
+		}
+		ln := newBlockingCloseListener(t)
+		proxy, err := newTCPProxyWithListener(ln, "127.0.0.1:1")
+		if err != nil {
+			t.Fatalf("newTCPProxyWithListener failed: %v", err)
+		}
+		nm.mu.Lock()
+		nm.containers[id] = &containerNetState{
+			hostVeth: "",
+			ip:       "10.93.0.2",
+			proxies:  []*tcpProxy{proxy},
+		}
+		nm.mu.Unlock()
+
+		td1Done := make(chan error, 1)
+		go func() {
+			td1Done <- nm.Teardown(id)
+		}()
+		select {
+		case <-ln.enteredClose:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first Teardown to start closing proxy")
+		}
+
+		td2Done := make(chan error, 1)
+		go func() {
+			td2Done <- nm.Teardown(id)
+		}()
+		// 首个 Teardown 尚未完成资源释放，第二个并发 Teardown 必须阻塞等待而不能提前返回 nil。
+		select {
+		case err := <-td2Done:
+			t.Fatalf("second Teardown returned before first finished (err=%v)", err)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		close(ln.releaseClose)
+		if err := <-td1Done; err != nil {
+			t.Fatalf("first Teardown failed: %v", err)
+		}
+		if err := <-td2Done; err != nil {
+			t.Fatalf("second Teardown failed: %v", err)
+		}
+
+		nm.mu.Lock()
+		tdLen := len(nm.tearingDown)
+		nm.mu.Unlock()
+		if tdLen != 0 {
+			t.Fatalf("expected empty tearingDown map, got %d", tdLen)
+		}
+		reusedIP, err := nm.ipam.Allocate("ctr-after-td")
+		if err != nil {
+			t.Fatalf("expected /30 IP released after teardowns completed, got: %v", err)
+		}
+		nm.ipam.Release("ctr-after-td")
+		if reusedIP.String() != "10.93.0.2" {
+			t.Fatalf("unexpected reused IP: %s", reusedIP.String())
+		}
+	})
+
+	t.Run("concurrent setup waits for in-flight teardown before allocating", func(t *testing.T) {
+		nm, err := NewNetworkManager("rltsutd", "10.94.0.0/30", appruntime.NewPortAllocator(29520, 29530, true))
+		if err != nil {
+			t.Fatalf("NewNetworkManager failed: %v", err)
+		}
+		const id = "ctr-su-td"
+		if _, err := nm.ipam.Allocate(id); err != nil {
+			t.Fatalf("seed ipam failed: %v", err)
+		}
+		ln := newBlockingCloseListener(t)
+		proxy, err := newTCPProxyWithListener(ln, "127.0.0.1:1")
+		if err != nil {
+			t.Fatalf("newTCPProxyWithListener failed: %v", err)
+		}
+		nm.mu.Lock()
+		nm.containers[id] = &containerNetState{
+			hostVeth: "",
+			ip:       "10.94.0.2",
+			proxies:  []*tcpProxy{proxy},
+		}
+		nm.mu.Unlock()
+
+		var enteredProvision atomic.Bool
+		nm.provisionNetFn = func(ctx context.Context, containerID string, pid int, hostName, peerName string, containerIPNet *net.IPNet) (bool, error) {
+			enteredProvision.Store(true)
+			return false, nil
+		}
+
+		tdDone := make(chan error, 1)
+		go func() {
+			tdDone <- nm.Teardown(id)
+		}()
+		select {
+		case <-ln.enteredClose:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Teardown to enter proxy close")
+		}
+
+		// 等待中的 Setup 若 ctx 超时，应立即返回 ctx.Err() 而不会阻塞到 Teardown 结束。
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		if _, _, err := nm.Setup(cancelCtx, id, 12345, nil); err == nil {
+			t.Fatal("expected canceled Setup waiting on tearingDown to return error")
+		}
+
+		setupResCh := make(chan struct {
+			ip  string
+			err error
+		}, 1)
+		go func() {
+			ip, _, err := nm.Setup(context.Background(), id, 12345, nil)
+			setupResCh <- struct {
+				ip  string
+				err error
+			}{ip: ip, err: err}
+		}()
+
+		select {
+		case res := <-setupResCh:
+			t.Fatalf("Setup completed before Teardown finished (ip=%s err=%v)", res.ip, res.err)
+		case <-time.After(60 * time.Millisecond):
+		}
+		if enteredProvision.Load() {
+			t.Fatal("Setup entered provisionNetFn while Teardown was still in progress")
+		}
+
+		close(ln.releaseClose)
+		if err := <-tdDone; err != nil {
+			t.Fatalf("Teardown failed: %v", err)
+		}
+		res := <-setupResCh
+		if res.err != nil {
+			t.Fatalf("Setup after Teardown failed: %v", res.err)
+		}
+		if res.ip != "10.94.0.2" {
+			t.Fatalf("unexpected IP assigned after Teardown: got %q want %q", res.ip, "10.94.0.2")
+		}
+		if !enteredProvision.Load() {
+			t.Fatal("expected Setup to execute provisionNetFn after Teardown completed")
+		}
+
+		nm.mu.Lock()
+		_, exists := nm.containers[id]
+		tdLen := len(nm.tearingDown)
+		nm.mu.Unlock()
+		if !exists || tdLen != 0 {
+			t.Fatalf("unexpected state after Setup following Teardown: exists=%v tearingDown=%d", exists, tdLen)
+		}
+		// 新 Setup 分配的 /30 IP 不得被旧 Teardown 尾部释放破坏。
+		if _, err := nm.ipam.Allocate("should-exhaust"); err == nil {
+			t.Fatal("expected /30 pool to stay exhausted because new Setup owns 10.94.0.2")
+		}
+	})
+}
+
+type blockingCloseListener struct {
+	net.Listener
+	enteredClose chan struct{}
+	releaseClose chan struct{}
+	once         sync.Once
+}
+
+func newBlockingCloseListener(t *testing.T) *blockingCloseListener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp for blocking closer: %v", err)
+	}
+	return &blockingCloseListener{
+		Listener:     ln,
+		enteredClose: make(chan struct{}),
+		releaseClose: make(chan struct{}),
+	}
+}
+
+func (l *blockingCloseListener) Close() error {
+	l.once.Do(func() { close(l.enteredClose) })
+	<-l.releaseClose
+	return l.Listener.Close()
 }
 
 func hasRequiredNetCapsForTest() bool {
@@ -787,7 +989,7 @@ func TestNetworkSetupPrivileged(t *testing.T) {
 	if err := nm.Teardown(containerID); err != nil {
 		t.Fatalf("second Teardown should be idempotent, got: %v", err)
 	}
-	hostVeth, _ := vethPairNames(containerID)
+	hostVeth, _ := vethPairNames(bridgeName, containerID)
 	if _, err := netlink.LinkByName(hostVeth); err == nil {
 		t.Fatalf("expected host veth %s to be deleted after Teardown", hostVeth)
 	} else if !isLinkNotFound(err) {

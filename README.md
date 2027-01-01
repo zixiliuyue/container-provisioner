@@ -245,7 +245,7 @@ curl -i http://127.0.0.1:<assigned-host-port>/
 make test-linux-priv
 ```
 
-> 说明：单机多 `LinuxDriver` Agent 共存时，当前 `vethPairNames(containerID)` 仅基于 `containerID` 哈希命名，共享宿主机 netns 下的并发迁移窗口存在同名 `veth` 碰撞风险；生产部署应遵循每台宿主机（独立 netns）运行一个 `rail-agent` 节点。
+> 说明：单机多 `LinuxDriver` Agent 共存时，只要配置不同的网桥名（`-bridge`），`vethPairNames(bridgeName, containerID)` 会按 `bridgeName + "\x00" + containerID` 哈希隔离宿主机端 `veth` 命名（仍保持 `vh<10hex>` 格式，兼容下方清理正则）；仅多个 Agent 共用相同网桥名与相同网段（`-bridge` + `-bridge-cidr`）的部署不受支持。生产部署仍建议每台宿主机（独立 netns）运行一个 `rail-agent` 节点。
 
 ### 6.4 宿主机网络、进程与 Cgroup 清理命令
 

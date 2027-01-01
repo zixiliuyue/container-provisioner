@@ -53,6 +53,8 @@ type linuxContainer struct {
 	status       runtime.RuntimeStatus
 	containerDir string
 	pgid         int
+	sigMu        sync.Mutex    // 串行化 cmd.Wait() 回收与向 -pgid 发信号，防止回收后向内核复用的 PGID 误发信号
+	reaped       bool          // 主进程已完成 cmd.Wait() 回收后置为 true（早于耗时的网络/cgroup/IO 清理）
 	exited       bool
 	removing     bool          // 标记正在锁外执行销毁，防止并发 CreateAndStart 覆盖或并发 Remove 提前返回
 	removeDone   chan struct{} // 本轮销毁尝试结束（无论成败）后关闭，用于唤醒等待中的并发 Remove
@@ -72,9 +74,11 @@ type Driver struct {
 	logCap     int
 	containers map[string]*linuxContainer
 
-	// 以下可选钩子仅用于无特权单测注入权限判断与网络清理阻塞/失败，生产路径均为 nil。
-	hasPrivilegesFn   func() bool
-	teardownNetworkFn func(id string) error
+	// 以下可选钩子仅用于无特权单测注入权限判断、进程属性、网络清理与信号发送，生产路径均为 nil。
+	hasPrivilegesFn    func() bool
+	buildSysProcAttrFn func() *syscall.SysProcAttr
+	teardownNetworkFn  func(id string) error
+	signalPGIDFn       func(pgid int, sig syscall.Signal) error
 }
 
 // NewDriver 初始化 LinuxDriver 及其 Cgroup/Network 管理器，并确保 StateDir 存在。
@@ -151,16 +155,20 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	if spec.PidsMax < 0 {
 		return runtime.RuntimeStatus{}, fmt.Errorf("container %s PidsMax must be non-negative, got %d", spec.ID, spec.PidsMax)
 	}
+	pidsMax := spec.PidsMax
+	if pidsMax == 0 {
+		pidsMax = d.pidsMax
+	}
+	// 在检查权限、复制 rootfs 与 fork 子进程之前前置校验资源负数及配额/字节溢出，
+	// 避免无效规格产生无谓的磁盘拷贝或子进程派生。
+	if _, _, err := validateApplyArgs(0, spec.Resources, pidsMax); err != nil {
+		return runtime.RuntimeStatus{}, fmt.Errorf("container %s has invalid resources: %w", spec.ID, err)
+	}
 	if err := ctx.Err(); err != nil {
 		return runtime.RuntimeStatus{}, err
 	}
 	if !d.hasContainerPrivileges() {
 		return runtime.RuntimeStatus{}, fmt.Errorf("linux driver requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
-	}
-
-	pidsMax := spec.PidsMax
-	if pidsMax == 0 {
-		pidsMax = d.pidsMax
 	}
 
 	containerDir := filepath.Join(d.stateDir, spec.ID)
@@ -249,13 +257,17 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	cmd.ExtraFiles = []*os.File{pipes.syncR, pipes.cfgR, pipes.readyW}
 	// 同时启用 UTS/PID/Mount/IPC/Net 命名空间隔离，并设置 Setpgid=true 让子进程成为进程组长，
 	// 便于后续 Stop/回滚向 -pgid 发送信号一次性清理整棵进程树。
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags: syscall.CLONE_NEWUTS |
-			syscall.CLONE_NEWPID |
-			syscall.CLONE_NEWNS |
-			syscall.CLONE_NEWIPC |
-			syscall.CLONE_NEWNET,
-		Setpgid: true,
+	if d.buildSysProcAttrFn != nil {
+		cmd.SysProcAttr = d.buildSysProcAttrFn()
+	} else {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Cloneflags: syscall.CLONE_NEWUTS |
+				syscall.CLONE_NEWPID |
+				syscall.CLONE_NEWNS |
+				syscall.CLONE_NEWIPC |
+				syscall.CLONE_NEWNET,
+			Setpgid: true,
+		}
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -313,9 +325,10 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 		_ = cmd.Wait()
 		drainIO(pipes.stdoutR, pipes.stderrR, &ioWG)
 
-		// 严格按启动逆序回滚网络 -> cgroup -> rootfs，保证宿主机零残留。
+		// 严格按启动逆序回滚网络 -> cgroup -> rootfs，保证宿主机零残留；
+		// 统一走 d.teardownNetwork 封装，确保与 Remove/reapProcess 的钩子与行为完全一致。
 		if netAttempted {
-			if rbErr := d.network.Teardown(spec.ID); rbErr != nil {
+			if rbErr := d.teardownNetwork(spec.ID); rbErr != nil {
 				log.Printf("[WARN] linux driver rollback: network teardown failed for %s: %v", spec.ID, rbErr)
 			}
 		}
@@ -330,13 +343,15 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 		return runtime.RuntimeStatus{}, cause
 	}
 
+	// FSGroupManager.Apply 失败时内部已精准回滚本次 createdDirs，传 false 避免误删预先存在的同名 cgroup 目录。
 	if err := d.cgroup.Apply(spec.ID, pid, spec.Resources, pidsMax); err != nil {
-		return abortAndRollback(true, false, fmt.Errorf("apply cgroup for %s: %w", spec.ID, err))
+		return abortAndRollback(false, false, fmt.Errorf("apply cgroup for %s: %w", spec.ID, err))
 	}
 
+	// NetworkManager.Setup 失败时内部 defer 已按逆序精准回滚；此处严禁传 true 触发二次 Teardown 误删同名接口。
 	ip, assignedPorts, err := d.network.Setup(ctx, spec.ID, pid, spec.Ports)
 	if err != nil {
-		return abortAndRollback(true, true, fmt.Errorf("setup network for %s: %w", spec.ID, err))
+		return abortAndRollback(true, false, fmt.Errorf("setup network for %s: %w", spec.ID, err))
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -396,10 +411,15 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 // 从而杜绝“旧容器回收器误删同名新容器网络/cgroup”的竞态问题。
 func (d *Driver) reapProcess(id string, entry *linuxContainer, cmd *exec.Cmd, pgid int, stdoutR, stderrR *os.File, ioWG *sync.WaitGroup) {
 	if err := waitMainProcessWithoutReaping(pgid); err == nil {
-		_ = signalProcessGroup(pgid, syscall.SIGKILL)
+		_, _ = d.signalIfAlive(entry, pgid, syscall.SIGKILL)
 	}
 
+	// 仅在 cmd.Wait() 与置 entry.reaped = true 期间持有 sigMu，不包裹后续耗时的网络/cgroup/IO 清理，
+	// 既阻断 Stop 在主进程回收后向内核复用的 PGID 误发信号，也避免长时间阻塞并发检查。
+	entry.sigMu.Lock()
 	waitErr := cmd.Wait()
+	entry.reaped = true
+	entry.sigMu.Unlock()
 	exitCode := -1
 	if cmd.ProcessState != nil {
 		exitCode = cmd.ProcessState.ExitCode()
@@ -438,9 +458,20 @@ func (d *Driver) reapProcess(id string, entry *linuxContainer, cmd *exec.Cmd, pg
 // Stop 向容器进程组（-pgid）先发送 SIGTERM，超时 gracePeriod 后升级 SIGKILL；
 // 容器不存在或已退出时幂等返回 nil。
 func (d *Driver) Stop(ctx context.Context, id string, gracePeriod time.Duration) error {
+	return d.stopEntry(ctx, id, nil, gracePeriod)
+}
+
+// stopEntry 按可选的 target 指针停止指定容器实例：
+// 当 target != nil（由 Remove 内部调用）且 d.containers[id] 已被同名新容器替换时直接返回 nil，
+// 消除 Remove 释放锁调用 Stop 期间的并发替换间隙；发信号前统一经 signalIfAlive 检查 entry.reaped。
+func (d *Driver) stopEntry(ctx context.Context, id string, target *linuxContainer, gracePeriod time.Duration) error {
 	d.mu.Lock()
 	entry, exists := d.containers[id]
 	if !exists || entry.exited {
+		d.mu.Unlock()
+		return nil
+	}
+	if target != nil && entry != target {
 		d.mu.Unlock()
 		return nil
 	}
@@ -456,10 +487,13 @@ func (d *Driver) Stop(ctx context.Context, id string, gracePeriod time.Duration)
 		return err
 	}
 
-	_ = signalProcessGroup(pgid, syscall.SIGTERM)
+	if sent, _ := d.signalIfAlive(entry, pgid, syscall.SIGTERM); !sent {
+		// 主进程已被 cmd.Wait 回收，跳过后续 SIGKILL 与 gracePeriod，直接等待网络/cgroup/IO 清理收敛。
+		return waitExit(ctx, done)
+	}
 
 	if gracePeriod <= 0 {
-		_ = signalProcessGroup(pgid, syscall.SIGKILL)
+		_, _ = d.signalIfAlive(entry, pgid, syscall.SIGKILL)
 		return waitExit(ctx, done)
 	}
 
@@ -473,9 +507,24 @@ func (d *Driver) Stop(ctx context.Context, id string, gracePeriod time.Duration)
 		return ctx.Err()
 	case <-timer.C:
 		// 容器 PID 1 若未注册 SIGTERM 处理器（Linux 内核默认忽略），需升级 SIGKILL 确保彻底终止。
-		_ = signalProcessGroup(pgid, syscall.SIGKILL)
+		_, _ = d.signalIfAlive(entry, pgid, syscall.SIGKILL)
 		return waitExit(ctx, done)
 	}
+}
+
+// signalIfAlive 在持 entry.sigMu 状态下确认主进程尚未被 cmd.Wait 回收后再向 -pgid 发送信号；
+// 若已回收或 pgid<=0，则跳过底层系统调用并返回 sent=false，杜绝误杀内核复用的进程组。
+func (d *Driver) signalIfAlive(entry *linuxContainer, pgid int, sig syscall.Signal) (sent bool, err error) {
+	entry.sigMu.Lock()
+	defer entry.sigMu.Unlock()
+	if entry.reaped || pgid <= 0 {
+		return false, nil
+	}
+	fn := d.signalPGIDFn
+	if fn == nil {
+		fn = signalProcessGroup
+	}
+	return true, fn(pgid, sig)
 }
 
 // Remove 若容器仍在运行则先停止，再以 removing/removeDone 协调锁外资源销毁：
@@ -511,10 +560,10 @@ func (d *Driver) Remove(ctx context.Context, id string) error {
 
 		if !entry.exited {
 			d.mu.Unlock()
-			if err := d.Stop(ctx, id, removeStopGrace); err != nil {
+			if err := d.stopEntry(ctx, id, target, removeStopGrace); err != nil {
 				return err
 			}
-			// Stop 释放锁期间条目可能已退出、被并发 Remove 接管或被替换，回到锁内重新校验。
+			// stopEntry 释放锁期间条目可能已退出、被并发 Remove 接管或被替换，回到锁内重新校验。
 			continue
 		}
 
