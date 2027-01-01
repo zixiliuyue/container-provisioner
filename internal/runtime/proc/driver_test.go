@@ -708,3 +708,250 @@ func TestProcDriverExecCancelAndPTYResize(t *testing.T) {
 		t.Fatalf("已停止容器 Exec 应返回 ErrContainerNotRunning，实际 %v", err)
 	}
 }
+
+// TestProcDriverExecPTYDetachedGrandchild 验证 PTY 子命令派生脱离进程组（setsid）且持续持有 slave 的
+// 孙进程时，无论主进程退出触发 ioDrainTimeout 还是 ctx 取消，Exec 都能在有限时间内解除阻塞并退出
+// （回归 OpenPTY 未设 O_NONBLOCK 以及 ResizeCh 调用 master.Fd() 退回阻塞模式导致的挂死与协程泄漏）。
+func TestProcDriverExecPTYDetachedGrandchild(t *testing.T) {
+	baseDir := t.TempDir()
+	drv, err := NewDriver(baseDir, runtime.NewPortAllocator(23340, 23350, false))
+	if err != nil {
+		t.Fatalf("创建 ProcDriver 失败: %v", err)
+	}
+	ctx := context.Background()
+
+	_, err = drv.CreateAndStart(ctx, runtime.ContainerSpec{
+		ID:      "pty-setsid-target",
+		Epoch:   1,
+		Command: []string{"/bin/sh", "-c", "sleep 30"},
+	})
+	if err != nil {
+		t.Fatalf("启动 pty-setsid-target 失败: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = drv.Remove(context.Background(), "pty-setsid-target")
+	})
+
+	parseChildPID := func(out string) int {
+		idx := strings.Index(out, "child=")
+		if idx < 0 {
+			return 0
+		}
+		rest := out[idx+len("child="):]
+		nl := strings.IndexAny(rest, "\r\n")
+		if nl < 0 {
+			return 0
+		}
+		parsed, err := strconv.Atoi(strings.TrimSpace(rest[:nl]))
+		if err != nil {
+			return 0
+		}
+		return parsed
+	}
+
+	t.Run("drain_timeout", func(t *testing.T) {
+		resizeCh := make(chan runtime.TerminalSize, 1)
+		var out syncBuffer
+		done := make(chan struct{})
+		var exitCode int
+		var execErr error
+		start := time.Now()
+		go func() {
+			defer close(done)
+			// 先输出 setsid 孙进程 PID 再由主进程 exit 0，确保孙进程脱离原进程组并滞留 slave。
+			exitCode, execErr = drv.Exec(ctx, "pty-setsid-target", runtime.ExecOptions{
+				Command:  []string{"/bin/sh", "-c", "setsid /bin/sh -c 'echo child=$$; sleep 5' & sleep 0.1; exit 0"},
+				TTY:      true,
+				Rows:     24,
+				Cols:     80,
+				Stdout:   &out,
+				ResizeCh: resizeCh,
+			})
+		}()
+
+		var childPID int
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if pid := parseChildPID(out.String()); pid > 0 {
+				childPID = pid
+				t.Cleanup(func() {
+					_ = syscall.Kill(-childPID, syscall.SIGKILL)
+					_ = syscall.Kill(childPID, syscall.SIGKILL)
+				})
+				break
+			}
+			select {
+			case <-done:
+				t.Fatalf("PTY Exec 提前退出，未解析到 child PID: code=%d err=%v out=%q", exitCode, execErr, out.String())
+			default:
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if childPID <= 0 {
+			t.Fatalf("未解析到 setsid 孙进程 PID，输出: %q", out.String())
+		}
+		// 主动下发一次 resize，防止回归：若 ResizeCh 调用 master.Fd() 把 fd 退回阻塞模式，随后 closeMaster 会挂死。
+		resizeCh <- runtime.TerminalSize{Rows: 36, Cols: 110}
+		close(resizeCh)
+
+		select {
+		case <-done:
+		case <-time.After(1 * time.Second):
+			t.Fatalf("setsid 孙进程持有 slave 时，PTY Exec 在主进程退出后超过 1s 仍挂起，out=%q", out.String())
+		}
+		elapsed := time.Since(start)
+		if execErr != nil || exitCode != 0 {
+			t.Fatalf("期望 PTY Exec 正常返回退出码 0，实际 code=%d err=%v out=%q", exitCode, execErr, out.String())
+		}
+		if elapsed < 250*time.Millisecond {
+			t.Fatalf("预期命中 ioDrainTimeout（>=250ms），实际耗时仅 %v", elapsed)
+		}
+		if !pidAlive(childPID) {
+			t.Fatalf("预期 setsid 孙进程 %d 在 Exec 返回时仍持有 slave（未误杀）", childPID)
+		}
+	})
+
+	t.Run("ctx_cancel", func(t *testing.T) {
+		cancelCtx, cancel := context.WithCancel(ctx)
+		resizeCh := make(chan runtime.TerminalSize, 1)
+		var out syncBuffer
+		done := make(chan error, 1)
+		go func() {
+			_, err := drv.Exec(cancelCtx, "pty-setsid-target", runtime.ExecOptions{
+				Command:  []string{"/bin/sh", "-c", "setsid /bin/sh -c 'echo child=$$; sleep 5' & sleep 30"},
+				TTY:      true,
+				Rows:     24,
+				Cols:     80,
+				Stdout:   &out,
+				ResizeCh: resizeCh,
+			})
+			done <- err
+		}()
+
+		var childPID int
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if pid := parseChildPID(out.String()); pid > 0 {
+				childPID = pid
+				t.Cleanup(func() {
+					_ = syscall.Kill(-childPID, syscall.SIGKILL)
+					_ = syscall.Kill(childPID, syscall.SIGKILL)
+				})
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if childPID <= 0 {
+			cancel()
+			close(resizeCh)
+			t.Fatalf("未解析到 setsid 孙进程 PID，输出: %q", out.String())
+		}
+		resizeCh <- runtime.TerminalSize{Rows: 30, Cols: 90}
+		close(resizeCh)
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("取消 ctx 后期望返回 context.Canceled，实际 %v", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatalf("setsid 孙进程持有 slave 时，取消 ctx 后 PTY Exec 超过 1s 仍挂起，out=%q", out.String())
+		}
+	})
+}
+
+// TestProcDriverStatsDoesNotRegressBaseline 验证较早采样的 Stats 不会覆盖较新的 CPU 基线，
+// 并在高并发采样下保持 prevSampleAt 单调不退回。
+func TestProcDriverStatsDoesNotRegressBaseline(t *testing.T) {
+	baseDir := t.TempDir()
+	drv, err := NewDriver(baseDir, runtime.NewPortAllocator(23360, 23370, false))
+	if err != nil {
+		t.Fatalf("创建 ProcDriver 失败: %v", err)
+	}
+	ctx := context.Background()
+
+	_, err = drv.CreateAndStart(ctx, runtime.ContainerSpec{
+		ID:      "stats-baseline",
+		Epoch:   1,
+		Command: []string{"/bin/sh", "-c", "sleep 5"},
+	})
+	if err != nil {
+		t.Fatalf("启动 stats-baseline 失败: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = drv.Remove(context.Background(), "stats-baseline")
+	})
+
+	// 1. 确定性复现旧样本晚入锁：预先注入未来基线，旧样本返回 CPUPercent==0 且不得回退基线。
+	futureAt := time.Now().Add(1 * time.Hour)
+	const futureCPUNanos uint64 = 999_999_999
+	drv.mu.Lock()
+	entry := drv.containers["stats-baseline"]
+	entry.hasCPUSample = true
+	entry.prevSampleAt = futureAt
+	entry.prevCPUNanos = futureCPUNanos
+	drv.mu.Unlock()
+
+	st, err := drv.Stats(ctx, "stats-baseline")
+	if err != nil {
+		t.Fatalf("Stats 失败: %v", err)
+	}
+	if st.CPUPercent != 0 {
+		t.Fatalf("样本早于基线时应返回 CPUPercent==0，实际 %v", st.CPUPercent)
+	}
+	drv.mu.Lock()
+	gotSampleAt := entry.prevSampleAt
+	gotCPUNanos := entry.prevCPUNanos
+	drv.mu.Unlock()
+	if !gotSampleAt.Equal(futureAt) || gotCPUNanos != futureCPUNanos {
+		t.Fatalf("旧样本回退了 CPU 基线: got=(%v,%d) want=(%v,%d)", gotSampleAt, gotCPUNanos, futureAt, futureCPUNanos)
+	}
+
+	// 2. 重置基线后并发高频采样，确认无数据竞争且最终基线不早于任一已完成样本。
+	drv.mu.Lock()
+	entry.hasCPUSample = false
+	entry.prevSampleAt = time.Time{}
+	entry.prevCPUNanos = 0
+	drv.mu.Unlock()
+
+	var wg sync.WaitGroup
+	var maxMu sync.Mutex
+	var maxCollected time.Time
+	const workers, iters = 8, 4
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iters; j++ {
+				s, err := drv.Stats(ctx, "stats-baseline")
+				if err != nil {
+					select {
+					case errCh <- err:
+					default:
+					}
+					return
+				}
+				maxMu.Lock()
+				if s.CollectedAt.After(maxCollected) {
+					maxCollected = s.CollectedAt
+				}
+				maxMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		t.Fatalf("并发 Stats 返回错误: %v", err)
+	default:
+	}
+	drv.mu.Lock()
+	finalSampleAt := entry.prevSampleAt
+	drv.mu.Unlock()
+	if finalSampleAt.Before(maxCollected) {
+		t.Fatalf("并发 Stats 后基线时间回退: final=%v maxCollected=%v", finalSampleAt, maxCollected)
+	}
+}

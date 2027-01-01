@@ -489,9 +489,12 @@ func (d *Driver) Stats(ctx context.Context, id string) (domain.ContainerStats, e
 			cpuPercent = float64(cpuNanos-entry.prevCPUNanos) / float64(dt.Nanoseconds()) * 100.0
 		}
 	}
-	entry.prevCPUNanos = cpuNanos
-	entry.prevSampleAt = now
-	entry.hasCPUSample = true
+	// 仅在首次采样或采样时间不早于现有基线时推进基线，防止并发 Stats 中较晚入锁的旧样本回退时间线。
+	if !entry.hasCPUSample || !now.Before(entry.prevSampleAt) {
+		entry.prevCPUNanos = cpuNanos
+		entry.prevSampleAt = now
+		entry.hasCPUSample = true
+	}
 	d.mu.Unlock()
 
 	return domain.ContainerStats{
@@ -572,6 +575,7 @@ func runExecPipe(ctx context.Context, cmd *exec.Cmd, opts runtime.ExecOptions) (
 	}
 	if stdinR != nil {
 		// 父进程立即关闭读端，子进程退出后写入端立即收到 EPIPE 退出。
+		// 按 ExecOptions.Stdin 契约，调用方须在 Exec 结束或 ctx 取消时关闭/打断阻塞 Reader，防止后台拷贝协程滞留。
 		_ = stdinR.Close()
 		go func() {
 			defer stdinW.Close()
@@ -663,10 +667,15 @@ func runExecPTY(ctx context.Context, cmd *exec.Cmd, opts runtime.ExecOptions) (i
 					if !ok {
 						return
 					}
-					// 用 masterMu 串行化 SetPTYWinsize 与 closeMaster，防止关闭并发导致 ioctl 误操作被复用的 fd。
+					// 用 masterMu 串行化 SetPTYWinsize 与 closeMaster，防止关闭并发导致 ioctl 误操作被复用的 fd；
+					// 通过 SyscallConn().Control 获取 fd，避免调用 master.Fd() 将非阻塞 /dev/ptmx 退回阻塞模式。
 					masterMu.Lock()
 					if !masterClosed && (sz.Rows > 0 || sz.Cols > 0) {
-						_ = runtime.SetPTYWinsize(master.Fd(), sz.Rows, sz.Cols)
+						if raw, err := master.SyscallConn(); err == nil {
+							_ = raw.Control(func(fd uintptr) {
+								_ = runtime.SetPTYWinsize(fd, sz.Rows, sz.Cols)
+							})
+						}
 					}
 					masterMu.Unlock()
 				case <-stopCtx:
@@ -683,6 +692,7 @@ func runExecPTY(ctx context.Context, cmd *exec.Cmd, opts runtime.ExecOptions) (i
 	}()
 
 	if opts.Stdin != nil {
+		// 按 ExecOptions.Stdin 契约，调用方须在 Exec 结束或 ctx 取消时关闭/打断阻塞 Reader，防止后台拷贝协程滞留。
 		go func() {
 			_, _ = io.Copy(master, opts.Stdin)
 		}()

@@ -80,12 +80,14 @@ type TerminalSize struct {
 // ExecOptions 描述一次容器内 Exec 执行请求及可选的 PTY 与流式 I/O 参数。
 // TTY 为 true 时 Stderr 会合并至 Stdout，并由 ResizeCh 动态同步窗口尺寸。
 type ExecOptions struct {
-	Command  []string
-	Env      map[string]string
-	WorkDir  string
-	TTY      bool
-	Rows     uint16
-	Cols     uint16
+	Command []string
+	Env     map[string]string
+	WorkDir string
+	TTY     bool
+	Rows    uint16
+	Cols    uint16
+	// Stdin 提供子进程标准输入流。调用方负责在 Exec 结束或 ctx 取消时关闭或打断阻塞的 Reader
+	// （如关闭对应的 io.PipeWriter），防止驱动内部的后台拷贝协程及底层管道写端持续滞留。
 	Stdin    io.Reader
 	Stdout   io.Writer
 	Stderr   io.Writer
