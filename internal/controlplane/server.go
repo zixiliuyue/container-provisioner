@@ -774,8 +774,8 @@ func (s *Server) ListEvents(_ context.Context, req *apiv1.ListEventsReq) (*apiv1
 
 // StreamEvents 实现 ControlPlaneService.StreamEvents 服务端流式事件推送。
 // 必须先调用 SubscribeEvents(128) 再读取历史事件，配合 lastSentSeq 单调去重闭合回放与实时窗口之间的竞态缝隙：
-//   - SinceSeq > 0：回放 Seq > SinceSeq 的历史事件后再推送实时增量；
-//   - SinceSeq == 0 && Limit > 0：回放最新 Limit 条匹配事件后再推送实时增量；
+//   - SinceSeq > 0：无遗漏地循环分页回放 Seq > SinceSeq 的全部历史事件后再推送实时增量（忽略 Limit，防止截断产生 Seq 缺口）；
+//   - SinceSeq == 0 && Limit > 0：Limit 仅作用于此处初始尾部窗口，回放最新 Limit 条匹配事件后再推送实时增量；
 //   - SinceSeq == 0 && Limit == 0：仅推送订阅建立后的实时事件。
 func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error {
 	var filter store.EventFilter
@@ -798,8 +798,18 @@ func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlan
 	var lastSentSeq uint64
 	if filter.SinceSeq > 0 {
 		lastSentSeq = filter.SinceSeq
-		if filter.Limit > 0 {
-			history := s.store.ListEvents(filter)
+		// SinceSeq > 0 语义为从游标处前向无缺口追平至实时流：统一按最大页大小循环前向回放，
+		// 避免传入较小 Limit（或历史超过默认 200 条）时在回放截断点与实时事件之间产生静默 Seq 断档；
+		// Req.Limit 仅作用于 SinceSeq == 0 的初始尾部窗口。
+		cursor := filter.SinceSeq
+		for {
+			pageFilter := filter
+			pageFilter.SinceSeq = cursor
+			pageFilter.Limit = eventReplayPageSize
+			history := s.store.ListEvents(pageFilter)
+			if len(history) == 0 {
+				break
+			}
 			for i := range history {
 				if ctx.Err() != nil {
 					return status.FromContextError(ctx.Err()).Err()
@@ -809,32 +819,10 @@ func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlan
 					return err
 				}
 				lastSentSeq = ev.Seq
+				cursor = ev.Seq
 			}
-		} else {
-			// 未显式指定 Limit 时按最大页大小循环前向回放，避免超过默认 200 条的历史事件在切换实时流时出现断档。
-			cursor := filter.SinceSeq
-			for {
-				pageFilter := filter
-				pageFilter.SinceSeq = cursor
-				pageFilter.Limit = eventReplayPageSize
-				history := s.store.ListEvents(pageFilter)
-				if len(history) == 0 {
-					break
-				}
-				for i := range history {
-					if ctx.Err() != nil {
-						return status.FromContextError(ctx.Err()).Err()
-					}
-					ev := history[i]
-					if err := stream.Send(&ev); err != nil {
-						return err
-					}
-					lastSentSeq = ev.Seq
-					cursor = ev.Seq
-				}
-				if len(history) < eventReplayPageSize {
-					break
-				}
+			if len(history) < eventReplayPageSize {
+				break
 			}
 		}
 	} else if filter.Limit > 0 {

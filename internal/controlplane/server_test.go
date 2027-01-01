@@ -1816,7 +1816,21 @@ func TestControlPlaneListAndStreamEvents(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	// 启动 live-only 事件流（SinceSeq=0 && Limit=0）：订阅前无事件，后续实时接收。
+	// 先注册 node-a 并启动续约，确保已有历史事件 NodeRegistered，既能验证 live-only 不回放旧历史，
+	// 也能通过切换排空状态同步确认服务端 SubscribeEvents 已就绪，消除固定 sleep 竞态。
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
+	stopKA := startKeepAlive(t, env, "node-a", 40*time.Millisecond)
+	defer func() { stopKA() }()
+	beforeLiveResp, err := env.cpClient.ListEvents(ctx, &apiv1.ListEventsReq{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListEvents before live-only failed: %v", err)
+	}
+	if len(beforeLiveResp.Events) == 0 {
+		t.Fatal("expected NodeRegistered(node-a) event before starting live-only stream")
+	}
+	seqBeforeLive := beforeLiveResp.Events[len(beforeLiveResp.Events)-1].Seq
+
+	// 启动 live-only 事件流（SinceSeq=0 && Limit=0）：不回放已有历史，仅推送订阅建立后的实时事件。
 	liveCtx, liveCancel := context.WithCancel(ctx)
 	defer liveCancel()
 	liveStream, err := env.cpClient.StreamEvents(liveCtx, &apiv1.ListEventsReq{})
@@ -1833,24 +1847,47 @@ func TestControlPlaneListAndStreamEvents(t *testing.T) {
 			liveCh <- *ev
 		}
 	}()
-	// 给予服务端 goroutine 短暂调度窗口以完成 SubscribeEvents 注册（live-only 流无初始回放帧可供同步）。
-	time.Sleep(80 * time.Millisecond)
 
-	// 注册 node-a，并等待 live-only 收到 NodeRegistered（确认订阅已就绪再继续）。
-	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
+	// 轮询切换 node-a 排空状态直至 live-only 收到首个实时事件，避免依赖固定 80ms sleep。
 	var firstLive domain.EventRecord
-	select {
-	case firstLive = <-liveCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for live NodeRegistered event")
+	drained := false
+	waitFor(t, 2*time.Second, "live-only stream subscribes and receives event", func() bool {
+		select {
+		case firstLive = <-liveCh:
+			return true
+		default:
+		}
+		if !drained {
+			if _, opErr := env.cpClient.DrainNode(ctx, &apiv1.DrainNodeReq{NodeID: "node-a"}); opErr != nil {
+				t.Fatalf("DrainNode(node-a) live probe failed: %v", opErr)
+			}
+			drained = true
+		} else {
+			if _, opErr := env.cpClient.UncordonNode(ctx, &apiv1.UncordonNodeReq{NodeID: "node-a"}); opErr != nil {
+				t.Fatalf("UncordonNode(node-a) live probe failed: %v", opErr)
+			}
+			drained = false
+		}
+		select {
+		case firstLive = <-liveCh:
+			return true
+		default:
+			return false
+		}
+	})
+	liveCancel()
+	if firstLive.Seq <= seqBeforeLive {
+		t.Fatalf("expected live-only stream not to replay history (seqBeforeLive=%d), got %+v", seqBeforeLive, firstLive)
 	}
-	if firstLive.Reason != "NodeRegistered" || firstLive.ResourceID != "node-a" {
-		t.Fatalf("expected first live event NodeRegistered(node-a), got %+v", firstLive)
+	if drained {
+		if _, err := env.cpClient.UncordonNode(ctx, &apiv1.UncordonNodeReq{NodeID: "node-a"}); err != nil {
+			t.Fatalf("UncordonNode(node-a) restore failed: %v", err)
+		}
 	}
 
-	stopKA := startKeepAlive(t, env, "node-a", 40*time.Millisecond)
 	registerNode(t, env, "node-b", "127.0.0.1:19992", 1000, 1024, 1000, nil)
 	stopKB := startKeepAlive(t, env, "node-b", 40*time.Millisecond)
+	defer func() { stopKB() }()
 
 	// 创建一个无法调度的超大容器，验证多次对账 tick 后 ScheduleFailed 被节流为 1 条。
 	unschedResp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
@@ -2001,7 +2038,8 @@ func TestControlPlaneListAndStreamEvents(t *testing.T) {
 		Stats:       &domain.ContainerStats{CPUUsageNanos: sentinelNanos + 2, CPUPercent: 20.0},
 	})
 
-	// 暂停 c 所在节点心跳等待 NodeUnreachable（验证 stats 驱逐），再发心跳验证 NodeRecovered。
+	// 暂停 c 所在节点心跳等待 NodeUnreachable（验证 stats 驱逐），再发心跳验证 NodeRecovered 并立即恢复续约，
+	// 防止后续断言期间因 LeaseTTL(400ms) 在 -race 抖动下到期而误插入额外的 NodeUnreachable 事件。
 	if c.NodeID == "node-a" {
 		stopKA()
 	} else {
@@ -2018,13 +2056,17 @@ func TestControlPlaneListAndStreamEvents(t *testing.T) {
 	if findNode(t, env, deadNode).Connectivity != domain.NodeReady {
 		t.Fatalf("expected %s recovered to Ready", deadNode)
 	}
+	if deadNode == "node-a" {
+		stopKA = startKeepAlive(t, env, "node-a", 40*time.Millisecond)
+	} else {
+		stopKB = startKeepAlive(t, env, "node-b", 40*time.Millisecond)
+	}
 
-	// 删除超大 Pending 容器并注销 node-a / node-b（触发 Deleted 与 NodeDeregistered）。
+	// 删除超大 Pending 容器并注销 node-a（保留 node-b 续约直至全部事件流与订阅断言结束，避免租约误过期）。
 	if _, err := env.cpClient.DeleteContainer(ctx, &apiv1.DeleteContainerReq{ID: unschedResp.Container.ID}); err != nil {
 		t.Fatalf("DeleteContainer unsched failed: %v", err)
 	}
 	stopKA()
-	stopKB()
 	if _, err := env.agentClient.DeregisterNode(ctx, &apiv1.DeregisterNodeReq{NodeID: "node-a"}); err != nil {
 		t.Fatalf("DeregisterNode(node-a) failed: %v", err)
 	}
@@ -2122,6 +2164,119 @@ func TestControlPlaneListAndStreamEvents(t *testing.T) {
 		}
 		if bytes.Contains(raw, []byte("cpu_usage_nanos")) || bytes.Contains(raw, []byte("987654321")) {
 			t.Fatalf("expected %s to stay clean of stats records", name)
+		}
+	}
+}
+
+// TestControlPlaneStreamEventsSinceSeqWithLimitGapless 回归验证：
+// 当 StreamEvents 同时传入 SinceSeq > 0 与较小的 Limit 时，服务端仍必须前向完整回放
+// SinceSeq 之后的全部历史事件再无缝切入实时增量，禁止在回放截断点与实时事件之间产生静默 Seq 缺口。
+func TestControlPlaneStreamEventsSinceSeqWithLimitGapless(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{
+		DataDir:           t.TempDir(),
+		Strategy:          domain.StrategyBinPack,
+		HeartbeatInterval: 500 * time.Millisecond,
+		LeaseTTL:          5 * time.Second,
+		ReconcileInterval: 5 * time.Second,
+	})
+	ctx := context.Background()
+
+	// 生成 9 条确定性历史事件：1 条 NodeRegistered + 4 轮 Drain/Uncordon。
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
+	for i := 0; i < 4; i++ {
+		if _, err := env.cpClient.DrainNode(ctx, &apiv1.DrainNodeReq{NodeID: "node-a"}); err != nil {
+			t.Fatalf("DrainNode round %d failed: %v", i, err)
+		}
+		if _, err := env.cpClient.UncordonNode(ctx, &apiv1.UncordonNodeReq{NodeID: "node-a"}); err != nil {
+			t.Fatalf("UncordonNode round %d failed: %v", i, err)
+		}
+	}
+
+	beforeResp, err := env.cpClient.ListEvents(ctx, &apiv1.ListEventsReq{Limit: 200})
+	if err != nil {
+		t.Fatalf("ListEvents before stream failed: %v", err)
+	}
+	if len(beforeResp.Events) != 9 {
+		t.Fatalf("expected 9 historical events, got %d (%+v)", len(beforeResp.Events), beforeResp.Events)
+	}
+
+	sinceSeq := beforeResp.Events[1].Seq
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+	stream, err := env.cpClient.StreamEvents(streamCtx, &apiv1.ListEventsReq{
+		SinceSeq: sinceSeq,
+		Limit:    2,
+	})
+	if err != nil {
+		t.Fatalf("StreamEvents(SinceSeq=%d, Limit=2) failed: %v", sinceSeq, err)
+	}
+	ch := make(chan domain.EventRecord, 64)
+	go func() {
+		for {
+			ev, recvErr := stream.Recv()
+			if recvErr != nil {
+				return
+			}
+			ch <- *ev
+		}
+	}()
+
+	// 先等待收到至少 2 条回放帧，确保服务端已完成 SubscribeEvents 注册，再产生后续实时事件。
+	var got []domain.EventRecord
+	waitFor(t, 2*time.Second, "initial replay frames before live writes", func() bool {
+		for {
+			select {
+			case ev := <-ch:
+				got = append(got, ev)
+			default:
+				return len(got) >= 2
+			}
+		}
+	})
+
+	if _, err := env.cpClient.DrainNode(ctx, &apiv1.DrainNodeReq{NodeID: "node-a"}); err != nil {
+		t.Fatalf("live DrainNode failed: %v", err)
+	}
+	if _, err := env.cpClient.UncordonNode(ctx, &apiv1.UncordonNodeReq{NodeID: "node-a"}); err != nil {
+		t.Fatalf("live UncordonNode failed: %v", err)
+	}
+
+	afterResp, err := env.cpClient.ListEvents(ctx, &apiv1.ListEventsReq{Limit: 200})
+	if err != nil {
+		t.Fatalf("ListEvents after live writes failed: %v", err)
+	}
+	var wantSeqs []uint64
+	for _, ev := range afterResp.Events {
+		if ev.Seq > sinceSeq {
+			wantSeqs = append(wantSeqs, ev.Seq)
+		}
+	}
+	lastWantSeq := wantSeqs[len(wantSeqs)-1]
+
+	waitFor(t, 2*time.Second, "stream reaches latest live event", func() bool {
+		for {
+			select {
+			case ev := <-ch:
+				got = append(got, ev)
+			default:
+				return len(got) > 0 && got[len(got)-1].Seq >= lastWantSeq
+			}
+		}
+	})
+
+	assertStrictIncreasingSeq(t, got)
+	gotSeqs := make([]uint64, len(got))
+	for i, ev := range got {
+		gotSeqs[i] = ev.Seq
+	}
+	if len(gotSeqs) != len(wantSeqs) {
+		t.Fatalf("StreamEvents(SinceSeq=%d, Limit=2) created sequence gap/mismatch: got %v want %v",
+			sinceSeq, gotSeqs, wantSeqs)
+	}
+	for i := range wantSeqs {
+		if gotSeqs[i] != wantSeqs[i] {
+			t.Fatalf("StreamEvents(SinceSeq=%d, Limit=2) seq mismatch at %d: got %v want %v",
+				sinceSeq, i, gotSeqs, wantSeqs)
 		}
 	}
 }
