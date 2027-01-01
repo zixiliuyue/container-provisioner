@@ -2,7 +2,11 @@ module container-provisioner
 
 go 1.22
 
-require google.golang.org/grpc v1.58.1
+require (
+	github.com/vishvananda/netlink v1.3.0
+	github.com/vishvananda/netns v0.0.4
+	google.golang.org/grpc v1.58.1
+)
 
 require (
 	github.com/golang/protobuf v1.5.3 // indirect
