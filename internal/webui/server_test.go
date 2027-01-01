@@ -1,0 +1,738 @@
+package webui_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
+	"github.com/zixiliuyue/container-provisioner/internal/controlplane"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/store"
+	"github.com/zixiliuyue/container-provisioner/internal/webui"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type mockInspector struct {
+	mu          sync.Mutex
+	nodes       []domain.NodeRecord
+	containers  []domain.ContainerRecord
+	stats       map[string]domain.ContainerStats
+	events      []domain.EventRecord
+	subscribers map[int]chan domain.EventRecord
+	nextSubID   int
+	onSnapshot  func()
+	lastLogReq  *apiv1.StreamLogsReq
+	logErr      error
+	logEntries  []apiv1.LogEntry
+	logFollow   func(ctx context.Context, req *apiv1.StreamLogsReq, send func(*apiv1.LogEntry) error) error
+}
+
+func newMockInspector() *mockInspector {
+	return &mockInspector{
+		stats:       make(map[string]domain.ContainerStats),
+		subscribers: make(map[int]chan domain.EventRecord),
+	}
+}
+
+func (m *mockInspector) ListNodes() []domain.NodeRecord {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]domain.NodeRecord, len(m.nodes))
+	copy(out, m.nodes)
+	return out
+}
+
+func (m *mockInspector) ListContainers() []domain.ContainerRecord {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]domain.ContainerRecord, len(m.containers))
+	copy(out, m.containers)
+	return out
+}
+
+func (m *mockInspector) SnapshotStats() map[string]domain.ContainerStats {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]domain.ContainerStats, len(m.stats))
+	for k, v := range m.stats {
+		out[k] = v
+	}
+	return out
+}
+
+func (m *mockInspector) SnapshotEvents(filter store.EventFilter) []domain.EventRecord {
+	m.mu.Lock()
+	hook := m.onSnapshot
+	m.onSnapshot = nil
+	m.mu.Unlock()
+	// 允许测试在 Subscribe 之后、读取快照之前插入并发事件，模拟真实回放与实时窗口重叠。
+	if hook != nil {
+		hook()
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 200
+	} else if limit > 1000 {
+		limit = 1000
+	}
+
+	match := func(ev domain.EventRecord) bool {
+		if filter.ResourceKind != "" && ev.ResourceKind != filter.ResourceKind {
+			return false
+		}
+		if filter.ResourceID != "" && ev.ResourceID != filter.ResourceID {
+			return false
+		}
+		if filter.NodeID != "" && ev.NodeID != filter.NodeID {
+			return false
+		}
+		if filter.Reason != "" && ev.Reason != filter.Reason {
+			return false
+		}
+		return true
+	}
+
+	if filter.SinceSeq > 0 {
+		out := make([]domain.EventRecord, 0)
+		for _, ev := range m.events {
+			if ev.Seq <= filter.SinceSeq || !match(ev) {
+				continue
+			}
+			out = append(out, ev)
+			if len(out) >= limit {
+				break
+			}
+		}
+		return out
+	}
+
+	out := make([]domain.EventRecord, 0)
+	for i := len(m.events) - 1; i >= 0; i-- {
+		ev := m.events[i]
+		if !match(ev) {
+			continue
+		}
+		out = append(out, ev)
+		if len(out) >= limit {
+			break
+		}
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+func (m *mockInspector) SubscribeEvents(bufSize int) (<-chan domain.EventRecord, func()) {
+	if bufSize <= 0 {
+		bufSize = 64
+	}
+	ch := make(chan domain.EventRecord, bufSize)
+	m.mu.Lock()
+	id := m.nextSubID
+	m.nextSubID++
+	m.subscribers[id] = ch
+	m.mu.Unlock()
+	return ch, func() {
+		m.mu.Lock()
+		if existing, ok := m.subscribers[id]; ok {
+			delete(m.subscribers, id)
+			close(existing)
+		}
+		m.mu.Unlock()
+	}
+}
+
+func (m *mockInspector) publishEvent(ev domain.EventRecord) {
+	m.mu.Lock()
+	m.events = append(m.events, ev)
+	subs := make([]chan domain.EventRecord, 0, len(m.subscribers))
+	for _, ch := range m.subscribers {
+		subs = append(subs, ch)
+	}
+	m.mu.Unlock()
+
+	for _, ch := range subs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func (m *mockInspector) StreamContainerLogs(ctx context.Context, req *apiv1.StreamLogsReq, send func(*apiv1.LogEntry) error) error {
+	m.mu.Lock()
+	cp := *req
+	m.lastLogReq = &cp
+	logErr := m.logErr
+	followFn := m.logFollow
+	entries := append([]apiv1.LogEntry(nil), m.logEntries...)
+	m.mu.Unlock()
+
+	if req.ContainerID == "missing" {
+		return status.Errorf(codes.NotFound, "container %s not found", req.ContainerID)
+	}
+	if logErr != nil {
+		return logErr
+	}
+	if req.Follow && followFn != nil {
+		return followFn(ctx, req, send)
+	}
+	for i := range entries {
+		e := entries[i]
+		if err := send(&e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestWebUIOverviewSSEAndPrometheusMetrics(t *testing.T) {
+	now := time.Date(2027, 1, 1, 14, 0, 0, 0, time.UTC)
+	weirdNodeID := "node-\"quote\nline\\end"
+	weirdCtrName := "web-\"quote\nline\\end"
+
+	mock := newMockInspector()
+	mock.nodes = []domain.NodeRecord{
+		{
+			ID:             "node-a",
+			Address:        "10.0.0.1:9091",
+			Connectivity:   domain.NodeReady,
+			Draining:       false,
+			Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 4096, DiskMB: 51200},
+			Allocated:      domain.ResourceSpec{CPUMillis: 500, MemoryMB: 512, DiskMB: 2048},
+			PortRangeStart: 9000,
+			PortRangeEnd:   9099,
+			LastHeartbeat:  now,
+		},
+		{
+			ID:             weirdNodeID,
+			Address:        "10.0.0.2:9091",
+			Connectivity:   domain.NodeReady,
+			Draining:       true,
+			Capacity:       domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 8192, DiskMB: 102400},
+			Allocated:      domain.ResourceSpec{CPUMillis: 1500, MemoryMB: 2048, DiskMB: 10240},
+			AllocatedPorts: map[int32]string{8080: "ctr-1"},
+			PortRangeStart: 8000,
+			PortRangeEnd:   8099,
+			LastHeartbeat:  now,
+		},
+	}
+	mock.containers = []domain.ContainerRecord{
+		{
+			ID:           "ctr-2",
+			Name:         "worker-b",
+			NodeID:       "node-a",
+			Spec:         domain.ContainerSpec{Image: "busybox:latest"},
+			DesiredState: domain.DesiredRunning,
+			ActualState:  domain.ActualFailed,
+			Ready:        false,
+			RestartCount: 3,
+			ProbeMessage: "liveness failed",
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		},
+		{
+			ID:           "ctr-1",
+			Name:         weirdCtrName,
+			NodeID:       weirdNodeID,
+			Spec:         domain.ContainerSpec{Image: "nginx:alpine"},
+			DesiredState: domain.DesiredRunning,
+			ActualState:  domain.ActualRunning,
+			Ready:        true,
+			RestartCount: 1,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		},
+	}
+	mock.stats["ctr-1"] = domain.ContainerStats{
+		ContainerID:      "ctr-1",
+		NodeID:           weirdNodeID,
+		CPUPercent:       42.5,
+		MemoryBytes:      134217728,
+		MemoryLimitBytes: 536870912,
+		PidsCurrent:      12,
+		PidsLimit:        256,
+		CollectedAt:      now,
+	}
+	mock.events = []domain.EventRecord{
+		{ID: "ev-1", Seq: 1, Timestamp: now, Type: domain.EventNormal, Reason: "Created", ResourceKind: "Container", ResourceID: "ctr-1", Message: "created"},
+		{ID: "ev-2", Seq: 2, Timestamp: now.Add(time.Second), Type: domain.EventWarning, Reason: "LivenessFailed", ResourceKind: "Container", ResourceID: "ctr-2", NodeID: "node-a", Message: "http 500"},
+	}
+
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	// 1. 校验首页 HTML：无外部 CDN，无 innerHTML，使用 textContent 构建 DOM。
+	t.Run("root dashboard html", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/")
+		if err != nil {
+			t.Fatalf("GET /: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Fatalf("Content-Type = %q, want text/html prefix", ct)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read /: %v", err)
+		}
+		html := string(raw)
+		for _, want := range []string{"Rail Provisioner", "textContent", "createElement", "/api/v1/overview", "/api/v1/events", "/metrics"} {
+			if !strings.Contains(html, want) {
+				t.Fatalf("dashboard HTML missing marker %q", want)
+			}
+		}
+		for _, forbidden := range []string{"innerHTML", "outerHTML", "document.write", "https://", "http://"} {
+			if strings.Contains(html, forbidden) {
+				t.Fatalf("dashboard HTML contains forbidden marker %q", forbidden)
+			}
+		}
+	})
+
+	// 2. 校验 /api/v1/overview JSON 聚合结果。
+	t.Run("overview json", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/v1/overview")
+		if err != nil {
+			t.Fatalf("GET /api/v1/overview: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		var payload struct {
+			Summary struct {
+				NodesTotal         int   `json:"nodes_total"`
+				NodesReady         int   `json:"nodes_ready"`
+				NodesDraining      int   `json:"nodes_draining"`
+				ContainersTotal    int   `json:"containers_total"`
+				ContainersRunning  int   `json:"containers_running"`
+				ContainersReady    int   `json:"containers_ready"`
+				ContainersFailed   int   `json:"containers_failed"`
+				CPUAllocatedMillis int64 `json:"cpu_allocated_millis"`
+				TotalRestarts      int   `json:"total_restarts"`
+			} `json:"summary"`
+			Nodes      []domain.NodeRecord              `json:"nodes"`
+			Containers []domain.ContainerRecord         `json:"containers"`
+			Stats      map[string]domain.ContainerStats `json:"stats"`
+			Events     []domain.EventRecord             `json:"events"`
+			LatestSeq  uint64                           `json:"latest_seq"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode overview: %v", err)
+		}
+		if payload.Summary.NodesTotal != 2 || payload.Summary.NodesReady != 2 || payload.Summary.NodesDraining != 1 {
+			t.Fatalf("unexpected node summary: %+v", payload.Summary)
+		}
+		if payload.Summary.ContainersTotal != 2 || payload.Summary.ContainersRunning != 1 || payload.Summary.ContainersReady != 1 || payload.Summary.ContainersFailed != 1 {
+			t.Fatalf("unexpected container summary: %+v", payload.Summary)
+		}
+		if payload.Summary.CPUAllocatedMillis != 2000 || payload.Summary.TotalRestarts != 4 {
+			t.Fatalf("unexpected resource summary: %+v", payload.Summary)
+		}
+		if payload.LatestSeq != 2 || len(payload.Events) != 2 || len(payload.Nodes) != 2 || len(payload.Containers) != 2 {
+			t.Fatalf("unexpected overview collections: latest_seq=%d events=%d nodes=%d containers=%d",
+				payload.LatestSeq, len(payload.Events), len(payload.Nodes), len(payload.Containers))
+		}
+		if payload.Stats["ctr-1"].CPUPercent != 42.5 {
+			t.Fatalf("unexpected stats for ctr-1: %+v", payload.Stats["ctr-1"])
+		}
+	})
+
+	// 3. 校验 Prometheus /metrics 导出格式、必需指标、排序稳定性与标签值严格转义。
+	t.Run("prometheus metrics escaping and determinism", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/metrics")
+		if err != nil {
+			t.Fatalf("GET /metrics: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		wantCT := "text/plain; version=0.0.4; charset=utf-8"
+		if ct := resp.Header.Get("Content-Type"); ct != wantCT {
+			t.Fatalf("Content-Type = %q, want %q", ct, wantCT)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read /metrics: %v", err)
+		}
+		body := string(raw)
+
+		wantEscapedNode := `node-\"quote\nline\\end`
+		wantEscapedCtr := `web-\"quote\nline\\end`
+		for _, want := range []string{
+			"rail_nodes_total",
+			"rail_node_cpu_capacity_millis",
+			"rail_node_cpu_allocated_millis",
+			"rail_node_memory_capacity_mb",
+			"rail_node_memory_allocated_mb",
+			"rail_node_disk_capacity_mb",
+			"rail_node_disk_allocated_mb",
+			"rail_containers_total",
+			"rail_container_cpu_percent",
+			"rail_container_memory_bytes",
+			"rail_container_restarts_total",
+			"rail_events_total",
+			fmt.Sprintf(`rail_node_cpu_allocated_millis{node_id="%s"} 1500`, wantEscapedNode),
+			fmt.Sprintf(`rail_container_cpu_percent{container_id="ctr-1",name="%s",node_id="%s"} 42.5`, wantEscapedCtr, wantEscapedNode),
+			fmt.Sprintf(`rail_container_memory_bytes{container_id="ctr-1",name="%s",node_id="%s"} 134217728`, wantEscapedCtr, wantEscapedNode),
+			fmt.Sprintf(`rail_container_restarts_total{container_id="ctr-1",name="%s",node_id="%s"} 1`, wantEscapedCtr, wantEscapedNode),
+			`rail_container_restarts_total{container_id="ctr-2",name="worker-b",node_id="node-a"} 3`,
+			`rail_events_total{reason="Created",type="Normal"} 1`,
+			`rail_events_total{reason="LivenessFailed",type="Warning"} 1`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("metrics output missing %q\nfull output:\n%s", want, body)
+			}
+		}
+
+		// ASCII 中 '"' (34) < 'a' (97)，输入顺序为 node-a 在前，导出应重排为 node-"quote... 在前。
+		idxA := strings.Index(body, `rail_node_cpu_allocated_millis{node_id="node-a"} 500`)
+		idxWeird := strings.Index(body, fmt.Sprintf(`rail_node_cpu_allocated_millis{node_id="%s"} 1500`, wantEscapedNode))
+		if idxA < 0 || idxWeird < 0 || idxWeird > idxA {
+			t.Fatalf("expected sorted node metrics with weird before node-a (idxWeird=%d, idxA=%d)", idxWeird, idxA)
+		}
+	})
+
+	// 4. 校验 SSE 事件流：since_seq=1 回放 seq 2、继续接收实时 seq 3，并在 ctx 取消时干净退出。
+	t.Run("events sse follow and cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events?follow=1&since_seq=1", nil)
+		if err != nil {
+			t.Fatalf("new sse request: %v", err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET events sse: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+			t.Fatalf("Content-Type = %q, want text/event-stream", ct)
+		}
+
+		reader := bufio.NewReader(resp.Body)
+		ev2 := readNextSSEEvent(t, reader)
+		if ev2.Seq != 2 || ev2.Reason != "LivenessFailed" {
+			t.Fatalf("first SSE event = %+v, want seq=2 LivenessFailed", ev2)
+		}
+
+		// 发布实时事件并验证 SSE 无轮询实时推送。
+		mock.publishEvent(domain.EventRecord{
+			ID:           "ev-3",
+			Seq:          3,
+			Timestamp:    now.Add(2 * time.Second),
+			Type:         domain.EventNormal,
+			Reason:       "ReadinessPassed",
+			ResourceKind: "Container",
+			ResourceID:   "ctr-1",
+			Message:      "ready",
+		})
+		ev3 := readNextSSEEvent(t, reader)
+		if ev3.Seq != 3 || ev3.Reason != "ReadinessPassed" {
+			t.Fatalf("second SSE event = %+v, want seq=3 ReadinessPassed", ev3)
+		}
+
+		cancel()
+		if _, err := reader.ReadString('\n'); err == nil {
+			t.Fatalf("expected SSE stream error after context cancel")
+		}
+	})
+
+	// 5. 校验日志接口：missing -> 404，默认 tail=100，JSON 与 SSE 跟踪，以及错误码映射。
+	t.Run("container logs errors and streaming", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/v1/containers/missing/logs")
+		if err != nil {
+			t.Fatalf("GET missing logs: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("missing logs status = %d, want 404", resp.StatusCode)
+		}
+
+		respFollowMissing, err := http.Get(ts.URL + "/api/v1/containers/missing/logs?follow=1")
+		if err != nil {
+			t.Fatalf("GET missing follow logs: %v", err)
+		}
+		respFollowMissing.Body.Close()
+		if respFollowMissing.StatusCode != http.StatusNotFound {
+			t.Fatalf("missing follow logs status = %d, want 404", respFollowMissing.StatusCode)
+		}
+
+		mock.mu.Lock()
+		mock.logEntries = []apiv1.LogEntry{
+			{Timestamp: now, Stream: "stdout", Line: "hello world"},
+		}
+		mock.mu.Unlock()
+
+		respOK, err := http.Get(ts.URL + "/api/v1/containers/ctr-1/logs")
+		if err != nil {
+			t.Fatalf("GET ctr-1 logs: %v", err)
+		}
+		defer respOK.Body.Close()
+		if respOK.StatusCode != http.StatusOK {
+			t.Fatalf("logs status = %d, want 200", respOK.StatusCode)
+		}
+		var logPayload struct {
+			ContainerID string           `json:"container_id"`
+			Lines       []apiv1.LogEntry `json:"lines"`
+		}
+		if err := json.NewDecoder(respOK.Body).Decode(&logPayload); err != nil {
+			t.Fatalf("decode logs: %v", err)
+		}
+		if logPayload.ContainerID != "ctr-1" || len(logPayload.Lines) != 1 || logPayload.Lines[0].Line != "hello world" {
+			t.Fatalf("unexpected log payload: %+v", logPayload)
+		}
+		mock.mu.Lock()
+		gotTail := mock.lastLogReq.Tail
+		mock.mu.Unlock()
+		if gotTail != 100 {
+			t.Fatalf("default tail = %d, want 100", gotTail)
+		}
+
+		// 验证 gRPC 错误码到 HTTP 状态码的精确映射。
+		cases := []struct {
+			name string
+			code codes.Code
+			want int
+		}{
+			{"invalid", codes.InvalidArgument, http.StatusBadRequest},
+			{"precondition", codes.FailedPrecondition, http.StatusConflict},
+			{"unavailable", codes.Unavailable, http.StatusServiceUnavailable},
+		}
+		for _, tc := range cases {
+			mock.mu.Lock()
+			mock.logErr = status.Error(tc.code, tc.name)
+			mock.mu.Unlock()
+			r, err := http.Get(ts.URL + "/api/v1/containers/ctr-1/logs")
+			if err != nil {
+				t.Fatalf("GET logs (%s): %v", tc.name, err)
+			}
+			r.Body.Close()
+			if r.StatusCode != tc.want {
+				t.Fatalf("grpc %s -> HTTP %d, want %d", tc.code, r.StatusCode, tc.want)
+			}
+		}
+		mock.mu.Lock()
+		mock.logErr = nil
+		mock.mu.Unlock()
+
+		// 验证 follow=1 日志 SSE 输出。
+		mock.mu.Lock()
+		mock.logFollow = func(_ context.Context, _ *apiv1.StreamLogsReq, send func(*apiv1.LogEntry) error) error {
+			return send(&apiv1.LogEntry{Timestamp: now, Stream: "stderr", Line: "live line"})
+		}
+		mock.mu.Unlock()
+		rSSE, err := http.Get(ts.URL + "/api/v1/containers/ctr-1/logs?follow=1&tail=10")
+		if err != nil {
+			t.Fatalf("GET logs sse: %v", err)
+		}
+		defer rSSE.Body.Close()
+		if rSSE.StatusCode != http.StatusOK {
+			t.Fatalf("logs sse status = %d, want 200", rSSE.StatusCode)
+		}
+		if ct := rSSE.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+			t.Fatalf("logs sse Content-Type = %q, want text/event-stream", ct)
+		}
+		rawSSE, err := io.ReadAll(rSSE.Body)
+		if err != nil {
+			t.Fatalf("read logs sse: %v", err)
+		}
+		if !strings.Contains(string(rawSSE), `"line":"live line"`) {
+			t.Fatalf("logs sse body missing live line: %q", string(rawSSE))
+		}
+	})
+
+	// 6. 校验非法参数与路径穿越防护。
+	t.Run("validation and method guards", func(t *testing.T) {
+		for _, path := range []string{
+			"/api/v1/events?since_seq=abc",
+			"/api/v1/events?limit=-5",
+			"/api/v1/containers/ctr-1/logs?tail=xyz",
+			"/api/v1/containers/../logs",
+			"/api/v1/containers/..%2Fsecret/logs",
+		} {
+			resp, err := http.Get(ts.URL + path)
+			if err != nil {
+				t.Fatalf("GET %s: %v", path, err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("GET %s status = %d, want 400/404", path, resp.StatusCode)
+			}
+		}
+
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/overview", nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /api/v1/overview: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("POST status = %d, want 405", resp.StatusCode)
+		}
+	})
+}
+
+func TestWebUISSEDeduplicatesOverlapAndGaplessReplay(t *testing.T) {
+	now := time.Date(2027, 1, 1, 15, 0, 0, 0, time.UTC)
+	mock := newMockInspector()
+	mock.events = []domain.EventRecord{
+		{ID: "ev-1", Seq: 1, Timestamp: now, Type: domain.EventNormal, Reason: "Created", ResourceKind: "Container", ResourceID: "c1"},
+		{ID: "ev-2", Seq: 2, Timestamp: now, Type: domain.EventNormal, Reason: "Scheduled", ResourceKind: "Container", ResourceID: "c1"},
+	}
+	// 在订阅已建立但快照尚未读取前注入 seq=3，确保回放与 live 通道重叠时不会丢事件或重复推送。
+	mock.onSnapshot = func() {
+		mock.publishEvent(domain.EventRecord{
+			ID:           "ev-3",
+			Seq:          3,
+			Timestamp:    now,
+			Type:         domain.EventNormal,
+			Reason:       "Started",
+			ResourceKind: "Container",
+			ResourceID:   "c1",
+		})
+	}
+
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 同时携带 since_seq=1 与 limit=1，验证前向无缺口追平不会被小 limit 截断。
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events?follow=1&since_seq=1&limit=1", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET events sse: %v", err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	ev2 := readNextSSEEvent(t, reader)
+	ev3 := readNextSSEEvent(t, reader)
+	mock.publishEvent(domain.EventRecord{
+		ID:           "ev-4",
+		Seq:          4,
+		Timestamp:    now,
+		Type:         domain.EventNormal,
+		Reason:       "ReadinessPassed",
+		ResourceKind: "Container",
+		ResourceID:   "c1",
+	})
+	ev4 := readNextSSEEvent(t, reader)
+
+	if ev2.Seq != 2 || ev3.Seq != 3 || ev4.Seq != 4 {
+		t.Fatalf("expected strictly monotonic gapless seq [2,3,4], got [%d,%d,%d]", ev2.Seq, ev3.Seq, ev4.Seq)
+	}
+}
+
+func TestControlPlaneAdapterIntegration(t *testing.T) {
+	srv, err := controlplane.New(controlplane.Config{
+		DataDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("controlplane.New: %v", err)
+	}
+	defer srv.Stop()
+
+	_, err = srv.RegisterNode(context.Background(), &apiv1.RegisterNodeReq{
+		NodeID:         "node-int-1",
+		Address:        "127.0.0.1:19091",
+		Capacity:       domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 8192, DiskMB: 40960},
+		PortRangeStart: 20000,
+		PortRangeEnd:   20099,
+	})
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+	createResp, err := srv.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		Name: "api-server",
+		Spec: domain.ContainerSpec{
+			Image:     "busybox:latest",
+			Resources: domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 1024},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer: %v", err)
+	}
+
+	ts := httptest.NewServer(webui.NewHandler(webui.NewControlPlaneAdapter(srv)))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/v1/overview")
+	if err != nil {
+		t.Fatalf("GET /api/v1/overview: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("overview status = %d, want 200", resp.StatusCode)
+	}
+	var overview struct {
+		Nodes      []domain.NodeRecord      `json:"nodes"`
+		Containers []domain.ContainerRecord `json:"containers"`
+		LatestSeq  uint64                   `json:"latest_seq"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&overview); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if len(overview.Nodes) != 1 || len(overview.Containers) != 1 || overview.Containers[0].ID != createResp.Container.ID || overview.LatestSeq == 0 {
+		t.Fatalf("unexpected overview: %+v", overview)
+	}
+
+	logResp, err := http.Get(ts.URL + "/api/v1/containers/does-not-exist/logs")
+	if err != nil {
+		t.Fatalf("GET missing logs: %v", err)
+	}
+	logResp.Body.Close()
+	if logResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing logs status = %d, want 404", logResp.StatusCode)
+	}
+}
+
+func readNextSSEEvent(t *testing.T, reader *bufio.Reader) domain.EventRecord {
+	t.Helper()
+	var dataLine string
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE line: %v", err)
+		}
+		trimmed := strings.TrimRight(line, "\r\n")
+		if strings.HasPrefix(trimmed, "data: ") {
+			dataLine = strings.TrimPrefix(trimmed, "data: ")
+		} else if trimmed == "" && dataLine != "" {
+			var ev domain.EventRecord
+			if err := json.Unmarshal([]byte(dataLine), &ev); err != nil {
+				t.Fatalf("unmarshal SSE event %q: %v", dataLine, err)
+			}
+			return ev
+		}
+	}
+}

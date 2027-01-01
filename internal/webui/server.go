@@ -1,0 +1,780 @@
+package webui
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+
+	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
+	"github.com/zixiliuyue/container-provisioner/internal/controlplane"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/store"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+const (
+	defaultOverviewEventsLimit = 100
+	defaultLogTailLines        = 100
+	eventSSEBufSize            = 128
+	eventReplayPageSize        = 1000
+	prometheusContentType      = "text/plain; version=0.0.4; charset=utf-8"
+)
+
+//go:embed static/index.html
+var indexHTML []byte
+
+// ClusterInspector 定义内置只读监控看板与 Prometheus 指标导出所需的最小查询契约。
+// 通过窄接口解耦 internal/webui 与 *controlplane.Server，便于单测使用确定性夹具验证边界与并发时序。
+type ClusterInspector interface {
+	ListNodes() []domain.NodeRecord
+	ListContainers() []domain.ContainerRecord
+	SnapshotStats() map[string]domain.ContainerStats
+	SnapshotEvents(filter store.EventFilter) []domain.EventRecord
+	SubscribeEvents(bufSize int) (<-chan domain.EventRecord, func())
+	StreamContainerLogs(ctx context.Context, req *apiv1.StreamLogsReq, send func(*apiv1.LogEntry) error) error
+}
+
+// ControlPlaneAdapter 将 *controlplane.Server 适配为 ClusterInspector。
+// 直接复用控制面内存态方法与日志代理流，避免在进程内额外建立本地 gRPC loopback 连接。
+type ControlPlaneAdapter struct {
+	srv *controlplane.Server
+}
+
+// NewControlPlaneAdapter 构造绑定指定控制面实例的只读适配器。
+func NewControlPlaneAdapter(srv *controlplane.Server) *ControlPlaneAdapter {
+	return &ControlPlaneAdapter{srv: srv}
+}
+
+// ListNodes 返回当前控制面视图下的全部节点记录。
+func (a *ControlPlaneAdapter) ListNodes() []domain.NodeRecord {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	resp, err := a.srv.ListNodes(context.Background(), &apiv1.ListNodesReq{})
+	if err != nil || resp == nil {
+		return nil
+	}
+	return resp.Nodes
+}
+
+// ListContainers 返回当前控制面视图下的全部容器记录。
+func (a *ControlPlaneAdapter) ListContainers() []domain.ContainerRecord {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	resp, err := a.srv.ListContainers(context.Background(), &apiv1.ListContainersReq{})
+	if err != nil || resp == nil {
+		return nil
+	}
+	return resp.Containers
+}
+
+// SnapshotStats 返回控制面内存态容器资源指标快照副本。
+func (a *ControlPlaneAdapter) SnapshotStats() map[string]domain.ContainerStats {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	return a.srv.SnapshotStats()
+}
+
+// SnapshotEvents 调用控制面 SnapshotEvents 按条件返回有界事件快照。
+func (a *ControlPlaneAdapter) SnapshotEvents(filter store.EventFilter) []domain.EventRecord {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	return a.srv.SnapshotEvents(filter)
+}
+
+// SubscribeEvents 注册控制面实时事件订阅通道。
+func (a *ControlPlaneAdapter) SubscribeEvents(bufSize int) (<-chan domain.EventRecord, func()) {
+	if a == nil || a.srv == nil {
+		ch := make(chan domain.EventRecord)
+		close(ch)
+		return ch, func() {}
+	}
+	return a.srv.SubscribeEvents(bufSize)
+}
+
+// StreamContainerLogs 通过轻量 ServerStream 回调适配器直连控制面日志代理流。
+func (a *ControlPlaneAdapter) StreamContainerLogs(ctx context.Context, req *apiv1.StreamLogsReq, send func(*apiv1.LogEntry) error) error {
+	if a == nil || a.srv == nil {
+		return status.Error(codes.Unavailable, "controlplane server is unavailable")
+	}
+	return a.srv.StreamContainerLogs(req, &logStreamCallbackServer{
+		ctx:  ctx,
+		send: send,
+	})
+}
+
+// logStreamCallbackServer 仅实现 StreamContainerLogs 实际调用的 Context() 与 Send()，
+// 避免为了进程内适配 HTTP SSE 而修改 internal/controlplane 的 gRPC 服务签名。
+type logStreamCallbackServer struct {
+	grpc.ServerStream
+	ctx  context.Context
+	send func(*apiv1.LogEntry) error
+}
+
+func (s *logStreamCallbackServer) Context() context.Context {
+	return s.ctx
+}
+
+func (s *logStreamCallbackServer) Send(entry *apiv1.LogEntry) error {
+	return s.send(entry)
+}
+
+// OverviewSummary 汇总控制台顶部 KPI 指标，避免前端重复遍历计算。
+type OverviewSummary struct {
+	NodesTotal         int   `json:"nodes_total"`
+	NodesReady         int   `json:"nodes_ready"`
+	NodesDraining      int   `json:"nodes_draining"`
+	ContainersTotal    int   `json:"containers_total"`
+	ContainersRunning  int   `json:"containers_running"`
+	ContainersReady    int   `json:"containers_ready"`
+	ContainersPending  int   `json:"containers_pending"`
+	ContainersFailed   int   `json:"containers_failed"`
+	CPUCapacityMillis  int64 `json:"cpu_capacity_millis"`
+	CPUAllocatedMillis int64 `json:"cpu_allocated_millis"`
+	MemoryCapacityMB   int64 `json:"memory_capacity_mb"`
+	MemoryAllocatedMB  int64 `json:"memory_allocated_mb"`
+	DiskCapacityMB     int64 `json:"disk_capacity_mb"`
+	DiskAllocatedMB    int64 `json:"disk_allocated_mb"`
+	TotalRestarts      int   `json:"total_restarts"`
+}
+
+// OverviewResponse 封装 /api/v1/overview 一次拉取所需的全部只读集群状态。
+type OverviewResponse struct {
+	Summary    OverviewSummary                  `json:"summary"`
+	Nodes      []domain.NodeRecord              `json:"nodes"`
+	Containers []domain.ContainerRecord         `json:"containers"`
+	Stats      map[string]domain.ContainerStats `json:"stats"`
+	Events     []domain.EventRecord             `json:"events"`
+	LatestSeq  uint64                           `json:"latest_seq"`
+}
+
+type eventsResponse struct {
+	Events    []domain.EventRecord `json:"events"`
+	LatestSeq uint64               `json:"latest_seq"`
+}
+
+type containerLogsResponse struct {
+	ContainerID string           `json:"container_id"`
+	Lines       []apiv1.LogEntry `json:"lines"`
+}
+
+type server struct {
+	inspector ClusterInspector
+}
+
+// NewHandler 创建提供嵌入式只读监控看板、SSE 事件/日志流与 Prometheus /metrics 的 HTTP 处理器。
+func NewHandler(inspector ClusterInspector) http.Handler {
+	s := &server{inspector: inspector}
+	mux := http.NewServeMux()
+	// 使用 Go 1.22 精确根路径匹配 "/{$}"，避免未知路径误回落到首页 HTML 而掩盖 404。
+	mux.HandleFunc("GET /{$}", s.handleIndex)
+	mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
+	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
+	mux.HandleFunc("GET /api/v1/containers/{id}/logs", s.handleContainerLogs)
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
+	return mux
+}
+
+func (s *server) handleIndex(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(indexHTML)
+}
+
+func (s *server) handleOverview(w http.ResponseWriter, _ *http.Request) {
+	nodes := s.sortedNodes()
+	containers := s.sortedContainers()
+	stats := s.snapshotStatsNonNil()
+	events := s.inspector.SnapshotEvents(store.EventFilter{Limit: defaultOverviewEventsLimit})
+	if events == nil {
+		events = []domain.EventRecord{}
+	}
+
+	var summary OverviewSummary
+	summary.NodesTotal = len(nodes)
+	for _, n := range nodes {
+		if n.Connectivity == domain.NodeReady {
+			summary.NodesReady++
+		}
+		if n.Draining {
+			summary.NodesDraining++
+		}
+		summary.CPUCapacityMillis += n.Capacity.CPUMillis
+		summary.CPUAllocatedMillis += n.Allocated.CPUMillis
+		summary.MemoryCapacityMB += n.Capacity.MemoryMB
+		summary.MemoryAllocatedMB += n.Allocated.MemoryMB
+		summary.DiskCapacityMB += n.Capacity.DiskMB
+		summary.DiskAllocatedMB += n.Allocated.DiskMB
+	}
+
+	summary.ContainersTotal = len(containers)
+	for _, c := range containers {
+		if c.ActualState == domain.ActualRunning {
+			summary.ContainersRunning++
+		}
+		if c.Ready {
+			summary.ContainersReady++
+		}
+		if c.ActualState == domain.ActualPending {
+			summary.ContainersPending++
+		}
+		if c.ActualState == domain.ActualFailed {
+			summary.ContainersFailed++
+		}
+		summary.TotalRestarts += c.RestartCount
+	}
+
+	var latestSeq uint64
+	if len(events) > 0 {
+		latestSeq = events[len(events)-1].Seq
+	}
+
+	writeJSON(w, http.StatusOK, OverviewResponse{
+		Summary:    summary,
+		Nodes:      nodes,
+		Containers: containers,
+		Stats:      stats,
+		Events:     events,
+		LatestSeq:  latestSeq,
+	})
+}
+
+func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	filter := store.EventFilter{
+		ResourceKind: strings.TrimSpace(q.Get("resource_kind")),
+		ResourceID:   strings.TrimSpace(q.Get("resource_id")),
+		NodeID:       strings.TrimSpace(q.Get("node_id")),
+		Reason:       strings.TrimSpace(q.Get("reason")),
+	}
+	if rawSeq := strings.TrimSpace(q.Get("since_seq")); rawSeq != "" {
+		seq, err := strconv.ParseUint(rawSeq, 10, 64)
+		if err != nil {
+			http.Error(w, "invalid since_seq parameter", http.StatusBadRequest)
+			return
+		}
+		filter.SinceSeq = seq
+	}
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		limit, err := strconv.Atoi(rawLimit)
+		if err != nil || limit < 0 {
+			http.Error(w, "invalid limit parameter", http.StatusBadRequest)
+			return
+		}
+		filter.Limit = limit
+	}
+
+	if parseBoolFlag(q.Get("follow")) {
+		s.serveEventsSSE(w, r, filter)
+		return
+	}
+
+	events := s.inspector.SnapshotEvents(filter)
+	if events == nil {
+		events = []domain.EventRecord{}
+	}
+	latestSeq := filter.SinceSeq
+	if len(events) > 0 && events[len(events)-1].Seq > latestSeq {
+		latestSeq = events[len(events)-1].Seq
+	}
+	writeJSON(w, http.StatusOK, eventsResponse{
+		Events:    events,
+		LatestSeq: latestSeq,
+	})
+}
+
+// serveEventsSSE 先订阅实时通道再读取快照，并维护单调 lastSentSeq 去重，
+// 以闭合回放与实时推送之间的竞态窗口；SinceSeq > 0 时按最大页循环追平，防止小 Limit 制造 Seq 缺口。
+func (s *server) serveEventsSSE(w http.ResponseWriter, r *http.Request, filter store.EventFilter) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	setSSEHeaders(w)
+	w.WriteHeader(http.StatusOK)
+	// 立即刷新响应头，确保客户端与代理在首条事件到达前完成 SSE 建连。
+	flusher.Flush()
+
+	subCh, unsubscribe := s.inspector.SubscribeEvents(eventSSEBufSize)
+	defer unsubscribe()
+
+	ctx := r.Context()
+	var lastSentSeq uint64
+	if filter.SinceSeq > 0 {
+		lastSentSeq = filter.SinceSeq
+		cursor := filter.SinceSeq
+		for {
+			pageFilter := filter
+			pageFilter.SinceSeq = cursor
+			pageFilter.Limit = eventReplayPageSize
+			history := s.inspector.SnapshotEvents(pageFilter)
+			if len(history) == 0 {
+				break
+			}
+			for i := range history {
+				if ctx.Err() != nil {
+					return
+				}
+				ev := history[i]
+				if err := writeSSEJSON(w, flusher, ev); err != nil {
+					return
+				}
+				lastSentSeq = ev.Seq
+				cursor = ev.Seq
+			}
+			if len(history) < eventReplayPageSize {
+				break
+			}
+		}
+	} else if filter.Limit > 0 {
+		history := s.inspector.SnapshotEvents(filter)
+		for i := range history {
+			if ctx.Err() != nil {
+				return
+			}
+			ev := history[i]
+			if err := writeSSEJSON(w, flusher, ev); err != nil {
+				return
+			}
+			lastSentSeq = ev.Seq
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, open := <-subCh:
+			if !open {
+				return
+			}
+			if ev.Seq <= lastSentSeq || !matchEventFilter(ev, filter) {
+				continue
+			}
+			if err := writeSSEJSON(w, flusher, ev); err != nil {
+				return
+			}
+			lastSentSeq = ev.Seq
+		}
+	}
+}
+
+func (s *server) handleContainerLogs(w http.ResponseWriter, r *http.Request) {
+	// 拦截原始 URL 中残留的编码分隔符，防止借助 %2F / %5C 绕过路由段校验。
+	lowerRawPath := strings.ToLower(r.URL.RawPath)
+	if strings.Contains(lowerRawPath, "%2f") || strings.Contains(lowerRawPath, "%5c") {
+		http.Error(w, "invalid container id", http.StatusBadRequest)
+		return
+	}
+
+	id := r.PathValue("id")
+	if !isValidContainerID(id) {
+		http.Error(w, "invalid container id", http.StatusBadRequest)
+		return
+	}
+
+	q := r.URL.Query()
+	tail := defaultLogTailLines
+	if rawTail := strings.TrimSpace(q.Get("tail")); rawTail != "" {
+		parsed, err := strconv.Atoi(rawTail)
+		if err != nil || parsed < 0 {
+			http.Error(w, "invalid tail parameter", http.StatusBadRequest)
+			return
+		}
+		tail = parsed
+	}
+
+	follow := parseBoolFlag(q.Get("follow"))
+	req := &apiv1.StreamLogsReq{
+		ContainerID: id,
+		Tail:        tail,
+		Follow:      follow,
+	}
+
+	if follow {
+		s.serveContainerLogsSSE(w, r, req)
+		return
+	}
+
+	lines := make([]apiv1.LogEntry, 0)
+	err := s.inspector.StreamContainerLogs(r.Context(), req, func(entry *apiv1.LogEntry) error {
+		if entry != nil {
+			lines = append(lines, *entry)
+		}
+		return nil
+	})
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		writeGRPCError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, containerLogsResponse{
+		ContainerID: id,
+		Lines:       lines,
+	})
+}
+
+// serveContainerLogsSSE 延迟写入 200 text/event-stream 响应头，直到首条日志抵达或流正常结束；
+// 这样当容器不存在、未调度或节点不可达时，仍能向调用方精确返回 404 / 409 / 503 而非错误的 200 空流。
+func (s *server) serveContainerLogsSSE(w http.ResponseWriter, r *http.Request, req *apiv1.StreamLogsReq) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	headersSent := false
+	ensureHeaders := func() {
+		if headersSent {
+			return
+		}
+		setSSEHeaders(w)
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+		headersSent = true
+	}
+
+	err := s.inspector.StreamContainerLogs(r.Context(), req, func(entry *apiv1.LogEntry) error {
+		if entry == nil {
+			return nil
+		}
+		ensureHeaders()
+		return writeSSEJSON(w, flusher, *entry)
+	})
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		if !headersSent {
+			writeGRPCError(w, err)
+		}
+		return
+	}
+	ensureHeaders()
+}
+
+func (s *server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	nodes := s.sortedNodes()
+	containers := s.sortedContainers()
+	stats := s.snapshotStatsNonNil()
+	// 控制面事件账本上限默认 1000，与 store 最大查询页保持一致以统计当前保留窗口。
+	events := s.inspector.SnapshotEvents(store.EventFilter{Limit: eventReplayPageSize})
+
+	type nodeGroupKey struct {
+		connectivity string
+		draining     string
+	}
+	nodeGroups := make(map[nodeGroupKey]int)
+	for _, n := range nodes {
+		k := nodeGroupKey{
+			connectivity: string(n.Connectivity),
+			draining:     strconv.FormatBool(n.Draining),
+		}
+		nodeGroups[k]++
+	}
+	nodeGroupKeys := make([]nodeGroupKey, 0, len(nodeGroups))
+	for k := range nodeGroups {
+		nodeGroupKeys = append(nodeGroupKeys, k)
+	}
+	sort.Slice(nodeGroupKeys, func(i, j int) bool {
+		if nodeGroupKeys[i].connectivity != nodeGroupKeys[j].connectivity {
+			return nodeGroupKeys[i].connectivity < nodeGroupKeys[j].connectivity
+		}
+		return nodeGroupKeys[i].draining < nodeGroupKeys[j].draining
+	})
+
+	type ctrGroupKey struct {
+		actual  string
+		desired string
+		ready   string
+	}
+	ctrGroups := make(map[ctrGroupKey]int)
+	for _, c := range containers {
+		k := ctrGroupKey{
+			actual:  string(c.ActualState),
+			desired: string(c.DesiredState),
+			ready:   strconv.FormatBool(c.Ready),
+		}
+		ctrGroups[k]++
+	}
+	ctrGroupKeys := make([]ctrGroupKey, 0, len(ctrGroups))
+	for k := range ctrGroups {
+		ctrGroupKeys = append(ctrGroupKeys, k)
+	}
+	sort.Slice(ctrGroupKeys, func(i, j int) bool {
+		if ctrGroupKeys[i].actual != ctrGroupKeys[j].actual {
+			return ctrGroupKeys[i].actual < ctrGroupKeys[j].actual
+		}
+		if ctrGroupKeys[i].desired != ctrGroupKeys[j].desired {
+			return ctrGroupKeys[i].desired < ctrGroupKeys[j].desired
+		}
+		return ctrGroupKeys[i].ready < ctrGroupKeys[j].ready
+	})
+
+	type eventGroupKey struct {
+		evType string
+		reason string
+	}
+	eventGroups := make(map[eventGroupKey]int)
+	for _, ev := range events {
+		k := eventGroupKey{
+			evType: string(ev.Type),
+			reason: ev.Reason,
+		}
+		eventGroups[k]++
+	}
+	eventGroupKeys := make([]eventGroupKey, 0, len(eventGroups))
+	for k := range eventGroups {
+		eventGroupKeys = append(eventGroupKeys, k)
+	}
+	sort.Slice(eventGroupKeys, func(i, j int) bool {
+		if eventGroupKeys[i].reason != eventGroupKeys[j].reason {
+			return eventGroupKeys[i].reason < eventGroupKeys[j].reason
+		}
+		return eventGroupKeys[i].evType < eventGroupKeys[j].evType
+	})
+
+	var b strings.Builder
+
+	writeMetricHeader(&b, "rail_nodes_total", "Number of registered nodes grouped by connectivity and draining state.", "gauge")
+	for _, k := range nodeGroupKeys {
+		fmt.Fprintf(&b, "rail_nodes_total{connectivity=\"%s\",draining=\"%s\"} %d\n",
+			escapePromLabel(k.connectivity), escapePromLabel(k.draining), nodeGroups[k])
+	}
+
+	writeMetricHeader(&b, "rail_node_cpu_capacity_millis", "Total CPU capacity of each node in millicores.", "gauge")
+	for _, n := range nodes {
+		fmt.Fprintf(&b, "rail_node_cpu_capacity_millis{node_id=\"%s\"} %d\n",
+			escapePromLabel(n.ID), n.Capacity.CPUMillis)
+	}
+
+	writeMetricHeader(&b, "rail_node_cpu_allocated_millis", "Allocated CPU on each node in millicores.", "gauge")
+	for _, n := range nodes {
+		fmt.Fprintf(&b, "rail_node_cpu_allocated_millis{node_id=\"%s\"} %d\n",
+			escapePromLabel(n.ID), n.Allocated.CPUMillis)
+	}
+
+	writeMetricHeader(&b, "rail_node_memory_capacity_mb", "Total memory capacity of each node in MB.", "gauge")
+	for _, n := range nodes {
+		fmt.Fprintf(&b, "rail_node_memory_capacity_mb{node_id=\"%s\"} %d\n",
+			escapePromLabel(n.ID), n.Capacity.MemoryMB)
+	}
+
+	writeMetricHeader(&b, "rail_node_memory_allocated_mb", "Allocated memory on each node in MB.", "gauge")
+	for _, n := range nodes {
+		fmt.Fprintf(&b, "rail_node_memory_allocated_mb{node_id=\"%s\"} %d\n",
+			escapePromLabel(n.ID), n.Allocated.MemoryMB)
+	}
+
+	writeMetricHeader(&b, "rail_node_disk_capacity_mb", "Total disk capacity of each node in MB.", "gauge")
+	for _, n := range nodes {
+		fmt.Fprintf(&b, "rail_node_disk_capacity_mb{node_id=\"%s\"} %d\n",
+			escapePromLabel(n.ID), n.Capacity.DiskMB)
+	}
+
+	writeMetricHeader(&b, "rail_node_disk_allocated_mb", "Allocated disk on each node in MB.", "gauge")
+	for _, n := range nodes {
+		fmt.Fprintf(&b, "rail_node_disk_allocated_mb{node_id=\"%s\"} %d\n",
+			escapePromLabel(n.ID), n.Allocated.DiskMB)
+	}
+
+	writeMetricHeader(&b, "rail_containers_total", "Number of containers grouped by actual state, desired state, and readiness.", "gauge")
+	for _, k := range ctrGroupKeys {
+		fmt.Fprintf(&b, "rail_containers_total{actual_state=\"%s\",desired_state=\"%s\",ready=\"%s\"} %d\n",
+			escapePromLabel(k.actual), escapePromLabel(k.desired), escapePromLabel(k.ready), ctrGroups[k])
+	}
+
+	writeMetricHeader(&b, "rail_container_cpu_percent", "Latest sampled CPU utilization percentage per container (100 = 1 core).", "gauge")
+	for _, c := range containers {
+		st, ok := stats[c.ID]
+		if !ok {
+			continue
+		}
+		cpuPct := st.CPUPercent
+		if math.IsNaN(cpuPct) || math.IsInf(cpuPct, 0) {
+			cpuPct = 0
+		}
+		fmt.Fprintf(&b, "rail_container_cpu_percent{container_id=\"%s\",name=\"%s\",node_id=\"%s\"} %s\n",
+			escapePromLabel(c.ID), escapePromLabel(c.Name), escapePromLabel(c.NodeID), strconv.FormatFloat(cpuPct, 'f', -1, 64))
+	}
+
+	writeMetricHeader(&b, "rail_container_memory_bytes", "Latest sampled memory usage in bytes per container.", "gauge")
+	for _, c := range containers {
+		st, ok := stats[c.ID]
+		if !ok {
+			continue
+		}
+		fmt.Fprintf(&b, "rail_container_memory_bytes{container_id=\"%s\",name=\"%s\",node_id=\"%s\"} %d\n",
+			escapePromLabel(c.ID), escapePromLabel(c.Name), escapePromLabel(c.NodeID), st.MemoryBytes)
+	}
+
+	writeMetricHeader(&b, "rail_container_restarts_total", "Cumulative restart count per container.", "counter")
+	for _, c := range containers {
+		fmt.Fprintf(&b, "rail_container_restarts_total{container_id=\"%s\",name=\"%s\",node_id=\"%s\"} %d\n",
+			escapePromLabel(c.ID), escapePromLabel(c.Name), escapePromLabel(c.NodeID), c.RestartCount)
+	}
+
+	// 事件账本按 MaxEvents 裁剪旧记录，使用 gauge 可避免裁剪触发 counter reset 误报。
+	writeMetricHeader(&b, "rail_events_total", "Retained cluster events grouped by reason and severity type.", "gauge")
+	for _, k := range eventGroupKeys {
+		fmt.Fprintf(&b, "rail_events_total{reason=\"%s\",type=\"%s\"} %d\n",
+			escapePromLabel(k.reason), escapePromLabel(k.evType), eventGroups[k])
+	}
+
+	w.Header().Set("Content-Type", prometheusContentType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
+}
+
+func (s *server) sortedNodes() []domain.NodeRecord {
+	nodes := s.inspector.ListNodes()
+	out := make([]domain.NodeRecord, len(nodes))
+	copy(out, nodes)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *server) sortedContainers() []domain.ContainerRecord {
+	containers := s.inspector.ListContainers()
+	out := make([]domain.ContainerRecord, len(containers))
+	copy(out, containers)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *server) snapshotStatsNonNil() map[string]domain.ContainerStats {
+	stats := s.inspector.SnapshotStats()
+	if stats == nil {
+		return map[string]domain.ContainerStats{}
+	}
+	return stats
+}
+
+func writeMetricHeader(b *strings.Builder, name, help, metricType string) {
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, metricType)
+}
+
+// escapePromLabel 按 Prometheus exposition text v0.0.4 规范严格转义反斜杠、双引号与换行符，
+// 防止节点 ID 或容器名称中的特殊字符破坏样本行语法或注入伪造指标。
+func escapePromLabel(v string) string {
+	var b strings.Builder
+	b.Grow(len(v))
+	for i := 0; i < len(v); i++ {
+		switch v[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		default:
+			b.WriteByte(v[i])
+		}
+	}
+	return b.String()
+}
+
+func setSSEHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+}
+
+func writeSSEJSON(w http.ResponseWriter, flusher http.Flusher, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+		return err
+	}
+	flusher.Flush()
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, code int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeGRPCError(w http.ResponseWriter, err error) {
+	st, ok := status.FromError(err)
+	if !ok {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	switch st.Code() {
+	case codes.NotFound:
+		http.Error(w, st.Message(), http.StatusNotFound)
+	case codes.InvalidArgument:
+		http.Error(w, st.Message(), http.StatusBadRequest)
+	case codes.FailedPrecondition:
+		http.Error(w, st.Message(), http.StatusConflict)
+	case codes.Unavailable:
+		http.Error(w, st.Message(), http.StatusServiceUnavailable)
+	case codes.DeadlineExceeded:
+		http.Error(w, st.Message(), http.StatusGatewayTimeout)
+	default:
+		http.Error(w, st.Message(), http.StatusInternalServerError)
+	}
+}
+
+func isValidContainerID(id string) bool {
+	if id == "" || id == "." || id == ".." || strings.TrimSpace(id) != id {
+		return false
+	}
+	if strings.ContainsAny(id, `/\`) {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x20 || id[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func parseBoolFlag(raw string) bool {
+	v := strings.TrimSpace(raw)
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func matchEventFilter(ev domain.EventRecord, filter store.EventFilter) bool {
+	if filter.ResourceKind != "" && ev.ResourceKind != filter.ResourceKind {
+		return false
+	}
+	if filter.ResourceID != "" && ev.ResourceID != filter.ResourceID {
+		return false
+	}
+	if filter.NodeID != "" && ev.NodeID != filter.NodeID {
+		return false
+	}
+	if filter.Reason != "" && ev.Reason != filter.Reason {
+		return false
+	}
+	return true
+}

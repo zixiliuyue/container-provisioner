@@ -1,0 +1,1104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rail Provisioner 控制台</title>
+  <style>
+    :root {
+      --bg: #f4f5f7;
+      --surface: #ffffff;
+      --surface-muted: #f8f9fb;
+      --border: #d8dde4;
+      --border-soft: #e7ebf0;
+      --text: #1f2937;
+      --text-muted: #64748b;
+      --accent: #2563eb;
+      --ok: #15803d;
+      --ok-bg: #eefaf2;
+      --ok-border: #b7e4c7;
+      --warn: #b45309;
+      --warn-bg: #fef7e6;
+      --warn-border: #f3d19e;
+      --err: #b91c1c;
+      --err-bg: #fef2f2;
+      --err-border: #f3c4c4;
+      --bar-bg: #e8edf2;
+      --bar-fill: #475569;
+      --bar-high: #b45309;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-left, .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .meta-text {
+      color: var(--text-muted);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .main {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 14px 18px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      padding: 10px 12px;
+      min-width: 0;
+    }
+
+    .kpi-label {
+      color: var(--text-muted);
+      font-size: 11px;
+      margin-bottom: 4px;
+    }
+
+    .kpi-value {
+      font-size: 18px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .kpi-sub {
+      color: var(--text-muted);
+      font-size: 11px;
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      overflow: hidden;
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      background: var(--surface-muted);
+      border-bottom: 1px solid var(--border-soft);
+      flex-wrap: wrap;
+    }
+
+    .panel-title {
+      font-size: 13px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .panel-count {
+      color: var(--text-muted);
+      font-weight: 400;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: auto;
+    }
+
+    th, td {
+      padding: 7px 10px;
+      text-align: left;
+      border-bottom: 1px solid var(--border-soft);
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+
+    th {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      background: #fbfcfd;
+    }
+
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr:hover {
+      background: #f8fafc;
+    }
+
+    .mono {
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+
+    .num {
+      font-variant-numeric: tabular-nums;
+    }
+
+    .msg-cell {
+      white-space: normal;
+      max-width: 420px;
+      word-break: break-word;
+    }
+
+    .empty-row td {
+      text-align: center;
+      color: var(--text-muted);
+      padding: 18px 10px;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 2px;
+      font-size: 11px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      color: var(--text);
+      margin-right: 4px;
+    }
+
+    .badge-ok {
+      color: var(--ok);
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+    }
+
+    .badge-warn {
+      color: var(--warn);
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+    }
+
+    .badge-err {
+      color: var(--err);
+      background: var(--err-bg);
+      border-color: var(--err-border);
+    }
+
+    .util-cell {
+      min-width: 116px;
+    }
+
+    .util-text {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+      margin-bottom: 3px;
+    }
+
+    .util-bar {
+      width: 100%;
+      height: 5px;
+      background: var(--bar-bg);
+      border-radius: 1px;
+      overflow: hidden;
+    }
+
+    .util-fill {
+      height: 100%;
+      background: var(--bar-fill);
+    }
+
+    .util-fill-high {
+      background: var(--bar-high);
+    }
+
+    .btn, .input, .select {
+      font-family: inherit;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      padding: 4px 8px;
+      line-height: 1.3;
+    }
+
+    .btn {
+      cursor: pointer;
+    }
+
+    .btn:hover {
+      background: var(--surface-muted);
+      border-color: #bcc5d0;
+    }
+
+    .btn-link {
+      text-decoration: none;
+      color: var(--accent);
+      font-size: 12px;
+    }
+
+    .btn-link:hover {
+      text-decoration: underline;
+    }
+
+    .filter-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .filter-bar .input {
+      width: 132px;
+    }
+
+    .drawer {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      width: min(820px, calc(100vw - 32px));
+      height: min(440px, 60vh);
+      background: var(--surface);
+      border: 1px solid #9aa5b1;
+      border-radius: 3px;
+      display: none;
+      flex-direction: column;
+      z-index: 20;
+    }
+
+    .drawer.open {
+      display: flex;
+    }
+
+    .drawer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      background: var(--surface-muted);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .drawer-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .log-body {
+      flex: 1;
+      margin: 0;
+      padding: 10px 12px;
+      background: #14181f;
+      color: #dce3ec;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    .log-line-stderr {
+      color: #f4a4a4;
+    }
+
+    .log-empty {
+      color: #8b98a8;
+    }
+
+    .error-banner {
+      display: none;
+      padding: 7px 12px;
+      background: var(--err-bg);
+      border: 1px solid var(--err-border);
+      color: var(--err);
+      border-radius: 3px;
+      font-size: 12px;
+    }
+
+    .error-banner.visible {
+      display: block;
+    }
+
+    @media (max-width: 1120px) {
+      .kpi-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 680px) {
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand">Rail Provisioner</span>
+      <span id="sse-status" class="badge">SSE 连接中</span>
+      <span id="last-updated" class="meta-text">等待数据</span>
+    </div>
+    <div class="topbar-right">
+      <a class="btn-link" href="/metrics" target="_blank" rel="noopener">Prometheus /metrics</a>
+      <button id="refresh-btn" class="btn" type="button">刷新</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <div id="error-banner" class="error-banner"></div>
+
+    <section class="kpi-grid" aria-label="集群概览">
+      <div class="kpi-card">
+        <div class="kpi-label">节点 (Ready / Total)</div>
+        <div id="kpi-nodes" class="kpi-value">-</div>
+        <div id="kpi-nodes-sub" class="kpi-sub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">容器 (Running / Total)</div>
+        <div id="kpi-containers" class="kpi-value">-</div>
+        <div id="kpi-containers-sub" class="kpi-sub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">CPU 分配</div>
+        <div id="kpi-cpu" class="kpi-value">-</div>
+        <div id="kpi-cpu-sub" class="kpi-sub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">内存分配</div>
+        <div id="kpi-mem" class="kpi-value">-</div>
+        <div id="kpi-mem-sub" class="kpi-sub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">磁盘分配</div>
+        <div id="kpi-disk" class="kpi-value">-</div>
+        <div id="kpi-disk-sub" class="kpi-sub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">累计重启</div>
+        <div id="kpi-restarts" class="kpi-value">-</div>
+        <div id="kpi-seq-sub" class="kpi-sub">Seq 0</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title">节点 <span id="nodes-count" class="panel-count">0</span></div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>节点 ID</th>
+              <th>地址</th>
+              <th>状态</th>
+              <th>CPU</th>
+              <th>内存</th>
+              <th>磁盘</th>
+              <th>端口</th>
+              <th>最近心跳</th>
+            </tr>
+          </thead>
+          <tbody id="nodes-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title">容器 <span id="containers-count" class="panel-count">0</span></div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>名称</th>
+              <th>镜像</th>
+              <th>节点</th>
+              <th>期望 / 实际</th>
+              <th>就绪</th>
+              <th>CPU%</th>
+              <th>内存</th>
+              <th>PIDs</th>
+              <th>重启</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="containers-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title">集群事件 <span id="events-count" class="panel-count">0</span></div>
+        <form id="events-filter-form" class="filter-bar">
+          <select id="filter-kind" class="select" aria-label="资源类型">
+            <option value="">全部类型</option>
+            <option value="Container">Container</option>
+            <option value="Node">Node</option>
+            <option value="Cluster">Cluster</option>
+          </select>
+          <input id="filter-resource-id" class="input" type="text" placeholder="资源 ID">
+          <input id="filter-node-id" class="input" type="text" placeholder="节点 ID">
+          <input id="filter-reason" class="input" type="text" placeholder="Reason">
+          <button class="btn" type="submit">筛选</button>
+        </form>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Seq</th>
+              <th>时间</th>
+              <th>级别</th>
+              <th>Reason</th>
+              <th>资源</th>
+              <th>节点</th>
+              <th>消息</th>
+            </tr>
+          </thead>
+          <tbody id="events-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <aside id="log-drawer" class="drawer" aria-label="容器日志">
+    <div class="drawer-head">
+      <div class="panel-title">日志：<span id="log-title" class="mono">-</span></div>
+      <div class="drawer-controls">
+        <label class="meta-text" for="log-tail">Tail</label>
+        <input id="log-tail" class="input" style="width: 68px;" type="number" min="0" value="100">
+        <label class="meta-text">
+          <input id="log-follow" type="checkbox"> 实时跟踪
+        </label>
+        <button id="log-reload-btn" class="btn" type="button">重载</button>
+        <button id="log-close-btn" class="btn" type="button">关闭</button>
+      </div>
+    </div>
+    <pre id="log-body" class="log-body"></pre>
+  </aside>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const MAX_EVENTS = 200;
+      const MAX_LOG_LINES = 500;
+      const POLL_INTERVAL_MS = 10000;
+
+      const state = {
+        latestSeq: 0,
+        events: [],
+        eventSource: null,
+        eventFilter: {
+          resource_kind: "",
+          resource_id: "",
+          node_id: "",
+          reason: ""
+        },
+        refreshTimer: null,
+        activeLogContainerID: "",
+        activeLogSource: null,
+        activeLogController: null,
+        logLineCount: 0
+      };
+
+      const el = {
+        sseStatus: document.getElementById("sse-status"),
+        lastUpdated: document.getElementById("last-updated"),
+        refreshBtn: document.getElementById("refresh-btn"),
+        errorBanner: document.getElementById("error-banner"),
+        kpiNodes: document.getElementById("kpi-nodes"),
+        kpiNodesSub: document.getElementById("kpi-nodes-sub"),
+        kpiContainers: document.getElementById("kpi-containers"),
+        kpiContainersSub: document.getElementById("kpi-containers-sub"),
+        kpiCPU: document.getElementById("kpi-cpu"),
+        kpiCPUSub: document.getElementById("kpi-cpu-sub"),
+        kpiMem: document.getElementById("kpi-mem"),
+        kpiMemSub: document.getElementById("kpi-mem-sub"),
+        kpiDisk: document.getElementById("kpi-disk"),
+        kpiDiskSub: document.getElementById("kpi-disk-sub"),
+        kpiRestarts: document.getElementById("kpi-restarts"),
+        kpiSeqSub: document.getElementById("kpi-seq-sub"),
+        nodesCount: document.getElementById("nodes-count"),
+        nodesBody: document.getElementById("nodes-tbody"),
+        containersCount: document.getElementById("containers-count"),
+        containersBody: document.getElementById("containers-tbody"),
+        eventsCount: document.getElementById("events-count"),
+        eventsBody: document.getElementById("events-tbody"),
+        filterForm: document.getElementById("events-filter-form"),
+        filterKind: document.getElementById("filter-kind"),
+        filterResourceID: document.getElementById("filter-resource-id"),
+        filterNodeID: document.getElementById("filter-node-id"),
+        filterReason: document.getElementById("filter-reason"),
+        logDrawer: document.getElementById("log-drawer"),
+        logTitle: document.getElementById("log-title"),
+        logTail: document.getElementById("log-tail"),
+        logFollow: document.getElementById("log-follow"),
+        logReloadBtn: document.getElementById("log-reload-btn"),
+        logCloseBtn: document.getElementById("log-close-btn"),
+        logBody: document.getElementById("log-body")
+      };
+
+      // 所有动态节点统一通过 createElement + textContent 构造，杜绝将容器名、消息或日志作为 HTML 解析。
+      function makeCell(text, className, title) {
+        const td = document.createElement("td");
+        if (className) td.className = className;
+        if (title) td.title = title;
+        td.textContent = text;
+        return td;
+      }
+
+      function makeBadge(text, variant, title) {
+        const span = document.createElement("span");
+        span.className = variant ? "badge " + variant : "badge";
+        if (title) span.title = title;
+        span.textContent = text;
+        return span;
+      }
+
+      function makeEmptyRow(colSpan, text) {
+        const tr = document.createElement("tr");
+        tr.className = "empty-row";
+        const td = document.createElement("td");
+        td.colSpan = colSpan;
+        td.textContent = text;
+        tr.appendChild(td);
+        return tr;
+      }
+
+      function makeUtilCell(used, cap, unit) {
+        const td = document.createElement("td");
+        td.className = "util-cell";
+        const pct = cap > 0 ? Math.max(0, Math.min(100, Math.round((used / cap) * 100))) : 0;
+
+        const text = document.createElement("div");
+        text.className = "util-text";
+        text.textContent = used + " / " + cap + unit + " (" + pct + "%)";
+
+        const bar = document.createElement("div");
+        bar.className = "util-bar";
+        const fill = document.createElement("div");
+        fill.className = pct >= 85 ? "util-fill util-fill-high" : "util-fill";
+        fill.style.width = pct + "%";
+        bar.appendChild(fill);
+
+        td.appendChild(text);
+        td.appendChild(bar);
+        return td;
+      }
+
+      function formatTime(value) {
+        if (!value) return "-";
+        const d = new Date(value);
+        if (Number.isNaN(d.getTime()) || d.getUTCFullYear() < 1971) return "-";
+        return d.toLocaleTimeString("zh-CN", { hour12: false });
+      }
+
+      function formatBytes(bytes) {
+        if (!bytes || bytes <= 0) return "0 B";
+        const units = ["B", "KiB", "MiB", "GiB"];
+        let v = bytes;
+        let idx = 0;
+        while (v >= 1024 && idx < units.length - 1) {
+          v /= 1024;
+          idx += 1;
+        }
+        return (idx === 0 ? v.toFixed(0) : v.toFixed(1)) + " " + units[idx];
+      }
+
+      function formatPct(used, cap) {
+        if (!cap || cap <= 0) return "0%";
+        return Math.round((used / cap) * 100) + "%";
+      }
+
+      function showError(msg) {
+        if (!msg) {
+          el.errorBanner.textContent = "";
+          el.errorBanner.className = "error-banner";
+          return;
+        }
+        el.errorBanner.textContent = msg;
+        el.errorBanner.className = "error-banner visible";
+      }
+
+      function setSSEBadge(text, variant) {
+        el.sseStatus.textContent = text;
+        el.sseStatus.className = variant ? "badge " + variant : "badge";
+      }
+
+      function renderSummary(summary, latestSeq) {
+        el.kpiNodes.textContent = summary.nodes_ready + " / " + summary.nodes_total;
+        el.kpiNodesSub.textContent = "Draining: " + summary.nodes_draining;
+        el.kpiContainers.textContent = summary.containers_running + " / " + summary.containers_total;
+        el.kpiContainersSub.textContent =
+          "Ready " + summary.containers_ready + " · Pending " + summary.containers_pending + " · Failed " + summary.containers_failed;
+        el.kpiCPU.textContent = summary.cpu_allocated_millis + " / " + summary.cpu_capacity_millis + " m";
+        el.kpiCPUSub.textContent = "利用率 " + formatPct(summary.cpu_allocated_millis, summary.cpu_capacity_millis);
+        el.kpiMem.textContent = summary.memory_allocated_mb + " / " + summary.memory_capacity_mb + " MB";
+        el.kpiMemSub.textContent = "利用率 " + formatPct(summary.memory_allocated_mb, summary.memory_capacity_mb);
+        el.kpiDisk.textContent = summary.disk_allocated_mb + " / " + summary.disk_capacity_mb + " MB";
+        el.kpiDiskSub.textContent = "利用率 " + formatPct(summary.disk_allocated_mb, summary.disk_capacity_mb);
+        el.kpiRestarts.textContent = String(summary.total_restarts);
+        el.kpiSeqSub.textContent = "Seq " + (latestSeq || 0);
+      }
+
+      function renderNodes(nodes) {
+        el.nodesCount.textContent = String(nodes.length);
+        if (nodes.length === 0) {
+          el.nodesBody.replaceChildren(makeEmptyRow(8, "暂无已注册节点"));
+          return;
+        }
+        const frag = document.createDocumentFragment();
+        for (const node of nodes) {
+          const tr = document.createElement("tr");
+          tr.appendChild(makeCell(node.id, "mono"));
+          tr.appendChild(makeCell(node.address || "-", "mono"));
+
+          const statusTd = document.createElement("td");
+          const connVariant =
+            node.connectivity === "Ready" ? "badge-ok" :
+            node.connectivity === "Unreachable" ? "badge-warn" : "badge-err";
+          statusTd.appendChild(makeBadge(node.connectivity || "-", connVariant));
+          if (node.draining) {
+            statusTd.appendChild(makeBadge("Draining", "badge-warn"));
+          }
+          tr.appendChild(statusTd);
+
+          const cap = node.capacity || {};
+          const alloc = node.allocated || {};
+          tr.appendChild(makeUtilCell(alloc.cpu_millis || 0, cap.cpu_millis || 0, "m"));
+          tr.appendChild(makeUtilCell(alloc.memory_mb || 0, cap.memory_mb || 0, "MB"));
+          tr.appendChild(makeUtilCell(alloc.disk_mb || 0, cap.disk_mb || 0, "MB"));
+
+          const usedPorts = node.allocated_ports ? Object.keys(node.allocated_ports).length : 0;
+          const totalPorts =
+            node.port_range_end && node.port_range_start && node.port_range_end >= node.port_range_start
+              ? node.port_range_end - node.port_range_start + 1
+              : 0;
+          tr.appendChild(makeUtilCell(usedPorts, totalPorts, ""));
+          tr.appendChild(makeCell(formatTime(node.last_heartbeat), "num"));
+          frag.appendChild(tr);
+        }
+        el.nodesBody.replaceChildren(frag);
+      }
+
+      function renderContainers(containers, statsMap) {
+        el.containersCount.textContent = String(containers.length);
+        if (containers.length === 0) {
+          el.containersBody.replaceChildren(makeEmptyRow(11, "暂无容器"));
+          return;
+        }
+        const frag = document.createDocumentFragment();
+        for (const c of containers) {
+          const st = (statsMap && statsMap[c.id]) || null;
+          const tr = document.createElement("tr");
+          tr.appendChild(makeCell(c.id, "mono"));
+          tr.appendChild(makeCell(c.name || "-"));
+          tr.appendChild(makeCell((c.spec && c.spec.image) || "-", "mono"));
+          tr.appendChild(makeCell(c.node_id || "-", "mono"));
+          tr.appendChild(makeCell((c.desired_state || "-") + " / " + (c.actual_state || "-")));
+
+          const readyTd = document.createElement("td");
+          readyTd.appendChild(
+            makeBadge(c.ready ? "Ready" : "NotReady", c.ready ? "badge-ok" : "badge-warn", c.probe_message || "")
+          );
+          tr.appendChild(readyTd);
+
+          tr.appendChild(makeCell(st ? st.cpu_percent.toFixed(1) + "%" : "-", "num"));
+          tr.appendChild(makeCell(st ? formatBytes(st.memory_bytes) : "-", "num"));
+          tr.appendChild(makeCell(st ? String(st.pids_current || 0) : "-", "num"));
+          tr.appendChild(makeCell(String(c.restart_count || 0), "num"));
+
+          const opTd = document.createElement("td");
+          const logBtn = document.createElement("button");
+          logBtn.type = "button";
+          logBtn.className = "btn";
+          logBtn.textContent = "日志";
+          logBtn.addEventListener("click", function () {
+            openLogDrawer(c.id, c.name || "");
+          });
+          opTd.appendChild(logBtn);
+          tr.appendChild(opTd);
+
+          frag.appendChild(tr);
+        }
+        el.containersBody.replaceChildren(frag);
+      }
+
+      function renderEvents() {
+        el.eventsCount.textContent = String(state.events.length);
+        if (state.events.length === 0) {
+          el.eventsBody.replaceChildren(makeEmptyRow(7, "暂无匹配事件"));
+          return;
+        }
+        const frag = document.createDocumentFragment();
+        for (const ev of state.events) {
+          const tr = document.createElement("tr");
+          tr.appendChild(makeCell(String(ev.seq || 0), "num"));
+          tr.appendChild(makeCell(formatTime(ev.timestamp), "num"));
+
+          const typeTd = document.createElement("td");
+          typeTd.appendChild(makeBadge(ev.type || "Normal", ev.type === "Warning" ? "badge-warn" : "badge-ok"));
+          tr.appendChild(typeTd);
+
+          tr.appendChild(makeCell(ev.reason || "-", "mono"));
+          tr.appendChild(makeCell((ev.resource_kind || "-") + "/" + (ev.resource_id || "-"), "mono"));
+          tr.appendChild(makeCell(ev.node_id || "-", "mono"));
+          tr.appendChild(makeCell(ev.message || "", "msg-cell"));
+          frag.appendChild(tr);
+        }
+        el.eventsBody.replaceChildren(frag);
+      }
+
+      function eventMatchesFilter(ev, filter) {
+        if (filter.resource_kind && ev.resource_kind !== filter.resource_kind) return false;
+        if (filter.resource_id && ev.resource_id !== filter.resource_id) return false;
+        if (filter.node_id && ev.node_id !== filter.node_id) return false;
+        if (filter.reason && ev.reason !== filter.reason) return false;
+        return true;
+      }
+
+      function prependLiveEvent(ev) {
+        if (!ev || typeof ev.seq !== "number") return;
+        if (ev.seq <= state.latestSeq) return;
+        state.latestSeq = ev.seq;
+        el.kpiSeqSub.textContent = "Seq " + state.latestSeq;
+
+        if (!eventMatchesFilter(ev, state.eventFilter)) return;
+        state.events.unshift(ev);
+        if (state.events.length > MAX_EVENTS) {
+          state.events.length = MAX_EVENTS;
+        }
+        renderEvents();
+        scheduleOverviewRefresh();
+      }
+
+      function scheduleOverviewRefresh() {
+        if (state.refreshTimer) return;
+        state.refreshTimer = window.setTimeout(function () {
+          state.refreshTimer = null;
+          fetchOverview(false);
+        }, 500);
+      }
+
+      function buildFilterParams(extra) {
+        const params = new URLSearchParams();
+        if (state.eventFilter.resource_kind) params.set("resource_kind", state.eventFilter.resource_kind);
+        if (state.eventFilter.resource_id) params.set("resource_id", state.eventFilter.resource_id);
+        if (state.eventFilter.node_id) params.set("node_id", state.eventFilter.node_id);
+        if (state.eventFilter.reason) params.set("reason", state.eventFilter.reason);
+        if (extra) {
+          for (const key of Object.keys(extra)) {
+            if (extra[key] !== "" && extra[key] !== undefined && extra[key] !== null) {
+              params.set(key, String(extra[key]));
+            }
+          }
+        }
+        return params;
+      }
+
+      function closeEventStream() {
+        if (state.eventSource) {
+          state.eventSource.close();
+          state.eventSource = null;
+        }
+      }
+
+      function connectEventStream() {
+        closeEventStream();
+        const params = buildFilterParams({
+          follow: 1,
+          since_seq: state.latestSeq
+        });
+        setSSEBadge("SSE 连接中", "");
+        const src = new EventSource("/api/v1/events?" + params.toString());
+        src.onopen = function () {
+          setSSEBadge("SSE 已连接", "badge-ok");
+        };
+        src.onmessage = function (msg) {
+          try {
+            const ev = JSON.parse(msg.data);
+            prependLiveEvent(ev);
+          } catch (_) {
+            // 忽略单条损坏帧，保持长连接继续接收后续事件。
+          }
+        };
+        src.onerror = function () {
+          setSSEBadge("SSE 重连中", "badge-warn");
+        };
+        state.eventSource = src;
+      }
+
+      async function fetchFilteredEvents() {
+        const params = buildFilterParams({ limit: MAX_EVENTS });
+        const resp = await fetch("/api/v1/events?" + params.toString(), { cache: "no-store" });
+        if (!resp.ok) {
+          throw new Error("查询事件失败: HTTP " + resp.status);
+        }
+        const data = await resp.json();
+        const items = Array.isArray(data.events) ? data.events.slice() : [];
+        items.reverse();
+        state.events = items;
+        if (typeof data.latest_seq === "number" && data.latest_seq > state.latestSeq) {
+          state.latestSeq = data.latest_seq;
+        }
+        renderEvents();
+      }
+
+      async function fetchOverview(reconnectSSE) {
+        try {
+          const resp = await fetch("/api/v1/overview", { cache: "no-store" });
+          if (!resp.ok) {
+            throw new Error("加载概览失败: HTTP " + resp.status);
+          }
+          const data = await resp.json();
+          const summary = data.summary || {};
+          const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+          const containers = Array.isArray(data.containers) ? data.containers : [];
+          const stats = data.stats || {};
+          const latestSeq = typeof data.latest_seq === "number" ? data.latest_seq : 0;
+
+          if (latestSeq > state.latestSeq) {
+            state.latestSeq = latestSeq;
+          }
+          renderSummary(summary, state.latestSeq);
+          renderNodes(nodes);
+          renderContainers(containers, stats);
+
+          const hasFilter = Boolean(
+            state.eventFilter.resource_kind ||
+            state.eventFilter.resource_id ||
+            state.eventFilter.node_id ||
+            state.eventFilter.reason
+          );
+          if (!hasFilter && Array.isArray(data.events) && reconnectSSE) {
+            const copy = data.events.slice();
+            copy.reverse();
+            state.events = copy;
+            renderEvents();
+          }
+
+          el.lastUpdated.textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+          showError("");
+          if (reconnectSSE) {
+            connectEventStream();
+          }
+        } catch (err) {
+          showError(err && err.message ? err.message : "加载集群状态失败");
+        }
+      }
+
+      function stopLogStream() {
+        if (state.activeLogSource) {
+          state.activeLogSource.close();
+          state.activeLogSource = null;
+        }
+        if (state.activeLogController) {
+          state.activeLogController.abort();
+          state.activeLogController = null;
+        }
+      }
+
+      function appendLogEntry(entry) {
+        if (state.logLineCount === 0) {
+          el.logBody.replaceChildren();
+        }
+        const line = document.createElement("div");
+        if (entry.stream === "stderr") {
+          line.className = "log-line-stderr";
+        }
+        const prefix = formatTime(entry.timestamp);
+        line.textContent = prefix + " [" + (entry.stream || "stdout") + "] " + (entry.line || "");
+        el.logBody.appendChild(line);
+        state.logLineCount += 1;
+
+        while (el.logBody.childNodes.length > MAX_LOG_LINES) {
+          el.logBody.removeChild(el.logBody.firstChild);
+        }
+        el.logBody.scrollTop = el.logBody.scrollHeight;
+      }
+
+      function showLogMessage(text) {
+        state.logLineCount = 0;
+        const div = document.createElement("div");
+        div.className = "log-empty";
+        div.textContent = text;
+        el.logBody.replaceChildren(div);
+      }
+
+      async function loadLogs() {
+        stopLogStream();
+        if (!state.activeLogContainerID) return;
+
+        const id = state.activeLogContainerID;
+        const parsedTail = Number.parseInt(el.logTail.value, 10);
+        const tailVal = Number.isNaN(parsedTail) ? 100 : Math.max(0, parsedTail);
+        const follow = el.logFollow.checked;
+        const url = "/api/v1/containers/" + encodeURIComponent(id) + "/logs?tail=" + tailVal + (follow ? "&follow=1" : "");
+
+        showLogMessage(follow ? "等待日志流输出..." : "加载日志中...");
+
+        if (follow) {
+          const src = new EventSource(url);
+          src.onmessage = function (msg) {
+            try {
+              appendLogEntry(JSON.parse(msg.data));
+            } catch (_) {
+              // 忽略单条损坏日志帧。
+            }
+          };
+          src.onerror = function () {
+            if (state.logLineCount === 0) {
+              showLogMessage("日志流已断开或容器不可读");
+            }
+            src.close();
+            if (state.activeLogSource === src) {
+              state.activeLogSource = null;
+            }
+          };
+          state.activeLogSource = src;
+          return;
+        }
+
+        const controller = new AbortController();
+        state.activeLogController = controller;
+        try {
+          const resp = await fetch(url, { cache: "no-store", signal: controller.signal });
+          if (!resp.ok) {
+            const errText = await resp.text();
+            showLogMessage("加载失败 (HTTP " + resp.status + "): " + errText.trim());
+            return;
+          }
+          const data = await resp.json();
+          const lines = Array.isArray(data.lines) ? data.lines : [];
+          if (lines.length === 0) {
+            showLogMessage("暂无日志输出");
+            return;
+          }
+          el.logBody.replaceChildren();
+          state.logLineCount = 0;
+          for (const entry of lines) {
+            appendLogEntry(entry);
+          }
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          showLogMessage(err && err.message ? err.message : "读取日志失败");
+        } finally {
+          if (state.activeLogController === controller) {
+            state.activeLogController = null;
+          }
+        }
+      }
+
+      function openLogDrawer(id, name) {
+        state.activeLogContainerID = id;
+        el.logTitle.textContent = name ? id + " (" + name + ")" : id;
+        el.logDrawer.className = "drawer open";
+        loadLogs();
+      }
+
+      function closeLogDrawer() {
+        stopLogStream();
+        state.activeLogContainerID = "";
+        el.logDrawer.className = "drawer";
+      }
+
+      el.refreshBtn.addEventListener("click", function () {
+        fetchOverview(true);
+      });
+
+      el.filterForm.addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        state.eventFilter = {
+          resource_kind: el.filterKind.value.trim(),
+          resource_id: el.filterResourceID.value.trim(),
+          node_id: el.filterNodeID.value.trim(),
+          reason: el.filterReason.value.trim()
+        };
+        try {
+          await fetchFilteredEvents();
+          showError("");
+          connectEventStream();
+        } catch (err) {
+          showError(err && err.message ? err.message : "筛选事件失败");
+        }
+      });
+
+      el.logReloadBtn.addEventListener("click", loadLogs);
+      el.logFollow.addEventListener("change", loadLogs);
+      el.logCloseBtn.addEventListener("click", closeLogDrawer);
+
+      window.addEventListener("beforeunload", function () {
+        closeEventStream();
+        stopLogStream();
+      });
+
+      fetchOverview(true);
+      window.setInterval(function () {
+        fetchOverview(false);
+      }, POLL_INTERVAL_MS);
+    })();
+  </script>
+</body>
+</html>
