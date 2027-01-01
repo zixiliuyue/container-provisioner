@@ -461,25 +461,37 @@ func (a *Agent) attachStats(ctx context.Context, reports []apiv1.ContainerStatus
 	for i, rep := range reports {
 		reportIdx[runningTarget{id: rep.ContainerID, epoch: rep.Epoch}] = i
 	}
-	for _, t := range targets {
-		if ctx.Err() != nil {
+	// 整批运行中容器共享单次心跳的 Stats 总采样预算，避免多慢驱动串联累加超时拖垮租约续期。
+	totalCtx, totalCancel := context.WithTimeout(ctx, statsSampleTimeout)
+	defer totalCancel()
+
+	for i, t := range targets {
+		if totalCtx.Err() != nil {
+			if ctx.Err() == nil {
+				log.Printf("agent[%s]: stats batch budget (%s) exhausted before sampling %d remaining container(s)",
+					a.cfg.NodeID, statsSampleTimeout, len(targets)-i)
+			}
 			return
 		}
 		idx, ok := reportIdx[t]
 		if !ok {
 			continue
 		}
-		statsCtx, cancel := context.WithTimeout(ctx, statsSampleTimeout)
-		st, err := a.drv.Stats(statsCtx, t.id)
-		cancel()
+		st, err := a.drv.Stats(totalCtx, t.id)
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || totalCtx.Err() != nil {
 				return
 			}
 			// 容器可能在快照与采样之间刚退出，忽略单个采集失败而不阻断心跳续租。
 			if !errors.Is(err, runtime.ErrContainerNotFound) {
 				log.Printf("agent[%s]: collect stats for %s failed: %v", a.cfg.NodeID, t.id, err)
 			}
+			continue
+		}
+		// 快照与锁外 Stats 采样之间若发生 DispatchContainer 换代，丢弃跨代样本避免错挂旧/新 Epoch 指标。
+		if st.Epoch != 0 && st.Epoch != t.epoch {
+			log.Printf("agent[%s]: drop cross-epoch stats for %s (target_epoch=%d stats_epoch=%d)",
+				a.cfg.NodeID, t.id, t.epoch, st.Epoch)
 			continue
 		}
 		if st.ContainerID == "" {

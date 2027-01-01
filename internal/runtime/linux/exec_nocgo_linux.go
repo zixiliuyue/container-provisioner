@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -28,9 +29,14 @@ type nocgoExecConfig struct {
 // 包装进程先阻塞等待 syncPipe（fd 3）放行，使父进程能在 nsenter 执行与 fork 之前完成 cgroup.AttachPID，
 // 从根源消除 !cgo 路径下 nsenter 提前 fork 导致的永久 cgroup 逃逸问题。
 func buildExecPlan(initExe string, pid int, workDir string, command []string, env map[string]string) (*execPlan, error) {
-	nsenterPath, err := exec.LookPath("nsenter")
+	rawNsenterPath, err := exec.LookPath("nsenter")
 	if err != nil {
 		return nil, fmt.Errorf("nsenter binary not found (required when built with CGO_ENABLED=0): %w", err)
+	}
+	// 固定为绝对路径，避免返回路径包含相对段时受包装进程运行期工作目录变化影响。
+	nsenterPath, err := filepath.Abs(rawNsenterPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve absolute nsenter path %q: %w", rawNsenterPath, err)
 	}
 
 	cfgBytes, err := json.Marshal(nocgoExecConfig{
@@ -104,7 +110,7 @@ func RunContainerExec() {
 		failInit(readyFile, "exec config missing command")
 	}
 
-	envSlice, _ := buildInitEnv(cfg.Env)
+	envSlice, _ := buildInitEnv(filterNoCGOExecEnv(cfg.Env))
 	nsenterArgs := buildNsenterArgs(cfg.TargetPID, cfg.WorkDir, cfg.Command)
 	argv := make([]string, 0, 1+len(nsenterArgs))
 	argv = append(argv, cfg.NsenterPath)
@@ -113,6 +119,23 @@ func RunContainerExec() {
 	if err := syscall.Exec(cfg.NsenterPath, argv, envSlice); err != nil {
 		failInit(readyFile, fmt.Sprintf("exec %s: %v", cfg.NsenterPath, err))
 	}
+}
+
+// filterNoCGOExecEnv 移除所有 LD_ 前缀环境变量（如 LD_PRELOAD、LD_LIBRARY_PATH、LD_AUDIT）。
+// !cgo 路径经 syscall.Exec 启动宿主机动态链接的 nsenter，宿主机 ld-linux.so 会在 setns 进入容器命名空间
+// 之前解析这些变量，可能引发宿主机动态库劫持；若需完整隔离透传容器 LD_* 变量，必须使用默认 CGO 构建路径。
+func filterNoCGOExecEnv(env map[string]string) map[string]string {
+	if len(env) == 0 {
+		return nil
+	}
+	filtered := make(map[string]string, len(env))
+	for k, v := range env {
+		if strings.HasPrefix(strings.ToUpper(k), "LD_") {
+			continue
+		}
+		filtered[k] = v
+	}
+	return filtered
 }
 
 // buildNsenterArgs 构造 nsenter 命名空间进入参数；

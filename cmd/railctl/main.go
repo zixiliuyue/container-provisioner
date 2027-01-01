@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"sort"
@@ -226,14 +227,22 @@ func cmdCreate(ctx context.Context, dial clientDialer, args []string, stdout, st
 		return err
 	}
 
-	// 若用户选择 RestartAlways 且未显式传入 -max-restarts，则默认按“不封顶”语义设为 0。
+	// 若用户选择 RestartAlways 且未显式传入 -max-restarts，则默认按“不封顶”语义设为 0；
+	// 同时记录是否显式传入任一 -probe-* 修饰标志，防止未指定探针类型时被静默忽略。
 	resolvedMaxRestarts := *maxRestarts
 	explicitMaxRestarts := false
+	probeFlagsSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "max-restarts" {
+		switch f.Name {
+		case "max-restarts":
 			explicitMaxRestarts = true
+		case "probe-initial-delay", "probe-period", "probe-timeout", "probe-failure-threshold", "probe-success-threshold":
+			probeFlagsSet = true
 		}
 	})
+	if probeFlagsSet && livenessProbe == nil && readinessProbe == nil {
+		return errors.New("-probe-* flags require at least one of -liveness-http/-liveness-tcp/-liveness-cmd or -readiness-http/-readiness-tcp/-readiness-cmd")
+	}
 	if policy == domain.RestartAlways && !explicitMaxRestarts {
 		resolvedMaxRestarts = 0
 	}
@@ -1130,11 +1139,11 @@ func buildProbeSpec(
 	if timeout < 0 {
 		return nil, fmt.Errorf("invalid -probe-timeout %v (must be >= 0)", timeout)
 	}
-	if failureThreshold < 0 {
-		return nil, fmt.Errorf("invalid -probe-failure-threshold %d (must be >= 0)", failureThreshold)
+	if failureThreshold < 0 || int64(failureThreshold) > math.MaxInt32 {
+		return nil, fmt.Errorf("invalid -probe-failure-threshold %d (must be in [0, %d])", failureThreshold, math.MaxInt32)
 	}
-	if successThreshold < 0 {
-		return nil, fmt.Errorf("invalid -probe-success-threshold %d (must be >= 0)", successThreshold)
+	if successThreshold < 0 || int64(successThreshold) > math.MaxInt32 {
+		return nil, fmt.Errorf("invalid -probe-success-threshold %d (must be in [0, %d])", successThreshold, math.MaxInt32)
 	}
 
 	httpTrim := strings.TrimSpace(httpArg)

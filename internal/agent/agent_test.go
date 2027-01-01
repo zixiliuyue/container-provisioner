@@ -2279,6 +2279,232 @@ func TestNodeAgentGetStatsAndHeartbeatStats(t *testing.T) {
 	}
 }
 
+// TestAgentAttachStatsDropsCrossEpochAndEnforcesBatchBudget 回归验证：
+// 1. 快照与锁外 Stats 之间发生换代（st.Epoch != 0 && st.Epoch != t.epoch）时必须丢弃跨代样本；
+// 2. 多容器慢 Stats 必须共享单次心跳批次总预算，避免按容器串行累加超时拖垮心跳周期。
+func TestAgentAttachStatsDropsCrossEpochAndEnforcesBatchBudget(t *testing.T) {
+	t.Run("drops cross-epoch stats", func(t *testing.T) {
+		master := newFakeMaster(30 * time.Millisecond)
+		_, masterDialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+			apiv1.RegisterAgentControlServiceServer(gs, master)
+		})
+		defer stopMaster()
+
+		var (
+			returnMismatch atomic.Bool
+			statsCalls     atomic.Int32
+		)
+		returnMismatch.Store(true)
+		drv := &gatedDriver{
+			Driver: sim.NewDriver(sim.SimConfig{}),
+			onStats: func(_ context.Context, id string) (domain.ContainerStats, bool, error) {
+				statsCalls.Add(1)
+				if returnMismatch.Load() {
+					return domain.ContainerStats{
+						ContainerID: id,
+						NodeID:      "node-cross-epoch",
+						Epoch:       4, // 刻意与分配的 Epoch=3 不一致，模拟锁外采样期间换代
+						CPUPercent:  99.9,
+					}, true, nil
+				}
+				return domain.ContainerStats{
+					ContainerID: id,
+					NodeID:      "node-cross-epoch",
+					Epoch:       3,
+					CPUPercent:  12.5,
+				}, true, nil
+			},
+		}
+
+		ag, err := agent.New(agent.Config{
+			NodeID:     "node-cross-epoch",
+			MasterAddr: "passthrough:///bufconn",
+			Capacity:   domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+			DialOpts:   masterDialOpts,
+		}, drv)
+		if err != nil {
+			t.Fatalf("agent.New failed: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- ag.Run(ctx) }()
+		defer func() {
+			cancel()
+			if err := <-runDone; err != nil {
+				t.Errorf("agent.Run failed: %v", err)
+			}
+		}()
+
+		const ctrID = "ctr-epoch"
+		master.setDesired(apiv1.ContainerAssignment{
+			ContainerID: ctrID,
+			Epoch:       3,
+			Spec:        baseSpec("app:epoch", domain.RestartOnFailure, 1),
+		})
+
+		waitFor(t, 2*time.Second, "running report observed after stats sampled", func() bool {
+			rep, ok := master.latestReport(ctrID)
+			return ok && rep.ActualState == domain.ActualRunning && statsCalls.Load() >= 2
+		})
+		rep, ok := master.latestReport(ctrID)
+		if !ok || rep.Stats != nil {
+			t.Fatalf("expected cross-epoch stats (epoch=4 vs target=3) to be dropped, got report=%+v", rep)
+		}
+
+		// 恢复返回匹配 Epoch=3 后，Stats 必须正常挂载。
+		returnMismatch.Store(false)
+		waitFor(t, 2*time.Second, "matching epoch stats attached", func() bool {
+			r, exists := master.latestReport(ctrID)
+			return exists && r.Stats != nil && r.Stats.Epoch == 3 && r.Stats.CPUPercent == 12.5
+		})
+	})
+
+	t.Run("shares total sampling budget across slow containers", func(t *testing.T) {
+		master := newFakeMaster(30 * time.Millisecond)
+		_, masterDialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+			apiv1.RegisterAgentControlServiceServer(gs, master)
+		})
+		defer stopMaster()
+
+		type batchRecord struct {
+			deadlines []time.Time
+			elapsed   time.Duration
+			ids       []string
+		}
+		var (
+			mu       sync.Mutex
+			slowMode atomic.Bool
+			inFlight bool
+			batch    batchRecord
+			startAt  time.Time
+			doneCh   = make(chan batchRecord, 1)
+		)
+		drv := &gatedDriver{
+			Driver: sim.NewDriver(sim.SimConfig{}),
+			onStats: func(statsCtx context.Context, id string) (domain.ContainerStats, bool, error) {
+				if !slowMode.Load() {
+					return domain.ContainerStats{ContainerID: id, Epoch: 1, CPUPercent: 1.0}, true, nil
+				}
+				mu.Lock()
+				if !inFlight {
+					inFlight = true
+					startAt = time.Now()
+					batch = batchRecord{}
+				}
+				if dl, hasDL := statsCtx.Deadline(); hasDL {
+					batch.deadlines = append(batch.deadlines, dl)
+				}
+				batch.ids = append(batch.ids, id)
+				mu.Unlock()
+
+				select {
+				case <-time.After(300 * time.Millisecond):
+					mu.Lock()
+					if len(batch.ids) >= 4 {
+						batch.elapsed = time.Since(startAt)
+						rec := batch
+						mu.Unlock()
+						select {
+						case doneCh <- rec:
+						default:
+						}
+					} else {
+						mu.Unlock()
+					}
+					return domain.ContainerStats{ContainerID: id, Epoch: 1, CPUPercent: 1.0}, true, nil
+				case <-statsCtx.Done():
+					mu.Lock()
+					batch.elapsed = time.Since(startAt)
+					rec := batch
+					mu.Unlock()
+					select {
+					case doneCh <- rec:
+					default:
+					}
+					return domain.ContainerStats{}, true, statsCtx.Err()
+				}
+			},
+		}
+
+		ag, err := agent.New(agent.Config{
+			NodeID:     "node-stats-budget",
+			MasterAddr: "passthrough:///bufconn",
+			Capacity:   domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4096},
+			DialOpts:   masterDialOpts,
+		}, drv)
+		if err != nil {
+			t.Fatalf("agent.New failed: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- ag.Run(ctx) }()
+		defer func() {
+			cancel()
+			if err := <-runDone; err != nil {
+				t.Errorf("agent.Run failed: %v", err)
+			}
+		}()
+
+		assignments := make([]apiv1.ContainerAssignment, 0, 4)
+		for _, id := range []string{"ctr-1", "ctr-2", "ctr-3", "ctr-4"} {
+			assignments = append(assignments, apiv1.ContainerAssignment{
+				ContainerID: id,
+				Epoch:       1,
+				Spec:        baseSpec("app:slow-stats", domain.RestartOnFailure, 1),
+			})
+		}
+		master.setDesired(assignments...)
+
+		waitFor(t, 3*time.Second, "all four containers reported running", func() bool {
+			for _, id := range []string{"ctr-1", "ctr-2", "ctr-3", "ctr-4"} {
+				r, ok := master.latestReport(id)
+				if !ok || r.ActualState != domain.ActualRunning {
+					return false
+				}
+			}
+			return true
+		})
+
+		// 开启慢采样模式，捕获包含全部 4 个运行容器的完整批次。
+		slowMode.Store(true)
+
+		// 等待至少 2 个容器进入同一批采样并因共享预算（500ms）截止返回。
+		var rec batchRecord
+		deadline := time.After(4 * time.Second)
+		for {
+			select {
+			case candidate := <-doneCh:
+				if len(candidate.ids) >= 2 {
+					rec = candidate
+				} else {
+					mu.Lock()
+					inFlight = false
+					mu.Unlock()
+					continue
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for multi-container shared stats budget cutoff")
+			}
+			break
+		}
+
+		// 共享 500ms 预算下：前 2 个容器必须看到同一截止时间（误差 < 20ms），总耗时 < 900ms，
+		// 且不会把 4 个容器全部串联采样完（len(rec.ids) < 4）。
+		if len(rec.deadlines) < 2 {
+			t.Fatalf("expected at least 2 deadlines in batch, got %d", len(rec.deadlines))
+		}
+		if diff := rec.deadlines[1].Sub(rec.deadlines[0]); diff > 20*time.Millisecond || diff < -20*time.Millisecond {
+			t.Fatalf("expected shared batch deadline across containers, got diff=%v (%v vs %v)", diff, rec.deadlines[0], rec.deadlines[1])
+		}
+		if len(rec.ids) >= 4 {
+			t.Fatalf("expected shared budget to cut off remaining containers before sampling all 4, got ids=%v", rec.ids)
+		}
+		if rec.elapsed >= 900*time.Millisecond {
+			t.Fatalf("expected shared budget cutoff < 900ms, got %v", rec.elapsed)
+		}
+	})
+}
+
 // hookedMaster 在 fakeMaster 之上增加可选的 Heartbeat 拦截钩子，便于在测试中精确制造“心跳在途”窗口。
 type hookedMaster struct {
 	*fakeMaster
@@ -2309,6 +2535,7 @@ type gatedDriver struct {
 	onInspect func(ctx context.Context, id string)
 	onProbe   func(ctx context.Context, id, kind string, spec domain.ProbeSpec) (bool, error)
 	onExec    func(ctx context.Context, id string, opts runtime.ExecOptions) (int, error)
+	onStats   func(ctx context.Context, id string) (domain.ContainerStats, bool, error)
 }
 
 func (d *gatedDriver) Stop(ctx context.Context, id string, grace time.Duration) error {
@@ -2337,6 +2564,15 @@ func (d *gatedDriver) Exec(ctx context.Context, id string, opts runtime.ExecOpti
 		return d.onExec(ctx, id, opts)
 	}
 	return d.Driver.Exec(ctx, id, opts)
+}
+
+func (d *gatedDriver) Stats(ctx context.Context, id string) (domain.ContainerStats, error) {
+	if d.onStats != nil {
+		if st, handled, err := d.onStats(ctx, id); handled {
+			return st, err
+		}
+	}
+	return d.Driver.Stats(ctx, id)
 }
 
 func closeOnce(ch chan struct{}, once *sync.Once) {

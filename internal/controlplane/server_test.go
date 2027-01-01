@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -952,6 +953,135 @@ func TestControlPlaneFailFastIdempotencyRetryAfterCapacityRestored(t *testing.T)
 	}
 }
 
+// TestControlPlaneCreateContainerRejectsNegativeProbeFields 回归验证：
+// CreateContainer 必须在 Normalized() 填充默认值之前校验原始探针参数，
+// 防止负数 Period/Timeout/FailureThreshold/SuccessThreshold/InitialDelay 被静默覆写而逃逸 InvalidArgument 拦截。
+func TestControlPlaneCreateContainerRejectsNegativeProbeFields(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{Strategy: domain.StrategyBinPack})
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
+	ctx := context.Background()
+
+	cases := []struct {
+		name  string
+		probe *domain.ProbeSpec
+	}{
+		{name: "negative initial delay", probe: &domain.ProbeSpec{Type: domain.ProbeTCP, Port: 8080, InitialDelay: -time.Second}},
+		{name: "negative period", probe: &domain.ProbeSpec{Type: domain.ProbeTCP, Port: 8080, Period: -time.Second}},
+		{name: "negative timeout", probe: &domain.ProbeSpec{Type: domain.ProbeTCP, Port: 8080, Timeout: -100 * time.Millisecond}},
+		{name: "negative failure threshold", probe: &domain.ProbeSpec{Type: domain.ProbeTCP, Port: 8080, FailureThreshold: -1}},
+		{name: "negative success threshold", probe: &domain.ProbeSpec{Type: domain.ProbeTCP, Port: 8080, SuccessThreshold: -2}},
+	}
+
+	for _, slot := range []string{"liveness", "readiness"} {
+		for _, tc := range cases {
+			t.Run(slot+"/"+tc.name, func(t *testing.T) {
+				spec := domain.ContainerSpec{
+					Image:     "app:probe-neg",
+					Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 10},
+				}
+				if slot == "liveness" {
+					spec.LivenessProbe = tc.probe
+				} else {
+					spec.ReadinessProbe = tc.probe
+				}
+				_, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+					Spec: spec,
+				})
+				if status.Code(err) != codes.InvalidArgument {
+					t.Fatalf("expected InvalidArgument for %s %s, got %v", slot, tc.name, err)
+				}
+			})
+		}
+	}
+
+	listResp, err := env.cpClient.ListContainers(ctx, &apiv1.ListContainersReq{})
+	if err != nil {
+		t.Fatalf("ListContainers failed: %v", err)
+	}
+	if len(listResp.Containers) != 0 {
+		t.Fatalf("expected zero containers created for invalid specs, got %d", len(listResp.Containers))
+	}
+}
+
+// TestControlPlaneCreateContainerFailFastConflictWithReconciler 在高频后台对账与容量不足条件下
+// 并发触发 CreateContainer(FailFast: true)，验证竞态冲突下不会误返回成功、不会残留未调度容器，
+// 且所有失败请求的幂等键在容量恢复后均可正常重试。
+func TestControlPlaneCreateContainerFailFastConflictWithReconciler(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{
+		Strategy:          domain.StrategyBinPack,
+		HeartbeatInterval: 50 * time.Millisecond,
+		LeaseTTL:          5 * time.Second,
+		ReconcileInterval: time.Millisecond,
+	})
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 500, 512, 500, nil)
+
+	ctx := context.Background()
+	spec := domain.ContainerSpec{
+		Image:     "app:ff-race",
+		Resources: domain.ResourceSpec{CPUMillis: 800, MemoryMB: 256, DiskMB: 100},
+	}
+
+	const total = 24
+	var wg sync.WaitGroup
+	var succeeded atomic.Int32
+	errs := make([]error, total)
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			key := "k-ff-race-" + string(rune('a'+idx))
+			resp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+				IdempotencyKey: key,
+				Name:           key,
+				Spec:           spec,
+				FailFast:       true,
+			})
+			if err == nil {
+				succeeded.Add(1)
+				t.Errorf("call %d unexpectedly succeeded while capacity insufficient: %+v", idx, resp.Container)
+				return
+			}
+			errs[idx] = err
+		}(i)
+	}
+	wg.Wait()
+
+	if got := succeeded.Load(); got != 0 {
+		t.Fatalf("expected 0 FailFast creates to succeed under insufficient capacity, got %d", got)
+	}
+	for idx, err := range errs {
+		if status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("call %d expected ResourceExhausted, got %v", idx, err)
+		}
+	}
+
+	listResp, err := env.cpClient.ListContainers(ctx, &apiv1.ListContainersReq{})
+	if err != nil {
+		t.Fatalf("ListContainers failed: %v", err)
+	}
+	if len(listResp.Containers) != 0 {
+		t.Fatalf("expected no lingering containers after FailFast race, got %+v", listResp.Containers)
+	}
+
+	// 容量恢复后，验证此前失败的所有幂等键均未遗留墓碑或旧记录。
+	registerNode(t, env, "node-b", "127.0.0.1:19992", int64(total*800+1000), int64(total*256+1024), int64(total*100+1000), nil)
+	for idx := 0; idx < total; idx++ {
+		key := "k-ff-race-" + string(rune('a'+idx))
+		resp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+			IdempotencyKey: key,
+			Name:           key,
+			Spec:           spec,
+			FailFast:       true,
+		})
+		if err != nil {
+			t.Fatalf("retry with idempotency key %s failed after capacity restored: %v", key, err)
+		}
+		if resp.Replayed || resp.Container.NodeID != "node-b" {
+			t.Fatalf("unexpected retry result for %s: replayed=%v node=%s", key, resp.Replayed, resp.Container.NodeID)
+		}
+	}
+}
+
 func TestControlPlaneStartRejectsStopping(t *testing.T) {
 	env := newTestEnv(t, controlplane.Config{Strategy: domain.StrategyBinPack})
 	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
@@ -1810,16 +1940,16 @@ func TestControlPlaneListAndStreamEvents(t *testing.T) {
 	env := newTestEnv(t, controlplane.Config{
 		DataDir:           dataDir,
 		Strategy:          domain.StrategyBinPack,
-		HeartbeatInterval: 40 * time.Millisecond,
-		LeaseTTL:          400 * time.Millisecond,
-		ReconcileInterval: 40 * time.Millisecond,
+		HeartbeatInterval: 60 * time.Millisecond,
+		LeaseTTL:          1200 * time.Millisecond,
+		ReconcileInterval: 60 * time.Millisecond,
 	})
 	ctx := context.Background()
 
 	// 先注册 node-a 并启动续约，确保已有历史事件 NodeRegistered，既能验证 live-only 不回放旧历史，
 	// 也能通过切换排空状态同步确认服务端 SubscribeEvents 已就绪，消除固定 sleep 竞态。
 	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
-	stopKA := startKeepAlive(t, env, "node-a", 40*time.Millisecond)
+	stopKA := startKeepAlive(t, env, "node-a", 60*time.Millisecond)
 	defer func() { stopKA() }()
 	beforeLiveResp, err := env.cpClient.ListEvents(ctx, &apiv1.ListEventsReq{Limit: 10})
 	if err != nil {
@@ -1886,7 +2016,7 @@ func TestControlPlaneListAndStreamEvents(t *testing.T) {
 	}
 
 	registerNode(t, env, "node-b", "127.0.0.1:19992", 1000, 1024, 1000, nil)
-	stopKB := startKeepAlive(t, env, "node-b", 40*time.Millisecond)
+	stopKB := startKeepAlive(t, env, "node-b", 60*time.Millisecond)
 	defer func() { stopKB() }()
 
 	// 创建一个无法调度的超大容器，验证多次对账 tick 后 ScheduleFailed 被节流为 1 条。
@@ -2039,7 +2169,7 @@ func TestControlPlaneListAndStreamEvents(t *testing.T) {
 	})
 
 	// 暂停 c 所在节点心跳等待 NodeUnreachable（验证 stats 驱逐），再发心跳验证 NodeRecovered 并立即恢复续约，
-	// 防止后续断言期间因 LeaseTTL(400ms) 在 -race 抖动下到期而误插入额外的 NodeUnreachable 事件。
+	// 防止后续断言期间因 LeaseTTL(1200ms) 在 -race 抖动下到期而误插入额外的 NodeUnreachable 事件。
 	if c.NodeID == "node-a" {
 		stopKA()
 	} else {
@@ -2057,9 +2187,9 @@ func TestControlPlaneListAndStreamEvents(t *testing.T) {
 		t.Fatalf("expected %s recovered to Ready", deadNode)
 	}
 	if deadNode == "node-a" {
-		stopKA = startKeepAlive(t, env, "node-a", 40*time.Millisecond)
+		stopKA = startKeepAlive(t, env, "node-a", 60*time.Millisecond)
 	} else {
-		stopKB = startKeepAlive(t, env, "node-b", 40*time.Millisecond)
+		stopKB = startKeepAlive(t, env, "node-b", 60*time.Millisecond)
 	}
 
 	// 删除超大 Pending 容器并注销 node-a（保留 node-b 续约直至全部事件流与订阅断言结束，避免租约误过期）。

@@ -7,8 +7,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -230,6 +232,16 @@ func TestRunFailsFastWithoutDialingMaster(t *testing.T) {
 			args:       []string{"-master", "127.0.0.1:1", "create", "-image", "busybox", "-liveness-tcp", ":8080", "-probe-period", "-1s"},
 			wantErrSub: "period",
 		},
+		{
+			name:       "create probe modifier flag without probe target",
+			args:       []string{"-master", "127.0.0.1:1", "create", "-image", "busybox", "-probe-period", "2s"},
+			wantErrSub: "-probe-*",
+		},
+		{
+			name:       "create zero probe modifier flag without probe target",
+			args:       []string{"-master", "127.0.0.1:1", "create", "-image", "busybox", "-probe-timeout", "0s"},
+			wantErrSub: "-probe-*",
+		},
 	}
 
 	for _, tc := range tests {
@@ -365,6 +377,15 @@ func TestBuildProbeSpec(t *testing.T) {
 	}
 	if _, err := buildProbeSpec("liveness", "", ":80", "", 0, 0, 0, -1, 0); err == nil {
 		t.Fatal("expected error for negative failure threshold")
+	}
+	if strconv.IntSize == 64 {
+		overMaxInt32 := int(int64(math.MaxInt32) + 1)
+		if _, err := buildProbeSpec("liveness", "", ":80", "", 0, 0, 0, overMaxInt32, 0); err == nil {
+			t.Fatal("expected error for failure threshold exceeding math.MaxInt32")
+		}
+		if _, err := buildProbeSpec("readiness", "", ":80", "", 0, 0, 0, 0, overMaxInt32); err == nil {
+			t.Fatal("expected error for success threshold exceeding math.MaxInt32")
+		}
 	}
 }
 

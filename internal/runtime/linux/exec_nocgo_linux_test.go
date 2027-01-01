@@ -4,6 +4,7 @@ package linux
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -38,6 +39,14 @@ func TestBuildExecPlanAndRunContainerExecNoCGO(t *testing.T) {
 			t.Fatalf("buildExecPlan failed: %v", err)
 		}
 		defer plan.pipes.closeAll()
+
+		var cfg nocgoExecConfig
+		if err := json.Unmarshal(plan.cfgBytes, &cfg); err != nil {
+			t.Fatalf("unmarshal cfgBytes: %v", err)
+		}
+		if !filepath.IsAbs(cfg.NsenterPath) {
+			t.Fatalf("expected absolute NsenterPath, got %q", cfg.NsenterPath)
+		}
 
 		if !plan.needsSync {
 			t.Fatal("expected !cgo exec plan to require syncPipe before nsenter executes")
@@ -136,16 +145,24 @@ func TestBuildExecPlanAndRunContainerExecNoCGO(t *testing.T) {
 			},
 			containerDir: filepath.Join(stateDir, runID),
 			workDir:      "/default-dir",
-			env:          map[string]string{"CTR_ENV": "kept"},
-			done:         make(chan struct{}),
-			logs:         newLogBuffer(8),
+			env: map[string]string{
+				"CTR_ENV":    "kept",
+				"LD_PRELOAD": "/tmp/evil-ctr.so",
+			},
+			done: make(chan struct{}),
+			logs: newLogBuffer(8),
 		}
 		drv.mu.Unlock()
 
 		exitCode, err := drv.Exec(ctx, runID, runtime.ExecOptions{
 			Command: []string{"/bin/echo", "-n", "hi"},
 			WorkDir: "/app",
-			Env:     map[string]string{"EXTRA": "yes"},
+			Env: map[string]string{
+				"EXTRA":           "yes",
+				"LD_LIBRARY_PATH": "/tmp/evil-lib",
+				"LD_AUDIT":        "/tmp/evil-audit.so",
+				"ld_debug":        "all",
+			},
 		})
 		if err != nil {
 			t.Fatalf("Exec failed: %v", err)
@@ -171,6 +188,11 @@ func TestBuildExecPlanAndRunContainerExecNoCGO(t *testing.T) {
 		envText := string(envRaw)
 		if strings.Contains(envText, "HOST_EXEC_SECRET") {
 			t.Fatalf("host env leaked into nsenter env:\n%s", envText)
+		}
+		for _, blocked := range []string{"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "ld_debug"} {
+			if strings.Contains(envText, blocked) {
+				t.Fatalf("dangerous dynamic linker env %s leaked into !cgo nsenter env:\n%s", blocked, envText)
+			}
 		}
 		if !strings.Contains(envText, "CTR_ENV=kept") || !strings.Contains(envText, "EXTRA=yes") {
 			t.Fatalf("expected merged container env in nsenter env:\n%s", envText)

@@ -102,6 +102,9 @@ type Server struct {
 	// schedFailMu 保护每个 Pending 周期内的 ScheduleFailed 节流标记，避免对账 tick 刷屏事件账本。
 	schedFailMu         sync.Mutex
 	schedFailedNotified map[string]struct{}
+
+	// scheduleOneFn 仅用于包内白盒单测确定性注入 ScheduleOne 并发冲突；生产路径为 nil 并走 s.scheduler.ScheduleOne。
+	scheduleOneFn func(containerID string) (domain.ContainerRecord, bool, error)
 }
 
 // New 初始化控制面配置默认值、打开持久化 Store 并构造调度器。
@@ -260,10 +263,11 @@ func (s *Server) CreateContainer(_ context.Context, req *apiv1.CreateContainerRe
 			spec.MaxRestarts = defaultMaxRestarts
 		}
 	}
-	spec = spec.Normalized()
+	// 必须先对原始 spec 执行校验再规范化，防止负数探针 Period/Timeout/阈值被 Normalized() 静默覆写成正数默认值。
 	if err := domain.ValidateContainerSpec(spec); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	spec = spec.Normalized()
 
 	specHash, err := computeSpecHash(spec)
 	if err != nil {
@@ -305,19 +309,43 @@ func (s *Server) CreateContainer(_ context.Context, req *apiv1.CreateContainerRe
 		Message:      fmt.Sprintf("container %s created (image=%s)", created.ID, spec.Image),
 	})
 
-	scheduledRec, scheduled, schedErr := s.scheduler.ScheduleOne(created.ID)
-	if schedErr != nil {
+	var (
+		scheduledRec domain.ContainerRecord
+		scheduled    bool
+	)
+	for attempt := 0; attempt < maxCASRetries; attempt++ {
+		var schedErr error
+		scheduledRec, scheduled, schedErr = s.scheduleOne(created.ID)
+		if schedErr == nil {
+			break
+		}
 		if errors.Is(schedErr, store.ErrCompactFailed) {
+			// ScheduleOne 在 ErrCompactFailed 下仍按提交结果返回 scheduled，仅快照压缩失败不应重试或误回滚。
 			log.Printf("controlplane: auto compact failed after scheduling container %s: %v", created.ID, schedErr)
-		} else if errors.Is(schedErr, store.ErrVersionConflict) {
-			// 后台对账可能同时抢先调度了该容器，重新读取最新快照避免误报错。
-			if latest, getErr := s.store.GetContainer(created.ID); getErr == nil {
+			break
+		}
+		if errors.Is(schedErr, store.ErrVersionConflict) {
+			latest, getErr := s.store.GetContainer(created.ID)
+			if getErr != nil {
+				return nil, status.Errorf(codes.Aborted, "schedule container %s conflict: %v", created.ID, schedErr)
+			}
+			// 仅在容器已被并发绑定或已脱离 Pending 态时视为调度冲突已解决直接返回；
+			// 若仍处 Pending && NodeID==""（如后台对账仅刷新 StatusMessage/Version），继续有界重试以免绕过 FailFast 回滚。
+			if latest.NodeID != "" || latest.ActualState != domain.ActualPending {
+				if latest.NodeID != "" && isDesiredActiveState(latest.ActualState) {
+					s.dispatchAsync(latest)
+				}
 				return &apiv1.CreateContainerResp{Container: latest, Replayed: false}, nil
 			}
-			return nil, status.Errorf(codes.Aborted, "schedule container %s conflict: %v", created.ID, schedErr)
-		} else {
-			return nil, status.Errorf(codes.Internal, "schedule container %s: %v", created.ID, schedErr)
+			if attempt == maxCASRetries-1 {
+				// 达到重试上限仍未调度：回填最新快照（含最新 Version）供后续 FailFast 回滚或 Pending 返回。
+				scheduledRec = latest
+				scheduled = false
+				break
+			}
+			continue
 		}
+		return nil, status.Errorf(codes.Internal, "schedule container %s: %v", created.ID, schedErr)
 	}
 
 	if !scheduled && req.FailFast {
@@ -1560,6 +1588,13 @@ func (s *Server) agentDialOpts() []grpc.DialOption {
 		return append([]grpc.DialOption(nil), s.cfg.AgentDialOpts...)
 	}
 	return []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+}
+
+func (s *Server) scheduleOne(containerID string) (domain.ContainerRecord, bool, error) {
+	if s.scheduleOneFn != nil {
+		return s.scheduleOneFn(containerID)
+	}
+	return s.scheduler.ScheduleOne(containerID)
 }
 
 func (s *Server) updateContainerCAS(id string, mutate func(*domain.ContainerRecord) error) (domain.ContainerRecord, bool, error) {
