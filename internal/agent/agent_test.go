@@ -1,10 +1,16 @@
 package agent_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -37,8 +43,12 @@ type fakeMaster struct {
 	registered    []*apiv1.RegisterNodeReq
 	deregistered  []*apiv1.DeregisterNodeReq
 	heartbeats    []*apiv1.HeartbeatReq
+	events        []apiv1.AgentEvent
 	desired       []apiv1.ContainerAssignment
 	pendingFences []apiv1.FenceStop
+	failNextHB    int
+	failHBErr     error
+	failedHBs     []*apiv1.HeartbeatReq
 
 	deregisterCh chan string
 	invalidState string
@@ -76,8 +86,19 @@ func (m *fakeMaster) Heartbeat(_ context.Context, req *apiv1.HeartbeatReq) (*api
 	cpReq := &apiv1.HeartbeatReq{
 		NodeID:     req.NodeID,
 		Containers: append([]apiv1.ContainerStatusReport(nil), req.Containers...),
+		Events:     append([]apiv1.AgentEvent(nil), req.Events...),
+	}
+	if m.failNextHB > 0 && len(req.Events) > 0 {
+		m.failNextHB--
+		m.failedHBs = append(m.failedHBs, cpReq)
+		err := m.failHBErr
+		if err == nil {
+			err = status.Error(codes.Internal, "injected heartbeat failure")
+		}
+		return nil, err
 	}
 	m.heartbeats = append(m.heartbeats, cpReq)
+	m.events = append(m.events, cpReq.Events...)
 	for _, rep := range req.Containers {
 		// ControlPlane 明确拒绝空状态或 ActualPending，在假 Master 中主动断言防止漏网。
 		if rep.ActualState == "" || rep.ActualState == domain.ActualPending {
@@ -94,6 +115,48 @@ func (m *fakeMaster) Heartbeat(_ context.Context, req *apiv1.HeartbeatReq) (*api
 		FenceStops:         fences,
 		LeaseExpiresAt:     time.Now().UTC().Add(m.leaseTTL),
 	}, nil
+}
+
+func (m *fakeMaster) setFailNextEventHeartbeat(n int, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failNextHB = n
+	m.failHBErr = err
+}
+
+func (m *fakeMaster) allEvents() []apiv1.AgentEvent {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]apiv1.AgentEvent(nil), m.events...)
+}
+
+func (m *fakeMaster) failedHeartbeatCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.failedHBs)
+}
+
+func (m *fakeMaster) hasEvent(containerID, reason string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, ev := range m.events {
+		if ev.ContainerID == containerID && ev.Reason == reason {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *fakeMaster) countEvents(containerID, reason string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var c int
+	for _, ev := range m.events {
+		if ev.ContainerID == containerID && ev.Reason == reason {
+			c++
+		}
+	}
+	return c
 }
 
 func (m *fakeMaster) DeregisterNode(_ context.Context, req *apiv1.DeregisterNodeReq) (*apiv1.DeregisterNodeResp, error) {
@@ -1416,4 +1479,801 @@ func TestAgentGracefulShutdownStopsMultipleStubbornContainersConcurrently(t *tes
 	waitFor(t, 1*time.Second, "both stubborn OS processes killed", func() bool {
 		return !processAlive(pid1) && !processAlive(pid2)
 	})
+}
+
+// blockingProbeDriver 包装 *sim.Driver，用于在指定代次故意阻塞探针返回且忽略 ctx 取消，
+// 从而确定性复现“旧代次慢探针跨重启滞后返回”竞态。
+type blockingProbeDriver struct {
+	*sim.Driver
+
+	mu           sync.Mutex
+	blockFirstN  int
+	enteredCalls int
+	enteredCh    chan struct{}
+	releaseCh    chan struct{}
+	injectedErr  error
+}
+
+func newBlockingProbeDriver(base *sim.Driver, blockFirstN int, injectedErr error) *blockingProbeDriver {
+	return &blockingProbeDriver{
+		Driver:      base,
+		blockFirstN: blockFirstN,
+		enteredCh:   make(chan struct{}, 8),
+		releaseCh:   make(chan struct{}),
+		injectedErr: injectedErr,
+	}
+}
+
+func (d *blockingProbeDriver) ExecuteProbe(ctx context.Context, containerID, kind string, spec domain.ProbeSpec) (bool, error) {
+	d.mu.Lock()
+	d.enteredCalls++
+	shouldBlock := d.enteredCalls <= d.blockFirstN
+	err := d.injectedErr
+	d.mu.Unlock()
+
+	if shouldBlock {
+		d.enteredCh <- struct{}{}
+		// 故意忽略 ctx.Done()，等待测试在新一代运行就绪后再显式放行失败结果。
+		<-d.releaseCh
+		return true, err
+	}
+	return d.Driver.ExecuteProbe(ctx, containerID, kind, spec)
+}
+
+func (d *blockingProbeDriver) release() {
+	select {
+	case <-d.releaseCh:
+	default:
+		close(d.releaseCh)
+	}
+}
+
+// TestAgentReadinessProbeTransitionsWithoutRestart 验证就绪探针失败不会触发容器重启，
+// 仅在状态边沿切换 Ready 并上报 ReadinessFailed / ReadinessPassed 事件；同时覆盖真实 HTTP 探针路径。
+func TestAgentReadinessProbeTransitionsWithoutRestart(t *testing.T) {
+	t.Run("sim-probe", func(t *testing.T) {
+		master := newFakeMaster(25 * time.Millisecond)
+		_, dialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+			apiv1.RegisterAgentControlServiceServer(gs, master)
+		})
+		defer stopMaster()
+
+		drv := sim.NewDriver(sim.SimConfig{})
+		ag, err := agent.New(agent.Config{
+			NodeID:     "node-ready-sim",
+			MasterAddr: "passthrough:///bufconn",
+			Capacity:   domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+			DialOpts:   dialOpts,
+		}, drv)
+		if err != nil {
+			t.Fatalf("agent.New failed: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- ag.Run(ctx) }()
+		defer func() {
+			cancel()
+			if err := <-runDone; err != nil {
+				t.Errorf("agent.Run failed: %v", err)
+			}
+		}()
+
+		const ctrID = "ctr-ready-sim"
+		drv.SetProbeFailure(ctrID, "readiness", errors.New("service warming up"))
+
+		spec := baseSpec("app:ready", domain.RestartOnFailure, 2)
+		spec.ReadinessProbe = &domain.ProbeSpec{
+			Type:             domain.ProbeHTTP,
+			Port:             8080,
+			Path:             "/readyz",
+			Period:           15 * time.Millisecond,
+			Timeout:          100 * time.Millisecond,
+			FailureThreshold: 2,
+			SuccessThreshold: 1,
+		}
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: ctrID, Epoch: 1, Spec: spec})
+
+		waitFor(t, 2*time.Second, "ReadinessFailed event emitted while staying Running", func() bool {
+			rep, ok := master.latestReport(ctrID)
+			return ok &&
+				rep.ActualState == domain.ActualRunning &&
+				!rep.Ready &&
+				strings.Contains(rep.ProbeMessage, "warming up") &&
+				master.hasEvent(ctrID, "ReadinessFailed")
+		})
+		if got := drv.StartCount(ctrID); got != 1 {
+			t.Fatalf("readiness failure must not restart container, got StartCount=%d", got)
+		}
+
+		// 清除故障后应自动切换 Ready=true 并上报 ReadinessPassed。
+		drv.SetProbeFailure(ctrID, "readiness", nil)
+		waitFor(t, 2*time.Second, "ReadinessPassed event emitted and Ready=true", func() bool {
+			rep, ok := master.latestReport(ctrID)
+			return ok &&
+				rep.ActualState == domain.ActualRunning &&
+				rep.Ready &&
+				rep.ProbeMessage == "" &&
+				master.hasEvent(ctrID, "ReadinessPassed")
+		})
+		if got := drv.StartCount(ctrID); got != 1 {
+			t.Fatalf("readiness recovery must not restart container, got StartCount=%d", got)
+		}
+		master.assertNoInvalidState(t)
+	})
+
+	t.Run("http-probe-via-proc", func(t *testing.T) {
+		var readyFlag sync.Mutex
+		isHealthy := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/healthz" {
+				http.NotFound(w, r)
+				return
+			}
+			readyFlag.Lock()
+			ok := isHealthy
+			readyFlag.Unlock()
+			if !ok {
+				http.Error(w, "not ready", http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		_, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("split http addr failed: %v", err)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil {
+			t.Fatalf("atoi http port failed: %v", err)
+		}
+
+		master := newFakeMaster(25 * time.Millisecond)
+		_, dialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+			apiv1.RegisterAgentControlServiceServer(gs, master)
+		})
+		defer stopMaster()
+
+		drv, err := proc.NewDriver(t.TempDir(), runtime.NewPortAllocator(23000, 23020, false))
+		if err != nil {
+			t.Fatalf("proc.NewDriver failed: %v", err)
+		}
+		ag, err := agent.New(agent.Config{
+			NodeID:     "node-ready-http",
+			MasterAddr: "passthrough:///bufconn",
+			Capacity:   domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+			DialOpts:   dialOpts,
+		}, drv)
+		if err != nil {
+			t.Fatalf("agent.New failed: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- ag.Run(ctx) }()
+		defer func() {
+			cancel()
+			if err := <-runDone; err != nil {
+				t.Errorf("agent.Run failed: %v", err)
+			}
+		}()
+
+		const ctrID = "ctr-ready-http"
+		spec := domain.ContainerSpec{
+			Image:         "/bin/sh",
+			Command:       []string{"/bin/sh", "-c", "sleep 30"},
+			Resources:     domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 64},
+			RestartPolicy: domain.RestartNever,
+			ReadinessProbe: &domain.ProbeSpec{
+				Type:             domain.ProbeHTTP,
+				Port:             int32(port),
+				Path:             "/healthz",
+				Period:           20 * time.Millisecond,
+				Timeout:          200 * time.Millisecond,
+				FailureThreshold: 2,
+				SuccessThreshold: 1,
+			},
+		}
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: ctrID, Epoch: 1, Spec: spec})
+
+		waitFor(t, 3*time.Second, "http readiness failed emitted", func() bool {
+			rep, ok := master.latestReport(ctrID)
+			return ok && rep.ActualState == domain.ActualRunning && !rep.Ready && master.hasEvent(ctrID, "ReadinessFailed")
+		})
+
+		readyFlag.Lock()
+		isHealthy = true
+		readyFlag.Unlock()
+
+		waitFor(t, 3*time.Second, "http readiness passed emitted", func() bool {
+			rep, ok := master.latestReport(ctrID)
+			return ok && rep.ActualState == domain.ActualRunning && rep.Ready && master.hasEvent(ctrID, "ReadinessPassed")
+		})
+	})
+
+	t.Run("tcp-and-exec-probe-via-proc", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen tcp probe port failed: %v", err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+		_, portStr, err := net.SplitHostPort(ln.Addr().String())
+		if err != nil {
+			t.Fatalf("split tcp addr failed: %v", err)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil {
+			t.Fatalf("atoi tcp port failed: %v", err)
+		}
+
+		master := newFakeMaster(25 * time.Millisecond)
+		_, dialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+			apiv1.RegisterAgentControlServiceServer(gs, master)
+		})
+		defer stopMaster()
+
+		drv, err := proc.NewDriver(t.TempDir(), runtime.NewPortAllocator(23030, 23050, false))
+		if err != nil {
+			t.Fatalf("proc.NewDriver failed: %v", err)
+		}
+		ag, err := agent.New(agent.Config{
+			NodeID:     "node-ready-tcp-exec",
+			MasterAddr: "passthrough:///bufconn",
+			Capacity:   domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+			DialOpts:   dialOpts,
+		}, drv)
+		if err != nil {
+			t.Fatalf("agent.New failed: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- ag.Run(ctx) }()
+		defer func() {
+			cancel()
+			if err := <-runDone; err != nil {
+				t.Errorf("agent.Run failed: %v", err)
+			}
+		}()
+
+		const (
+			tcpID  = "ctr-ready-tcp"
+			execID = "ctr-ready-exec"
+		)
+		master.setDesired(
+			apiv1.ContainerAssignment{
+				ContainerID: tcpID,
+				Epoch:       1,
+				Spec: domain.ContainerSpec{
+					Image:         "/bin/sh",
+					Command:       []string{"/bin/sh", "-c", "sleep 30"},
+					Resources:     domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 64},
+					RestartPolicy: domain.RestartNever,
+					ReadinessProbe: &domain.ProbeSpec{
+						Type:             domain.ProbeTCP,
+						Port:             int32(port),
+						Period:           20 * time.Millisecond,
+						Timeout:          200 * time.Millisecond,
+						FailureThreshold: 2,
+						SuccessThreshold: 1,
+					},
+				},
+			},
+			apiv1.ContainerAssignment{
+				ContainerID: execID,
+				Epoch:       1,
+				Spec: domain.ContainerSpec{
+					Image:         "/bin/sh",
+					Command:       []string{"/bin/sh", "-c", "sleep 30"},
+					Resources:     domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 64},
+					RestartPolicy: domain.RestartNever,
+					ReadinessProbe: &domain.ProbeSpec{
+						Type:             domain.ProbeExec,
+						Command:          []string{"/bin/sh", "-c", "exit 0"},
+						Period:           20 * time.Millisecond,
+						Timeout:          300 * time.Millisecond,
+						FailureThreshold: 2,
+						SuccessThreshold: 1,
+					},
+				},
+			},
+		)
+
+		waitFor(t, 3*time.Second, "tcp and exec readiness probes both ready", func() bool {
+			r1, ok1 := master.latestReport(tcpID)
+			r2, ok2 := master.latestReport(execID)
+			return ok1 && r1.Ready && master.hasEvent(tcpID, "ReadinessPassed") &&
+				ok2 && r2.Ready && master.hasEvent(execID, "ReadinessPassed")
+		})
+	})
+}
+
+// TestAgentSubHeartbeatProbeRestartAndEventFlush 验证存活探针在长心跳间隔内仍能立即触发重启、
+// 递增 RestartCount、并在首次 Heartbeat 失败时保留缓冲事件直至重试成功，最终在耗尽 MaxRestarts 后收敛为 ActualFailed。
+func TestAgentSubHeartbeatProbeRestartAndEventFlush(t *testing.T) {
+	master := newFakeMaster(300 * time.Millisecond)
+	_, dialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+	defer stopMaster()
+
+	drv := sim.NewDriver(sim.SimConfig{})
+	ag, err := agent.New(agent.Config{
+		NodeID:      "node-liveness",
+		MasterAddr:  "passthrough:///bufconn",
+		Capacity:    domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+		BackoffBase: 25 * time.Millisecond,
+		BackoffMax:  100 * time.Millisecond,
+		DialOpts:    dialOpts,
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- ag.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-runDone; err != nil {
+			t.Errorf("agent.Run failed: %v", err)
+		}
+	}()
+
+	const ctrID = "ctr-liveness"
+	// 注入首轮带事件心跳失败（如 Master 闪断），验证 pendingEvents 不会在 RPC 报错时丢失。
+	master.setFailNextEventHeartbeat(1, status.Error(codes.Unavailable, "temporary master blip"))
+	drv.SetProbeFailure(ctrID, "liveness", errors.New("deadlock detected"))
+
+	spec := baseSpec("app:live", domain.RestartOnFailure, 2)
+	spec.LivenessProbe = &domain.ProbeSpec{
+		Type:             domain.ProbeTCP,
+		Port:             9000,
+		Period:           20 * time.Millisecond,
+		Timeout:          100 * time.Millisecond,
+		FailureThreshold: 2,
+		SuccessThreshold: 1,
+	}
+	master.setDesired(apiv1.ContainerAssignment{ContainerID: ctrID, Epoch: 1, Spec: spec})
+
+	waitFor(t, 4*time.Second, "liveness exhausted max restarts and reported ActualFailed", func() bool {
+		rep, ok := master.latestReport(ctrID)
+		return ok && rep.ActualState == domain.ActualFailed && rep.RestartCount == 2
+	})
+
+	// 共启动 1（初始）+ 2（重启）= 3 次，全部发生在长心跳间隔驱动下并最终停止拉起。
+	if got := drv.StartCount(ctrID); got != 3 {
+		t.Fatalf("expected StartCount=3 (1 initial + 2 restarts), got %d", got)
+	}
+	if master.failedHeartbeatCount() < 1 {
+		t.Fatalf("expected at least 1 failed heartbeat carrying buffered events")
+	}
+
+	waitFor(t, 2*time.Second, "all lifecycle and probe events flushed after heartbeat retry", func() bool {
+		return master.hasEvent(ctrID, "Started") &&
+			master.countEvents(ctrID, "LivenessFailed") == 3 &&
+			master.countEvents(ctrID, "Restarting") == 2 &&
+			master.hasEvent(ctrID, "Failed")
+	})
+
+	// 无 ReadinessProbe 的容器离开 ActualRunning 后 Ready 必须为 false。
+	rep, ok := master.latestReport(ctrID)
+	if !ok || rep.Ready {
+		t.Fatalf("expected Ready=false on ActualFailed container, got ok=%v rep=%+v", ok, rep)
+	}
+	master.assertNoInvalidState(t)
+}
+
+// TestAgentStaleProbeGenerationIgnoredAcrossRestart 验证第 1 代被阻塞的慢探针在容器切到第 2 代后返回失败时，
+// 不会污染第 2 代的 Ready/ProbeMessage 状态，也不会误触发第 2 代停止或重启。
+func TestAgentStaleProbeGenerationIgnoredAcrossRestart(t *testing.T) {
+	master := newFakeMaster(25 * time.Millisecond)
+	_, masterDialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+	defer stopMaster()
+
+	simDrv := sim.NewDriver(sim.SimConfig{})
+	// 阻塞前 2 次探针调用（gen1 的 liveness 与 readiness），放行时均返回错误。
+	drv := newBlockingProbeDriver(simDrv, 2, errors.New("stale gen1 failure"))
+	defer drv.release()
+
+	ag, err := agent.New(agent.Config{
+		NodeID:     "node-stale-gen",
+		MasterAddr: "passthrough:///bufconn",
+		Capacity:   domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+		DialOpts:   masterDialOpts,
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	_, agentDialOpts, stopAgentGS := startBufconnServer(t, ag.RegisterOnGRPC)
+	defer stopAgentGS()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- ag.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-runDone; err != nil {
+			t.Errorf("agent.Run failed: %v", err)
+		}
+	}()
+
+	conn, err := apiv1.Dial(ctx, "passthrough:///bufconn", agentDialOpts...)
+	if err != nil {
+		t.Fatalf("dial agent failed: %v", err)
+	}
+	defer conn.Close()
+	agentClient := apiv1.NewNodeAgentServiceClient(conn)
+
+	const ctrID = "ctr-stale-gen"
+	spec := baseSpec("app:gen", domain.RestartOnFailure, 2)
+	spec.LivenessProbe = &domain.ProbeSpec{
+		Type:             domain.ProbeHTTP,
+		Port:             8080,
+		Path:             "/live",
+		Period:           20 * time.Millisecond,
+		Timeout:          500 * time.Millisecond,
+		FailureThreshold: 1,
+		SuccessThreshold: 1,
+	}
+	spec.ReadinessProbe = &domain.ProbeSpec{
+		Type:             domain.ProbeHTTP,
+		Port:             8080,
+		Path:             "/ready",
+		Period:           20 * time.Millisecond,
+		Timeout:          500 * time.Millisecond,
+		FailureThreshold: 1,
+		SuccessThreshold: 1,
+	}
+
+	master.setDesired(apiv1.ContainerAssignment{ContainerID: ctrID, Epoch: 1, Spec: spec})
+	// 等待 gen1 的 liveness 和 readiness 两个探针都卡在阻塞回调中。
+	for i := 0; i < 2; i++ {
+		select {
+		case <-drv.enteredCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for gen1 probe #%d to enter ExecuteProbe", i+1)
+		}
+	}
+
+	// 在 gen1 探针仍阻塞期间，先更新 master 期望避免心跳回退，再通过 DispatchContainer 切到 Epoch 2（gen2）。
+	master.setDesired(apiv1.ContainerAssignment{ContainerID: ctrID, Epoch: 2, Spec: spec})
+	if ack, err := agentClient.DispatchContainer(ctx, &apiv1.DispatchReq{
+		Assignment: apiv1.ContainerAssignment{ContainerID: ctrID, Epoch: 2, Spec: spec},
+	}); err != nil || !ack.Accepted {
+		t.Fatalf("DispatchContainer epoch 2 failed: ack=%+v err=%v", ack, err)
+	}
+
+	waitFor(t, 2*time.Second, "epoch 2 container healthy and Ready=true", func() bool {
+		rep, ok := master.latestReport(ctrID)
+		return ok && rep.Epoch == 2 && rep.ActualState == domain.ActualRunning && rep.Ready
+	})
+
+	// 放行 gen1 的阻塞探针使其返回失败；因 gen/epoch 不匹配，必须被完全忽略。
+	drv.release()
+	prevHB := master.heartbeatCount()
+	waitFor(t, 2*time.Second, "several heartbeats after releasing stale gen1 probes", func() bool {
+		return master.heartbeatCount() >= prevHB+5
+	})
+
+	rep, ok := master.latestReport(ctrID)
+	if !ok || rep.Epoch != 2 || rep.ActualState != domain.ActualRunning || !rep.Ready || rep.ProbeMessage != "" {
+		t.Fatalf("stale gen1 failure corrupted gen2 state: ok=%v rep=%+v", ok, rep)
+	}
+	if got := simDrv.StartCount(ctrID); got != 2 {
+		t.Fatalf("stale gen1 failure must not trigger spurious restart, StartCount=%d", got)
+	}
+	if master.hasEvent(ctrID, "LivenessFailed") || master.hasEvent(ctrID, "ReadinessFailed") {
+		t.Fatalf("stale gen1 failure must not emit probe failure events: %+v", master.allEvents())
+	}
+	master.assertNoInvalidState(t)
+}
+
+// TestNodeAgentExecStreamCancelKillsProcess 覆盖 NodeAgentService.Exec 的首帧握手校验、
+// 状态码映射、双向 stdin/stdout/stderr/exitCode 传递，以及客户端取消 ctx 后迅速杀死子进程。
+func TestNodeAgentExecStreamCancelKillsProcess(t *testing.T) {
+	master := newFakeMaster(50 * time.Millisecond)
+	_, masterDialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+	defer stopMaster()
+
+	drv, err := proc.NewDriver(t.TempDir(), runtime.NewPortAllocator(23100, 23120, false))
+	if err != nil {
+		t.Fatalf("proc.NewDriver failed: %v", err)
+	}
+	ag, err := agent.New(agent.Config{
+		NodeID:     "node-exec",
+		MasterAddr: "passthrough:///bufconn",
+		Capacity:   domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+		DialOpts:   masterDialOpts,
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	_, agentDialOpts, stopAgentGS := startBufconnServer(t, ag.RegisterOnGRPC)
+	defer stopAgentGS()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- ag.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-runDone; err != nil {
+			t.Errorf("agent.Run failed: %v", err)
+		}
+	}()
+
+	conn, err := apiv1.Dial(ctx, "passthrough:///bufconn", agentDialOpts...)
+	if err != nil {
+		t.Fatalf("dial agent failed: %v", err)
+	}
+	defer conn.Close()
+	client := apiv1.NewNodeAgentServiceClient(conn)
+
+	// 1. 缺少 Init 首帧必须返回 InvalidArgument。
+	badStream, err := client.Exec(ctx)
+	if err != nil {
+		t.Fatalf("open bad exec stream failed: %v", err)
+	}
+	if err := badStream.Send(&apiv1.ExecFrame{Stream: "stdin", Data: []byte("hi")}); err != nil {
+		t.Fatalf("send bad frame failed: %v", err)
+	}
+	if _, err := badStream.Recv(); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for missing Init frame, got %v", err)
+	}
+
+	// 2. 未知容器必须返回 NotFound。
+	missingStream, err := client.Exec(ctx)
+	if err != nil {
+		t.Fatalf("open missing exec stream failed: %v", err)
+	}
+	if err := missingStream.Send(&apiv1.ExecFrame{Init: &apiv1.ExecInit{
+		ContainerID: "no-such-ctr",
+		Command:     []string{"/bin/echo", "hi"},
+	}}); err != nil {
+		t.Fatalf("send missing init failed: %v", err)
+	}
+	if _, err := missingStream.Recv(); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for unknown container, got %v", err)
+	}
+
+	// 3. 非运行容器必须返回 FailedPrecondition。
+	const stoppedID = "ctr-exec-stopped"
+	stoppedSpec := domain.ContainerSpec{
+		Image:         "/bin/sh",
+		Command:       []string{"/bin/sh", "-c", "sleep 30"},
+		Resources:     domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 64},
+		RestartPolicy: domain.RestartNever,
+	}
+	master.setDesired(apiv1.ContainerAssignment{ContainerID: stoppedID, Epoch: 1, Spec: stoppedSpec})
+	waitFor(t, 2*time.Second, "stoppedID running before stop", func() bool {
+		st, err := drv.Inspect(ctx, stoppedID)
+		return err == nil && st.State == runtime.StateRunning
+	})
+	if _, err := client.StopContainer(ctx, &apiv1.StopReq{ContainerID: stoppedID, Epoch: 1}); err != nil {
+		t.Fatalf("StopContainer failed: %v", err)
+	}
+	stoppedStream, err := client.Exec(ctx)
+	if err != nil {
+		t.Fatalf("open stopped exec stream failed: %v", err)
+	}
+	if err := stoppedStream.Send(&apiv1.ExecFrame{Init: &apiv1.ExecInit{
+		ContainerID: stoppedID,
+		Command:     []string{"/bin/echo", "hi"},
+	}}); err != nil {
+		t.Fatalf("send stopped init failed: %v", err)
+	}
+	if _, err := stoppedStream.Recv(); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition for stopped container, got %v", err)
+	}
+
+	// 4. 正常容器验证 stdin -> stdout/stderr + CloseStdin + exitCode=7。
+	const ctrID = "ctr-exec-run"
+	runSpec := domain.ContainerSpec{
+		Image:         "/bin/sh",
+		Command:       []string{"/bin/sh", "-c", "sleep 30"},
+		Resources:     domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 64},
+		RestartPolicy: domain.RestartNever,
+	}
+	master.setDesired(apiv1.ContainerAssignment{ContainerID: ctrID, Epoch: 1, Spec: runSpec})
+	waitFor(t, 2*time.Second, "exec container running", func() bool {
+		st, err := drv.Inspect(ctx, ctrID)
+		return err == nil && st.State == runtime.StateRunning
+	})
+
+	ioStream, err := client.Exec(ctx)
+	if err != nil {
+		t.Fatalf("open io exec stream failed: %v", err)
+	}
+	if err := ioStream.Send(&apiv1.ExecFrame{Init: &apiv1.ExecInit{
+		ContainerID: ctrID,
+		Command:     []string{"/bin/sh", "-c", "cat; echo err-line >&2; exit 7"},
+	}}); err != nil {
+		t.Fatalf("send io init failed: %v", err)
+	}
+	if err := ioStream.Send(&apiv1.ExecFrame{Stream: "stdin", Data: []byte("hello-exec\n"), CloseStdin: true}); err != nil {
+		t.Fatalf("send stdin frame failed: %v", err)
+	}
+	var stdoutBuf, stderrBuf bytes.Buffer
+	var gotExited bool
+	var gotCode int32
+	for {
+		frame, recvErr := ioStream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("io exec Recv failed: %v", recvErr)
+		}
+		switch frame.Stream {
+		case "stdout":
+			stdoutBuf.Write(frame.Data)
+		case "stderr":
+			stderrBuf.Write(frame.Data)
+		}
+		if frame.Exited {
+			gotExited = true
+			gotCode = frame.ExitCode
+		}
+	}
+	if !gotExited || gotCode != 7 {
+		t.Fatalf("expected Exited=true code=7, got exited=%v code=%d", gotExited, gotCode)
+	}
+	if stdoutBuf.String() != "hello-exec\n" || stderrBuf.String() != "err-line\n" {
+		t.Fatalf("unexpected io output: stdout=%q stderr=%q", stdoutBuf.String(), stderrBuf.String())
+	}
+
+	// 5. 核心用例：执行 sleep 30 并在读取子进程 PID 后取消客户端 ctx，验证迅速退出且无残留进程。
+	execCtx, execCancel := context.WithCancel(ctx)
+	sleepStream, err := client.Exec(execCtx)
+	if err != nil {
+		execCancel()
+		t.Fatalf("open sleep exec stream failed: %v", err)
+	}
+	if err := sleepStream.Send(&apiv1.ExecFrame{Init: &apiv1.ExecInit{
+		ContainerID: ctrID,
+		Command:     []string{"/bin/sh", "-c", "echo $$; exec sleep 30"},
+	}}); err != nil {
+		execCancel()
+		t.Fatalf("send sleep init failed: %v", err)
+	}
+
+	var pidText strings.Builder
+	var childPID int
+	for childPID == 0 {
+		frame, recvErr := sleepStream.Recv()
+		if recvErr != nil {
+			execCancel()
+			t.Fatalf("failed receiving child pid: %v", recvErr)
+		}
+		if frame.Stream == "stdout" {
+			pidText.Write(frame.Data)
+			if line, _, ok := strings.Cut(pidText.String(), "\n"); ok {
+				parsed, parseErr := strconv.Atoi(strings.TrimSpace(line))
+				if parseErr != nil {
+					execCancel()
+					t.Fatalf("parse child pid %q failed: %v", line, parseErr)
+				}
+				childPID = parsed
+			}
+		}
+	}
+	t.Cleanup(func() {
+		if processAlive(childPID) {
+			_ = syscall.Kill(-childPID, syscall.SIGKILL)
+			_ = syscall.Kill(childPID, syscall.SIGKILL)
+		}
+	})
+
+	cancelAt := time.Now()
+	execCancel()
+	for {
+		_, recvErr := sleepStream.Recv()
+		if recvErr != nil {
+			if status.Code(recvErr) != codes.Canceled {
+				t.Fatalf("expected Canceled after client ctx cancel, got %v", recvErr)
+			}
+			break
+		}
+	}
+	if elapsed := time.Since(cancelAt); elapsed > 2*time.Second {
+		t.Fatalf("exec stream took too long to stop after cancel: %s", elapsed)
+	}
+	waitFor(t, 2*time.Second, fmt.Sprintf("exec child pid %d terminated", childPID), func() bool {
+		return !processAlive(childPID)
+	})
+}
+
+// TestNodeAgentGetStatsAndHeartbeatStats 验证 Heartbeat 附带 running 容器的 Stats 快照，
+// 以及 NodeAgentService.GetStats 支持单容器查询、空 ID 全量查询和未知容器 NotFound 映射。
+func TestNodeAgentGetStatsAndHeartbeatStats(t *testing.T) {
+	master := newFakeMaster(25 * time.Millisecond)
+	_, masterDialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+	defer stopMaster()
+
+	drv := sim.NewDriver(sim.SimConfig{})
+	ag, err := agent.New(agent.Config{
+		NodeID:     "node-stats",
+		MasterAddr: "passthrough:///bufconn",
+		Capacity:   domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+		DialOpts:   masterDialOpts,
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	_, agentDialOpts, stopAgentGS := startBufconnServer(t, ag.RegisterOnGRPC)
+	defer stopAgentGS()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- ag.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-runDone; err != nil {
+			t.Errorf("agent.Run failed: %v", err)
+		}
+	}()
+
+	conn, err := apiv1.Dial(ctx, "passthrough:///bufconn", agentDialOpts...)
+	if err != nil {
+		t.Fatalf("dial agent failed: %v", err)
+	}
+	defer conn.Close()
+	client := apiv1.NewNodeAgentServiceClient(conn)
+
+	const ctrID = "ctr-stats"
+	master.setDesired(apiv1.ContainerAssignment{
+		ContainerID: ctrID,
+		Epoch:       3,
+		Spec:        baseSpec("app:stats", domain.RestartOnFailure, 1),
+	})
+
+	waitFor(t, 2*time.Second, "heartbeat report includes populated Stats and Ready=true", func() bool {
+		rep, ok := master.latestReport(ctrID)
+		return ok && rep.ActualState == domain.ActualRunning &&
+			rep.Ready &&
+			rep.Stats != nil &&
+			rep.Stats.NodeID == "node-stats" &&
+			rep.Stats.Epoch == 3 &&
+			rep.Stats.MemoryLimitBytes == 128*1024*1024
+	})
+
+	singleResp, err := client.GetStats(ctx, &apiv1.GetStatsReq{ContainerID: ctrID})
+	if err != nil {
+		t.Fatalf("GetStats single failed: %v", err)
+	}
+	if len(singleResp.Stats) != 1 || singleResp.Stats[0].ContainerID != ctrID || singleResp.Stats[0].NodeID != "node-stats" {
+		t.Fatalf("unexpected single GetStats resp: %+v", singleResp)
+	}
+
+	allResp, err := client.GetStats(ctx, &apiv1.GetStatsReq{})
+	if err != nil {
+		t.Fatalf("GetStats all failed: %v", err)
+	}
+	if len(allResp.Stats) != 1 || allResp.Stats[0].ContainerID != ctrID {
+		t.Fatalf("unexpected all GetStats resp: %+v", allResp)
+	}
+
+	if _, err := client.GetStats(ctx, &apiv1.GetStatsReq{ContainerID: "missing-ctr"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for missing container stats, got %v", err)
+	}
 }

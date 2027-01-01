@@ -3,6 +3,11 @@ package agent
 import (
 	"context"
 	"errors"
+	"io"
+	"log"
+	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
@@ -86,6 +91,13 @@ func (s *grpcServer) StopContainer(ctx context.Context, req *apiv1.StopReq) (*ap
 		if req.Epoch > 0 && entryEpoch != req.Epoch {
 			return &apiv1.AckResp{Accepted: false, Message: "epoch mismatch ignored"}, nil
 		}
+		// 停机前先失效并取消该容器探针，避免在宽限期停机过程中误触发 liveness 重启。
+		a.mu.Lock()
+		if a.managed[req.ContainerID] == entry {
+			a.cancelProbeLocked(entry, true)
+			entry.Ready = false
+		}
+		a.mu.Unlock()
 		if err := a.drv.Stop(ctx, req.ContainerID, grace); err != nil {
 			return nil, status.Errorf(codes.Internal, "stop container %s: %v", req.ContainerID, err)
 		}
@@ -114,6 +126,8 @@ func (s *grpcServer) StopContainer(ctx context.Context, req *apiv1.StopReq) (*ap
 		a.mu.Lock()
 		if a.managed[req.ContainerID] == entry {
 			entry.State = domain.ActualStopped
+			entry.Ready = false
+			entry.ProbeMessage = ""
 			entry.Pid = 0
 			entry.AssignedPorts = nil
 			entry.NextRestartAt = time.Time{}
@@ -233,4 +247,248 @@ func (s *grpcServer) StreamLogs(req *apiv1.StreamLogsReq, stream apiv1.NodeAgent
 			}
 		}
 	}
+}
+
+// GetStats 按需实时采集单容器或当前节点全部运行中容器的 Stats 指标，不获取 reconcileMu 以避免被慢控制操作阻塞。
+func (s *grpcServer) GetStats(ctx context.Context, req *apiv1.GetStatsReq) (*apiv1.GetStatsResp, error) {
+	a := s.agent
+	if req != nil && req.ContainerID != "" {
+		st, err := a.drv.Stats(ctx, req.ContainerID)
+		if err != nil {
+			if errors.Is(err, runtime.ErrContainerNotFound) {
+				return nil, status.Errorf(codes.NotFound, "container %s not found", req.ContainerID)
+			}
+			if ctx.Err() != nil {
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
+			return nil, status.Errorf(codes.Internal, "stats container %s: %v", req.ContainerID, err)
+		}
+		if st.ContainerID == "" {
+			st.ContainerID = req.ContainerID
+		}
+		if st.NodeID == "" {
+			st.NodeID = a.cfg.NodeID
+		}
+		if st.Epoch == 0 {
+			a.mu.Lock()
+			if entry, ok := a.managed[req.ContainerID]; ok {
+				st.Epoch = entry.Epoch
+			}
+			a.mu.Unlock()
+		}
+		return &apiv1.GetStatsResp{Stats: []domain.ContainerStats{st}}, nil
+	}
+
+	a.mu.Lock()
+	targets := make([]runningTarget, 0, len(a.managed))
+	for _, entry := range a.managed {
+		if entry.State == domain.ActualRunning && !entry.PermanentFail {
+			targets = append(targets, runningTarget{id: entry.ID, epoch: entry.Epoch})
+		}
+	}
+	a.mu.Unlock()
+	sort.Slice(targets, func(i, j int) bool {
+		return targets[i].id < targets[j].id
+	})
+
+	out := make([]domain.ContainerStats, 0, len(targets))
+	for _, t := range targets {
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		st, err := a.drv.Stats(ctx, t.id)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
+			// 单个容器在快照与采集之间刚退出时跳过，保证全量查询可用。
+			if !errors.Is(err, runtime.ErrContainerNotFound) {
+				log.Printf("agent[%s]: get stats for %s failed: %v", a.cfg.NodeID, t.id, err)
+			}
+			continue
+		}
+		if st.ContainerID == "" {
+			st.ContainerID = t.id
+		}
+		if st.NodeID == "" {
+			st.NodeID = a.cfg.NodeID
+		}
+		if st.Epoch == 0 {
+			st.Epoch = t.epoch
+		}
+		out = append(out, st)
+	}
+	return &apiv1.GetStatsResp{Stats: out}, nil
+}
+
+// execStreamWriter 将子进程 stdout/stderr 分块封装为 ExecFrame 并经由共享发送函数串行写入 gRPC 流。
+type execStreamWriter struct {
+	stream string
+	send   func(*apiv1.ExecFrame) error
+	cancel context.CancelFunc
+}
+
+func (w *execStreamWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	// 复制切片防止底层驱动复用缓冲区造成跨帧数据竞争或内容覆盖。
+	data := append([]byte(nil), p...)
+	if err := w.send(&apiv1.ExecFrame{
+		Stream: w.stream,
+		Data:   data,
+	}); err != nil {
+		w.cancel()
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// Exec 实现 NodeAgentService 双向流式容器命令执行。
+// 握手首帧必须包含非空 Init(ContainerID, Command)；全程通过 sendMu 串行化流发送，
+// 并在 EOF/CloseStdin/错误/结束时关闭 stdinW 以满足 RuntimeDriver.ExecOptions.Stdin 所有权契约。
+func (s *grpcServer) Exec(stream apiv1.NodeAgentService_ExecServer) error {
+	first, err := stream.Recv()
+	if err != nil {
+		if ctxErr := stream.Context().Err(); ctxErr != nil {
+			return status.FromContextError(ctxErr).Err()
+		}
+		return status.Errorf(codes.InvalidArgument, "read exec init frame: %v", err)
+	}
+	if first == nil || first.Init == nil ||
+		strings.TrimSpace(first.Init.ContainerID) == "" ||
+		len(first.Init.Command) == 0 ||
+		strings.TrimSpace(first.Init.Command[0]) == "" {
+		return status.Error(codes.InvalidArgument, "first exec frame must contain non-empty init container_id and command")
+	}
+
+	init := first.Init
+	ctx, cancel := context.WithCancel(stream.Context())
+	defer cancel()
+
+	// 在启动管道和接收协程前先快速检查容器状态，减少非法请求下的冗余 goroutine 创建。
+	st, err := s.agent.drv.Inspect(ctx, init.ContainerID)
+	if err != nil {
+		if errors.Is(err, runtime.ErrContainerNotFound) {
+			return status.Errorf(codes.NotFound, "container %s not found", init.ContainerID)
+		}
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		return status.Errorf(codes.Internal, "inspect container %s: %v", init.ContainerID, err)
+	}
+	if st.State != runtime.StateRunning {
+		return status.Errorf(codes.FailedPrecondition, "container %s is not running (state=%s)", init.ContainerID, st.State)
+	}
+
+	var sendMu sync.Mutex
+	sendFrame := func(frame *apiv1.ExecFrame) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return stream.Send(frame)
+	}
+
+	stdinR, stdinW := io.Pipe()
+	var closeStdinOnce sync.Once
+	closeStdin := func() {
+		closeStdinOnce.Do(func() {
+			_ = stdinW.Close()
+		})
+	}
+	// 退出前同时关闭写端与读端：关写端打断驱动内部 stdin 拷贝，关读端解除潜在阻塞的 recv 写入。
+	defer closeStdin()
+	defer func() {
+		_ = stdinR.Close()
+	}()
+
+	if first.CloseStdin {
+		closeStdin()
+	}
+
+	// resizeCh 不由服务端关闭，避免与仍在接收的客户端协程并发 send-on-closed-channel；
+	// 驱动在自身 Exec 结束时自动退出 resize 监听协程。
+	resizeCh := make(chan runtime.TerminalSize, 8)
+	pushResize := func(sz runtime.TerminalSize) {
+		if sz.Rows == 0 && sz.Cols == 0 {
+			return
+		}
+		select {
+		case resizeCh <- sz:
+		default:
+			// 快速拖拽窗口导致缓冲满时丢弃最旧尺寸，保证不阻塞 stdin 且保留最新窗口尺寸。
+			select {
+			case <-resizeCh:
+			default:
+			}
+			select {
+			case resizeCh <- sz:
+			default:
+			}
+		}
+	}
+
+	if !first.CloseStdin {
+		go func() {
+			defer closeStdin()
+			for {
+				frame, recvErr := stream.Recv()
+				if recvErr != nil {
+					return
+				}
+				if frame.Resize != nil {
+					pushResize(runtime.TerminalSize{Rows: frame.Resize.Rows, Cols: frame.Resize.Cols})
+				}
+				if len(frame.Data) > 0 {
+					if _, werr := stdinW.Write(frame.Data); werr != nil {
+						return
+					}
+				}
+				if frame.CloseStdin {
+					return
+				}
+			}
+		}()
+	}
+
+	stdoutW := &execStreamWriter{stream: "stdout", send: sendFrame, cancel: cancel}
+	stderrW := &execStreamWriter{stream: "stderr", send: sendFrame, cancel: cancel}
+	opts := runtime.ExecOptions{
+		Command:  append([]string(nil), init.Command...),
+		Env:      cloneStringMap(init.Env),
+		WorkDir:  init.WorkDir,
+		TTY:      init.TTY,
+		Rows:     init.Rows,
+		Cols:     init.Cols,
+		Stdin:    stdinR,
+		Stdout:   stdoutW,
+		Stderr:   stderrW,
+		ResizeCh: resizeCh,
+	}
+
+	exitCode, execErr := s.agent.drv.Exec(ctx, init.ContainerID, opts)
+	if errors.Is(execErr, runtime.ErrContainerNotFound) {
+		return status.Errorf(codes.NotFound, "container %s not found", init.ContainerID)
+	}
+	if errors.Is(execErr, runtime.ErrContainerNotRunning) {
+		return status.Errorf(codes.FailedPrecondition, "container %s is not running", init.ContainerID)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return status.FromContextError(ctxErr).Err()
+	}
+
+	var errMsg string
+	if execErr != nil {
+		errMsg = execErr.Error()
+	}
+	if sendErr := sendFrame(&apiv1.ExecFrame{
+		Exited:   true,
+		ExitCode: int32(exitCode),
+		Error:    errMsg,
+	}); sendErr != nil {
+		return sendErr
+	}
+	return nil
 }
