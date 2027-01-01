@@ -1,0 +1,90 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"container-provisioner/internal/domain"
+)
+
+var (
+	// ErrContainerNotFound 表示运行时中不存在指定 ID 的容器实例。
+	ErrContainerNotFound = errors.New("container not found")
+	// ErrContainerExists 表示同名容器仍处于活跃态（Creating/Running），拒绝重复创建覆盖现场。
+	ErrContainerExists = errors.New("container already exists")
+	// ErrPortInUse 表示请求的宿主机静态端口已被占用，或动态端口池已耗尽。
+	ErrPortInUse = errors.New("port already in use")
+)
+
+// ContainerRuntimeState 表示单机 RuntimeDriver 视角的容器瞬时状态，
+// 独立于控制面 ActualState，便于后续无缝替换 SimDriver、ProcDriver 与 LinuxDriver。
+type ContainerRuntimeState string
+
+const (
+	// StateCreating 表示运行时正在分配端口、准备目录或等待进程拉起。
+	StateCreating ContainerRuntimeState = "Creating"
+	// StateRunning 表示容器主进程正在运行。
+	StateRunning ContainerRuntimeState = "Running"
+	// StateExited 表示容器主进程已退出（正常或非零退出码均落于此态，由 ExitCode 区分）。
+	StateExited ContainerRuntimeState = "Exited"
+	// StateFailed 表示容器在运行时层发生不可恢复失败。
+	StateFailed ContainerRuntimeState = "Failed"
+)
+
+// ContainerSpec 是控制面 Agent 传递给 RuntimeDriver 的最小启动规格，
+// 仅包含单机执行所需的字段，避免将调度器策略或控制面元数据泄漏到运行时层。
+type ContainerSpec struct {
+	ID        string
+	Epoch     uint64
+	Image     string
+	Command   []string
+	Args      []string
+	Env       map[string]string
+	Resources domain.ResourceSpec
+	Ports     []domain.PortMapping
+	PidsMax   int64
+	WorkDir   string
+}
+
+// RuntimeStatus 描述单机运行时观察到的容器真实状态快照。
+// AssignedPorts 同步回传动态分配后的真实宿主机端口，供控制面持久化并更新节点端口账本。
+type RuntimeStatus struct {
+	ID            string
+	Epoch         uint64
+	State         ContainerRuntimeState
+	Pid           int
+	ExitCode      int
+	Message       string
+	AssignedPorts []domain.PortMapping
+	IPAddress     string
+	UpdatedAt     time.Time
+}
+
+// LogLine 表示容器标准输出或标准错误中的单条日志记录。
+type LogLine struct {
+	Timestamp time.Time
+	Stream    string
+	Line      string
+}
+
+// RuntimeDriver 是 Phase 1（Sim/Proc）与 Phase 2（Linux 原生隔离）的唯一解耦边界。
+// 各实现必须保证 Stop 与 Remove 幂等，并在失败或退出时及时释放端口与日志资源。
+type RuntimeDriver interface {
+	// Name 返回驱动标识（如 "sim"、"proc"、"linux"），用于日志与诊断输出。
+	Name() string
+	// CreateAndStart 同步完成环境准备、端口分配与进程启动，并立即返回含 AssignedPorts/Pid 的状态快照；
+	// 若 ctx 超时或启动失败，实现必须清理已分配端口与临时目录。
+	CreateAndStart(ctx context.Context, spec ContainerSpec) (RuntimeStatus, error)
+	// Stop 先发送 SIGTERM 并在 gracePeriod 内等待退出，超时后升级 SIGKILL；容器已停止或不存在时幂等返回 nil。
+	Stop(ctx context.Context, id string, gracePeriod time.Duration) error
+	// Remove 清理容器目录、端口占用与日志缓冲等资源；容器不存在时幂等返回 nil。
+	Remove(ctx context.Context, id string) error
+	// Inspect 返回指定容器的当前真实状态快照；不存在时返回 ErrContainerNotFound。
+	Inspect(ctx context.Context, id string) (RuntimeStatus, error)
+	// List 返回当前驱动管理的全部容器状态快照，用于 Agent 启动自检与本地对账。
+	List(ctx context.Context) ([]RuntimeStatus, error)
+	// StreamLogs 回放历史缓冲日志；follow=true 时继续追尾实时输出，
+	// 直到调用方取消 ctx 或容器退出且输出流关闭后关闭返回的 channel。
+	StreamLogs(ctx context.Context, id string, follow bool) (<-chan LogLine, error)
+}
