@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
 
 // 存储层标准错误哨兵，供调度器与控制面精确映射重试或 gRPC 状态码。

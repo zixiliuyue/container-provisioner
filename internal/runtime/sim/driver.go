@@ -8,8 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"container-provisioner/internal/domain"
-	"container-provisioner/internal/runtime"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 )
 
 const defaultLogCapacity = 512

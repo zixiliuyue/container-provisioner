@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
 
 func makeTestNode(id string, cpu, mem, disk int64) domain.NodeRecord {

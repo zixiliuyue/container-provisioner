@@ -11,12 +11,12 @@ import (
 	"syscall"
 	"time"
 
-	"container-provisioner/internal/agent"
-	"container-provisioner/internal/domain"
-	"container-provisioner/internal/runtime"
-	"container-provisioner/internal/runtime/linux"
-	"container-provisioner/internal/runtime/proc"
-	"container-provisioner/internal/runtime/sim"
+	"github.com/zixiliuyue/container-provisioner/internal/agent"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime/linux"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime/proc"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime/sim"
 )
 
 func main() {

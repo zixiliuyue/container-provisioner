@@ -4,8 +4,8 @@ import (
 	"errors"
 	"sort"
 
-	"container-provisioner/internal/domain"
-	"container-provisioner/internal/store"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/store"
 )
 
 const insufficientCapacityMessage = "insufficient capacity"

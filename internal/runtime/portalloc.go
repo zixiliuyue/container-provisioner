@@ -5,7 +5,7 @@ import (
 	"net"
 	"sync"
 
-	"container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
 
 const (

@@ -16,8 +16,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	apiv1 "container-provisioner/api/v1"
-	"container-provisioner/internal/domain"
+	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )

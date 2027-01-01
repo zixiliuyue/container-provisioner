@@ -18,10 +18,10 @@ import (
 	"syscall"
 	"time"
 
-	"container-provisioner/internal/domain"
-	appruntime "container-provisioner/internal/runtime"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	appruntime "github.com/zixiliuyue/container-provisioner/internal/runtime"
 )
 
 const (
@@ -469,11 +469,11 @@ func NewNetworkManager(bridgeName, cidr string, portAlloc *appruntime.PortAlloca
 		portAlloc = appruntime.NewPortAllocator(0, 0, true)
 	}
 	return &NetworkManager{
-		bridgeName: bridgeName,
-		cidr:       cidr,
-		listenHost: defaultProxyListenHost,
-		ipam:       ipam,
-		portAlloc:  portAlloc,
+		bridgeName:  bridgeName,
+		cidr:        cidr,
+		listenHost:  defaultProxyListenHost,
+		ipam:        ipam,
+		portAlloc:   portAlloc,
 		pending:     make(map[string]*pendingSetup),
 		tearingDown: make(map[string]chan struct{}),
 		containers:  make(map[string]*containerNetState),

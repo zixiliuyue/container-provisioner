@@ -9,7 +9,7 @@ import (
 	"io"
 	"os"
 
-	"container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
 
 const (

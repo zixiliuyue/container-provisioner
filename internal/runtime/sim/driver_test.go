@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"container-provisioner/internal/domain"
-	"container-provisioner/internal/runtime"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 )
 
 // TestSimDriverLifecycleAndFaultInjection 验证 SimDriver 的完整生命周期、端口释放、

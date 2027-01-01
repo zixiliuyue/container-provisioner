@@ -13,11 +13,11 @@ import (
 // 无效子命令、-h 帮助查询以及缺参/错参校验会在解析阶段立即返回（< 500ms），不会卡满 5s 拨号超时。
 func TestRunFailsFastWithoutDialingMaster(t *testing.T) {
 	tests := []struct {
-		name        string
-		args        []string
-		wantErrIs   error
-		wantErrSub  string
-		wantStderr  string
+		name       string
+		args       []string
+		wantErrIs  error
+		wantErrSub string
+		wantStderr string
 	}{
 		{
 			name:       "missing subcommand",

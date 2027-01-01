@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package provisioner.v1;
 
-option go_package = "container-provisioner/api/v1;apiv1";
+option go_package = "github.com/zixiliuyue/container-provisioner/api/v1;apiv1";
 
 import "google/protobuf/timestamp.proto";
 

@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
 
 // TestPortAllocatorStaticDynamicAndRelease 验证端口池的核心语义：
@@ -71,8 +71,8 @@ func TestPortAllocatorStaticDynamicAndRelease(t *testing.T) {
 
 	// 场景 3：原子回滚验证——后一个端口失败时，前面新预留的 20008 必须释放，但 c3 原有的 20009 不能被释放。
 	if _, err := alloc.Allocate("c3", []domain.PortMapping{
-		{ContainerPort: 80, HostPort: 20009}, // 原有
-		{ContainerPort: 81, HostPort: 20008}, // 本次新预留，随后应被回滚
+		{ContainerPort: 80, HostPort: 20009},            // 原有
+		{ContainerPort: 81, HostPort: 20008},            // 本次新预留，随后应被回滚
 		{ContainerPort: 82, HostPort: got2[0].HostPort}, // 被 c2 占用，触发失败
 	}); !errors.Is(err, ErrPortInUse) {
 		t.Fatalf("期望冲突触发失败并返回 ErrPortInUse，实际 %v", err)

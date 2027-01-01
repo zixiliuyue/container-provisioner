@@ -10,8 +10,8 @@ import (
 	"syscall"
 	"time"
 
-	"container-provisioner/internal/controlplane"
-	"container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/controlplane"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
 
 func main() {

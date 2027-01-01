@@ -1,4 +1,4 @@
-module container-provisioner
+module github.com/zixiliuyue/container-provisioner
 
 go 1.22
 

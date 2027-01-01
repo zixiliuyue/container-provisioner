@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
 
 func readTrimmedFile(t *testing.T, path string) string {

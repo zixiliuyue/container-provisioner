@@ -3,7 +3,7 @@ package apiv1
 import (
 	"time"
 
-	"container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
 
 // 本文件定义与 api/proto/v1/provisioner.proto 一一对应的强类型 Go 消息结构体。

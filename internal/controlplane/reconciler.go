@@ -6,8 +6,8 @@ import (
 	"log"
 	"time"
 
-	"container-provisioner/internal/domain"
-	"container-provisioner/internal/store"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/store"
 )
 
 // StartReconciler 幂等启动后台对账与故障转移循环。

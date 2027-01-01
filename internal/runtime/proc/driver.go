@@ -16,8 +16,8 @@ import (
 	"time"
 	"unsafe"
 
-	"container-provisioner/internal/domain"
-	"container-provisioner/internal/runtime"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 )
 
 const (
@@ -214,11 +214,11 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 }
 
 // reapProcess 负责回收子进程：
-// 1. 先通过 Linux waitid(P_PID, pid, WEXITED|WNOWAIT) 等待主进程退出但保持其僵尸态，
-//    确保向 -pgid 发送 SIGKILL 清理同组残留孙进程期间 pgid 不会被内核回收复用；
-// 2. 再调用 cmd.Wait() 回收主进程、取得退出码，在 d.mu 内原子释放端口并关闭 entry.done；
-// 3. 最后对 stdout/stderr 排空设短暂超时兜底，防止脱离进程组（setsid）的孙进程永久占住写端
-//    导致 pumpStream、reapProcess 泄漏及 StreamLogs 挂死。
+//  1. 先通过 Linux waitid(P_PID, pid, WEXITED|WNOWAIT) 等待主进程退出但保持其僵尸态，
+//     确保向 -pgid 发送 SIGKILL 清理同组残留孙进程期间 pgid 不会被内核回收复用；
+//  2. 再调用 cmd.Wait() 回收主进程、取得退出码，在 d.mu 内原子释放端口并关闭 entry.done；
+//  3. 最后对 stdout/stderr 排空设短暂超时兜底，防止脱离进程组（setsid）的孙进程永久占住写端
+//     导致 pumpStream、reapProcess 泄漏及 StreamLogs 挂死。
 func (d *Driver) reapProcess(id string, entry *procContainer, cmd *exec.Cmd, pgid int, stdoutR, stderrR *os.File, ioWG *sync.WaitGroup) {
 	if err := waitMainProcessWithoutReaping(pgid); err == nil {
 		// 主进程仍为僵尸态，pgid 尚不会被复用，可安全向整组发 SIGKILL 清理后台孙进程。

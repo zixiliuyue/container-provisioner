@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
 
 var (

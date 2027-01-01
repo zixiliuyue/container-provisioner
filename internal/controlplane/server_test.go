@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	apiv1 "container-provisioner/api/v1"
-	"container-provisioner/internal/controlplane"
-	"container-provisioner/internal/domain"
+	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
+	"github.com/zixiliuyue/container-provisioner/internal/controlplane"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"

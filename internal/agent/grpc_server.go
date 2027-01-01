@@ -5,9 +5,9 @@ import (
 	"errors"
 	"time"
 
-	apiv1 "container-provisioner/api/v1"
-	"container-provisioner/internal/domain"
-	"container-provisioner/internal/runtime"
+	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )

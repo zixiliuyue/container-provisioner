@@ -20,8 +20,8 @@ import (
 	"time"
 	"unsafe"
 
-	"container-provisioner/internal/domain"
-	"container-provisioner/internal/runtime"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 )
 
 const (
@@ -53,8 +53,8 @@ type linuxContainer struct {
 	status       runtime.RuntimeStatus
 	containerDir string
 	pgid         int
-	sigMu        sync.Mutex    // 串行化 cmd.Wait() 回收与向 -pgid 发信号，防止回收后向内核复用的 PGID 误发信号
-	reaped       bool          // 主进程已完成 cmd.Wait() 回收后置为 true（早于耗时的网络/cgroup/IO 清理）
+	sigMu        sync.Mutex // 串行化 cmd.Wait() 回收与向 -pgid 发信号，防止回收后向内核复用的 PGID 误发信号
+	reaped       bool       // 主进程已完成 cmd.Wait() 回收后置为 true（早于耗时的网络/cgroup/IO 清理）
 	exited       bool
 	removing     bool          // 标记正在锁外执行销毁，防止并发 CreateAndStart 覆盖或并发 Remove 提前返回
 	removeDone   chan struct{} // 本轮销毁尝试结束（无论成败）后关闭，用于唤醒等待中的并发 Remove

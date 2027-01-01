@@ -19,10 +19,10 @@ import (
 	"testing"
 	"time"
 
-	"container-provisioner/internal/domain"
-	appruntime "container-provisioner/internal/runtime"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	appruntime "github.com/zixiliuyue/container-provisioner/internal/runtime"
 )
 
 func TestIPAMAllocateReleaseAndExhaustion(t *testing.T) {

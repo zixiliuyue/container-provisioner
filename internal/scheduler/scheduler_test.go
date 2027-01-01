@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"container-provisioner/internal/domain"
-	"container-provisioner/internal/store"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/store"
 )
 
 // newTestStore 创建基于临时目录的隔离 Store，避免测试间状态污染并自动释放句柄。

@@ -22,8 +22,8 @@ import (
 	"testing"
 	"time"
 
-	"container-provisioner/internal/domain"
-	"container-provisioner/internal/runtime"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 
 	"github.com/vishvananda/netlink"
 )

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"container-provisioner/internal/domain"
-	"container-provisioner/internal/runtime"
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 )
 
 // TestProcDriverRealSubprocessAndLogStream 验证 ProcDriver 管理真实子进程、日志追尾、
@@ -369,8 +369,8 @@ func TestProcDriverDetachedGrandchildDrainTimeout(t *testing.T) {
 	ctx := context.Background()
 
 	_, err = drv.CreateAndStart(ctx, runtime.ContainerSpec{
-		ID:      "setsid-child",
-		Epoch:   1,
+		ID:    "setsid-child",
+		Epoch: 1,
 		// 在新会话的 sh 内打印 child=$$，确保主进程 exit 0 前 setsid 已完成且脱离原进程组，
 		// 从而稳定命中 ioDrainTimeout（而非在 setsid 生效前被 -pgid SIGKILL 误杀）。
 		Command: []string{"/bin/sh", "-c", "setsid /bin/sh -c 'echo child=$$; sleep 5' & sleep 0.1; exit 0"},
