@@ -807,3 +807,300 @@ func TestAgentListenZeroAndRealControlPlane(t *testing.T) {
 		t.Fatalf("expected deleted container removed from driver, got %v", err)
 	}
 }
+
+// spyDriver 包装 *sim.Driver 以注入 Remove 失败并观察 StreamLogs 通道与 ctx 取消后的退出情况。
+type spyDriver struct {
+	*sim.Driver
+
+	mu           sync.Mutex
+	removeErr    error
+	streamOpened chan struct{}
+	streamDone   chan struct{}
+	streamCtxEnd chan struct{}
+}
+
+func newSpyDriver(base *sim.Driver) *spyDriver {
+	return &spyDriver{
+		Driver:       base,
+		streamOpened: make(chan struct{}, 4),
+		streamDone:   make(chan struct{}, 4),
+		streamCtxEnd: make(chan struct{}, 4),
+	}
+}
+
+func (d *spyDriver) setRemoveErr(err error) {
+	d.mu.Lock()
+	d.removeErr = err
+	d.mu.Unlock()
+}
+
+func (d *spyDriver) Remove(ctx context.Context, id string) error {
+	d.mu.Lock()
+	err := d.removeErr
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return d.Driver.Remove(ctx, id)
+}
+
+func (d *spyDriver) StreamLogs(ctx context.Context, id string, follow bool) (<-chan runtime.LogLine, error) {
+	rawCh, err := d.Driver.StreamLogs(ctx, id, follow)
+	if err != nil {
+		return nil, err
+	}
+	if !follow {
+		return rawCh, nil
+	}
+	d.streamOpened <- struct{}{}
+	fwdCh := make(chan runtime.LogLine, 16)
+	go func() {
+		defer func() {
+			close(fwdCh)
+			d.streamDone <- struct{}{}
+		}()
+		go func() {
+			<-ctx.Done()
+			d.streamCtxEnd <- struct{}{}
+		}()
+		for {
+			line, ok := <-rawCh
+			if !ok {
+				return
+			}
+			select {
+			case fwdCh <- line:
+			case <-ctx.Done():
+				// 等底层通道排空关闭以确认 sim.Driver 追尾 goroutine 同步退出，无泄漏。
+				for range rawCh {
+				}
+				return
+			}
+		}
+	}()
+	return fwdCh, nil
+}
+
+// TestAgentStopRemoveFailureDoesNotRestart 验证 StopContainer(Remove=true) 在 Stop 成功而 Remove 失败时，
+// 会将托管容器收敛为 ActualStopped 终态并保留心跳上报，绝不会在 RestartAlways 下误重启待删容器；
+// 且待 Remove 恢复后可通过后续 FenceStop 完成清理并从心跳消失。
+func TestAgentStopRemoveFailureDoesNotRestart(t *testing.T) {
+	master := newFakeMaster(20 * time.Millisecond)
+	_, masterDialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+	defer stopMaster()
+
+	simDrv := sim.NewDriver(sim.SimConfig{})
+	spy := newSpyDriver(simDrv)
+	spy.setRemoveErr(errors.New("disk busy"))
+
+	ag, err := agent.New(agent.Config{
+		NodeID:      "node-rm-fail",
+		MasterAddr:  "passthrough:///bufconn",
+		Capacity:    domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+		BackoffBase: 20 * time.Millisecond,
+		BackoffMax:  80 * time.Millisecond,
+		DialOpts:    masterDialOpts,
+	}, spy)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	_, agentDialOpts, stopAgentGS := startBufconnServer(t, ag.RegisterOnGRPC)
+	defer stopAgentGS()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- ag.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		if err := <-runDone; err != nil {
+			t.Errorf("agent.Run returned unexpected error: %v", err)
+		}
+	}()
+
+	conn, err := apiv1.Dial(ctx, "passthrough:///bufconn", agentDialOpts...)
+	if err != nil {
+		t.Fatalf("dial agent bufconn failed: %v", err)
+	}
+	defer conn.Close()
+	agentClient := apiv1.NewNodeAgentServiceClient(conn)
+
+	const ctrID = "ctr-rm-fail"
+	master.setDesired(apiv1.ContainerAssignment{
+		ContainerID: ctrID,
+		Epoch:       1,
+		Spec:        baseSpec("app:always", domain.RestartAlways, 0),
+	})
+	waitFor(t, 2*time.Second, "container running", func() bool {
+		rep, ok := master.latestReport(ctrID)
+		return ok && rep.ActualState == domain.ActualRunning && simDrv.StartCount(ctrID) == 1
+	})
+
+	_, stopErr := agentClient.StopContainer(ctx, &apiv1.StopReq{
+		ContainerID: ctrID,
+		Epoch:       1,
+		Remove:      true,
+	})
+	if status.Code(stopErr) != codes.Internal {
+		t.Fatalf("expected codes.Internal on remove failure, got %v", stopErr)
+	}
+
+	// 即使 DesiredAssignments 暂未移除该 RestartAlways 容器，多轮心跳与退避窗口后也不得重新拉起。
+	prevHB := master.heartbeatCount()
+	waitFor(t, 2*time.Second, "multiple heartbeats while remove keeps failing", func() bool {
+		return master.heartbeatCount() >= prevHB+6
+	})
+	if got := simDrv.StartCount(ctrID); got != 1 {
+		t.Fatalf("container must not restart after Stop succeeded and Remove failed, got StartCount=%d", got)
+	}
+	rep, ok := master.latestReport(ctrID)
+	if !ok || rep.ActualState != domain.ActualStopped {
+		t.Fatalf("expected container kept in heartbeat as ActualStopped for retry, got ok=%v rep=%+v", ok, rep)
+	}
+	if st, err := simDrv.Inspect(ctx, ctrID); err != nil || st.State != runtime.StateExited {
+		t.Fatalf("expected container Exited in driver before retry remove, got st=%+v err=%v", st, err)
+	}
+
+	// Remove 故障恢复后，后续 FenceStop 应成功清理并从心跳消失。
+	spy.setRemoveErr(nil)
+	master.setDesired()
+	master.queueFences(apiv1.FenceStop{ContainerID: ctrID, Epoch: 1, Reason: "retry delete"})
+	waitFor(t, 2*time.Second, "container removed after recovery", func() bool {
+		_, err := simDrv.Inspect(ctx, ctrID)
+		return errors.Is(err, runtime.ErrContainerNotFound) && !master.latestHeartbeatContains(ctrID)
+	})
+	master.assertNoInvalidState(t)
+}
+
+// TestAgentStreamLogsFollowAndCancelNoLeak 验证非 follow 环形缓冲裁剪末尾 Tail 行，
+// 以及 Follow=true 实时追尾日志在客户端取消 ctx 后立即退出且底层流通道正确关闭无泄漏。
+func TestAgentStreamLogsFollowAndCancelNoLeak(t *testing.T) {
+	master := newFakeMaster(50 * time.Millisecond)
+	_, masterDialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+	defer stopMaster()
+
+	simDrv := sim.NewDriver(sim.SimConfig{})
+	spy := newSpyDriver(simDrv)
+	ag, err := agent.New(agent.Config{
+		NodeID:     "node-logs",
+		MasterAddr: "passthrough:///bufconn",
+		Capacity:   domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+		DialOpts:   masterDialOpts,
+	}, spy)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	_, agentDialOpts, stopAgentGS := startBufconnServer(t, ag.RegisterOnGRPC)
+	defer stopAgentGS()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- ag.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		if err := <-runDone; err != nil {
+			t.Errorf("agent.Run returned unexpected error: %v", err)
+		}
+	}()
+
+	conn, err := apiv1.Dial(ctx, "passthrough:///bufconn", agentDialOpts...)
+	if err != nil {
+		t.Fatalf("dial agent bufconn failed: %v", err)
+	}
+	defer conn.Close()
+	agentClient := apiv1.NewNodeAgentServiceClient(conn)
+
+	const ctrID = "ctr-logs"
+	master.setDesired(apiv1.ContainerAssignment{
+		ContainerID: ctrID,
+		Epoch:       1,
+		Spec:        baseSpec("app:logs", domain.RestartOnFailure, 1),
+	})
+	waitFor(t, 2*time.Second, "log container running", func() bool {
+		_, err := simDrv.Inspect(ctx, ctrID)
+		return err == nil
+	})
+
+	for _, line := range []string{"l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10"} {
+		if err := simDrv.EmitLog(ctrID, "stdout", line); err != nil {
+			t.Fatalf("EmitLog failed: %v", err)
+		}
+	}
+
+	// 验证非 follow Tail=2 环形缓冲严格返回最后 2 行。
+	tailStream, err := agentClient.StreamLogs(ctx, &apiv1.StreamLogsReq{ContainerID: ctrID, Follow: false, Tail: 2})
+	if err != nil {
+		t.Fatalf("StreamLogs tail failed: %v", err)
+	}
+	var tailLines []string
+	for {
+		entry, recvErr := tailStream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("StreamLogs tail Recv failed: %v", recvErr)
+		}
+		tailLines = append(tailLines, entry.Line)
+	}
+	if len(tailLines) != 2 || tailLines[0] != "l9" || tailLines[1] != "l10" {
+		t.Fatalf("expected ring buffer tail [l9 l10], got %v", tailLines)
+	}
+
+	// 验证 Follow=true 实时追尾，并在客户端取消后底层 ctx 与流通道立即退出。
+	followCtx, followCancel := context.WithCancel(ctx)
+	followStream, err := agentClient.StreamLogs(followCtx, &apiv1.StreamLogsReq{ContainerID: ctrID, Follow: true})
+	if err != nil {
+		followCancel()
+		t.Fatalf("StreamLogs follow failed: %v", err)
+	}
+	select {
+	case <-spy.streamOpened:
+	case <-time.After(2 * time.Second):
+		followCancel()
+		t.Fatal("timed out waiting for driver StreamLogs follow opened")
+	}
+
+	// 先读取已有 10 行历史日志，再验证追尾期间新写入的实时日志能够即时送达。
+	for i := 0; i < 10; i++ {
+		if _, err := followStream.Recv(); err != nil {
+			followCancel()
+			t.Fatalf("follow Recv history[%d] failed: %v", i, err)
+		}
+	}
+	if err := simDrv.EmitLog(ctrID, "stdout", "live-1"); err != nil {
+		followCancel()
+		t.Fatalf("EmitLog live-1 failed: %v", err)
+	}
+	liveEntry, err := followStream.Recv()
+	if err != nil || liveEntry.Line != "live-1" {
+		followCancel()
+		t.Fatalf("expected live-1, got entry=%+v err=%v", liveEntry, err)
+	}
+
+	// 取消客户端 ctx 后，Recv、服务端驱动 ctx 与底层流通道均应立即收敛退出。
+	followCancel()
+	if _, err := followStream.Recv(); status.Code(err) != codes.Canceled {
+		t.Fatalf("expected codes.Canceled after client cancel, got %v", err)
+	}
+	select {
+	case <-spy.streamCtxEnd:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server-side StreamLogs ctx cancellation")
+	}
+	select {
+	case <-spy.streamDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for driver StreamLogs channel close (possible leak)")
+	}
+	master.assertNoInvalidState(t)
+}

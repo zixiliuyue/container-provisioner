@@ -615,18 +615,9 @@ func (a *Agent) executeFenceStopLocked(ctx context.Context, fs apiv1.FenceStop) 
 			return false
 		}
 		if err := a.drv.Remove(ctx, fs.ContainerID); err != nil {
-			// Stop 成功但 Remove 失败时暂留托管记录（转为 ActualStopped），确保下轮心跳继续重试清理而非提前确认删除。
+			// Stop 成功但 Remove 失败时暂留托管记录（转为 ActualStopped 终态），确保下轮心跳继续重试清理而非误重启或提前确认删除。
 			log.Printf("agent[%s]: fence remove container %s failed: %v", a.cfg.NodeID, fs.ContainerID, err)
-			a.mu.Lock()
-			if a.managed[fs.ContainerID] == entry {
-				entry.State = domain.ActualStopped
-				entry.Pid = 0
-				entry.AssignedPorts = nil
-				entry.NextRestartAt = time.Time{}
-				entry.LastMessage = fmt.Sprintf("fence remove failed: %v", err)
-				entry.mutationSeq = a.nextSeqLocked()
-			}
-			a.mu.Unlock()
+			a.markStoppedOnRemoveFailure(entry, fmt.Sprintf("fence remove failed: %v", err))
 			return false
 		}
 		fenceEpoch := fs.Epoch
@@ -682,17 +673,7 @@ func (a *Agent) startNewAssignmentLocked(ctx context.Context, assign apiv1.Conta
 			log.Printf("agent[%s]: remove old epoch %d container %s failed: %v",
 				a.cfg.NodeID, oldEntry.Epoch, assign.ContainerID, err)
 			// Stop 已成功而 Remove 失败时，将旧 Epoch 锁定为终态 Stopped，避免下轮巡检误按旧规格重启。
-			a.mu.Lock()
-			if a.managed[assign.ContainerID] == oldEntry {
-				oldEntry.State = domain.ActualStopped
-				oldEntry.PermanentFail = true
-				oldEntry.Pid = 0
-				oldEntry.AssignedPorts = nil
-				oldEntry.NextRestartAt = time.Time{}
-				oldEntry.LastMessage = fmt.Sprintf("remove old epoch %d failed: %v", oldEntry.Epoch, err)
-				oldEntry.mutationSeq = a.nextSeqLocked()
-			}
-			a.mu.Unlock()
+			a.markStoppedOnRemoveFailure(oldEntry, fmt.Sprintf("remove old epoch %d failed: %v", oldEntry.Epoch, err))
 			return err.Error(), false
 		}
 	}
@@ -964,6 +945,23 @@ func (a *Agent) signalWake() {
 	case a.wakeCh <- struct{}{}:
 	default:
 	}
+}
+
+// markStoppedOnRemoveFailure 在 Stop 已成功而后续 Remove 失败时，将托管容器原子收敛为 ActualStopped 终态，
+// 清空运行态与退避定时器并唤醒主循环重算 backoffTimer，既防止误重启待删/被替换实例，也保留托管记录供控制面继续重试清理。
+func (a *Agent) markStoppedOnRemoveFailure(entry *managedContainer, msg string) {
+	a.mu.Lock()
+	if a.managed[entry.ID] == entry {
+		entry.State = domain.ActualStopped
+		entry.PermanentFail = true
+		entry.Pid = 0
+		entry.AssignedPorts = nil
+		entry.NextRestartAt = time.Time{}
+		entry.LastMessage = msg
+		entry.mutationSeq = a.nextSeqLocked()
+	}
+	a.mu.Unlock()
+	a.signalWake()
 }
 
 func (a *Agent) markStopping() {

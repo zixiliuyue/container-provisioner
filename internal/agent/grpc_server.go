@@ -91,7 +91,9 @@ func (s *grpcServer) StopContainer(ctx context.Context, req *apiv1.StopReq) (*ap
 		}
 		if req.Remove {
 			if err := a.drv.Remove(ctx, req.ContainerID); err != nil {
-				// Remove 失败时保留托管记录，防止心跳漏报导致控制面提前终结删除。
+				// Stop 已成功而 Remove 失败时，先收敛为 ActualStopped 终态并保留托管记录，
+				// 既防止 RestartAlways/OnFailure 或退避循环误重启待删容器，也避免心跳漏报导致控制面提前终结删除。
+				a.markStoppedOnRemoveFailure(entry, "remove failed: "+err.Error())
 				return nil, status.Errorf(codes.Internal, "remove container %s: %v", req.ContainerID, err)
 			}
 			fenceEpoch := req.Epoch
@@ -154,6 +156,8 @@ func (s *grpcServer) StopContainer(ctx context.Context, req *apiv1.StopReq) (*ap
 }
 
 // StreamLogs 将 RuntimeDriver 的日志通道转发为 gRPC 服务端流，不加 reconcileMu 以免阻塞心跳与停机控制。
+// 注意：受当前 RuntimeDriver.StreamLogs(ctx, id, follow) 接口未拆分历史与实时边界限制，
+// Follow=true 时 Tail 参数暂按全量追尾处理（保持 Task 5 已定型的 RuntimeDriver 签名不变）。
 func (s *grpcServer) StreamLogs(req *apiv1.StreamLogsReq, stream apiv1.NodeAgentService_StreamLogsServer) error {
 	if req == nil || req.ContainerID == "" {
 		return status.Error(codes.InvalidArgument, "container_id must not be empty")
@@ -169,18 +173,18 @@ func (s *grpcServer) StreamLogs(req *apiv1.StreamLogsReq, stream apiv1.NodeAgent
 	}
 
 	if req.Tail > 0 && !req.Follow {
-		// 非 follow 模式支持在本地裁剪最近 Tail 条记录，避免将大量历史日志全部推给调用方。
-		var buf []runtime.LogLine
+		// 非 follow 模式采用固定容量 Tail 的环形缓冲保留末尾记录，内存严格受 O(Tail) 约束，
+		// 避免长运行容器在历史日志全量缓存时造成内存暴涨。
+		ring := make([]runtime.LogLine, req.Tail)
+		var start, count int
 		for {
 			select {
 			case <-ctx.Done():
 				return status.FromContextError(ctx.Err()).Err()
 			case line, ok := <-ch:
 				if !ok {
-					if len(buf) > req.Tail {
-						buf = buf[len(buf)-req.Tail:]
-					}
-					for _, entry := range buf {
+					for i := 0; i < count; i++ {
+						entry := ring[(start+i)%len(ring)]
 						if err := stream.Send(&apiv1.LogEntry{
 							Timestamp: entry.Timestamp,
 							Stream:    entry.Stream,
@@ -191,7 +195,13 @@ func (s *grpcServer) StreamLogs(req *apiv1.StreamLogsReq, stream apiv1.NodeAgent
 					}
 					return nil
 				}
-				buf = append(buf, line)
+				if count < len(ring) {
+					ring[(start+count)%len(ring)] = line
+					count++
+				} else {
+					ring[start] = line
+					start = (start + 1) % len(ring)
+				}
 			}
 		}
 	}
