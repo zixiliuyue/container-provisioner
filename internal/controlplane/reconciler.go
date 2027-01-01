@@ -1,0 +1,205 @@
+package controlplane
+
+import (
+	"context"
+	"errors"
+	"log"
+	"time"
+
+	"container-provisioner/internal/domain"
+	"container-provisioner/internal/store"
+)
+
+// StartReconciler 幂等启动后台对账与故障转移循环。
+// 外部 ctx 取消或调用 Server.Stop() 均会触发该循环收敛退出。
+func (s *Server) StartReconciler(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	if s.reconcilerStarted || s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	rCtx, rCancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	s.reconcilerStarted = true
+	s.reconcileCancel = rCancel
+	s.reconcileDone = done
+	s.bgWG.Add(1)
+	s.mu.Unlock()
+
+	go func() {
+		defer s.bgWG.Done()
+		defer close(done)
+		defer rCancel()
+		s.runReconciler(rCtx)
+	}()
+}
+
+func (s *Server) stopReconciler() {
+	s.mu.Lock()
+	cancel := s.reconcileCancel
+	done := s.reconcileDone
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+	s.mu.Lock()
+	if s.reconcileDone == done {
+		s.reconcilerStarted = false
+		s.reconcileCancel = nil
+		s.reconcileDone = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) runReconciler(ctx context.Context) {
+	ticker := time.NewTicker(s.cfg.ReconcileInterval)
+	defer ticker.Stop()
+	log.Printf("controlplane: reconciler started (interval=%s, lease_ttl=%s)", s.cfg.ReconcileInterval, s.cfg.LeaseTTL)
+	for {
+		select {
+		case <-ctx.Done():
+			log.Printf("controlplane: reconciler stopped")
+			return
+		case <-ticker.C:
+			s.reconcileOnce()
+		}
+	}
+}
+
+// reconcileOnce 执行一轮串行化对账：
+// 1. 探测租约超时节点并置为 NodeUnreachable，释放其 DesiredRunning 容器及终结 DesiredDeleted 容器；
+// 2. 对已经处于 Unreachable/Offline 的节点执行幂等清理，修补并发 AssignContainer 或控制面重启留下的孤儿分配；
+// 3. 终结所属节点已消失或不可达的 DesiredDeleted 墓碑；
+// 4. 唤醒队列中 DesiredRunning && ActualPending 的容器执行调度（不触碰 Stopped/Failed）。
+func (s *Server) reconcileOnce() {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+
+	now := time.Now().UTC()
+	for _, n := range s.store.ListNodes() {
+		if n.Connectivity == domain.NodeReady && !n.LeaseExpiresAt.IsZero() && now.After(n.LeaseExpiresAt) {
+			_, transitioned, err := s.updateNodeCAS(n.ID, func(cur *domain.NodeRecord) error {
+				// 写前复核，防止列表快照与 CAS 更新之间刚好有心跳续约成功导致误判失联。
+				if cur.Connectivity != domain.NodeReady || cur.LeaseExpiresAt.IsZero() || !now.After(cur.LeaseExpiresAt) {
+					return errNoOp
+				}
+				cur.Connectivity = domain.NodeUnreachable
+				return nil
+			})
+			if err != nil {
+				log.Printf("controlplane: mark node %s unreachable failed: %v", n.ID, err)
+				continue
+			}
+			if transitioned {
+				log.Printf("controlplane: node %s lease expired (expired_at=%s), marked Unreachable",
+					n.ID, n.LeaseExpiresAt.Format(time.RFC3339Nano))
+				s.releaseNodeContainers(n.ID, "node unreachable", true)
+			}
+			continue
+		}
+
+		// 自愈兜底：若并发调度刚把容器绑上随后才转 Unreachable 的节点，或控制面重启前未释放完，本轮补齐释放。
+		if n.Connectivity == domain.NodeUnreachable || n.Connectivity == domain.NodeOffline {
+			reason := "node unreachable"
+			if n.Connectivity == domain.NodeOffline {
+				reason = "node offline"
+			}
+			s.releaseNodeContainers(n.ID, reason, true)
+		}
+	}
+
+	for _, c := range s.store.ListContainers(store.ContainerFilter{DesiredState: domain.DesiredDeleted}) {
+		s.finalizeDeleteIfUnreachable(c.ID)
+	}
+
+	s.schedulePendingBestEffort()
+}
+
+// releaseNodeContainers 释放指定节点上活跃的 DesiredRunning 容器回 Pending 以触发重调度；
+// 清空 NodeID 后保留原有 PlacementEpoch，这样即使容器尚未落到新节点，旧节点重连心跳也会立即被 IsFenced 拦截。
+// finalizeDeleted 仅在节点已失联或下线时传 true，Drain 排空（节点仍 Ready）时必须传 false 以等待 Agent 确认移除。
+func (s *Server) releaseNodeContainers(nodeID, reason string, finalizeDeleted bool) {
+	containers := s.store.ListContainers(store.ContainerFilter{NodeID: nodeID})
+	for _, c := range containers {
+		if c.DesiredState == domain.DesiredDeleted {
+			if finalizeDeleted {
+				s.finalizeDeleteOnNodeAbsence(c.ID, nodeID)
+			}
+			continue
+		}
+		if c.DesiredState != domain.DesiredRunning || !isReleasableActualState(c.ActualState) {
+			continue
+		}
+		_, released, err := s.updateContainerCAS(c.ID, func(cur *domain.ContainerRecord) error {
+			if cur.NodeID != nodeID || cur.DesiredState != domain.DesiredRunning || !isReleasableActualState(cur.ActualState) {
+				return errNoOp
+			}
+			cur.ActualState = domain.ActualPending
+			cur.NodeID = ""
+			cur.AssignedPorts = nil
+			cur.Pid = 0
+			cur.StatusMessage = reason
+			return nil
+		})
+		if err != nil {
+			if !errors.Is(err, store.ErrNotFound) {
+				log.Printf("controlplane: release container %s from node %s failed: %v", c.ID, nodeID, err)
+			}
+			continue
+		}
+		if released {
+			log.Printf("controlplane: released container %s from node %s to Pending (%s)", c.ID, nodeID, reason)
+		}
+	}
+}
+
+func (s *Server) finalizeDeleteIfUnreachable(containerID string) {
+	for i := 0; i < maxCASRetries; i++ {
+		cur, err := s.store.GetContainer(containerID)
+		if err != nil {
+			if !errors.Is(err, store.ErrNotFound) {
+				log.Printf("controlplane: get deleted container %s failed: %v", containerID, err)
+			}
+			return
+		}
+		if cur.DesiredState != domain.DesiredDeleted || !s.canFinalizeImmediately(cur.NodeID) {
+			return
+		}
+		err = s.store.FinalizeDeleteContainer(containerID, cur.Version)
+		if err == nil {
+			return
+		}
+		if errors.Is(err, store.ErrCompactFailed) {
+			log.Printf("controlplane: auto compact failed after finalizing unreachable deleted container %s: %v", containerID, err)
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			return
+		}
+		if errors.Is(err, store.ErrVersionConflict) {
+			continue
+		}
+		log.Printf("controlplane: finalize unreachable deleted container %s failed: %v", containerID, err)
+		return
+	}
+}
+
+func (s *Server) schedulePendingBestEffort() {
+	scheduled, err := s.scheduler.SchedulePending()
+	if err != nil {
+		if errors.Is(err, store.ErrCompactFailed) {
+			log.Printf("controlplane: auto compact failed during SchedulePending: %v", err)
+		} else {
+			log.Printf("controlplane: SchedulePending failed: %v", err)
+		}
+	}
+	if scheduled > 0 {
+		log.Printf("controlplane: scheduled %d pending container(s)", scheduled)
+	}
+}
