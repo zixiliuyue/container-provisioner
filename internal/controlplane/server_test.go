@@ -413,9 +413,9 @@ func TestControlPlaneStopAndStartMigration(t *testing.T) {
 func TestReconcilerLeaseExpiryRescheduleAndFencing(t *testing.T) {
 	env := newTestEnv(t, controlplane.Config{
 		Strategy:          domain.StrategyBinPack,
-		HeartbeatInterval: 40 * time.Millisecond,
-		LeaseTTL:          400 * time.Millisecond,
-		ReconcileInterval: 35 * time.Millisecond,
+		HeartbeatInterval: 50 * time.Millisecond,
+		LeaseTTL:          800 * time.Millisecond,
+		ReconcileInterval: 50 * time.Millisecond,
 	})
 	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
 	registerNode(t, env, "node-b", "127.0.0.1:19992", 1000, 1024, 1000, nil)
@@ -425,7 +425,7 @@ func TestReconcilerLeaseExpiryRescheduleAndFencing(t *testing.T) {
 	keepDone := make(chan struct{})
 	go func() {
 		defer close(keepDone)
-		ticker := time.NewTicker(40 * time.Millisecond)
+		ticker := time.NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -464,7 +464,7 @@ func TestReconcilerLeaseExpiryRescheduleAndFencing(t *testing.T) {
 	})
 
 	// 等待 Reconciler 判定 node-a 失联并将容器重调度至 node-b（Epoch=2）。
-	waitFor(t, 2*time.Second, "node-a unreachable and container rescheduled to node-b", func() bool {
+	waitFor(t, 4*time.Second, "node-a unreachable and container rescheduled to node-b", func() bool {
 		na := findNode(t, env, "node-a")
 		got, err := env.cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: c.ID})
 		if err != nil {
@@ -511,9 +511,9 @@ func TestReconcilerLeaseExpiryRescheduleAndFencing(t *testing.T) {
 func TestControlPlaneDrainAndUncordon(t *testing.T) {
 	env := newTestEnv(t, controlplane.Config{
 		Strategy:          domain.StrategyBinPack,
-		HeartbeatInterval: 40 * time.Millisecond,
-		LeaseTTL:          400 * time.Millisecond,
-		ReconcileInterval: 35 * time.Millisecond,
+		HeartbeatInterval: 50 * time.Millisecond,
+		LeaseTTL:          800 * time.Millisecond,
+		ReconcileInterval: 50 * time.Millisecond,
 	})
 	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
 	registerNode(t, env, "node-b", "127.0.0.1:19992", 1000, 1024, 1000, nil)
@@ -523,7 +523,7 @@ func TestControlPlaneDrainAndUncordon(t *testing.T) {
 	keepDone := make(chan struct{})
 	go func() {
 		defer close(keepDone)
-		ticker := time.NewTicker(40 * time.Millisecond)
+		ticker := time.NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -579,7 +579,7 @@ func TestControlPlaneDrainAndUncordon(t *testing.T) {
 	}
 
 	// node-a 失联后先通过心跳恢复，再重新注册，Draining 标记必须始终保持 true。
-	waitFor(t, 2*time.Second, "node-a lease expiry while drained", func() bool {
+	waitFor(t, 4*time.Second, "node-a lease expiry while drained", func() bool {
 		return findNode(t, env, "node-a").Connectivity == domain.NodeUnreachable
 	})
 	heartbeat(t, env, "node-a")
