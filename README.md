@@ -60,7 +60,7 @@
 
 - **数据目录文件**：
   - `state.wal`：追加写预写日志（每次提交写入完整实体快照并 `fsync`）。
-  - `snapshot.json`：原子压缩快照（写临时文件 -> `fsync` -> `rename` 覆盖）。
+  - `state.snap`：原子压缩快照（写 `state.snap.tmp` -> `fsync` -> `rename` 覆盖 `state.snap`）。
 - **WAL 单帧二进制格式（大端序）**：
 
 ```text

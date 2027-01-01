@@ -46,6 +46,11 @@ func main() {
 	}
 }
 
+// clientDialer 封装按需延迟拨号控制面的回调函数，返回 gRPC 客户端与连接关闭函数。
+// 将拨号延后到子命令分发、flag 解析和本地参数校验均通过之后执行，
+// 避免在控制面不可达时因 typo、-h 帮助查询或缺参/错参白白阻塞 5s 拨号超时。
+type clientDialer func() (apiv1.ControlPlaneServiceClient, func(), error)
+
 func run(args []string, stdout, stderr io.Writer) error {
 	root := flag.NewFlagSet("railctl", flag.ContinueOnError)
 	root.SetOutput(stderr)
@@ -64,40 +69,55 @@ func run(args []string, stdout, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer dialCancel()
-	cc, err := apiv1.Dial(dialCtx, *masterAddr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
-	if err != nil {
-		return fmt.Errorf("dial master %s: %w", *masterAddr, err)
+	// 延迟构造拨号闭包：先让各子命令完成 flag 解析与参数合法性检查，
+	// 仅在真正准备发起 RPC 请求时才建立 gRPC 连接。
+	dial := func() (apiv1.ControlPlaneServiceClient, func(), error) {
+		dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer dialCancel()
+		cc, err := apiv1.Dial(dialCtx, *masterAddr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
+		if err != nil {
+			return nil, nil, fmt.Errorf("dial master %s: %w", *masterAddr, err)
+		}
+		return apiv1.NewControlPlaneServiceClient(cc), func() { _ = cc.Close() }, nil
 	}
-	defer cc.Close()
 
-	client := apiv1.NewControlPlaneServiceClient(cc)
 	switch sub {
 	case "create":
-		return cmdCreate(ctx, client, subArgs, stdout, stderr)
+		return cmdCreate(ctx, dial, subArgs, stdout, stderr)
 	case "get":
-		return cmdGet(ctx, client, subArgs, stdout)
+		return cmdGet(ctx, dial, subArgs, stdout, stderr)
 	case "list":
-		return cmdList(ctx, client, subArgs, stdout, stderr)
+		return cmdList(ctx, dial, subArgs, stdout, stderr)
 	case "stop":
-		return cmdStop(ctx, client, subArgs, stdout, stderr)
+		return cmdStop(ctx, dial, subArgs, stdout, stderr)
 	case "start":
-		return cmdStart(ctx, client, subArgs, stdout)
+		return cmdStart(ctx, dial, subArgs, stdout, stderr)
 	case "delete":
-		return cmdDelete(ctx, client, subArgs, stdout)
+		return cmdDelete(ctx, dial, subArgs, stdout, stderr)
 	case "logs":
-		return cmdLogs(ctx, client, subArgs, stdout, stderr)
+		return cmdLogs(ctx, dial, subArgs, stdout, stderr)
 	case "nodes":
-		return cmdNodes(ctx, client, subArgs, stdout, stderr)
+		return cmdNodes(ctx, dial, subArgs, stdout, stderr)
 	case "drain":
-		return cmdDrain(ctx, client, subArgs, stdout, stderr)
+		return cmdDrain(ctx, dial, subArgs, stdout, stderr)
 	case "uncordon":
-		return cmdUncordon(ctx, client, subArgs, stdout)
+		return cmdUncordon(ctx, dial, subArgs, stdout, stderr)
 	default:
 		printUsage(stderr)
 		return fmt.Errorf("unknown subcommand %q", sub)
 	}
+}
+
+// withControlPlaneClient 在本地校验通过后执行延迟拨号，并在回调返回后释放 gRPC 连接。
+func withControlPlaneClient(dial clientDialer, fn func(apiv1.ControlPlaneServiceClient) error) error {
+	client, cleanup, err := dial()
+	if err != nil {
+		return err
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	return fn(client)
 }
 
 func printUsage(w io.Writer) {
@@ -105,7 +125,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "子命令: create, get, list, stop, start, delete, logs, nodes, drain, uncordon")
 }
 
-func cmdCreate(ctx context.Context, client apiv1.ControlPlaneServiceClient, args []string, stdout, stderr io.Writer) error {
+func cmdCreate(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	image := fs.String("image", "", "镜像名称（必填）")
@@ -158,42 +178,47 @@ func cmdCreate(ctx context.Context, client apiv1.ControlPlaneServiceClient, args
 		resolvedMaxRestarts = 0
 	}
 
-	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-	defer cancel()
-	resp, err := client.CreateContainer(rpcCtx, &apiv1.CreateContainerReq{
-		IdempotencyKey: *idempotencyKey,
-		Name:           *name,
-		FailFast:       *failFast,
-		Spec: domain.ContainerSpec{
-			Image:         *image,
-			Command:       cmdSlice,
-			Resources:     domain.ResourceSpec{CPUMillis: *cpu, MemoryMB: *mem, DiskMB: *disk},
-			Ports:         ports,
-			NodeSelector:  selector,
-			RestartPolicy: policy,
-			MaxRestarts:   resolvedMaxRestarts,
-		},
+	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+		defer cancel()
+		resp, err := client.CreateContainer(rpcCtx, &apiv1.CreateContainerReq{
+			IdempotencyKey: *idempotencyKey,
+			Name:           *name,
+			FailFast:       *failFast,
+			Spec: domain.ContainerSpec{
+				Image:         *image,
+				Command:       cmdSlice,
+				Resources:     domain.ResourceSpec{CPUMillis: *cpu, MemoryMB: *mem, DiskMB: *disk},
+				Ports:         ports,
+				NodeSelector:  selector,
+				RestartPolicy: policy,
+				MaxRestarts:   resolvedMaxRestarts,
+			},
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(stdout, resp.Container)
 	})
+}
+
+func cmdGet(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+	id, err := parseSingleIDSubcommand("get", args, "usage: railctl get <container-id>", stderr)
 	if err != nil {
 		return err
 	}
-	return printJSON(stdout, resp.Container)
+	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+		defer cancel()
+		resp, err := client.GetContainer(rpcCtx, &apiv1.GetContainerReq{ID: id})
+		if err != nil {
+			return err
+		}
+		return printJSON(stdout, resp.Container)
+	})
 }
 
-func cmdGet(ctx context.Context, client apiv1.ControlPlaneServiceClient, args []string, stdout io.Writer) error {
-	if len(args) != 1 {
-		return errors.New("usage: railctl get <container-id>")
-	}
-	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-	defer cancel()
-	resp, err := client.GetContainer(rpcCtx, &apiv1.GetContainerReq{ID: args[0]})
-	if err != nil {
-		return err
-	}
-	return printJSON(stdout, resp.Container)
-}
-
-func cmdList(ctx context.Context, client apiv1.ControlPlaneServiceClient, args []string, stdout, stderr io.Writer) error {
+func cmdList(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	nodeID := fs.String("node", "", "按节点 ID 过滤")
@@ -203,24 +228,26 @@ func cmdList(ctx context.Context, client apiv1.ControlPlaneServiceClient, args [
 		return err
 	}
 
-	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-	defer cancel()
-	resp, err := client.ListContainers(rpcCtx, &apiv1.ListContainersReq{
-		NodeID:       *nodeID,
-		DesiredState: domain.DesiredState(*desired),
-		ActualState:  domain.ActualState(*actual),
+	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+		defer cancel()
+		resp, err := client.ListContainers(rpcCtx, &apiv1.ListContainersReq{
+			NodeID:       *nodeID,
+			DesiredState: domain.DesiredState(*desired),
+			ActualState:  domain.ActualState(*actual),
+		})
+		if err != nil {
+			return err
+		}
+		items := resp.Containers
+		if items == nil {
+			items = []domain.ContainerRecord{}
+		}
+		return printJSON(stdout, items)
 	})
-	if err != nil {
-		return err
-	}
-	items := resp.Containers
-	if items == nil {
-		items = []domain.ContainerRecord{}
-	}
-	return printJSON(stdout, items)
 }
 
-func cmdStop(ctx context.Context, client apiv1.ControlPlaneServiceClient, args []string, stdout, stderr io.Writer) error {
+func cmdStop(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	grace := fs.Int64("grace", 0, "优雅停止超时秒数（<=0 使用服务端默认值）")
@@ -229,42 +256,50 @@ func cmdStop(ctx context.Context, client apiv1.ControlPlaneServiceClient, args [
 		return err
 	}
 
-	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-	defer cancel()
-	resp, err := client.StopContainer(rpcCtx, &apiv1.StopContainerReq{ID: id, GracePeriodSec: *grace})
+	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+		defer cancel()
+		resp, err := client.StopContainer(rpcCtx, &apiv1.StopContainerReq{ID: id, GracePeriodSec: *grace})
+		if err != nil {
+			return err
+		}
+		return printJSON(stdout, resp.Container)
+	})
+}
+
+func cmdStart(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+	id, err := parseSingleIDSubcommand("start", args, "usage: railctl start <container-id>", stderr)
 	if err != nil {
 		return err
 	}
-	return printJSON(stdout, resp.Container)
+	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+		defer cancel()
+		resp, err := client.StartContainer(rpcCtx, &apiv1.StartContainerReq{ID: id})
+		if err != nil {
+			return err
+		}
+		return printJSON(stdout, resp.Container)
+	})
 }
 
-func cmdStart(ctx context.Context, client apiv1.ControlPlaneServiceClient, args []string, stdout io.Writer) error {
-	if len(args) != 1 {
-		return errors.New("usage: railctl start <container-id>")
-	}
-	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-	defer cancel()
-	resp, err := client.StartContainer(rpcCtx, &apiv1.StartContainerReq{ID: args[0]})
+func cmdDelete(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+	id, err := parseSingleIDSubcommand("delete", args, "usage: railctl delete <container-id>", stderr)
 	if err != nil {
 		return err
 	}
-	return printJSON(stdout, resp.Container)
+	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+		defer cancel()
+		resp, err := client.DeleteContainer(rpcCtx, &apiv1.DeleteContainerReq{ID: id})
+		if err != nil {
+			return err
+		}
+		return printJSON(stdout, resp.Container)
+	})
 }
 
-func cmdDelete(ctx context.Context, client apiv1.ControlPlaneServiceClient, args []string, stdout io.Writer) error {
-	if len(args) != 1 {
-		return errors.New("usage: railctl delete <container-id>")
-	}
-	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-	defer cancel()
-	resp, err := client.DeleteContainer(rpcCtx, &apiv1.DeleteContainerReq{ID: args[0]})
-	if err != nil {
-		return err
-	}
-	return printJSON(stdout, resp.Container)
-}
-
-func cmdLogs(ctx context.Context, client apiv1.ControlPlaneServiceClient, args []string, stdout, stderr io.Writer) error {
+func cmdLogs(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	follow := fs.Bool("f", false, "实时追尾日志")
@@ -274,70 +309,74 @@ func cmdLogs(ctx context.Context, client apiv1.ControlPlaneServiceClient, args [
 		return err
 	}
 
-	// follow=true 时绑定可被 SIGINT/SIGTERM 取消的父上下文，避免人为超时截断实时日志流。
-	streamCtx := ctx
-	var cancel context.CancelFunc
-	if !*follow {
-		streamCtx, cancel = context.WithTimeout(ctx, defaultRPCTimeout)
-		defer cancel()
-	}
-
-	stream, err := client.StreamContainerLogs(streamCtx, &apiv1.StreamLogsReq{
-		ContainerID: id,
-		Follow:      *follow,
-		Tail:        *tail,
-	})
-	if err != nil {
-		return err
-	}
-	for {
-		entry, recvErr := stream.Recv()
-		if errors.Is(recvErr, io.EOF) {
-			return nil
+	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+		// follow=true 时绑定可被 SIGINT/SIGTERM 取消的父上下文，避免人为超时截断实时日志流。
+		streamCtx := ctx
+		var cancel context.CancelFunc
+		if !*follow {
+			streamCtx, cancel = context.WithTimeout(ctx, defaultRPCTimeout)
+			defer cancel()
 		}
-		if recvErr != nil {
-			if ctx.Err() != nil {
+
+		stream, err := client.StreamContainerLogs(streamCtx, &apiv1.StreamLogsReq{
+			ContainerID: id,
+			Follow:      *follow,
+			Tail:        *tail,
+		})
+		if err != nil {
+			return err
+		}
+		for {
+			entry, recvErr := stream.Recv()
+			if errors.Is(recvErr, io.EOF) {
 				return nil
 			}
-			return recvErr
+			if recvErr != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return recvErr
+			}
+			fmt.Fprintf(stdout, "[%s] [%s] %s\n", entry.Timestamp.Format(time.RFC3339), entry.Stream, entry.Line)
 		}
-		fmt.Fprintf(stdout, "[%s] [%s] %s\n", entry.Timestamp.Format(time.RFC3339), entry.Stream, entry.Line)
-	}
+	})
 }
 
-func cmdNodes(ctx context.Context, client apiv1.ControlPlaneServiceClient, args []string, stdout, stderr io.Writer) error {
+func cmdNodes(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("nodes", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-	defer cancel()
-	resp, err := client.ListNodes(rpcCtx, &apiv1.ListNodesReq{})
-	if err != nil {
-		return err
-	}
+	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+		defer cancel()
+		resp, err := client.ListNodes(rpcCtx, &apiv1.ListNodesReq{})
+		if err != nil {
+			return err
+		}
 
-	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NODE_ID\tADDRESS\tCONNECTIVITY\tDRAINING\tCPU(alloc/cap)\tMEM(alloc/cap)\tDISK(alloc/cap)\tPORTS\tLABELS")
-	for _, n := range resp.Nodes {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%t\t%d/%d\t%d/%d\t%d/%d\t%d-%d(%d used)\t%s\n",
-			n.ID,
-			n.Address,
-			n.Connectivity,
-			n.Draining,
-			n.Allocated.CPUMillis, n.Capacity.CPUMillis,
-			n.Allocated.MemoryMB, n.Capacity.MemoryMB,
-			n.Allocated.DiskMB, n.Capacity.DiskMB,
-			n.PortRangeStart, n.PortRangeEnd, len(n.AllocatedPorts),
-			formatLabels(n.Labels),
-		)
-	}
-	return tw.Flush()
+		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "NODE_ID\tADDRESS\tCONNECTIVITY\tDRAINING\tCPU(alloc/cap)\tMEM(alloc/cap)\tDISK(alloc/cap)\tPORTS\tLABELS")
+		for _, n := range resp.Nodes {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%t\t%d/%d\t%d/%d\t%d/%d\t%d-%d(%d used)\t%s\n",
+				n.ID,
+				n.Address,
+				n.Connectivity,
+				n.Draining,
+				n.Allocated.CPUMillis, n.Capacity.CPUMillis,
+				n.Allocated.MemoryMB, n.Capacity.MemoryMB,
+				n.Allocated.DiskMB, n.Capacity.DiskMB,
+				n.PortRangeStart, n.PortRangeEnd, len(n.AllocatedPorts),
+				formatLabels(n.Labels),
+			)
+		}
+		return tw.Flush()
+	})
 }
 
-func cmdDrain(ctx context.Context, client apiv1.ControlPlaneServiceClient, args []string, stdout, stderr io.Writer) error {
+func cmdDrain(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("drain", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	evict := fs.Bool("evict", true, "是否立即驱逐节点上的运行容器并触发迁移重调度")
@@ -346,26 +385,48 @@ func cmdDrain(ctx context.Context, client apiv1.ControlPlaneServiceClient, args 
 		return err
 	}
 
-	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-	defer cancel()
-	resp, err := client.DrainNode(rpcCtx, &apiv1.DrainNodeReq{NodeID: nodeID, Evict: *evict})
-	if err != nil {
-		return err
-	}
-	return printJSON(stdout, resp.Node)
+	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+		defer cancel()
+		resp, err := client.DrainNode(rpcCtx, &apiv1.DrainNodeReq{NodeID: nodeID, Evict: *evict})
+		if err != nil {
+			return err
+		}
+		return printJSON(stdout, resp.Node)
+	})
 }
 
-func cmdUncordon(ctx context.Context, client apiv1.ControlPlaneServiceClient, args []string, stdout io.Writer) error {
-	if len(args) != 1 {
-		return errors.New("usage: railctl uncordon <node-id>")
-	}
-	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-	defer cancel()
-	resp, err := client.UncordonNode(rpcCtx, &apiv1.UncordonNodeReq{NodeID: args[0]})
+func cmdUncordon(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+	nodeID, err := parseSingleIDSubcommand("uncordon", args, "usage: railctl uncordon <node-id>", stderr)
 	if err != nil {
 		return err
 	}
-	return printJSON(stdout, resp.Node)
+	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+		defer cancel()
+		resp, err := client.UncordonNode(rpcCtx, &apiv1.UncordonNodeReq{NodeID: nodeID})
+		if err != nil {
+			return err
+		}
+		return printJSON(stdout, resp.Node)
+	})
+}
+
+// parseSingleIDSubcommand 为仅接收单个位置参数（<id>）的子命令解析 flag（如 -h）并校验参数个数，
+// 防止将 -h 等 flag 当作 ID 直接发起远程拨号。
+func parseSingleIDSubcommand(name string, args []string, usage string, stderr io.Writer) (string, error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, usage)
+	}
+	if err := fs.Parse(args); err != nil {
+		return "", err
+	}
+	if fs.NArg() != 1 {
+		return "", errors.New(usage)
+	}
+	return fs.Arg(0), nil
 }
 
 // parseSubcommandWithID 兼容 `<id> [flags]` 与 `[flags] <id>` 两种常见 CLI 参数顺序，
