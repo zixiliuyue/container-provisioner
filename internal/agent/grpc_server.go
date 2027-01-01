@@ -173,17 +173,28 @@ func (s *grpcServer) StreamLogs(req *apiv1.StreamLogsReq, stream apiv1.NodeAgent
 	}
 
 	if req.Tail > 0 && !req.Follow {
-		// 非 follow 模式采用固定容量 Tail 的环形缓冲保留末尾记录，内存严格受 O(Tail) 约束，
-		// 避免长运行容器在历史日志全量缓存时造成内存暴涨。
-		ring := make([]runtime.LogLine, req.Tail)
-		var start, count int
+		// 对非 follow 模式的 Tail 施加硬上限并按需扩容，防止超大 req.Tail（如 1<<30）一次性预分配巨型切片触发 OOM。
+		const (
+			maxTailLines = 10000
+			initRingCap  = 64
+		)
+		tailLimit := req.Tail
+		if tailLimit > maxTailLines {
+			tailLimit = maxTailLines
+		}
+		initCap := tailLimit
+		if initCap > initRingCap {
+			initCap = initRingCap
+		}
+		ring := make([]runtime.LogLine, 0, initCap)
+		var start int
 		for {
 			select {
 			case <-ctx.Done():
 				return status.FromContextError(ctx.Err()).Err()
 			case line, ok := <-ch:
 				if !ok {
-					for i := 0; i < count; i++ {
+					for i := 0; i < len(ring); i++ {
 						entry := ring[(start+i)%len(ring)]
 						if err := stream.Send(&apiv1.LogEntry{
 							Timestamp: entry.Timestamp,
@@ -195,12 +206,11 @@ func (s *grpcServer) StreamLogs(req *apiv1.StreamLogsReq, stream apiv1.NodeAgent
 					}
 					return nil
 				}
-				if count < len(ring) {
-					ring[(start+count)%len(ring)] = line
-					count++
+				if len(ring) < tailLimit {
+					ring = append(ring, line)
 				} else {
 					ring[start] = line
-					start = (start + 1) % len(ring)
+					start = (start + 1) % tailLimit
 				}
 			}
 		}

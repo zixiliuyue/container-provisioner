@@ -813,9 +813,27 @@ func TestControlPlaneHeartbeatPortConflict(t *testing.T) {
 			ActualState: domain.ActualRunning,
 		},
 		apiv1.ContainerStatusReport{
+			ContainerID: c2Resp.Container.ID,
+			Epoch:       c2Resp.Container.PlacementEpoch,
+			ActualState: domain.ActualRunning,
+			Pid:         7777,
+		},
+	)
+	if len(hb.FenceStops) != 0 {
+		t.Fatalf("expected no FenceStop before conflict, got %+v", hb.FenceStops)
+	}
+
+	hb = heartbeat(t, env, "node-a",
+		apiv1.ContainerStatusReport{
+			ContainerID: c1Resp.Container.ID,
+			Epoch:       c1Resp.Container.PlacementEpoch,
+			ActualState: domain.ActualRunning,
+		},
+		apiv1.ContainerStatusReport{
 			ContainerID:   c2Resp.Container.ID,
 			Epoch:         c2Resp.Container.PlacementEpoch,
 			ActualState:   domain.ActualRunning,
+			Pid:           7777,
 			AssignedPorts: []domain.PortMapping{{ContainerPort: 80, HostPort: 20005, Protocol: "tcp"}},
 		},
 	)
@@ -828,6 +846,9 @@ func TestControlPlaneHeartbeatPortConflict(t *testing.T) {
 	}
 	if gotC2.Container.ActualState != domain.ActualFailed || gotC2.Container.StatusMessage == "" {
 		t.Fatalf("expected c2 ActualFailed with conflict message, got %+v", gotC2.Container)
+	}
+	if gotC2.Container.Pid != 0 {
+		t.Fatalf("expected conflicting container c2 Pid reset to 0, got %d", gotC2.Container.Pid)
 	}
 	nodeA := findNode(t, env, "node-a")
 	if nodeA.AllocatedPorts[20005] != c1Resp.Container.ID {
@@ -1295,5 +1316,287 @@ func TestControlPlaneStreamLogsCancelNoLeak(t *testing.T) {
 	case <-agentStub.exited:
 	case <-time.After(1 * time.Second):
 		t.Fatalf("agent StreamLogs stub did not exit after cancel")
+	}
+}
+
+// TestControlPlaneStartContainerRaceWithStoppedHeartbeat 回归验证 StartContainer 并发遭遇连续
+// ActualStopped(Message="stopped") 心跳时，不会因版本冲突吞错或遗留未调度终态，每次唤醒必定递增 PlacementEpoch。
+func TestControlPlaneStartContainerRaceWithStoppedHeartbeat(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{Strategy: domain.StrategyBinPack})
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
+
+	ctx := context.Background()
+	created, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "start-race",
+		Spec: domain.ContainerSpec{
+			Image:     "app:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 300, MemoryMB: 128, DiskMB: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+	ctrID := created.Container.ID
+	expectedEpoch := created.Container.PlacementEpoch
+
+	const rounds = 25
+	for i := 0; i < rounds; i++ {
+		heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+			ContainerID: ctrID,
+			Epoch:       expectedEpoch,
+			ActualState: domain.ActualRunning,
+		})
+		if _, err := env.cpClient.StopContainer(ctx, &apiv1.StopContainerReq{ID: ctrID}); err != nil {
+			t.Fatalf("round %d StopContainer failed: %v", i, err)
+		}
+		heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+			ContainerID: ctrID,
+			Epoch:       expectedEpoch,
+			ActualState: domain.ActualStopped,
+			Message:     "stopped",
+		})
+
+		stopHB := make(chan struct{})
+		var hbWG sync.WaitGroup
+		hbWG.Add(1)
+		go func(ep uint64) {
+			defer hbWG.Done()
+			for {
+				select {
+				case <-stopHB:
+					return
+				default:
+					// 模拟 Agent 在 StartContainer 两次 WAL 事务间隙持续发送滞后 Stopped 心跳。
+					_, _ = env.agentClient.Heartbeat(context.Background(), &apiv1.HeartbeatReq{
+						NodeID: "node-a",
+						Containers: []apiv1.ContainerStatusReport{{
+							ContainerID: ctrID,
+							Epoch:       ep,
+							ActualState: domain.ActualStopped,
+							Message:     "stopped",
+						}},
+					})
+				}
+			}
+		}(expectedEpoch)
+
+		// 略微让出调度使并发心跳协程先进入抢占窗口。
+		time.Sleep(2 * time.Millisecond)
+		started, startErr := env.cpClient.StartContainer(ctx, &apiv1.StartContainerReq{ID: ctrID})
+		close(stopHB)
+		hbWG.Wait()
+
+		if startErr != nil {
+			t.Fatalf("round %d StartContainer failed: %v", i, startErr)
+		}
+		if started.Container.PlacementEpoch != expectedEpoch+1 {
+			t.Fatalf("round %d expected PlacementEpoch=%d, got %d (state=%s/%s msg=%q)",
+				i, expectedEpoch+1, started.Container.PlacementEpoch,
+				started.Container.DesiredState, started.Container.ActualState, started.Container.StatusMessage)
+		}
+		if started.Container.DesiredState != domain.DesiredRunning || started.Container.ActualState != domain.ActualScheduled {
+			t.Fatalf("round %d expected DesiredRunning/ActualScheduled, got %+v", i, started.Container)
+		}
+		expectedEpoch = started.Container.PlacementEpoch
+	}
+}
+
+// TestControlPlaneStartContainerInsufficientCapacityParksPending 回归验证集群满载时
+// StartContainer 将容器推进为 ActualPending 并释放原节点残留 DiskMB，容量恢复后由 Reconciler 自动唤醒调度。
+func TestControlPlaneStartContainerInsufficientCapacityParksPending(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{
+		Strategy:          domain.StrategyBinPack,
+		HeartbeatInterval: 40 * time.Millisecond,
+		LeaseTTL:          3 * time.Second,
+		ReconcileInterval: 40 * time.Millisecond,
+	})
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
+
+	ctx := context.Background()
+	c1Resp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "target",
+		Spec: domain.ContainerSpec{
+			Image:     "app:target",
+			Resources: domain.ResourceSpec{CPUMillis: 600, MemoryMB: 256, DiskMB: 200},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer c1 failed: %v", err)
+	}
+	c1 := c1Resp.Container
+	heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+		ContainerID: c1.ID,
+		Epoch:       c1.PlacementEpoch,
+		ActualState: domain.ActualRunning,
+		Pid:         1234,
+	})
+	if _, err := env.cpClient.StopContainer(ctx, &apiv1.StopContainerReq{ID: c1.ID}); err != nil {
+		t.Fatalf("StopContainer c1 failed: %v", err)
+	}
+	heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+		ContainerID: c1.ID,
+		Epoch:       c1.PlacementEpoch,
+		ActualState: domain.ActualStopped,
+		ExitCode:    143,
+		Message:     "stopped",
+	})
+
+	// 占满 node-a 剩余 CPU。
+	fillerResp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "filler",
+		Spec: domain.ContainerSpec{
+			Image:     "app:filler",
+			Resources: domain.ResourceSpec{CPUMillis: 600, MemoryMB: 256, DiskMB: 200},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer filler failed: %v", err)
+	}
+
+	// 满载下唤醒 c1：不得滞留在 {DesiredRunning, ActualStopped}，应推进为 Pending 并释放原节点 DiskMB。
+	startResp, err := env.cpClient.StartContainer(ctx, &apiv1.StartContainerReq{ID: c1.ID})
+	if err != nil {
+		t.Fatalf("StartContainer under full capacity failed: %v", err)
+	}
+	got := startResp.Container
+	if got.DesiredState != domain.DesiredRunning ||
+		got.ActualState != domain.ActualPending ||
+		got.NodeID != "" ||
+		len(got.AssignedPorts) != 0 ||
+		got.Pid != 0 ||
+		got.ExitCode != 0 ||
+		got.StatusMessage != "insufficient capacity" {
+		t.Fatalf("expected c1 parked as Pending with cleared fields, got %+v", got)
+	}
+	nodeA := findNode(t, env, "node-a")
+	if nodeA.Allocated.DiskMB != 200 {
+		t.Fatalf("expected c1 retained DiskMB released when parked Pending (only filler=200), got %+v", nodeA.Allocated)
+	}
+
+	// 删除 filler 释放容量后，Reconciler.SchedulePending 应自动重新调度 c1 并递增 Epoch。
+	if _, err := env.cpClient.DeleteContainer(ctx, &apiv1.DeleteContainerReq{ID: fillerResp.Container.ID}); err != nil {
+		t.Fatalf("DeleteContainer filler failed: %v", err)
+	}
+	// Agent 心跳不再上报 filler，确认清理完成并释放资源。
+	heartbeat(t, env, "node-a")
+
+	waitFor(t, 2*time.Second, "c1 auto-rescheduled by reconciler after capacity freed", func() bool {
+		resp, getErr := env.cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: c1.ID})
+		return getErr == nil &&
+			resp.Container.ActualState == domain.ActualScheduled &&
+			resp.Container.NodeID == "node-a" &&
+			resp.Container.PlacementEpoch == c1.PlacementEpoch+1
+	})
+}
+
+// TestControlPlaneHeartbeatRejectsOfflineNode 回归验证已优雅下线（NodeOffline）的节点
+// 拒绝被在途延迟心跳复活为 NodeReady，而是返回 codes.NotFound 促使存活节点重走 RegisterNode。
+func TestControlPlaneHeartbeatRejectsOfflineNode(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{Strategy: domain.StrategyBinPack})
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
+
+	ctx := context.Background()
+	if _, err := env.agentClient.DeregisterNode(ctx, &apiv1.DeregisterNodeReq{NodeID: "node-a"}); err != nil {
+		t.Fatalf("DeregisterNode failed: %v", err)
+	}
+
+	_, err := env.agentClient.Heartbeat(ctx, &apiv1.HeartbeatReq{NodeID: "node-a"})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("expected codes.NotFound for heartbeat from NodeOffline node, got %v", err)
+	}
+	if na := findNode(t, env, "node-a"); na.Connectivity != domain.NodeOffline {
+		t.Fatalf("expected node-a to remain NodeOffline, got %s", na.Connectivity)
+	}
+
+	// 若节点进程实际重启恢复，可通过 RegisterNode 显式重新上线。
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
+	if na := findNode(t, env, "node-a"); na.Connectivity != domain.NodeReady {
+		t.Fatalf("expected node-a Ready after RegisterNode, got %s", na.Connectivity)
+	}
+}
+
+type slowStopAgentService struct {
+	delay     time.Duration
+	started   chan struct{}
+	done      chan struct{}
+	ctxErrAt  error
+	mu        sync.Mutex
+	onceStart sync.Once
+	onceDone  sync.Once
+}
+
+func (s *slowStopAgentService) DispatchContainer(context.Context, *apiv1.DispatchReq) (*apiv1.AckResp, error) {
+	return &apiv1.AckResp{Accepted: true}, nil
+}
+
+func (s *slowStopAgentService) StopContainer(ctx context.Context, _ *apiv1.StopReq) (*apiv1.AckResp, error) {
+	s.onceStart.Do(func() { close(s.started) })
+	timer := time.NewTimer(s.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	s.mu.Lock()
+	s.ctxErrAt = ctx.Err()
+	s.mu.Unlock()
+	s.onceDone.Do(func() { close(s.done) })
+	return &apiv1.AckResp{Accepted: true}, nil
+}
+
+func (s *slowStopAgentService) StreamLogs(*apiv1.StreamLogsReq, apiv1.NodeAgentService_StreamLogsServer) error {
+	return nil
+}
+
+// TestControlPlaneStopAsyncTimeoutExceedsDefaultGrace 验证默认 GracePeriodSec=0 下 stopAsync 不会在 2s
+// 宽限期满之前取消 RPC 上下文，给 Agent 留出 SIGTERM->SIGKILL 升级与收尾时间。
+func TestControlPlaneStopAsyncTimeoutExceedsDefaultGrace(t *testing.T) {
+	stub := &slowStopAgentService{
+		delay:   2300 * time.Millisecond,
+		started: make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen stub agent failed: %v", err)
+	}
+	agentGS := apiv1.NewServer()
+	apiv1.RegisterNodeAgentServiceServer(agentGS, stub)
+	go func() { _ = agentGS.Serve(agentLis) }()
+	defer agentGS.Stop()
+
+	env := newTestEnv(t, controlplane.Config{Strategy: domain.StrategyBinPack})
+	registerNode(t, env, "node-a", agentLis.Addr().String(), 1000, 1024, 1000, nil)
+
+	ctx := context.Background()
+	created, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "slow-stop",
+		Spec: domain.ContainerSpec{
+			Image:     "app:slow",
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+
+	if _, err := env.cpClient.StopContainer(ctx, &apiv1.StopContainerReq{ID: created.Container.ID}); err != nil {
+		t.Fatalf("StopContainer failed: %v", err)
+	}
+	select {
+	case <-stub.started:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for stopAsync RPC to arrive")
+	}
+	select {
+	case <-stub.done:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for slow StopContainer stub to complete")
+	}
+	stub.mu.Lock()
+	ctxErr := stub.ctxErrAt
+	stub.mu.Unlock()
+	if ctxErr != nil {
+		t.Fatalf("expected stopAsync ctx alive after 2.3s (default grace 2s + 2s margin), got %v", ctxErr)
 	}
 }

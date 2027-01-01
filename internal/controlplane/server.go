@@ -31,6 +31,7 @@ const (
 	defaultCompactThreshold  = 128
 	defaultMaxRestarts       = 3
 	defaultAgentPushTimeout  = 2 * time.Second
+	defaultStopGracePeriod   = 2 * time.Second
 	maxCASRetries            = 8
 )
 
@@ -41,6 +42,8 @@ var (
 	errFenced = errors.New("report fenced by newer placement")
 	// errDeleted 表示 CAS 重读最新记录后发现容器已处于 DesiredDeleted，需转为下发 deleted 围栏指令。
 	errDeleted = errors.New("container is marked deleted")
+	// errNodeOffline 表示节点已优雅下线，拒绝在途延迟心跳将其复活为 NodeReady。
+	errNodeOffline = errors.New("node is offline")
 	// errPrecondition 用于将领域前置条件违例统一映射为 gRPC FailedPrecondition。
 	errPrecondition = errors.New("precondition failed")
 
@@ -148,16 +151,18 @@ func (s *Server) ServeListener(ctx context.Context, lis net.Listener) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	gs := apiv1.NewServer()
+	// 先完成全部服务注册再写入 s.grpcServer，防止并发 Stop() 调用 gs.Stop() 与 RegisterService 竞态。
+	s.RegisterOnGRPC(gs)
+
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
 		return errors.New("controlplane server is stopped")
 	}
-	gs := apiv1.NewServer()
 	s.grpcServer = gs
 	s.mu.Unlock()
 
-	s.RegisterOnGRPC(gs)
 	s.StartReconciler(ctx)
 
 	serveDone := make(chan struct{})
@@ -408,22 +413,69 @@ func (s *Server) StartContainer(_ context.Context, req *apiv1.StartContainerReq)
 		return nil, mapMutationErr(err, "start container", req.ID)
 	}
 
-	scheduledRec, scheduled, schedErr := s.scheduler.ScheduleOne(req.ID)
-	if schedErr != nil {
+	var (
+		scheduledRec domain.ContainerRecord
+		scheduled    bool
+		schedErr     error
+	)
+	// 对 ScheduleOne 的 ErrVersionConflict 做有界重试，避免并发心跳或短暂状态变更导致吞错返回旧 Epoch。
+	for i := 0; i < maxCASRetries; i++ {
+		scheduledRec, scheduled, schedErr = s.scheduler.ScheduleOne(req.ID)
+		if schedErr == nil {
+			break
+		}
 		if errors.Is(schedErr, store.ErrCompactFailed) {
 			log.Printf("controlplane: auto compact failed after start-scheduling container %s: %v", req.ID, schedErr)
-		} else if errors.Is(schedErr, store.ErrVersionConflict) {
-			if latest, getErr := s.store.GetContainer(req.ID); getErr == nil {
+			break
+		}
+		if errors.Is(schedErr, store.ErrVersionConflict) {
+			latest, getErr := s.store.GetContainer(req.ID)
+			if getErr != nil {
+				if errors.Is(getErr, store.ErrNotFound) {
+					return nil, status.Errorf(codes.NotFound, "container %s not found", req.ID)
+				}
+				return nil, status.Errorf(codes.Internal, "get container %s after schedule conflict: %v", req.ID, getErr)
+			}
+			// 若已被并发改离 DesiredRunning 或已进入活跃调度/运行态，直接返回最新记录避免重复调度。
+			if latest.DesiredState != domain.DesiredRunning || isDesiredActiveState(latest.ActualState) {
 				return &apiv1.ContainerResp{Container: latest}, nil
 			}
-			return nil, status.Errorf(codes.Aborted, "schedule container %s conflict: %v", req.ID, schedErr)
-		} else {
-			return nil, status.Errorf(codes.Internal, "schedule container %s: %v", req.ID, schedErr)
+			continue
 		}
+		if errors.Is(schedErr, store.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "container %s not found", req.ID)
+		}
+		return nil, status.Errorf(codes.Internal, "schedule container %s: %v", req.ID, schedErr)
+	}
+	if errors.Is(schedErr, store.ErrVersionConflict) {
+		return nil, status.Errorf(codes.Aborted, "schedule container %s conflict: %v", req.ID, schedErr)
 	}
 	if scheduled {
 		s.dispatchAsync(scheduledRec)
 		return &apiv1.ContainerResp{Container: scheduledRec}, nil
+	}
+
+	// 集群临时满载（schedErr==nil 或仅 ErrCompactFailed 已提交）时，将仍处 Stopped/Failed 的 DesiredRunning
+	// 容器推进为 ActualPending 并清空 NodeID 以释放原节点保留的 DiskMB，使 Reconciler.SchedulePending
+	// 在资源恢复后能够自动延迟调度唤醒，避免容器永久滞留在 {DesiredRunning, ActualStopped/Failed}。
+	parked, _, parkErr := s.updateContainerCAS(req.ID, func(c *domain.ContainerRecord) error {
+		if c.DesiredState != domain.DesiredRunning ||
+			(c.ActualState != domain.ActualStopped && c.ActualState != domain.ActualFailed) {
+			return errNoOp
+		}
+		c.ActualState = domain.ActualPending
+		c.NodeID = ""
+		c.AssignedPorts = nil
+		c.Pid = 0
+		c.ExitCode = 0
+		c.StatusMessage = "insufficient capacity"
+		return nil
+	})
+	if parkErr != nil {
+		return nil, mapMutationErr(parkErr, "park container pending", req.ID)
+	}
+	if parked.ID != "" {
+		return &apiv1.ContainerResp{Container: parked}, nil
 	}
 	if scheduledRec.ID != "" {
 		return &apiv1.ContainerResp{Container: scheduledRec}, nil
@@ -578,13 +630,13 @@ func (s *Server) RegisterNode(_ context.Context, req *apiv1.RegisterNodeReq) (*a
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
 	}
-	now := time.Now().UTC()
-	leaseExp := now.Add(s.cfg.LeaseTTL)
-
-	// 持 registerMu 串行化“查改/首次创建”路径，防止并发首次注册同一 nodeID 时双双命中 ErrNotFound，
-	// 导致后一次 UpsertNode 覆盖先一步落盘的 Allocated、AllocatedPorts 或 Draining 标记。
+	// 持 registerMu 串行化“查改/首次创建”路径并在此后采集时间，防止并发首次注册互相覆盖账本/Draining，
+	// 也避免较早排队的请求以过期时间戳回写 LastHeartbeat/LeaseExpiresAt。
 	s.registerMu.Lock()
 	defer s.registerMu.Unlock()
+
+	now := time.Now().UTC()
+	leaseExp := now.Add(s.cfg.LeaseTTL)
 
 	node, _, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
 		n.Address = req.Address
@@ -641,15 +693,23 @@ func (s *Server) Heartbeat(_ context.Context, req *apiv1.HeartbeatReq) (*apiv1.H
 	leaseExp := now.Add(s.cfg.LeaseTTL)
 
 	node, _, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
+		// 拒绝被在途延迟心跳把已优雅下线的节点复活为 NodeReady；若进程实际仍存活重启，
+		// Agent 收到 NotFound 后会自动重走幂等 RegisterNode 重新上线。
+		if n.Connectivity == domain.NodeOffline {
+			return errNodeOffline
+		}
 		n.LastHeartbeat = now
 		n.LeaseExpiresAt = leaseExp
 		// 仅恢复连通性为 Ready，绝不能在重连时清除运维人工设置的 Draining 标记。
-		if n.Connectivity == domain.NodeUnreachable || n.Connectivity == domain.NodeOffline {
+		if n.Connectivity == domain.NodeUnreachable {
 			n.Connectivity = domain.NodeReady
 		}
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, errNodeOffline) {
+			return nil, status.Errorf(codes.NotFound, "node %s is offline", req.NodeID)
+		}
 		return nil, mapMutationErr(err, "heartbeat node", req.NodeID)
 	}
 
@@ -762,6 +822,13 @@ func applyReportFields(cur *domain.ContainerRecord, rep apiv1.ContainerStatusRep
 		// 例如控制面已置 ActualStopping 时收到在途的旧 ActualRunning 心跳，必须忽略防止状态倒流。
 		return errNoOp
 	}
+	if cur.DesiredState == domain.DesiredRunning &&
+		(cur.ActualState == domain.ActualStopped || cur.ActualState == domain.ActualFailed) &&
+		rep.ActualState == cur.ActualState {
+		// StartContainer 已将期望态置为 DesiredRunning 但尚未完成调度时，忽略同终态滞后心跳，
+		// 防止覆盖刚清空的 StatusMessage 或递增 Version 抢走 ScheduleOne 的 CAS 乐观锁。
+		return errNoOp
+	}
 	var nextPorts []domain.PortMapping
 	if rep.ActualState != domain.ActualStopped &&
 		rep.ActualState != domain.ActualFailed &&
@@ -794,6 +861,7 @@ func (s *Server) markReportPortConflict(nodeID string, rep apiv1.ContainerStatus
 			cur.ActualState = domain.ActualFailed
 		}
 		cur.AssignedPorts = nil
+		cur.Pid = 0
 		cur.StatusMessage = conflictErr.Error()
 		return nil
 	})
@@ -835,7 +903,7 @@ func (s *Server) dispatchAsync(c domain.ContainerRecord) {
 		Epoch:       c.PlacementEpoch,
 		Spec:        c.Spec,
 	}
-	s.runAsyncPush(func(ctx context.Context) {
+	s.runAsyncPush(defaultAgentPushTimeout, func(ctx context.Context) {
 		conn, err := apiv1.Dial(ctx, node.Address, s.agentDialOpts()...)
 		if err != nil {
 			log.Printf("controlplane: best-effort dispatch dial node=%s addr=%s container=%s failed: %v",
@@ -865,7 +933,18 @@ func (s *Server) stopAsync(c domain.ContainerRecord, gracePeriodSec int64, remov
 		GracePeriodSec: gracePeriodSec,
 		Remove:         remove,
 	}
-	s.runAsyncPush(func(ctx context.Context) {
+	grace := defaultStopGracePeriod
+	if gracePeriodSec > 0 {
+		// 防御超大 GracePeriodSec 造成 time.Duration 乘法或加余量时发生 int64 溢出。
+		const maxGraceSec = int64((1<<63 - 1 - int64(2*time.Second)) / int64(time.Second))
+		if gracePeriodSec > maxGraceSec {
+			grace = time.Duration(maxGraceSec) * time.Second
+		} else {
+			grace = time.Duration(gracePeriodSec) * time.Second
+		}
+	}
+	// RPC 超时必须覆盖 Agent 停机宽限期并留出 2s SIGKILL/收尾余量，避免提前取消上下文。
+	s.runAsyncPush(grace+2*time.Second, func(ctx context.Context) {
 		conn, err := apiv1.Dial(ctx, node.Address, s.agentDialOpts()...)
 		if err != nil {
 			log.Printf("controlplane: best-effort stop dial node=%s addr=%s container=%s failed: %v",
@@ -881,7 +960,7 @@ func (s *Server) stopAsync(c domain.ContainerRecord, gracePeriodSec int64, remov
 	})
 }
 
-func (s *Server) runAsyncPush(fn func(ctx context.Context)) {
+func (s *Server) runAsyncPush(timeout time.Duration, fn func(ctx context.Context)) {
 	// 在 s.mu 下检查 stopped 并执行 bgWG.Add(1)，防止与 Stop() 中的 bgWG.Wait() 产生竞态。
 	s.mu.Lock()
 	if s.stopped {
@@ -894,7 +973,7 @@ func (s *Server) runAsyncPush(fn func(ctx context.Context)) {
 
 	go func() {
 		defer s.bgWG.Done()
-		ctx, cancel := context.WithTimeout(baseCtx, defaultAgentPushTimeout)
+		ctx, cancel := context.WithTimeout(baseCtx, timeout)
 		defer cancel()
 		fn(ctx)
 	}()

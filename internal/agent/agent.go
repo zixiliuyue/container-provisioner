@@ -25,7 +25,7 @@ const (
 	defaultPortRangeStart    = int32(20000)
 	defaultPortRangeEnd      = int32(29999)
 	defaultHeartbeatInterval = time.Second
-	defaultGracePeriod       = 5 * time.Second
+	defaultGracePeriod       = 2 * time.Second
 	defaultRetryInterval     = 200 * time.Millisecond
 	defaultRPCTimeout        = 3 * time.Second
 	deregisterTimeout        = 2 * time.Second
@@ -70,6 +70,15 @@ type stopFence struct {
 	seq   uint64
 }
 
+// pendingHeartbeat 保存已收到但尚未被 reconcileWorker 消费的最新心跳响应；
+// FenceStops 采用并集保留，避免高频心跳在容器慢停机期间覆盖丢弃单次围栏指令。
+type pendingHeartbeat struct {
+	desired []apiv1.ContainerAssignment
+	fences  []apiv1.FenceStop
+	hbSeq   uint64
+	hasData bool
+}
+
 // Agent 管理单机容器生命周期、向控制面注册与续租心跳、执行 Fence 清理以及本地指数退避重启。
 type Agent struct {
 	cfg Config
@@ -83,10 +92,11 @@ type Agent struct {
 	advertiseAddr     string
 	managed           map[string]*managedContainer
 	removedAfterStart map[string]stopFence
+	pendingHB         pendingHeartbeat
 	mutationSeq       uint64
 	stopping          bool
 
-	// wakeCh 用于在 DispatchContainer 或状态进入退避等待后唤醒 Run 主循环重算 backoff 定时器。
+	// wakeCh 用于在收到新 HeartbeatResp、DispatchContainer 或状态进入退避等待后唤醒 reconcileWorker。
 	wakeCh chan struct{}
 }
 
@@ -185,6 +195,7 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	a.mu.Lock()
 	a.stopping = false
+	a.pendingHB = pendingHeartbeat{}
 	a.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
@@ -209,40 +220,24 @@ func (a *Agent) Run(ctx context.Context) error {
 	log.Printf("agent[%s]: started (master=%s, advertise=%s, driver=%s)",
 		a.cfg.NodeID, a.cfg.MasterAddr, a.getAdvertiseAddr(), a.drv.Name())
 
+	// 将耗时的容器对账/启停/退避重启拆分为独立 reconcileWorker 协程，
+	// 使心跳发送循环仅短锁 a.mu 读取快照并准时续租，绝不会因慢 Stop(SIGTERM->SIGKILL) 突破 LeaseTTL。
+	workerCtx, workerCancel := context.WithCancel(ctx)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		a.runReconcileWorker(workerCtx)
+	}()
+
 	hbInterval := defaultHeartbeatInterval
 	registered := false
 	hbTimer := time.NewTimer(0)
 	defer stopTimer(hbTimer)
-	var backoffTimer *time.Timer
-	defer func() {
-		stopTimer(backoffTimer)
-	}()
 
 	resetHeartbeatTimer := func(d time.Duration) {
 		stopTimer(hbTimer)
 		hbTimer.Reset(d)
 	}
-
-	resetBackoffTimer := func() <-chan time.Time {
-		earliest, ok := a.earliestBackoff()
-		if !ok {
-			stopTimer(backoffTimer)
-			return nil
-		}
-		wait := time.Until(earliest)
-		if wait < 0 {
-			wait = 0
-		}
-		if backoffTimer == nil {
-			backoffTimer = time.NewTimer(wait)
-		} else {
-			stopTimer(backoffTimer)
-			backoffTimer.Reset(wait)
-		}
-		return backoffTimer.C
-	}
-
-	var backoffCh <-chan time.Time
 
 loop:
 	for {
@@ -272,8 +267,6 @@ loop:
 			resetHeartbeatTimer(0)
 		}
 
-		backoffCh = resetBackoffTimer()
-
 		select {
 		case <-ctx.Done():
 			break loop
@@ -285,7 +278,7 @@ loop:
 				}
 				log.Printf("agent[%s]: heartbeat failed: %v", a.cfg.NodeID, hbErr)
 				code := status.Code(hbErr)
-				// 控制面重启丢内存或节点失联重建时，重新执行幂等 RegisterNode 以恢复节点记录。
+				// 控制面重启丢内存、节点优雅下线拒收心跳或失联重建时，重新执行幂等 RegisterNode 以恢复节点记录。
 				if code == codes.NotFound || code == codes.Unavailable {
 					registered = false
 				}
@@ -293,22 +286,83 @@ loop:
 				continue
 			}
 			resetHeartbeatTimer(hbInterval)
-		case <-backoffCh:
-			backoffCh = nil
-			a.retryDueBackoffs(ctx)
-		case <-a.wakeCh:
 		}
 	}
 
-	// 优雅退出顺序：先置 stopping 并关闭入站 gRPC 阻止新 Dispatch/StreamLogs，
-	// 再停止全部托管容器，最后以独立的 2s 上下文调用 DeregisterNode 通知控制面立即释放迁出。
+	// 优雅退出顺序：先置 stopping -> 关闭入站 gRPC 阻止新 Dispatch/StreamLogs ->
+	// 取消并等待 reconcileWorker 退出 -> 并发停止全部托管容器 -> best-effort DeregisterNode -> 关闭连接。
 	a.markStopping()
 	stopInternalGRPC()
+	workerCancel()
+	<-workerDone
 	a.stopAllManaged()
 	a.deregisterBestEffort(client)
 	_ = conn.Close()
 	log.Printf("agent[%s]: stopped gracefully", a.cfg.NodeID)
 	return nil
+}
+
+// runReconcileWorker 串行执行状态巡检、心跳响应收敛与局部退避重启，
+// 所有底层 RuntimeDriver 阻塞操作均局限在本协程内，避免阻塞心跳发送协程。
+func (a *Agent) runReconcileWorker(ctx context.Context) {
+	var backoffTimer *time.Timer
+	defer func() {
+		stopTimer(backoffTimer)
+	}()
+
+	resetBackoffTimer := func() <-chan time.Time {
+		earliest, ok := a.earliestBackoff()
+		if !ok {
+			stopTimer(backoffTimer)
+			return nil
+		}
+		wait := time.Until(earliest)
+		if wait < 0 {
+			wait = 0
+		}
+		if backoffTimer == nil {
+			backoffTimer = time.NewTimer(wait)
+		} else {
+			stopTimer(backoffTimer)
+			backoffTimer.Reset(wait)
+		}
+		return backoffTimer.C
+	}
+
+	for {
+		if ctx.Err() != nil || a.isStopping() {
+			return
+		}
+		// 每轮循环开头优先排空待处理心跳，防止信号合并时遗留未消费响应。
+		if pending, ok := a.takePendingHeartbeat(); ok {
+			a.reconcilePendingHeartbeat(ctx, pending)
+			continue
+		}
+		backoffCh := resetBackoffTimer()
+		select {
+		case <-ctx.Done():
+			return
+		case <-backoffCh:
+			a.retryDueBackoffs(ctx)
+		case <-a.wakeCh:
+		}
+	}
+}
+
+func (a *Agent) reconcilePendingHeartbeat(ctx context.Context, pending pendingHeartbeat) {
+	a.reconcileMu.Lock()
+	defer a.reconcileMu.Unlock()
+	if ctx.Err() != nil || a.isStopping() {
+		return
+	}
+	a.refreshManagedLocked(ctx)
+	if ctx.Err() != nil || a.isStopping() {
+		return
+	}
+	a.applyHeartbeatRespLocked(ctx, &apiv1.HeartbeatResp{
+		DesiredAssignments: pending.desired,
+		FenceStops:         pending.fences,
+	}, pending.hbSeq)
 }
 
 func (a *Agent) registerOnce(ctx context.Context, client apiv1.AgentControlServiceClient) (time.Duration, error) {
@@ -333,13 +387,9 @@ func (a *Agent) registerOnce(ctx context.Context, client apiv1.AgentControlServi
 }
 
 func (a *Agent) heartbeatOnce(ctx context.Context, client apiv1.AgentControlServiceClient) error {
-	// 先在本地串行刷新运行态快照与变更序号，但不在持有 reconcileMu 期间发起网络 RPC，
-	// 防止慢心跳阻塞控制面主动下发的 DispatchContainer 或 StopContainer。
-	a.reconcileMu.Lock()
-	a.refreshManagedLocked(ctx)
+	// 仅短锁 a.mu 读取上报快照与变更序号，完全不触碰 reconcileMu 或 RuntimeDriver，
+	// 确保即使其他容器正在执行长耗时 SIGTERM->SIGKILL 或启停操作，心跳仍能准时续租。
 	hbSeq, reports := a.snapshotReportsLocked()
-	a.reconcileMu.Unlock()
-
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -355,13 +405,53 @@ func (a *Agent) heartbeatOnce(ctx context.Context, client apiv1.AgentControlServ
 		return err
 	}
 
-	a.reconcileMu.Lock()
-	defer a.reconcileMu.Unlock()
 	if ctx.Err() != nil || a.isStopping() {
 		return ctx.Err()
 	}
-	a.applyHeartbeatRespLocked(ctx, resp, hbSeq)
+	a.enqueuePendingHeartbeat(resp, hbSeq)
 	return nil
+}
+
+func (a *Agent) enqueuePendingHeartbeat(resp *apiv1.HeartbeatResp, hbSeq uint64) {
+	if resp == nil {
+		return
+	}
+	a.mu.Lock()
+	a.pendingHB.desired = append([]apiv1.ContainerAssignment(nil), resp.DesiredAssignments...)
+	if len(resp.FenceStops) > 0 {
+		// 合并尚未被 reconcileWorker 消费的 FenceStops，避免高频心跳覆盖丢弃单次围栏清理指令。
+		for _, fs := range resp.FenceStops {
+			if !containsFenceStop(a.pendingHB.fences, fs) {
+				a.pendingHB.fences = append(a.pendingHB.fences, fs)
+			}
+		}
+	}
+	if hbSeq >= a.pendingHB.hbSeq {
+		a.pendingHB.hbSeq = hbSeq
+	}
+	a.pendingHB.hasData = true
+	a.mu.Unlock()
+	a.signalWake()
+}
+
+func (a *Agent) takePendingHeartbeat() (pendingHeartbeat, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.pendingHB.hasData {
+		return pendingHeartbeat{}, false
+	}
+	out := a.pendingHB
+	a.pendingHB = pendingHeartbeat{}
+	return out, true
+}
+
+func containsFenceStop(list []apiv1.FenceStop, target apiv1.FenceStop) bool {
+	for _, item := range list {
+		if item.ContainerID == target.ContainerID && item.Epoch == target.Epoch {
+			return true
+		}
+	}
+	return false
 }
 
 // refreshManagedLocked 仅巡检当前标记为 ActualRunning 的容器并同步真实 Inspect 状态；
@@ -875,25 +965,37 @@ func (a *Agent) stopAllManaged() {
 	sort.Slice(targets, func(i, j int) bool {
 		return targets[i].ID < targets[j].ID
 	})
-	stopCtx, cancel := context.WithTimeout(context.Background(), defaultGracePeriod)
-	defer cancel()
-
-	for _, entry := range targets {
-		if err := a.drv.Stop(stopCtx, entry.ID, defaultGracePeriod); err != nil {
-			log.Printf("agent[%s]: stop container %s during shutdown failed: %v", a.cfg.NodeID, entry.ID, err)
-			continue
-		}
-		a.mu.Lock()
-		if a.managed[entry.ID] == entry {
-			entry.State = domain.ActualStopped
-			entry.Pid = 0
-			entry.AssignedPorts = nil
-			entry.NextRestartAt = time.Time{}
-			entry.LastMessage = "agent shutdown"
-			entry.mutationSeq = a.nextSeqLocked()
-		}
-		a.mu.Unlock()
+	if len(targets) == 0 {
+		return
 	}
+
+	// 每个容器并发执行 Stop 并独立拥有完整宽限期+1s收尾余量上下文，
+	// 防止首个忽略 SIGTERM 的容器耗尽共享超时后导致后续容器跳过停机并泄漏真实 OS 子进程。
+	perContainerTimeout := defaultGracePeriod + time.Second
+	var wg sync.WaitGroup
+	for _, entry := range targets {
+		wg.Add(1)
+		go func(e *managedContainer) {
+			defer wg.Done()
+			stopCtx, cancel := context.WithTimeout(context.Background(), perContainerTimeout)
+			defer cancel()
+			if err := a.drv.Stop(stopCtx, e.ID, defaultGracePeriod); err != nil {
+				log.Printf("agent[%s]: stop container %s during shutdown failed: %v", a.cfg.NodeID, e.ID, err)
+				return
+			}
+			a.mu.Lock()
+			if a.managed[e.ID] == e {
+				e.State = domain.ActualStopped
+				e.Pid = 0
+				e.AssignedPorts = nil
+				e.NextRestartAt = time.Time{}
+				e.LastMessage = "agent shutdown"
+				e.mutationSeq = a.nextSeqLocked()
+			}
+			a.mu.Unlock()
+		}(entry)
+	}
+	wg.Wait()
 }
 
 func (a *Agent) deregisterBestEffort(client apiv1.AgentControlServiceClient) {

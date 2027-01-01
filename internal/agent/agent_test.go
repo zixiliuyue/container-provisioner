@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"container-provisioner/internal/controlplane"
 	"container-provisioner/internal/domain"
 	"container-provisioner/internal/runtime"
+	"container-provisioner/internal/runtime/proc"
 	"container-provisioner/internal/runtime/sim"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -1056,6 +1058,26 @@ func TestAgentStreamLogsFollowAndCancelNoLeak(t *testing.T) {
 		t.Fatalf("expected ring buffer tail [l9 l10], got %v", tailLines)
 	}
 
+	// 验证超大 req.Tail（如 1_000_000_000）不会一次性预分配巨型切片触发 OOM。
+	hugeTailStream, err := agentClient.StreamLogs(ctx, &apiv1.StreamLogsReq{ContainerID: ctrID, Follow: false, Tail: 1_000_000_000})
+	if err != nil {
+		t.Fatalf("StreamLogs huge tail failed: %v", err)
+	}
+	var hugeLines []string
+	for {
+		entry, recvErr := hugeTailStream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("StreamLogs huge tail Recv failed: %v", recvErr)
+		}
+		hugeLines = append(hugeLines, entry.Line)
+	}
+	if len(hugeLines) != 10 || hugeLines[0] != "l1" || hugeLines[9] != "l10" {
+		t.Fatalf("expected all 10 lines for huge tail without OOM, got len=%d lines=%v", len(hugeLines), hugeLines)
+	}
+
 	// 验证 Follow=true 实时追尾，并在客户端取消后底层 ctx 与流通道立即退出。
 	followCtx, followCancel := context.WithCancel(ctx)
 	followStream, err := agentClient.StreamLogs(followCtx, &apiv1.StreamLogsReq{ContainerID: ctrID, Follow: true})
@@ -1103,4 +1125,295 @@ func TestAgentStreamLogsFollowAndCancelNoLeak(t *testing.T) {
 		t.Fatal("timed out waiting for driver StreamLogs channel close (possible leak)")
 	}
 	master.assertNoInvalidState(t)
+}
+
+func waitForReadyLog(t *testing.T, cpClient apiv1.ControlPlaneServiceClient, containerID string) {
+	t.Helper()
+	waitFor(t, 3*time.Second, "container emitted ready log", func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		stream, err := cpClient.StreamContainerLogs(ctx, &apiv1.StreamLogsReq{
+			ContainerID: containerID,
+			Follow:      false,
+			Tail:        10,
+		})
+		if err != nil {
+			return false
+		}
+		for {
+			entry, recvErr := stream.Recv()
+			if errors.Is(recvErr, io.EOF) {
+				return false
+			}
+			if recvErr != nil {
+				return false
+			}
+			if entry.Line == "ready" {
+				return true
+			}
+		}
+	})
+}
+
+func processAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// TestAgentHeartbeatDecoupledDuringStubbornStop 回归验证当 ProcDriver 正在等待忽略 SIGTERM 的容器
+// 走完默认 2s 宽限期并升级 SIGKILL 时（LeaseTTL=1.2s < 2s），心跳仍准时送达控制面：
+// 节点始终保持 NodeReady 未误失联，顽固容器最终被强杀，同节点健康容器未被误迁。
+func TestAgentHeartbeatDecoupledDuringStubbornStop(t *testing.T) {
+	cpSrv, err := controlplane.New(controlplane.Config{
+		DataDir:           t.TempDir(),
+		HeartbeatInterval: 150 * time.Millisecond,
+		LeaseTTL:          1200 * time.Millisecond,
+		ReconcileInterval: 80 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("controlplane.New failed: %v", err)
+	}
+	defer cpSrv.Stop()
+
+	cpLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen cp tcp failed: %v", err)
+	}
+	defer cpLis.Close()
+
+	cpCtx, cpCancel := context.WithCancel(context.Background())
+	defer cpCancel()
+	cpDone := make(chan error, 1)
+	go func() {
+		cpDone <- cpSrv.ServeListener(cpCtx, cpLis)
+	}()
+	defer func() {
+		cpCancel()
+		<-cpDone
+	}()
+
+	drv, err := proc.NewDriver(t.TempDir(), runtime.NewPortAllocator(22000, 22050, false))
+	if err != nil {
+		t.Fatalf("proc.NewDriver failed: %v", err)
+	}
+	ag, err := agent.New(agent.Config{
+		NodeID:         "node-stubborn",
+		MasterAddr:     cpLis.Addr().String(),
+		ListenAddr:     "127.0.0.1:0",
+		Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+		PortRangeStart: 22000,
+		PortRangeEnd:   22050,
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	agCtx, agCancel := context.WithCancel(context.Background())
+	agDone := make(chan error, 1)
+	go func() {
+		agDone <- ag.Run(agCtx)
+	}()
+	defer func() {
+		agCancel()
+		if runErr := <-agDone; runErr != nil {
+			t.Errorf("agent.Run failed: %v", runErr)
+		}
+	}()
+
+	cpConn, err := apiv1.Dial(cpCtx, cpLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial cp failed: %v", err)
+	}
+	defer cpConn.Close()
+	cpClient := apiv1.NewControlPlaneServiceClient(cpConn)
+
+	waitFor(t, 2*time.Second, "node-stubborn registered", func() bool {
+		resp, listErr := cpClient.ListNodes(cpCtx, &apiv1.ListNodesReq{})
+		return listErr == nil && len(resp.Nodes) == 1 && resp.Nodes[0].Connectivity == domain.NodeReady
+	})
+
+	// 启动忽略 SIGTERM 的顽固容器与正常健康兄弟容器。
+	stubbornResp, err := cpClient.CreateContainer(cpCtx, &apiv1.CreateContainerReq{
+		Name: "stubborn",
+		Spec: domain.ContainerSpec{
+			Image:         "/bin/sh",
+			Command:       []string{"/bin/sh", "-c", "trap '' TERM; echo ready; sleep 30"},
+			Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 128},
+			RestartPolicy: domain.RestartNever,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer stubborn failed: %v", err)
+	}
+	healthyResp, err := cpClient.CreateContainer(cpCtx, &apiv1.CreateContainerReq{
+		Name: "healthy",
+		Spec: domain.ContainerSpec{
+			Image:         "/bin/sh",
+			Command:       []string{"/bin/sh", "-c", "echo ready; sleep 30"},
+			Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 128},
+			RestartPolicy: domain.RestartNever,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer healthy failed: %v", err)
+	}
+	stubbornID := stubbornResp.Container.ID
+	healthyID := healthyResp.Container.ID
+
+	var stubbornPID int
+	waitFor(t, 3*time.Second, "both containers running", func() bool {
+		sResp, sErr := cpClient.GetContainer(cpCtx, &apiv1.GetContainerReq{ID: stubbornID})
+		hResp, hErr := cpClient.GetContainer(cpCtx, &apiv1.GetContainerReq{ID: healthyID})
+		if sErr != nil || hErr != nil {
+			return false
+		}
+		if sResp.Container.ActualState == domain.ActualRunning && hResp.Container.ActualState == domain.ActualRunning {
+			stubbornPID = sResp.Container.Pid
+			return stubbornPID > 0
+		}
+		return false
+	})
+	// 等待 trap '' TERM 生效后再发 Stop，确保测试真实覆盖宽限期满升级 SIGKILL 路径。
+	waitForReadyLog(t, cpClient, stubbornID)
+	t.Cleanup(func() {
+		if processAlive(stubbornPID) {
+			_ = syscall.Kill(-stubbornPID, syscall.SIGKILL)
+		}
+	})
+
+	// 使用默认 GracePeriodSec=0（默认 2s > LeaseTTL 1.2s）停止顽固容器。
+	if _, err := cpClient.StopContainer(cpCtx, &apiv1.StopContainerReq{ID: stubbornID}); err != nil {
+		t.Fatalf("StopContainer stubborn failed: %v", err)
+	}
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		nodesResp, listErr := cpClient.ListNodes(cpCtx, &apiv1.ListNodesReq{})
+		if listErr != nil {
+			t.Fatalf("ListNodes failed: %v", listErr)
+		}
+		if len(nodesResp.Nodes) != 1 || nodesResp.Nodes[0].Connectivity != domain.NodeReady {
+			t.Fatalf("node must remain NodeReady while stopping stubborn container, got %+v", nodesResp.Nodes)
+		}
+		hResp, hErr := cpClient.GetContainer(cpCtx, &apiv1.GetContainerReq{ID: healthyID})
+		if hErr != nil {
+			t.Fatalf("GetContainer healthy failed: %v", hErr)
+		}
+		if hResp.Container.NodeID != "node-stubborn" || hResp.Container.PlacementEpoch != 1 {
+			t.Fatalf("healthy sibling container must not be migrated, got %+v", hResp.Container)
+		}
+		sResp, sErr := cpClient.GetContainer(cpCtx, &apiv1.GetContainerReq{ID: stubbornID})
+		if sErr != nil {
+			t.Fatalf("GetContainer stubborn failed: %v", sErr)
+		}
+		if sResp.Container.ActualState == domain.ActualStopped {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	finalStubborn, err := cpClient.GetContainer(cpCtx, &apiv1.GetContainerReq{ID: stubbornID})
+	if err != nil {
+		t.Fatalf("GetContainer final stubborn failed: %v", err)
+	}
+	if finalStubborn.Container.ActualState != domain.ActualStopped {
+		t.Fatalf("expected stubborn container ActualStopped via SIGKILL, got %+v", finalStubborn.Container)
+	}
+	waitFor(t, 1*time.Second, "stubborn OS process terminated", func() bool {
+		return !processAlive(stubbornPID)
+	})
+}
+
+// TestAgentGracefulShutdownStopsMultipleStubbornContainersConcurrently 回归验证 stopAllManaged
+// 对多个忽略 SIGTERM 的真实子进程并发执行优雅停机，在 1 倍宽限期窗口内全部强杀无进程泄漏。
+func TestAgentGracefulShutdownStopsMultipleStubbornContainersConcurrently(t *testing.T) {
+	master := newFakeMaster(40 * time.Millisecond)
+	_, masterDialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+	defer stopMaster()
+
+	drv, err := proc.NewDriver(t.TempDir(), runtime.NewPortAllocator(22100, 22150, false))
+	if err != nil {
+		t.Fatalf("proc.NewDriver failed: %v", err)
+	}
+	ag, err := agent.New(agent.Config{
+		NodeID:     "node-multi-stop",
+		MasterAddr: "passthrough:///bufconn",
+		Capacity:   domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+		DialOpts:   masterDialOpts,
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- ag.Run(ctx)
+	}()
+
+	spec := domain.ContainerSpec{
+		Image:         "/bin/sh",
+		Command:       []string{"/bin/sh", "-c", "trap '' TERM; echo ready; sleep 30"},
+		Resources:     domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 64},
+		RestartPolicy: domain.RestartNever,
+	}
+	master.setDesired(
+		apiv1.ContainerAssignment{ContainerID: "ctr-s1", Epoch: 1, Spec: spec},
+		apiv1.ContainerAssignment{ContainerID: "ctr-s2", Epoch: 1, Spec: spec},
+	)
+
+	var pid1, pid2 int
+	waitFor(t, 3*time.Second, "both stubborn containers running", func() bool {
+		r1, ok1 := master.latestReport("ctr-s1")
+		r2, ok2 := master.latestReport("ctr-s2")
+		if ok1 && ok2 && r1.ActualState == domain.ActualRunning && r2.ActualState == domain.ActualRunning {
+			pid1, pid2 = r1.Pid, r2.Pid
+			return pid1 > 0 && pid2 > 0
+		}
+		return false
+	})
+	t.Cleanup(func() {
+		for _, pid := range []int{pid1, pid2} {
+			if processAlive(pid) {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
+		}
+	})
+	// 等待两个子进程都安装好 SIGTERM 忽略 trap。
+	for _, id := range []string{"ctr-s1", "ctr-s2"} {
+		waitFor(t, 2*time.Second, id+" trap ready", func() bool {
+			logCtx, logCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer logCancel()
+			ch, logErr := drv.StreamLogs(logCtx, id, false)
+			if logErr != nil {
+				return false
+			}
+			for line := range ch {
+				if line.Line == "ready" {
+					return true
+				}
+			}
+			return false
+		})
+	}
+
+	start := time.Now()
+	cancel()
+	if runErr := <-runDone; runErr != nil {
+		t.Fatalf("agent.Run shutdown failed: %v", runErr)
+	}
+	elapsed := time.Since(start)
+	// 默认宽限期为 2s；并发停机应在 1 倍宽限期窗口（< 3.5s）内结束，若串行共享超时则第 2 个容器会泄漏。
+	if elapsed >= 3500*time.Millisecond {
+		t.Fatalf("expected concurrent shutdown of 2 stubborn containers within 1x grace window (<3.5s), took %s", elapsed)
+	}
+
+	waitFor(t, 1*time.Second, "both stubborn OS processes killed", func() bool {
+		return !processAlive(pid1) && !processAlive(pid2)
+	})
 }
