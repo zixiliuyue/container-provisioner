@@ -1,8 +1,10 @@
 package sim
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -168,5 +170,127 @@ func TestSimDriverLifecycleAndFaultInjection(t *testing.T) {
 	}
 	if _, err := delayAlloc.Allocate("other", []domain.PortMapping{{ContainerPort: 80, HostPort: 22001}}); err != nil {
 		t.Fatalf("StartDelay 取消后端口 22001 应已释放，实际 %v", err)
+	}
+}
+
+// TestSimDriverStatsExecAndProbeOverrides 验证 SimDriver 的 Stats 确定性返回值与覆盖、
+// Exec 状态守卫与 ExecHandler 回调、以及 ExecuteProbe 的失败注入与清除行为。
+func TestSimDriverStatsExecAndProbeOverrides(t *testing.T) {
+	errReadiness := errors.New("not ready")
+	errBoth := errors.New("both failing")
+	drv := NewDriver(SimConfig{
+		ExecHandler: func(ctx context.Context, id string, opts runtime.ExecOptions) (int, error) {
+			data, _ := io.ReadAll(opts.Stdin)
+			_, _ = opts.Stdout.Write([]byte(id + ":" + opts.Command[0] + ":" + string(data)))
+			return 7, nil
+		},
+	})
+	ctx := context.Background()
+
+	// 1. 不存在容器的 Stats / Exec / ExecuteProbe 均应返回 ErrContainerNotFound。
+	if _, err := drv.Stats(ctx, "missing"); !errors.Is(err, runtime.ErrContainerNotFound) {
+		t.Fatalf("缺失容器 Stats 应返回 ErrContainerNotFound，实际 %v", err)
+	}
+	if _, err := drv.Exec(ctx, "missing", runtime.ExecOptions{Command: []string{"echo"}}); !errors.Is(err, runtime.ErrContainerNotFound) {
+		t.Fatalf("缺失容器 Exec 应返回 ErrContainerNotFound，实际 %v", err)
+	}
+	if handled, err := drv.ExecuteProbe(ctx, "missing", "liveness", domain.ProbeSpec{Type: domain.ProbeHTTP, Port: 80}); !handled || !errors.Is(err, runtime.ErrContainerNotFound) {
+		t.Fatalf("缺失容器 ExecuteProbe 应返回 handled=true 与 ErrContainerNotFound，实际 handled=%v err=%v", handled, err)
+	}
+
+	// 2. 启动运行中容器并校验 Stats 确定性默认值与 SetStatsOverride。
+	_, err := drv.CreateAndStart(ctx, runtime.ContainerSpec{
+		ID:    "c-obs",
+		Epoch: 3,
+		Image: "app:v1",
+		Resources: domain.ResourceSpec{
+			CPUMillis: 500,
+			MemoryMB:  128,
+		},
+		PidsMax: 32,
+	})
+	if err != nil {
+		t.Fatalf("CreateAndStart 失败: %v", err)
+	}
+
+	st1, err := drv.Stats(ctx, "c-obs")
+	if err != nil {
+		t.Fatalf("Stats 失败: %v", err)
+	}
+	st2, err := drv.Stats(ctx, "c-obs")
+	if err != nil {
+		t.Fatalf("二次 Stats 失败: %v", err)
+	}
+	if st1.ContainerID != "c-obs" || st1.Epoch != 3 || st1.MemoryLimitBytes != 128*1024*1024 || st1.PidsLimit != 32 {
+		t.Fatalf("默认 Stats 字段不符合预期: %+v", st1)
+	}
+	if st1.CPUPercent != st2.CPUPercent || st1.MemoryBytes != st2.MemoryBytes || st1.CPUUsageNanos != st2.CPUUsageNanos || st1.MemoryBytes <= 0 {
+		t.Fatalf("默认 Stats 应确定性且内存大于 0: st1=%+v st2=%+v", st1, st2)
+	}
+
+	override := domain.ContainerStats{
+		CPUPercent:  42.5,
+		MemoryBytes: 64 * 1024 * 1024,
+		PidsCurrent: 9,
+	}
+	drv.SetStatsOverride("c-obs", override)
+	gotOverride, err := drv.Stats(ctx, "c-obs")
+	if err != nil {
+		t.Fatalf("覆盖后 Stats 失败: %v", err)
+	}
+	if gotOverride.ContainerID != "c-obs" || gotOverride.CPUPercent != 42.5 || gotOverride.MemoryBytes != 64*1024*1024 || gotOverride.PidsCurrent != 9 {
+		t.Fatalf("SetStatsOverride 未生效: %+v", gotOverride)
+	}
+
+	// 3. Exec 调用 ExecHandler 并透传 Stdin/Stdout/ExitCode；空命令必须报错。
+	if _, err := drv.Exec(ctx, "c-obs", runtime.ExecOptions{}); err == nil {
+		t.Fatalf("空 Command 的 Exec 应返回错误")
+	}
+	var out bytes.Buffer
+	code, err := drv.Exec(ctx, "c-obs", runtime.ExecOptions{
+		Command: []string{"cat"},
+		Stdin:   bytes.NewBufferString("ping"),
+		Stdout:  &out,
+	})
+	if err != nil || code != 7 || out.String() != "c-obs:cat:ping" {
+		t.Fatalf("ExecHandler 结果不符合预期: code=%d err=%v out=%q", code, err, out.String())
+	}
+
+	// 4. ExecuteProbe 失败注入（单探针与空 kind 全局）及清除。
+	if handled, err := drv.ExecuteProbe(ctx, "c-obs", "readiness", domain.ProbeSpec{}); !handled || err != nil {
+		t.Fatalf("默认运行态探针应成功: handled=%v err=%v", handled, err)
+	}
+	drv.SetProbeFailure("c-obs", "readiness", errReadiness)
+	if handled, err := drv.ExecuteProbe(ctx, "c-obs", "readiness", domain.ProbeSpec{}); !handled || !errors.Is(err, errReadiness) {
+		t.Fatalf("readiness 应返回注入错误: handled=%v err=%v", handled, err)
+	}
+	if handled, err := drv.ExecuteProbe(ctx, "c-obs", "liveness", domain.ProbeSpec{}); !handled || err != nil {
+		t.Fatalf("liveness 不应受 readiness 注入影响: handled=%v err=%v", handled, err)
+	}
+	drv.SetProbeFailure("c-obs", "", errBoth)
+	if _, err := drv.ExecuteProbe(ctx, "c-obs", "liveness", domain.ProbeSpec{}); !errors.Is(err, errBoth) {
+		t.Fatalf("空 kind 应同时作用于 liveness，实际 %v", err)
+	}
+	if _, err := drv.ExecuteProbe(ctx, "c-obs", "readiness", domain.ProbeSpec{}); !errors.Is(err, errBoth) {
+		t.Fatalf("空 kind 应同时作用于 readiness，实际 %v", err)
+	}
+	drv.SetProbeFailure("c-obs", "readiness", nil)
+	if _, err := drv.ExecuteProbe(ctx, "c-obs", "readiness", domain.ProbeSpec{}); err != nil {
+		t.Fatalf("清除 readiness 后应恢复健康，实际 %v", err)
+	}
+	if _, err := drv.ExecuteProbe(ctx, "c-obs", "liveness", domain.ProbeSpec{}); !errors.Is(err, errBoth) {
+		t.Fatalf("单独清除 readiness 不应影响 liveness，实际 %v", err)
+	}
+	drv.SetProbeFailure("c-obs", "", nil)
+	if _, err := drv.ExecuteProbe(ctx, "c-obs", "liveness", domain.ProbeSpec{}); err != nil {
+		t.Fatalf("空 kind 传 nil 应清除全部探针故障，实际 %v", err)
+	}
+
+	// 5. 停止后 Exec 必须返回 ErrContainerNotRunning。
+	if err := drv.Stop(ctx, "c-obs", 100*time.Millisecond); err != nil {
+		t.Fatalf("Stop 失败: %v", err)
+	}
+	if _, err := drv.Exec(ctx, "c-obs", runtime.ExecOptions{Command: []string{"echo"}}); !errors.Is(err, runtime.ErrContainerNotRunning) {
+		t.Fatalf("已停止容器 Exec 应返回 ErrContainerNotRunning，实际 %v", err)
 	}
 }

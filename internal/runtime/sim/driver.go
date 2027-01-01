@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,20 +15,26 @@ import (
 
 const defaultLogCapacity = 512
 
-// 编译期断言确保 SimDriver 严格满足 RuntimeDriver 契约。
-var _ runtime.RuntimeDriver = (*Driver)(nil)
+// 编译期断言确保 SimDriver 严格满足 RuntimeDriver 与 ProbeExecutor 契约。
+var (
+	_ runtime.RuntimeDriver = (*Driver)(nil)
+	_ runtime.ProbeExecutor = (*Driver)(nil)
+)
 
 // SimConfig 定义内存模拟驱动的故障注入与端口池配置。
-// FailStartImages 用于模拟镜像拉取/创建失败；InitialExitByImage 用于模拟启动即退出（如崩溃循环测试）。
+// FailStartImages 用于模拟镜像拉取/创建失败；InitialExitByImage 用于模拟启动即退出（如崩溃循环测试）；
+// ExecHandler 允许单测自定义模拟 Exec 的输入输出与退出码。
 type SimConfig struct {
 	PortAllocator      *runtime.PortAllocator
 	FailStartImages    map[string]error
 	InitialExitByImage map[string]int
 	StartDelay         time.Duration
 	LogCapacity        int
+	ExecHandler        func(ctx context.Context, id string, opts runtime.ExecOptions) (int, error)
 }
 
 type simContainer struct {
+	spec    runtime.ContainerSpec
 	status  runtime.RuntimeStatus
 	logs    *logBuffer
 	stopped bool // 标记在 StartDelay 期间是否已被 Stop 介入，避免并发 Stop 后被误置回 Running
@@ -35,15 +42,18 @@ type simContainer struct {
 
 // Driver 是纯内存、确定性的 RuntimeDriver 实现，供控制面单测、Agent 退避测试与混沌演练使用。
 type Driver struct {
-	mu           sync.Mutex
-	alloc        *runtime.PortAllocator
-	failImages   map[string]error
-	initialExits map[string]int
-	startDelay   time.Duration
-	logCap       int
-	nextPID      atomic.Int64
-	containers   map[string]*simContainer
-	startCounts  map[string]int // 独立保留累计启动次数，Remove 后仍可供 Agent 退避测试断言
+	mu             sync.Mutex
+	alloc          *runtime.PortAllocator
+	failImages     map[string]error
+	initialExits   map[string]int
+	startDelay     time.Duration
+	logCap         int
+	execHandler    func(ctx context.Context, id string, opts runtime.ExecOptions) (int, error)
+	nextPID        atomic.Int64
+	containers     map[string]*simContainer
+	startCounts    map[string]int // 独立保留累计启动次数，Remove 后仍可供 Agent 退避测试断言
+	statsOverrides map[string]domain.ContainerStats
+	probeFailures  map[string]map[string]error
 }
 
 // NewDriver 构造 SimDriver；会拷贝配置中的故障映射，避免调用方后续修改引发数据竞争。
@@ -66,13 +76,16 @@ func NewDriver(cfg SimConfig) *Driver {
 		logCap = defaultLogCapacity
 	}
 	d := &Driver{
-		alloc:        alloc,
-		failImages:   failCopy,
-		initialExits: exitCopy,
-		startDelay:   cfg.StartDelay,
-		logCap:       logCap,
-		containers:   make(map[string]*simContainer),
-		startCounts:  make(map[string]int),
+		alloc:          alloc,
+		failImages:     failCopy,
+		initialExits:   exitCopy,
+		startDelay:     cfg.StartDelay,
+		logCap:         logCap,
+		execHandler:    cfg.ExecHandler,
+		containers:     make(map[string]*simContainer),
+		startCounts:    make(map[string]int),
+		statsOverrides: make(map[string]domain.ContainerStats),
+		probeFailures:  make(map[string]map[string]error),
 	}
 	d.nextPID.Store(10000)
 	return d
@@ -103,6 +116,7 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 		prev.logs.Close()
 	}
 	entry := &simContainer{
+		spec: spec,
 		status: runtime.RuntimeStatus{
 			ID:        spec.ID,
 			Epoch:     spec.Epoch,
@@ -311,6 +325,175 @@ func (d *Driver) StartCount(id string) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.startCounts[id]
+}
+
+// SetStatsOverride 为指定容器注入确定性 Stats 快照，供单测或监控验证使用。
+// 覆盖项跨 Remove/重启保留，由调用方按需显式更新。
+func (d *Driver) SetStatsOverride(id string, st domain.ContainerStats) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.statsOverrides[id] = st
+}
+
+// SetProbeFailure 注入或清除指定容器的探针故障。
+// kind 为空字符串时同时作用于 liveness 与 readiness；err 为 nil 时清除对应故障（kind 为空则清空全部）。
+// 故障记录不随 Remove 自动清理，确保重启测试可在多轮拉起间保持注入语义直至测试显式清除。
+func (d *Driver) SetProbeFailure(id, kind string, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	normKind := strings.ToLower(strings.TrimSpace(kind))
+	if normKind == "" {
+		if err == nil {
+			delete(d.probeFailures, id)
+			return
+		}
+		m := d.probeFailures[id]
+		if m == nil {
+			m = make(map[string]error, 2)
+			d.probeFailures[id] = m
+		}
+		m["liveness"] = err
+		m["readiness"] = err
+		return
+	}
+
+	if err == nil {
+		if m := d.probeFailures[id]; m != nil {
+			delete(m, normKind)
+			if len(m) == 0 {
+				delete(d.probeFailures, id)
+			}
+		}
+		return
+	}
+	m := d.probeFailures[id]
+	if m == nil {
+		m = make(map[string]error, 2)
+		d.probeFailures[id] = m
+	}
+	m[normKind] = err
+}
+
+// Stats 返回注入覆盖值或按容器资源规格计算的确定性指标快照。
+func (d *Driver) Stats(ctx context.Context, id string) (domain.ContainerStats, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.ContainerStats{}, err
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	entry, exists := d.containers[id]
+	if !exists {
+		return domain.ContainerStats{}, fmt.Errorf("%w: %s", runtime.ErrContainerNotFound, id)
+	}
+
+	now := time.Now()
+	if override, ok := d.statsOverrides[id]; ok {
+		if override.ContainerID == "" {
+			override.ContainerID = id
+		}
+		if override.Epoch == 0 {
+			override.Epoch = entry.status.Epoch
+		}
+		if override.CollectedAt.IsZero() {
+			override.CollectedAt = now
+		}
+		return override, nil
+	}
+
+	memLimit := entry.spec.Resources.MemoryMB * 1024 * 1024
+	if memLimit < 0 {
+		memLimit = 0
+	}
+	pidsLimit := entry.spec.PidsMax
+	if pidsLimit < 0 {
+		pidsLimit = 0
+	}
+	if entry.status.State != runtime.StateRunning {
+		return domain.ContainerStats{
+			ContainerID:      id,
+			Epoch:            entry.status.Epoch,
+			MemoryLimitBytes: memLimit,
+			PidsLimit:        pidsLimit,
+			CollectedAt:      now,
+		}, nil
+	}
+
+	cpuPercent := 5.0
+	if entry.spec.Resources.CPUMillis > 0 {
+		cpuPercent = float64(entry.spec.Resources.CPUMillis) / 100.0
+	}
+	memBytes := memLimit / 4
+	if memBytes <= 0 {
+		memBytes = 16 * 1024 * 1024
+	}
+	return domain.ContainerStats{
+		ContainerID:      id,
+		Epoch:            entry.status.Epoch,
+		CPUUsageNanos:    uint64(cpuPercent * 1e7),
+		CPUPercent:       cpuPercent,
+		MemoryBytes:      memBytes,
+		MemoryLimitBytes: memLimit,
+		PidsCurrent:      1,
+		PidsLimit:        pidsLimit,
+		CollectedAt:      now,
+	}, nil
+}
+
+// Exec 校验容器存在性、运行态与非空命令后，委托 ExecHandler 执行（未设置回调时默认返回 0）。
+// 调用 ExecHandler 前释放 d.mu，防止回调内部反向调用 Inspect/Stop 触发死锁。
+func (d *Driver) Exec(ctx context.Context, id string, opts runtime.ExecOptions) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+
+	d.mu.Lock()
+	entry, exists := d.containers[id]
+	if !exists {
+		d.mu.Unlock()
+		return -1, fmt.Errorf("%w: %s", runtime.ErrContainerNotFound, id)
+	}
+	running := entry.status.State == runtime.StateRunning
+	handler := d.execHandler
+	d.mu.Unlock()
+
+	if !running {
+		return -1, fmt.Errorf("%w: %s", runtime.ErrContainerNotRunning, id)
+	}
+	if len(opts.Command) == 0 || strings.TrimSpace(opts.Command[0]) == "" {
+		return -1, fmt.Errorf("exec command must not be empty")
+	}
+	if handler != nil {
+		return handler(ctx, id, opts)
+	}
+	return 0, ctx.Err()
+}
+
+// ExecuteProbe 实现 runtime.ProbeExecutor，在模拟驱动内直接返回注入的探针故障或健康结果。
+func (d *Driver) ExecuteProbe(ctx context.Context, containerID, kind string, _ domain.ProbeSpec) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	entry, exists := d.containers[containerID]
+	if !exists {
+		return true, fmt.Errorf("%w: %s", runtime.ErrContainerNotFound, containerID)
+	}
+	if entry.status.State != runtime.StateRunning {
+		return true, fmt.Errorf("%w: %s", runtime.ErrContainerNotRunning, containerID)
+	}
+	normKind := strings.ToLower(strings.TrimSpace(kind))
+	if failures := d.probeFailures[containerID]; failures != nil {
+		if err := failures[normKind]; err != nil {
+			return true, err
+		}
+	}
+	return true, nil
 }
 
 func cloneStatus(st runtime.RuntimeStatus) runtime.RuntimeStatus {

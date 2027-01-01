@@ -2,6 +2,7 @@ package proc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -25,18 +27,27 @@ const (
 	maxLogLineBytes    = 1024 * 1024
 	removeStopGrace    = 100 * time.Millisecond
 	ioDrainTimeout     = 300 * time.Millisecond
+	defaultExecPATH    = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	procCLKTck         = 100
 )
 
 // 编译期断言确保 ProcDriver 严格满足 RuntimeDriver 契约。
 var _ runtime.RuntimeDriver = (*Driver)(nil)
 
 type procContainer struct {
-	status  runtime.RuntimeStatus
-	workDir string
-	pgid    int
-	exited  bool
-	done    chan struct{} // 进程被 Wait 回收、状态更新且端口释放完成后关闭
-	logs    *logBuffer
+	status        runtime.RuntimeStatus
+	workDir       string   // 驱动创建的容器专属隔离目录，供 Remove 清理（不可被 spec.WorkDir 覆盖）
+	execDir       string   // 实际运行与 Exec 的默认工作目录
+	env           []string // 仅含安全基础变量与 spec.Env，供 Exec 复用且避免泄漏宿主敏感环境变量
+	memLimitBytes int64
+	pidsLimit     int64
+	pgid          int
+	exited        bool
+	prevCPUNanos  uint64
+	prevSampleAt  time.Time
+	hasCPUSample  bool
+	done          chan struct{} // 进程被 Wait 回收、状态更新且端口释放完成后关闭
+	logs          *logBuffer
 }
 
 // Driver 通过 os/exec 管理真实宿主机子进程（不依赖 unshare/mount/chroot），
@@ -102,6 +113,19 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 		}
 		prev.logs.Close()
 	}
+	execDir := workDir
+	if spec.WorkDir != "" {
+		execDir = spec.WorkDir
+	}
+	memLimitBytes := spec.Resources.MemoryMB * 1024 * 1024
+	if memLimitBytes < 0 {
+		memLimitBytes = 0
+	}
+	pidsLimit := spec.PidsMax
+	if pidsLimit < 0 {
+		pidsLimit = 0
+	}
+
 	entry := &procContainer{
 		status: runtime.RuntimeStatus{
 			ID:        spec.ID,
@@ -110,9 +134,13 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 			IPAddress: "127.0.0.1",
 			UpdatedAt: time.Now(),
 		},
-		workDir: workDir,
-		done:    make(chan struct{}),
-		logs:    newLogBuffer(d.logCap),
+		workDir:       workDir,
+		execDir:       execDir,
+		env:           execBaseEnv(spec.Env),
+		memLimitBytes: memLimitBytes,
+		pidsLimit:     pidsLimit,
+		done:          make(chan struct{}),
+		logs:          newLogBuffer(d.logCap),
 	}
 	d.containers[spec.ID] = entry
 	d.mu.Unlock()
@@ -381,6 +409,425 @@ func (d *Driver) StreamLogs(ctx context.Context, id string, follow bool) (<-chan
 		return nil, fmt.Errorf("%w: %s", runtime.ErrContainerNotFound, id)
 	}
 	return entry.logs.Stream(ctx, follow), nil
+}
+
+// Stats 通过读取 /proc/<pid>/stat、/proc/<pid>/statm 与扫描 /proc/[0-9]*/stat 中同 pgid 进程数
+// 采集容器资源指标。在锁外读取 /proc 避免阻塞生命周期操作；若容器已退出或采样途中退出，
+// 安全返回零 CPUPercent 快照而非报错。
+func (d *Driver) Stats(ctx context.Context, id string) (domain.ContainerStats, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.ContainerStats{}, err
+	}
+
+	d.mu.Lock()
+	entry, exists := d.containers[id]
+	if !exists {
+		d.mu.Unlock()
+		return domain.ContainerStats{}, fmt.Errorf("%w: %s", runtime.ErrContainerNotFound, id)
+	}
+	pid := entry.status.Pid
+	pgid := entry.pgid
+	epoch := entry.status.Epoch
+	running := !entry.exited && entry.status.State == runtime.StateRunning
+	memLimit := entry.memLimitBytes
+	pidsLimit := entry.pidsLimit
+	d.mu.Unlock()
+
+	now := time.Now()
+	zeroStats := domain.ContainerStats{
+		ContainerID:      id,
+		Epoch:            epoch,
+		MemoryLimitBytes: memLimit,
+		PidsLimit:        pidsLimit,
+		CollectedAt:      now,
+	}
+	if !running || pid <= 0 {
+		return zeroStats, nil
+	}
+
+	statData, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return zeroStats, nil
+		}
+		return domain.ContainerStats{}, fmt.Errorf("read /proc/%d/stat: %w", pid, err)
+	}
+	utime, stime, _, err := parseProcStat(statData)
+	if err != nil {
+		return domain.ContainerStats{}, fmt.Errorf("parse /proc/%d/stat: %w", pid, err)
+	}
+	cpuNanos := (utime + stime) * (1_000_000_000 / procCLKTck)
+
+	statmData, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", pid))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return zeroStats, nil
+		}
+		return domain.ContainerStats{}, fmt.Errorf("read /proc/%d/statm: %w", pid, err)
+	}
+	statmFields := strings.Fields(string(statmData))
+	if len(statmFields) < 2 {
+		return domain.ContainerStats{}, fmt.Errorf("invalid /proc/%d/statm format", pid)
+	}
+	rssPages, err := strconv.ParseInt(statmFields[1], 10, 64)
+	if err != nil {
+		return domain.ContainerStats{}, fmt.Errorf("parse rss pages for pid %d: %w", pid, err)
+	}
+	memBytes := rssPages * int64(os.Getpagesize())
+	pidsCurrent := countPgroupProcesses(pgid)
+
+	var cpuPercent float64
+	d.mu.Lock()
+	if d.containers[id] != entry || entry.exited {
+		d.mu.Unlock()
+		return zeroStats, nil
+	}
+	// 首样本或时间未推进时将 CPUPercent 置 0，避免除以零或计数器回退产生异常尖峰。
+	if entry.hasCPUSample {
+		dt := now.Sub(entry.prevSampleAt)
+		if dt > 0 && cpuNanos >= entry.prevCPUNanos {
+			cpuPercent = float64(cpuNanos-entry.prevCPUNanos) / float64(dt.Nanoseconds()) * 100.0
+		}
+	}
+	entry.prevCPUNanos = cpuNanos
+	entry.prevSampleAt = now
+	entry.hasCPUSample = true
+	d.mu.Unlock()
+
+	return domain.ContainerStats{
+		ContainerID:      id,
+		Epoch:            epoch,
+		CPUUsageNanos:    cpuNanos,
+		CPUPercent:       cpuPercent,
+		MemoryBytes:      memBytes,
+		MemoryLimitBytes: memLimit,
+		PidsCurrent:      pidsCurrent,
+		PidsLimit:        pidsLimit,
+		CollectedAt:      now,
+	}, nil
+}
+
+// Exec 在运行中容器的工作目录与隔离环境变量下执行子进程，支持非 TTY 管道与 Linux PTY 模式。
+// ctx 取消时会向新进程组 -execPgid 发送 SIGKILL 并回收资源，防止孤儿进程与协程泄漏。
+func (d *Driver) Exec(ctx context.Context, id string, opts runtime.ExecOptions) (int, error) {
+	d.mu.Lock()
+	entry, exists := d.containers[id]
+	if !exists {
+		d.mu.Unlock()
+		return -1, fmt.Errorf("%w: %s", runtime.ErrContainerNotFound, id)
+	}
+	if entry.exited || entry.status.State != runtime.StateRunning {
+		d.mu.Unlock()
+		return -1, fmt.Errorf("%w: %s", runtime.ErrContainerNotRunning, id)
+	}
+	baseEnv := entry.env
+	workDir := entry.execDir
+	d.mu.Unlock()
+
+	if len(opts.Command) == 0 || strings.TrimSpace(opts.Command[0]) == "" {
+		return -1, fmt.Errorf("exec command must not be empty")
+	}
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+	if opts.WorkDir != "" {
+		workDir = opts.WorkDir
+	}
+
+	cmd := exec.Command(opts.Command[0], opts.Command[1:]...)
+	cmd.Dir = workDir
+	cmd.Env = mergeEnv(baseEnv, opts.Env)
+
+	if opts.TTY {
+		return runExecPTY(ctx, cmd, opts)
+	}
+	return runExecPipe(ctx, cmd, opts)
+}
+
+func runExecPipe(ctx context.Context, cmd *exec.Cmd, opts runtime.ExecOptions) (int, error) {
+	// 单独创建 stdin 管道，避免调用方传入长期阻塞的 Reader 时导致 cmd.Wait() 挂起。
+	var stdinR, stdinW *os.File
+	if opts.Stdin != nil {
+		var err error
+		stdinR, stdinW, err = os.Pipe()
+		if err != nil {
+			return -1, fmt.Errorf("create exec stdin pipe: %w", err)
+		}
+		cmd.Stdin = stdinR
+	}
+	cmd.Stdout = opts.Stdout
+	cmd.Stderr = opts.Stderr
+	// WaitDelay 兜底脱离进程组的孙进程占用 stdout/stderr 写端导致 Wait 永久阻塞。
+	cmd.WaitDelay = 200 * time.Millisecond
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	if err := cmd.Start(); err != nil {
+		if stdinR != nil {
+			_ = stdinR.Close()
+		}
+		if stdinW != nil {
+			_ = stdinW.Close()
+		}
+		return -1, fmt.Errorf("start exec command: %w", err)
+	}
+	if stdinR != nil {
+		// 父进程立即关闭读端，子进程退出后写入端立即收到 EPIPE 退出。
+		_ = stdinR.Close()
+		go func() {
+			defer stdinW.Close()
+			_, _ = io.Copy(stdinW, opts.Stdin)
+		}()
+	}
+
+	execPgid := cmd.Process.Pid
+	stopCtx := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-ctx.Done():
+			_ = signalProcessGroup(execPgid, syscall.SIGKILL)
+		case <-stopCtx:
+		}
+	}()
+
+	if err := waitMainProcessWithoutReaping(execPgid); err == nil {
+		// 趁主进程仍为僵尸态清理同进程组残余孙进程，避免 pgid 复用误杀。
+		_ = signalProcessGroup(execPgid, syscall.SIGKILL)
+	}
+	waitErr := cmd.Wait()
+	close(stopCtx)
+	<-cancelDone
+
+	return execResult(ctx, cmd, waitErr)
+}
+
+func runExecPTY(ctx context.Context, cmd *exec.Cmd, opts runtime.ExecOptions) (int, error) {
+	master, slave, err := runtime.OpenPTY(opts.Rows, opts.Cols)
+	if err != nil {
+		return -1, err
+	}
+
+	var masterMu sync.Mutex
+	masterClosed := false
+	closeMaster := func() {
+		masterMu.Lock()
+		if !masterClosed {
+			masterClosed = true
+			_ = master.Close()
+		}
+		masterMu.Unlock()
+	}
+
+	cmd.Stdin = slave
+	cmd.Stdout = slave
+	cmd.Stderr = slave
+	// Setsid + Setctty + Ctty:0 让子进程成为新会话组长并将 slave(fd 0) 设为控制终端，支持 Ctrl-C/SIGWINCH。
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid:  true,
+		Setctty: true,
+		Ctty:    0,
+	}
+
+	if err := cmd.Start(); err != nil {
+		_ = slave.Close()
+		closeMaster()
+		return -1, fmt.Errorf("start pty exec command: %w", err)
+	}
+	// 子进程已继承 slave，父进程必须立即关闭副本，否则主端读不到 EOF/EIO。
+	_ = slave.Close()
+
+	execPgid := cmd.Process.Pid
+	stopCtx := make(chan struct{})
+
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-ctx.Done():
+			// 取消时同时终止 exec 进程组并关闭 master，立即解除阻塞中的读写协程。
+			_ = signalProcessGroup(execPgid, syscall.SIGKILL)
+			closeMaster()
+		case <-stopCtx:
+		}
+	}()
+
+	var resizeWG sync.WaitGroup
+	if opts.ResizeCh != nil {
+		resizeWG.Add(1)
+		go func() {
+			defer resizeWG.Done()
+			for {
+				select {
+				case sz, ok := <-opts.ResizeCh:
+					if !ok {
+						return
+					}
+					// 用 masterMu 串行化 SetPTYWinsize 与 closeMaster，防止关闭并发导致 ioctl 误操作被复用的 fd。
+					masterMu.Lock()
+					if !masterClosed && (sz.Rows > 0 || sz.Cols > 0) {
+						_ = runtime.SetPTYWinsize(master.Fd(), sz.Rows, sz.Cols)
+					}
+					masterMu.Unlock()
+				case <-stopCtx:
+					return
+				}
+			}
+		}()
+	}
+
+	outDone := make(chan struct{})
+	go func() {
+		defer close(outDone)
+		copyPTYOutput(opts.Stdout, master)
+	}()
+
+	if opts.Stdin != nil {
+		go func() {
+			_, _ = io.Copy(master, opts.Stdin)
+		}()
+	}
+
+	if err := waitMainProcessWithoutReaping(execPgid); err == nil {
+		_ = signalProcessGroup(execPgid, syscall.SIGKILL)
+	}
+	waitErr := cmd.Wait()
+
+	// 先等待主端排空内核缓冲中的尾部输出直至 EOF/EIO；若 setsid 孙进程滞留 slave 导致超时再强关 master。
+	drainTimer := time.NewTimer(ioDrainTimeout)
+	select {
+	case <-outDone:
+		drainTimer.Stop()
+	case <-drainTimer.C:
+		closeMaster()
+		<-outDone
+	}
+
+	closeMaster()
+	close(stopCtx)
+	<-cancelDone
+	resizeWG.Wait()
+
+	return execResult(ctx, cmd, waitErr)
+}
+
+func execResult(ctx context.Context, cmd *exec.Cmd, waitErr error) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+	if waitErr == nil {
+		if cmd.ProcessState != nil {
+			return cmd.ProcessState.ExitCode(), nil
+		}
+		return 0, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		return exitErr.ExitCode(), nil
+	}
+	return -1, waitErr
+}
+
+// copyPTYOutput 持续排空 PTY master；Linux 在最后一个 slave 关闭时会返回 EIO 而非 io.EOF，需视为正常结束。
+func copyPTYOutput(dst io.Writer, master *os.File) {
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := master.Read(buf)
+		if n > 0 && dst != nil {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, syscall.EIO) {
+				return
+			}
+			return
+		}
+	}
+}
+
+// parseProcStat 解析 Linux /proc/<pid>/stat 中的 utime、stime 与 pgrp。
+// 进程名 comm 可包含空格与右括号，必须从最后一个 ')' 之后切片再按空白分词。
+func parseProcStat(data []byte) (utime uint64, stime uint64, pgrp int, err error) {
+	idx := bytes.LastIndexByte(data, ')')
+	if idx < 0 || idx+2 >= len(data) {
+		return 0, 0, 0, fmt.Errorf("missing comm terminator")
+	}
+	fields := strings.Fields(string(data[idx+1:]))
+	if len(fields) <= 12 {
+		return 0, 0, 0, fmt.Errorf("too few stat fields: %d", len(fields))
+	}
+	pgrp, err = strconv.Atoi(fields[2])
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("parse pgrp: %w", err)
+	}
+	utime, err = strconv.ParseUint(fields[11], 10, 64)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("parse utime: %w", err)
+	}
+	stime, err = strconv.ParseUint(fields[12], 10, 64)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("parse stime: %w", err)
+	}
+	return utime, stime, pgrp, nil
+}
+
+// countPgroupProcesses 扫描 /proc/[0-9]*/stat 统计属于目标进程组 pgid 的存活进程数；
+// 扫描期间其他进程可能随时退出，因此忽略单个 stat 文件的读取与解析错误。
+func countPgroupProcesses(pgid int) int64 {
+	if pgid <= 0 {
+		return 0
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	var count int64
+	for _, ent := range entries {
+		name := ent.Name()
+		if !isAllDigits(name) {
+			continue
+		}
+		data, err := os.ReadFile("/proc/" + name + "/stat")
+		if err != nil {
+			continue
+		}
+		_, _, pgrp, err := parseProcStat(data)
+		if err == nil && pgrp == pgid {
+			count++
+		}
+	}
+	return count
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// execBaseEnv 构建 Exec 的隔离基础环境，仅保留必要安全默认值（PATH/HOME/TERM）并叠加 spec.Env，
+// 防止宿主控制进程上的敏感环境变量（如凭据/Token）意外泄漏到 Exec 会话中。
+func execBaseEnv(specEnv map[string]string) []string {
+	pathVal := os.Getenv("PATH")
+	if pathVal == "" {
+		pathVal = defaultExecPATH
+	}
+	base := []string{"PATH=" + pathVal}
+	if home := os.Getenv("HOME"); home != "" {
+		base = append(base, "HOME="+home)
+	}
+	if term := os.Getenv("TERM"); term != "" {
+		base = append(base, "TERM="+term)
+	}
+	return mergeEnv(base, specEnv)
 }
 
 // validateContainerID 防止空 ID 或路径穿越字符导致误删 baseDir 之外的目录。

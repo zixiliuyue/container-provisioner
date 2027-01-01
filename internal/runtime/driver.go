@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"io"
 	"time"
 
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
@@ -13,6 +14,8 @@ var (
 	ErrContainerNotFound = errors.New("container not found")
 	// ErrContainerExists 表示同名容器仍处于活跃态（Creating/Running），拒绝重复创建覆盖现场。
 	ErrContainerExists = errors.New("container already exists")
+	// ErrContainerNotRunning 表示目标容器当前未处于 Running 态，拒绝执行交互式 Exec。
+	ErrContainerNotRunning = errors.New("container is not running")
 	// ErrPortInUse 表示请求的宿主机静态端口已被占用，或动态端口池已耗尽。
 	ErrPortInUse = errors.New("port already in use")
 )
@@ -68,6 +71,34 @@ type LogLine struct {
 	Line      string
 }
 
+// TerminalSize 表示交互式 PTY 会话的终端行列尺寸。
+type TerminalSize struct {
+	Rows uint16
+	Cols uint16
+}
+
+// ExecOptions 描述一次容器内 Exec 执行请求及可选的 PTY 与流式 I/O 参数。
+// TTY 为 true 时 Stderr 会合并至 Stdout，并由 ResizeCh 动态同步窗口尺寸。
+type ExecOptions struct {
+	Command  []string
+	Env      map[string]string
+	WorkDir  string
+	TTY      bool
+	Rows     uint16
+	Cols     uint16
+	Stdin    io.Reader
+	Stdout   io.Writer
+	Stderr   io.Writer
+	ResizeCh <-chan TerminalSize
+}
+
+// ProbeExecutor 是可选的运行时探针接管接口。
+// SimDriver 实现该接口以在无真实网络套接字的单测中确定性注入探针结果；
+// 未实现该接口的真实驱动（Proc/Linux）由 Agent 直接执行 HTTP/TCP/Exec 探测。
+type ProbeExecutor interface {
+	ExecuteProbe(ctx context.Context, containerID, kind string, spec domain.ProbeSpec) (handled bool, err error)
+}
+
 // RuntimeDriver 是 Phase 1（Sim/Proc）与 Phase 2（Linux 原生隔离）的唯一解耦边界。
 // 各实现必须保证 Stop 与 Remove 幂等，并在失败或退出时及时释放端口与日志资源。
 type RuntimeDriver interface {
@@ -87,4 +118,10 @@ type RuntimeDriver interface {
 	// StreamLogs 回放历史缓冲日志；follow=true 时继续追尾实时输出，
 	// 直到调用方取消 ctx 或容器退出且输出流关闭后关闭返回的 channel。
 	StreamLogs(ctx context.Context, id string, follow bool) (<-chan LogLine, error)
+	// Stats 采集指定容器的瞬时 CPU/内存/PID 指标；不存在时返回 ErrContainerNotFound。
+	// 容器已退出时应安全返回零 CPUPercent 快照，而非因 /proc 或 cgroup 已消失报错。
+	Stats(ctx context.Context, id string) (domain.ContainerStats, error)
+	// Exec 在运行中的容器内执行命令并返回其退出码。
+	// 容器不存在返回 ErrContainerNotFound，未处于 Running 态返回 ErrContainerNotRunning。
+	Exec(ctx context.Context, id string, opts ExecOptions) (int, error)
 }

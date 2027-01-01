@@ -1,12 +1,16 @@
 package proc
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -413,5 +417,294 @@ finished:
 	}
 	if elapsed := time.Since(start); elapsed < 250*time.Millisecond {
 		t.Fatalf("预期命中排空超时（>=250ms），实际耗时仅 %v（可能未真正进入 setsid 脱离分支）", elapsed)
+	}
+}
+
+// syncBuffer 保护并发读写字节缓冲，避免 PTY/Exec 测试在 -race 下产生数据竞争。
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// countOpenFDs 统计当前进程 /proc/self/fd 打开的描述符数量，用于断言 PTY 路径无 fd 泄漏。
+func countOpenFDs(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("读取 /proc/self/fd 失败: %v", err)
+	}
+	return len(entries)
+}
+
+// TestProcDriverStatsReadsProcFS 验证 ProcDriver.Stats 能真实解析 /proc/<pid> 指标，
+// 对不存在容器返回 ErrContainerNotFound，且容器退出后安全返回 CPUPercent==0。
+func TestProcDriverStatsReadsProcFS(t *testing.T) {
+	baseDir := t.TempDir()
+	drv, err := NewDriver(baseDir, runtime.NewPortAllocator(23300, 23310, false))
+	if err != nil {
+		t.Fatalf("创建 ProcDriver 失败: %v", err)
+	}
+	ctx := context.Background()
+
+	if _, err := drv.Stats(ctx, "missing"); !errors.Is(err, runtime.ErrContainerNotFound) {
+		t.Fatalf("不存在容器 Stats 应返回 ErrContainerNotFound，实际 %v", err)
+	}
+
+	_, err = drv.CreateAndStart(ctx, runtime.ContainerSpec{
+		ID:      "stats-1",
+		Epoch:   2,
+		Command: []string{"/bin/sh", "-c", "sleep 5"},
+		Resources: domain.ResourceSpec{
+			MemoryMB: 256,
+		},
+		PidsMax: 64,
+	})
+	if err != nil {
+		t.Fatalf("启动 stats-1 失败: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = drv.Remove(context.Background(), "stats-1")
+	})
+
+	st1, err := drv.Stats(ctx, "stats-1")
+	if err != nil {
+		t.Fatalf("首次 Stats 失败: %v", err)
+	}
+	if st1.ContainerID != "stats-1" || st1.Epoch != 2 {
+		t.Fatalf("Stats 标识字段不符合预期: %+v", st1)
+	}
+	if st1.MemoryBytes <= 0 || st1.PidsCurrent < 1 || st1.CPUPercent != 0 {
+		t.Fatalf("首次采样期望 MemoryBytes>0、PidsCurrent>=1、CPUPercent==0，实际 %+v", st1)
+	}
+	if st1.MemoryLimitBytes != 256*1024*1024 || st1.PidsLimit != 64 {
+		t.Fatalf("资源上限透传不符合预期: %+v", st1)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	st2, err := drv.Stats(ctx, "stats-1")
+	if err != nil {
+		t.Fatalf("二次 Stats 失败: %v", err)
+	}
+	if st2.MemoryBytes <= 0 || st2.PidsCurrent < 1 || st2.CPUPercent < 0 {
+		t.Fatalf("二次采样指标异常: %+v", st2)
+	}
+	if st2.CollectedAt.Before(st1.CollectedAt) {
+		t.Fatalf("采样时间应单调不减: st1=%v st2=%v", st1.CollectedAt, st2.CollectedAt)
+	}
+
+	if err := drv.Stop(ctx, "stats-1", 200*time.Millisecond); err != nil {
+		t.Fatalf("停止 stats-1 失败: %v", err)
+	}
+	afterExit, err := drv.Stats(ctx, "stats-1")
+	if err != nil {
+		t.Fatalf("容器退出后 Stats 不应报错: %v", err)
+	}
+	if afterExit.CPUPercent != 0 || afterExit.PidsCurrent != 0 {
+		t.Fatalf("退出后期望 CPUPercent==0 且 PidsCurrent==0，实际 %+v", afterExit)
+	}
+
+	// 验证 comm 含空格与右括号时仍能准确定位 pgrp/utime/stime。
+	utime, stime, pgrp, err := parseProcStat([]byte("1234 (weird ) proc) S 100 5678 1234 0 -1 4194304 1 0 0 0 12 34 0 0 20 0 1 0\n"))
+	if err != nil {
+		t.Fatalf("parseProcStat 解析含右括号 comm 失败: %v", err)
+	}
+	if utime != 12 || stime != 34 || pgrp != 5678 {
+		t.Fatalf("parseProcStat 解析结果异常: utime=%d stime=%d pgrp=%d", utime, stime, pgrp)
+	}
+}
+
+// TestProcDriverExecCancelAndPTYResize 验证 Exec 的非 TTY 管道与退出码、非运行态保护、
+// TTY/PTY 输入输出与 ResizeCh 动态窗口调整（含无 fd 泄漏），以及 ctx 取消终止 exec 进程组不泄漏协程。
+func TestProcDriverExecCancelAndPTYResize(t *testing.T) {
+	baseDir := t.TempDir()
+	drv, err := NewDriver(baseDir, runtime.NewPortAllocator(23320, 23330, false))
+	if err != nil {
+		t.Fatalf("创建 ProcDriver 失败: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. 缺失容器与空命令校验。
+	if _, err := drv.Exec(ctx, "missing", runtime.ExecOptions{Command: []string{"/bin/true"}}); !errors.Is(err, runtime.ErrContainerNotFound) {
+		t.Fatalf("不存在容器 Exec 应返回 ErrContainerNotFound，实际 %v", err)
+	}
+
+	_, err = drv.CreateAndStart(ctx, runtime.ContainerSpec{
+		ID:      "exec-target",
+		Epoch:   1,
+		Command: []string{"/bin/sh", "-c", "sleep 30"},
+		Env:     map[string]string{"CONTAINER_ENV": "from-spec", "OVERRIDE_ME": "spec"},
+	})
+	if err != nil {
+		t.Fatalf("启动 exec-target 失败: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = drv.Remove(context.Background(), "exec-target")
+	})
+
+	if _, err := drv.Exec(ctx, "exec-target", runtime.ExecOptions{}); err == nil {
+		t.Fatalf("空 Command 的 Exec 应返回错误")
+	}
+
+	// 2. 非 TTY 模式：stdin/stdout/stderr、env 叠加与非零退出码透传。
+	var stdout, stderr bytes.Buffer
+	exitCode, err := drv.Exec(ctx, "exec-target", runtime.ExecOptions{
+		Command: []string{"/bin/sh", "-c", "read line; echo out:$line; echo env:$CONTAINER_ENV:$OVERRIDE_ME; echo err >&2; exit 4"},
+		Env:     map[string]string{"OVERRIDE_ME": "exec"},
+		Stdin:   strings.NewReader("hello\n"),
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+	})
+	if err != nil {
+		t.Fatalf("非 TTY Exec 返回意外错误: %v", err)
+	}
+	if exitCode != 4 {
+		t.Fatalf("期望退出码 4，实际 %d", exitCode)
+	}
+	if got := stdout.String(); got != "out:hello\nenv:from-spec:exec\n" {
+		t.Fatalf("非 TTY stdout 不匹配: %q", got)
+	}
+	if got := stderr.String(); got != "err\n" {
+		t.Fatalf("非 TTY stderr 不匹配: %q", got)
+	}
+
+	// 3. TTY 模式：验证初始 winsize(30x100)、ResizeCh(40x120)、输入输出及无 fd 泄漏。
+	baseFDs := countOpenFDs(t)
+	stdinR, stdinW := io.Pipe()
+	resizeCh := make(chan runtime.TerminalSize, 2)
+	var ptyOut syncBuffer
+	ptyDone := make(chan struct{})
+	var ptyCode int
+	var ptyErr error
+	go func() {
+		defer close(ptyDone)
+		ptyCode, ptyErr = drv.Exec(ctx, "exec-target", runtime.ExecOptions{
+			Command:  []string{"/bin/sh", "-c", "stty size 2>/dev/null || true; read x; echo got:$x; stty size 2>/dev/null || true"},
+			TTY:      true,
+			Rows:     30,
+			Cols:     100,
+			Stdin:    stdinR,
+			Stdout:   &ptyOut,
+			ResizeCh: resizeCh,
+		})
+	}()
+
+	waitOut := func(substr string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(ptyOut.String(), substr) {
+				return
+			}
+			select {
+			case <-ptyDone:
+				t.Fatalf("PTY Exec 提前退出，未输出 %q: code=%d err=%v out=%q", substr, ptyCode, ptyErr, ptyOut.String())
+			default:
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("等待 PTY 输出包含 %q 超时，当前输出: %q", substr, ptyOut.String())
+	}
+
+	waitOut("30 100")
+	resizeCh <- runtime.TerminalSize{Rows: 40, Cols: 120}
+	time.Sleep(30 * time.Millisecond)
+	_, _ = io.WriteString(stdinW, "world\n")
+	_ = stdinW.Close()
+	close(resizeCh)
+
+	select {
+	case <-ptyDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("PTY Exec 未在 3s 内退出，输出: %q", ptyOut.String())
+	}
+	_ = stdinR.Close()
+	if ptyErr != nil || ptyCode != 0 {
+		t.Fatalf("PTY Exec 失败: code=%d err=%v out=%q", ptyCode, ptyErr, ptyOut.String())
+	}
+	if !strings.Contains(ptyOut.String(), "got:world") || !strings.Contains(ptyOut.String(), "40 120") {
+		t.Fatalf("PTY 输出缺少期望内容: %q", ptyOut.String())
+	}
+	afterFDs := countOpenFDs(t)
+	if afterFDs > baseFDs {
+		t.Fatalf("PTY Exec 存在 fd 泄漏: before=%d after=%d", baseFDs, afterFDs)
+	}
+
+	// 4. ctx 取消必须立即终止 exec 子进程组且不泄漏协程。
+	baseGoroutines := goruntime.NumGoroutine()
+	cancelCtx, cancel := context.WithCancel(ctx)
+	var cancelOut syncBuffer
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, err := drv.Exec(cancelCtx, "exec-target", runtime.ExecOptions{
+			Command: []string{"/bin/sh", "-c", "echo pid=$$; sleep 30"},
+			TTY:     true,
+			Rows:    24,
+			Cols:    80,
+			Stdout:  &cancelOut,
+		})
+		cancelDone <- err
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	execPID := 0
+	for time.Now().Before(deadline) {
+		out := cancelOut.String()
+		if idx := strings.Index(out, "pid="); idx >= 0 {
+			rest := out[idx+4:]
+			if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
+				if parsed, err := strconv.Atoi(strings.TrimSpace(rest[:nl])); err == nil {
+					execPID = parsed
+					break
+				}
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if execPID <= 0 {
+		cancel()
+		t.Fatalf("未解析到 exec 子进程 PID，输出: %q", cancelOut.String())
+	}
+	cancel()
+	select {
+	case err := <-cancelDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("期望返回 context.Canceled，实际 %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("取消 ctx 后 Exec 未及时返回")
+	}
+	pidDeadline := time.Now().Add(1 * time.Second)
+	for pidAlive(execPID) && time.Now().Before(pidDeadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pidAlive(execPID) {
+		_ = syscall.Kill(-execPID, syscall.SIGKILL)
+		t.Fatalf("取消 ctx 后 exec 进程 %d 仍存活", execPID)
+	}
+	gDeadline := time.Now().Add(1 * time.Second)
+	for goruntime.NumGoroutine() > baseGoroutines && time.Now().Before(gDeadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := goruntime.NumGoroutine(); got > baseGoroutines {
+		t.Fatalf("取消 ctx 后疑似存在协程泄漏: before=%d after=%d", baseGoroutines, got)
+	}
+
+	// 5. 容器停止后 Exec 必须返回 ErrContainerNotRunning。
+	if err := drv.Stop(ctx, "exec-target", 200*time.Millisecond); err != nil {
+		t.Fatalf("停止 exec-target 失败: %v", err)
+	}
+	if _, err := drv.Exec(ctx, "exec-target", runtime.ExecOptions{Command: []string{"/bin/true"}}); !errors.Is(err, runtime.ErrContainerNotRunning) {
+		t.Fatalf("已停止容器 Exec 应返回 ErrContainerNotRunning，实际 %v", err)
 	}
 }
