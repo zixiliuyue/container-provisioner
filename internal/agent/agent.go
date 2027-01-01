@@ -379,9 +379,9 @@ func (a *Agent) reconcilePendingHeartbeat(ctx context.Context, pending pendingHe
 		DesiredAssignments: pending.desired,
 		FenceStops:         pending.fences,
 	}, pending.hbSeq)
-	// 若本轮对账期间已有更新的心跳响应到达（如空 DesiredAssignments 或新 FenceStop），
-	// 先让出执行权给下一轮循环消费权威指令，避免基于旧心跳视图误触发存活失败重启。
-	if ctx.Err() != nil || a.isStopping() || a.hasPendingHeartbeat() {
+	// 不再因 a.hasPendingHeartbeat() 全局让出，交由 handleLivenessFailuresLocked 按容器精确暂缓
+	// 被 pendingHB 明确围栏、停机或换代的目标，避免持续慢对账 + 无变更心跳下存活失败被无限饿死。
+	if ctx.Err() != nil || a.isStopping() {
 		return
 	}
 	a.handleLivenessFailuresLocked(ctx)
@@ -515,12 +515,6 @@ func (a *Agent) enqueuePendingHeartbeat(resp *apiv1.HeartbeatResp, hbSeq uint64)
 	a.pendingHB.hasData = true
 	a.mu.Unlock()
 	a.signalWake()
-}
-
-func (a *Agent) hasPendingHeartbeat() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.pendingHB.hasData
 }
 
 func (a *Agent) takePendingHeartbeat() (pendingHeartbeat, bool) {
@@ -1094,6 +1088,34 @@ func (a *Agent) reconcileLivenessFailures(ctx context.Context) {
 	a.handleLivenessFailuresLocked(ctx)
 }
 
+// shouldDeferLivenessForPendingHBLocked 判断候选容器是否被尚未消费的心跳响应明确围栏、停机或换代。
+// 仅对受影响的单个容器暂缓本轮存活失败重启，留待下一轮优先消费权威心跳指令；
+// 其余容器（含无变更心跳下继续保持 DesiredRunning 且 Epoch 不变的容器）照常推进，避免慢对账下饥饿。
+func (a *Agent) shouldDeferLivenessForPendingHBLocked(entry *managedContainer) bool {
+	if !a.pendingHB.hasData {
+		return false
+	}
+	for _, fs := range a.pendingHB.fences {
+		if fs.ContainerID == entry.ID && (fs.Epoch == 0 || fs.Epoch == entry.Epoch) {
+			return true
+		}
+	}
+	// 完整遍历以保持与 applyHeartbeatRespLocked 中 desiredMap 一致的“同 ID 后写覆盖”语义。
+	wanted := false
+	var desiredEpoch uint64
+	for _, assign := range a.pendingHB.desired {
+		if assign.ContainerID == entry.ID {
+			wanted = true
+			desiredEpoch = assign.Epoch
+		}
+	}
+	if !wanted {
+		// 仅当容器在心跳快照之后未被本地 DispatchContainer 更新时，Step B 才会执行隐式停机。
+		return entry.mutationSeq <= a.pendingHB.hbSeq
+	}
+	return desiredEpoch != entry.Epoch
+}
+
 // handleLivenessFailuresLocked 在 reconcileMu 保护下消费探针写入的 livenessFailedGen 标记，
 // 停机并发射 LivenessFailed 事件，随后复用 handleExitLocked 走统一的重启/退避/Failed 状态机。
 func (a *Agent) handleLivenessFailuresLocked(ctx context.Context) {
@@ -1110,7 +1132,8 @@ func (a *Agent) handleLivenessFailuresLocked(ctx context.Context) {
 		if entry.State == domain.ActualRunning &&
 			!entry.PermanentFail &&
 			entry.livenessFailedGen > 0 &&
-			entry.livenessFailedGen == entry.runGeneration {
+			entry.livenessFailedGen == entry.runGeneration &&
+			!a.shouldDeferLivenessForPendingHBLocked(entry) {
 			targets = append(targets, failedTarget{
 				id:    entry.ID,
 				epoch: entry.Epoch,
@@ -1136,7 +1159,8 @@ func (a *Agent) handleLivenessFailuresLocked(ctx context.Context) {
 			t.entry.State != domain.ActualRunning ||
 			t.entry.PermanentFail ||
 			t.entry.runGeneration != t.gen ||
-			t.entry.livenessFailedGen != t.gen {
+			t.entry.livenessFailedGen != t.gen ||
+			a.shouldDeferLivenessForPendingHBLocked(t.entry) {
 			a.mu.Unlock()
 			continue
 		}

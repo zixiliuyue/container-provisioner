@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -2301,12 +2302,13 @@ func (m *hookedMaster) setOnHeartbeat(fn func(req *apiv1.HeartbeatReq)) {
 	m.mu.Unlock()
 }
 
-// gatedDriver 包装 *sim.Driver，提供 Stop、ExecuteProbe 与 Exec 钩子以确定性复现并发竞态。
+// gatedDriver 包装 *sim.Driver，提供 Stop、Inspect、ExecuteProbe 与 Exec 钩子以确定性复现并发竞态。
 type gatedDriver struct {
 	*sim.Driver
-	onStop  func(ctx context.Context, id string, grace time.Duration)
-	onProbe func(ctx context.Context, id, kind string, spec domain.ProbeSpec) (bool, error)
-	onExec  func(ctx context.Context, id string, opts runtime.ExecOptions) (int, error)
+	onStop    func(ctx context.Context, id string, grace time.Duration)
+	onInspect func(ctx context.Context, id string)
+	onProbe   func(ctx context.Context, id, kind string, spec domain.ProbeSpec) (bool, error)
+	onExec    func(ctx context.Context, id string, opts runtime.ExecOptions) (int, error)
 }
 
 func (d *gatedDriver) Stop(ctx context.Context, id string, grace time.Duration) error {
@@ -2314,6 +2316,13 @@ func (d *gatedDriver) Stop(ctx context.Context, id string, grace time.Duration) 
 		d.onStop(ctx, id, grace)
 	}
 	return d.Driver.Stop(ctx, id, grace)
+}
+
+func (d *gatedDriver) Inspect(ctx context.Context, id string) (runtime.RuntimeStatus, error) {
+	if d.onInspect != nil {
+		d.onInspect(ctx, id)
+	}
+	return d.Driver.Inspect(ctx, id)
 }
 
 func (d *gatedDriver) ExecuteProbe(ctx context.Context, id, kind string, spec domain.ProbeSpec) (bool, error) {
@@ -2929,4 +2938,426 @@ func TestNodeAgentExecSendFailureClosesStdinEOF(t *testing.T) {
 	default:
 		t.Fatal("driver onExec did not report result")
 	}
+}
+
+// TestAgentLivenessNotStarvedByContinuousNoChangeHeartbeats 回归验证：
+// 当持续慢对账导致每轮 reconcilePendingHeartbeat 收尾时 a.pendingHB.hasData 恒为 true，
+// 但待消费心跳仅为无变更（保持容器 DesiredRunning 且 Epoch 不变）时，
+// 存活失败不得被无限饿死，仍须正常触发 LivenessFailed/Restarting 并完成重启恢复。
+func TestAgentLivenessNotStarvedByContinuousNoChangeHeartbeats(t *testing.T) {
+	baseMaster := newFakeMaster(15 * time.Millisecond)
+	master := &hookedMaster{fakeMaster: baseMaster}
+	_, dialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+	defer stopMaster()
+
+	const ctrID = "ctr-live-starve"
+	var slowReconcile atomic.Bool
+	var slowRounds atomic.Int64
+	var probeCalls atomic.Int64
+
+	firstInspectEntered := make(chan struct{})
+	var firstInspectEnteredOnce sync.Once
+	releaseFirstInspect := make(chan struct{})
+	var releaseFirstInspectOnce sync.Once
+	releaseWait := make(chan struct{})
+	var releaseWaitOnce sync.Once
+
+	liveEntered := make(chan struct{})
+	var liveEnteredOnce sync.Once
+	releaseLive := make(chan struct{})
+	var releaseLiveOnce sync.Once
+
+	simDrv := sim.NewDriver(sim.SimConfig{})
+	drv := &gatedDriver{
+		Driver: simDrv,
+		onInspect: func(ctx context.Context, id string) {
+			if id != ctrID || !slowReconcile.Load() {
+				return
+			}
+			firstInspectEnteredOnce.Do(func() {
+				close(firstInspectEntered)
+				<-releaseFirstInspect
+			})
+			// 每轮 Inspect 等待至少 2 拍新心跳完成，确保前一轮 heartbeatOnce 已完整执行
+			// enqueuePendingHeartbeat，使本轮 reconcilePendingHeartbeat 收尾时 a.pendingHB.hasData 恒为 true。
+			targetHB := master.heartbeatCount() + 2
+			ticker := time.NewTicker(5 * time.Millisecond)
+			defer ticker.Stop()
+			for master.heartbeatCount() < targetHB {
+				select {
+				case <-releaseWait:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+			slowRounds.Add(1)
+		},
+		onProbe: func(_ context.Context, id, kind string, _ domain.ProbeSpec) (bool, error) {
+			if id != ctrID || kind != "liveness" {
+				return true, nil
+			}
+			if probeCalls.Add(1) == 1 {
+				closeOnce(liveEntered, &liveEnteredOnce)
+				<-releaseLive
+				return true, errors.New("live boom")
+			}
+			return true, nil
+		},
+	}
+
+	ag, err := agent.New(agent.Config{
+		NodeID:      "node-live-no-starve",
+		MasterAddr:  "passthrough:///bufconn",
+		Capacity:    domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+		BackoffBase: 20 * time.Millisecond,
+		BackoffMax:  80 * time.Millisecond,
+		DialOpts:    dialOpts,
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- ag.Run(ctx) }()
+	defer func() {
+		// 先放行全部阻塞门闩再取消并等待 agent.Run 返回，避免失败早退时死锁。
+		closeOnce(releaseLive, &releaseLiveOnce)
+		closeOnce(releaseFirstInspect, &releaseFirstInspectOnce)
+		closeOnce(releaseWait, &releaseWaitOnce)
+		cancel()
+		if err := <-runDone; err != nil {
+			t.Errorf("agent.Run failed: %v", err)
+		}
+	}()
+
+	spec := baseSpec("app:live-starve", domain.RestartOnFailure, 2)
+	spec.LivenessProbe = &domain.ProbeSpec{
+		Type: domain.ProbeTCP, Port: 8080, Period: 15 * time.Millisecond, Timeout: 200 * time.Millisecond, FailureThreshold: 1, SuccessThreshold: 1,
+	}
+	master.setDesired(apiv1.ContainerAssignment{ContainerID: ctrID, Epoch: 1, Spec: spec})
+
+	waitFor(t, 2*time.Second, "container running", func() bool {
+		rep, ok := master.latestReport(ctrID)
+		return ok && rep.ActualState == domain.ActualRunning
+	})
+	select {
+	case <-liveEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for liveness probe to enter")
+	}
+
+	// 开启持续慢对账并等待 reconcileWorker 卡在首轮 Inspect，避免存活失败绕过 reconcilePendingHeartbeat。
+	slowReconcile.Store(true)
+	select {
+	case <-firstInspectEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow Inspect to hold reconcileMu")
+	}
+
+	closeOnce(releaseLive, &releaseLiveOnce)
+	waitFor(t, 2*time.Second, "liveness failure recorded while reconcileMu held", func() bool {
+		rep, ok := master.latestReport(ctrID)
+		return ok && rep.ActualState == domain.ActualRunning && !rep.Ready && strings.Contains(rep.ProbeMessage, "live boom")
+	})
+
+	roundsBefore := slowRounds.Load()
+	hbBefore := master.heartbeatCount()
+	closeOnce(releaseFirstInspect, &releaseFirstInspectOnce)
+
+	waitFor(t, 1500*time.Millisecond, "liveness failure consumed and container restarted despite continuous no-change heartbeats", func() bool {
+		rep, ok := master.latestReport(ctrID)
+		return ok &&
+			rep.ActualState == domain.ActualRunning &&
+			rep.RestartCount == 1 &&
+			simDrv.StartCount(ctrID) == 2 &&
+			master.hasEvent(ctrID, "LivenessFailed") &&
+			master.hasEvent(ctrID, "Restarting")
+	})
+	if got := slowRounds.Load(); got < roundsBefore+1 {
+		t.Fatalf("expected at least 1 slow reconcile round with pendingHB active, before=%d after=%d", roundsBefore, got)
+	}
+	if got := master.heartbeatCount(); got < hbBefore+2 {
+		t.Fatalf("expected continuous heartbeats during slow reconcile, before=%d after=%d", hbBefore, got)
+	}
+	master.assertNoInvalidState(t)
+}
+
+// TestAgentLivenessDeferredForPendingFenceAndEpochChange 回归验证：
+// 移除全局 hasPendingHeartbeat() 让出后，若 pendingHB 中包含针对该容器的 FenceStop（匹配 Epoch 或通配 Epoch=0）
+// 或更新 Epoch 的分配，handleLivenessFailuresLocked 仍必须暂缓该容器的存活失败重启，交由下一轮权威收敛处理。
+func TestAgentLivenessDeferredForPendingFenceAndEpochChange(t *testing.T) {
+	t.Run("fence-matching-epoch", func(t *testing.T) {
+		runDeferredFenceCase(t, 1)
+	})
+	t.Run("fence-wildcard-epoch-zero", func(t *testing.T) {
+		runDeferredFenceCase(t, 0)
+	})
+	t.Run("desired-higher-epoch", func(t *testing.T) {
+		baseMaster := newFakeMaster(15 * time.Millisecond)
+		master := &hookedMaster{fakeMaster: baseMaster}
+		_, dialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+			apiv1.RegisterAgentControlServiceServer(gs, master)
+		})
+		defer stopMaster()
+
+		const ctrID = "ctr-live-epoch"
+		var holdInspect atomic.Bool
+		inspectEntered := make(chan struct{})
+		var inspectEnteredOnce sync.Once
+		releaseInspect := make(chan struct{})
+		var releaseInspectOnce sync.Once
+		liveEntered := make(chan struct{})
+		var liveEnteredOnce sync.Once
+		releaseLive := make(chan struct{})
+		var releaseLiveOnce sync.Once
+		var probeCalls atomic.Int64
+
+		simDrv := sim.NewDriver(sim.SimConfig{})
+		drv := &gatedDriver{
+			Driver: simDrv,
+			onInspect: func(_ context.Context, id string) {
+				if id != ctrID || !holdInspect.Load() {
+					return
+				}
+				inspectEnteredOnce.Do(func() {
+					close(inspectEntered)
+					<-releaseInspect
+				})
+			},
+			onProbe: func(_ context.Context, id, kind string, _ domain.ProbeSpec) (bool, error) {
+				if id != ctrID || kind != "liveness" {
+					return true, nil
+				}
+				if probeCalls.Add(1) == 1 {
+					closeOnce(liveEntered, &liveEnteredOnce)
+					<-releaseLive
+					return true, errors.New("live boom")
+				}
+				return true, nil
+			},
+		}
+
+		ag, err := agent.New(agent.Config{
+			NodeID:      "node-defer-epoch",
+			MasterAddr:  "passthrough:///bufconn",
+			Capacity:    domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+			BackoffBase: 20 * time.Millisecond,
+			BackoffMax:  80 * time.Millisecond,
+			DialOpts:    dialOpts,
+		}, drv)
+		if err != nil {
+			t.Fatalf("agent.New failed: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- ag.Run(ctx) }()
+		defer func() {
+			closeOnce(releaseLive, &releaseLiveOnce)
+			closeOnce(releaseInspect, &releaseInspectOnce)
+			cancel()
+			if err := <-runDone; err != nil {
+				t.Errorf("agent.Run failed: %v", err)
+			}
+		}()
+
+		spec := baseSpec("app:live-epoch", domain.RestartOnFailure, 2)
+		spec.LivenessProbe = &domain.ProbeSpec{
+			Type: domain.ProbeTCP, Port: 8080, Period: 15 * time.Millisecond, Timeout: 200 * time.Millisecond, FailureThreshold: 1, SuccessThreshold: 1,
+		}
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: ctrID, Epoch: 1, Spec: spec})
+
+		select {
+		case <-liveEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for liveness probe to enter")
+		}
+
+		holdInspect.Store(true)
+		select {
+		case <-inspectEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Inspect to hold reconcileMu")
+		}
+
+		closeOnce(releaseLive, &releaseLiveOnce)
+		waitFor(t, 2*time.Second, "liveness failure recorded while reconcileMu held", func() bool {
+			rep, ok := master.latestReport(ctrID)
+			return ok && rep.ActualState == domain.ActualRunning && strings.Contains(rep.ProbeMessage, "live boom")
+		})
+
+		// 下发 Epoch=2 并等待至少 2 拍心跳完成，确保 pendingHB 已包含新代次分配后再释放 Inspect。
+		prevHB := master.heartbeatCount()
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: ctrID, Epoch: 2, Spec: spec})
+		waitFor(t, 2*time.Second, "epoch 2 heartbeat enqueued", func() bool {
+			return master.heartbeatCount() >= prevHB+2
+		})
+
+		holdInspect.Store(false)
+		closeOnce(releaseInspect, &releaseInspectOnce)
+
+		waitFor(t, 2*time.Second, "container replaced by epoch 2 without liveness restart", func() bool {
+			rep, ok := master.latestReport(ctrID)
+			return ok && rep.Epoch == 2 && rep.ActualState == domain.ActualRunning && rep.RestartCount == 0
+		})
+		if got := simDrv.StartCount(ctrID); got != 2 {
+			t.Fatalf("expected StartCount=2 (epoch 1 + epoch 2), got %d", got)
+		}
+		if master.hasEvent(ctrID, "LivenessFailed") || master.hasEvent(ctrID, "Restarting") {
+			t.Fatalf("epoch replacement must suppress stale epoch LivenessFailed/Restarting, got events=%+v", master.allEvents())
+		}
+		master.assertNoInvalidState(t)
+	})
+}
+
+func runDeferredFenceCase(t *testing.T, fenceEpoch uint64) {
+	t.Helper()
+	baseMaster := newFakeMaster(15 * time.Millisecond)
+	master := &hookedMaster{fakeMaster: baseMaster}
+	_, dialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+	defer stopMaster()
+
+	const ctrID = "ctr-live-fence"
+	var holdInspect atomic.Bool
+	inspectEntered := make(chan struct{})
+	var inspectEnteredOnce sync.Once
+	releaseInspect := make(chan struct{})
+	var releaseInspectOnce sync.Once
+	liveEntered := make(chan struct{})
+	var liveEnteredOnce sync.Once
+	releaseLive := make(chan struct{})
+	var releaseLiveOnce sync.Once
+
+	nextHBBlocked := make(chan struct{})
+	var nextHBBlockedOnce sync.Once
+	releaseNextHB := make(chan struct{})
+	var releaseNextHBOnce sync.Once
+
+	simDrv := sim.NewDriver(sim.SimConfig{})
+	drv := &gatedDriver{
+		Driver: simDrv,
+		onInspect: func(_ context.Context, id string) {
+			if id != ctrID || !holdInspect.Load() {
+				return
+			}
+			inspectEnteredOnce.Do(func() {
+				close(inspectEntered)
+				<-releaseInspect
+			})
+		},
+		onProbe: func(_ context.Context, id, kind string, _ domain.ProbeSpec) (bool, error) {
+			if id != ctrID || kind != "liveness" {
+				return true, nil
+			}
+			closeOnce(liveEntered, &liveEnteredOnce)
+			<-releaseLive
+			return true, errors.New("live boom")
+		},
+	}
+
+	ag, err := agent.New(agent.Config{
+		NodeID:      fmt.Sprintf("node-defer-fence-%d", fenceEpoch),
+		MasterAddr:  "passthrough:///bufconn",
+		Capacity:    domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+		BackoffBase: 20 * time.Millisecond,
+		BackoffMax:  80 * time.Millisecond,
+		DialOpts:    dialOpts,
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- ag.Run(ctx) }()
+	defer func() {
+		closeOnce(releaseNextHB, &releaseNextHBOnce)
+		closeOnce(releaseLive, &releaseLiveOnce)
+		closeOnce(releaseInspect, &releaseInspectOnce)
+		cancel()
+		if err := <-runDone; err != nil {
+			t.Errorf("agent.Run failed: %v", err)
+		}
+	}()
+
+	spec := baseSpec("app:live-fence", domain.RestartOnFailure, 2)
+	spec.LivenessProbe = &domain.ProbeSpec{
+		Type: domain.ProbeTCP, Port: 8080, Period: 15 * time.Millisecond, Timeout: 200 * time.Millisecond, FailureThreshold: 1, SuccessThreshold: 1,
+	}
+	master.setDesired(apiv1.ContainerAssignment{ContainerID: ctrID, Epoch: 1, Spec: spec})
+
+	select {
+	case <-liveEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for liveness probe to enter")
+	}
+
+	holdInspect.Store(true)
+	select {
+	case <-inspectEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Inspect to hold reconcileMu")
+	}
+
+	closeOnce(releaseLive, &releaseLiveOnce)
+	waitFor(t, 2*time.Second, "liveness failure recorded while reconcileMu held", func() bool {
+		rep, ok := master.latestReport(ctrID)
+		return ok && rep.ActualState == domain.ActualRunning && strings.Contains(rep.ProbeMessage, "live boom")
+	})
+
+	// 保持 ctrID 在 DesiredAssignments 中，仅注入 FenceStop 并暂停其后一拍心跳：
+	// 当下一拍心跳到达服务端时，说明含 FenceStop 且 DesiredAssignments 仍保留 ctrID 的响应已写入 pendingHB，
+	// 从而精准验证仅靠 Fence 条件即可暂缓存活失败重启。
+	var hbCalls atomic.Int64
+	master.setOnHeartbeat(func(_ *apiv1.HeartbeatReq) {
+		switch hbCalls.Add(1) {
+		case 1:
+			// 在第 1 拍心跳读取响应前注入围栏，确保本次响应必含 FenceStop 且 DesiredAssignments 仍保留 ctrID。
+			master.queueFences(apiv1.FenceStop{ContainerID: ctrID, Epoch: fenceEpoch, Reason: "defer liveness"})
+		case 2:
+			closeOnce(nextHBBlocked, &nextHBBlockedOnce)
+			<-releaseNextHB
+		}
+	})
+
+	select {
+	case <-nextHBBlocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-fence heartbeat (ensuring FenceStop enqueued)")
+	}
+
+	holdInspect.Store(false)
+	closeOnce(releaseInspect, &releaseInspectOnce)
+
+	waitFor(t, 2*time.Second, "container fenced and removed", func() bool {
+		_, err := simDrv.Inspect(ctx, ctrID)
+		return errors.Is(err, runtime.ErrContainerNotFound)
+	})
+
+	// 围栏清理完成后清空期望分配再放行后续心跳，避免 fakeMaster 在围栏记录过期后重拉旧实例。
+	master.setDesired()
+	hbAfterFence := master.heartbeatCount()
+	master.setOnHeartbeat(nil)
+	closeOnce(releaseNextHB, &releaseNextHBOnce)
+	waitFor(t, 2*time.Second, "post-fence heartbeats flushed", func() bool {
+		return master.heartbeatCount() >= hbAfterFence+2
+	})
+
+	if master.latestHeartbeatContains(ctrID) {
+		t.Fatalf("expected fenced container %s absent from heartbeat", ctrID)
+	}
+	if got := simDrv.StartCount(ctrID); got != 1 {
+		t.Fatalf("expected StartCount=1, got %d", got)
+	}
+	if master.hasEvent(ctrID, "LivenessFailed") || master.hasEvent(ctrID, "Restarting") {
+		t.Fatalf("pending FenceStop must suppress LivenessFailed/Restarting, got events=%+v", master.allEvents())
+	}
+	master.assertNoInvalidState(t)
 }
