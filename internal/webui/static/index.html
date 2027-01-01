@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- 使用内联空图标，避免浏览器默认请求 /favicon.ico 触发 404 控制台报错 -->
+  <link rel="icon" href="data:,">
   <title>Rail Provisioner 控制台</title>
   <style>
     :root {
@@ -197,6 +199,14 @@
       white-space: normal;
       max-width: 420px;
       word-break: break-word;
+    }
+
+    /* 限制长镜像名与长容器名在桌面表格中的最大列宽，避免把右侧重启计数与操作列挤出可视区域 */
+    .truncate-cell {
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .empty-row td {
@@ -756,9 +766,11 @@
         for (const c of containers) {
           const st = (statsMap && statsMap[c.id]) || null;
           const tr = document.createElement("tr");
+          const ctrName = c.name || "-";
+          const ctrImage = (c.spec && c.spec.image) || "-";
           tr.appendChild(makeCell(c.id, "mono"));
-          tr.appendChild(makeCell(c.name || "-"));
-          tr.appendChild(makeCell((c.spec && c.spec.image) || "-", "mono"));
+          tr.appendChild(makeCell(ctrName, "truncate-cell", ctrName));
+          tr.appendChild(makeCell(ctrImage, "mono truncate-cell", ctrImage));
           tr.appendChild(makeCell(c.node_id || "-", "mono"));
           tr.appendChild(makeCell((c.desired_state || "-") + " / " + (c.actual_state || "-")));
 

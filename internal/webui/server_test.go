@@ -301,7 +301,7 @@ func TestWebUIOverviewSSEAndPrometheusMetrics(t *testing.T) {
 			t.Fatalf("read /: %v", err)
 		}
 		html := string(raw)
-		for _, want := range []string{"Rail Provisioner", "textContent", "createElement", "/api/v1/overview", "/api/v1/events", "/metrics", "overviewSeq", "sseCursorSeq", "mergeEvents", "await fetchFilteredEvents()"} {
+		for _, want := range []string{"Rail Provisioner", `rel="icon" href="data:,"`, ".truncate-cell", "textContent", "createElement", "/api/v1/overview", "/api/v1/events", "/metrics", "overviewSeq", "sseCursorSeq", "mergeEvents", "await fetchFilteredEvents()"} {
 			if !strings.Contains(html, want) {
 				t.Fatalf("dashboard HTML missing marker %q", want)
 			}
