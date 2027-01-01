@@ -1,4 +1,4 @@
-.PHONY: test test-race build demo-cluster clean
+.PHONY: test test-race build build-testworkload test-linux-priv demo-cluster clean
 
 BIN_DIR ?= /tmp/container-provisioner-bin
 
@@ -13,6 +13,15 @@ build:
 	go build -o $(BIN_DIR)/rail-master ./cmd/rail-master
 	go build -o $(BIN_DIR)/rail-agent ./cmd/rail-agent
 	go build -o $(BIN_DIR)/railctl ./cmd/railctl
+
+# 静态编译容器靶程序（零 CGO 依赖），便于打包进无动态库的最小 rootfs。
+build-testworkload:
+	mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 go build -o $(BIN_DIR)/testworkload ./cmd/testworkload
+
+# 运行 Linux 原生运行时与全栈端到端验收；真实隔离用例需具备 CAP_SYS_ADMIN/CAP_NET_ADMIN 特权，非特权环境会自动 SKIP。
+test-linux-priv:
+	go test -v ./internal/runtime/linux/... ./test/linux_e2e/...
 
 # 仅打印本地单机多进程集群（1 Master + 2 Agent + railctl）的标准演示步骤，避免后台常驻进程遗留。
 demo-cluster: build

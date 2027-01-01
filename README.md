@@ -2,8 +2,8 @@
 
 基于 Go 与 gRPC 的分布式容器供应引擎，采用**控制面与执行面通过 `RuntimeDriver` 严格解耦**的双阶段架构：
 
-- **Phase 1（当前分支已完成）**：纯 Go 控制面（强一致 WAL/Snapshot 存储、多维资源与端口调度器、节点租约心跳、期望/实际双状态机对账、`PlacementEpoch` 脑裂围栏）、Node Agent（局部指数退避重启与 Fence 清理）、`SimDriver` / `ProcDriver` 双执行驱动、`rail-master` / `rail-agent` / `railctl` 三大 CLI 与端到端混沌验收套件。
-- **Phase 2（规划中）**：在完全不变更控制面与 `RuntimeDriver` 契约的前提下，挂载原生 Linux 隔离执行驱动 `LinuxDriver`（`PID/UTS/IPC/Mount/Net` Namespaces、`pivot_root`、cgroup v1/v2 自适应限额、`netlink` 网桥与 `veth`）。
+- **Phase 1（已完成）**：纯 Go 控制面（强一致 WAL/Snapshot 存储、多维资源与端口调度器、节点租约心跳、期望/实际双状态机对账、`PlacementEpoch` 脑裂围栏）、Node Agent（局部指数退避重启与 Fence 清理）、`SimDriver` / `ProcDriver` 双执行驱动、`rail-master` / `rail-agent` / `railctl` 三大 CLI 与端到端混沌验收套件。
+- **Phase 2（已完成核心实现与验收套件）**：在完全不变更控制面与 `RuntimeDriver` 契约的前提下，挂载原生 Linux 隔离执行驱动 `LinuxDriver`（`PID/UTS/IPC/Mount/Net` Namespaces、三管道自举、`pivot_root`、cgroup v1/v2 自适应限额、`vishvananda/netlink` `rail0` 网桥/IPAM/纯 Go TCP 端口代理）；真实隔离验证需在具备 `CAP_SYS_ADMIN`/`CAP_NET_ADMIN` 的特权 Linux 主机执行。
 
 ---
 
@@ -163,10 +163,104 @@ make demo-cluster
 
 ---
 
-## 6. Phase 2 路线图预览
+## 6. Phase 2 原生 Linux 容器运行时（`LinuxDriver`）
 
-详见 `docs/superpowers/plans/2027-01-01-phase2-linux-runtime-plan.md`：
-- 在 `internal/runtime/linux`（`//go:build linux`）实现原生 `LinuxDriver`，通过 `RuntimeDriver` 无缝挂载至现有 `rail-agent`；
-- 直接使用 Linux `syscall` 实现 `PID/UTS/IPC/Mount/Net` Namespaces 与 `pivot_root` 根文件系统隔离；
-- 自适应探测并支持 cgroup v1 / cgroup v2 资源限额（CPU/Memory）；
-- 使用 `netlink` 管理 `rail0` 网桥、`veth` pair、容器网络命名空间与纯 Go 用户态端口转发。
+Phase 2 在 `internal/runtime/linux`（`//go:build linux`）中直接基于 Linux 系统调用与纯 Go `vishvananda/netlink` 实现原生容器隔离运行时，零外部 `ip`/`iptables`/`docker` 依赖，通过既有 `RuntimeDriver` 契约无缝接入 `rail-agent`。
+
+### 6.1 核心架构与隔离机制
+
+- **三管道自举握手（`syncPipe` / `configPipe` / `readyPipe`）**：
+  - `rail-agent` 的 `main()`（及测试 `TestMain`）在 `flag.Parse()` 之前识别首参数哨兵 `__container-init__`，以 re-exec `/proc/self/exe __container-init__` 派生带 `CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWNET` 与 `Setpgid=true` 的子进程，并显式恢复 `fd 3/4/5` 的 `O_CLOEXEC`。
+  - `syncPipe`（fd 3）：阻塞子进程直至父进程完成 cgroup 绑定与容器网络初始化，再写入 `"1"` 放行（初始化失败或取消则关闭写端触发 EOF 静默退出）。
+  - `configPipe`（fd 4）：父进程通过独立协程异步写入 JSON 配置（hostname、rootfs、diskMB、command、args、env、workDir），避免大容量环境变量塞满 64KB 管道缓冲造成死锁，同时不透传宿主机 `os.Environ()`。
+  - `readyPipe`（fd 5）：依赖 `O_CLOEXEC` 原子语义；`syscall.Exec` 成功瞬间内核关闭写端，父进程收到 0 字节 EOF 即确认 PID 1 就绪；失败则回传根因错误文本。
+- **`pivot_root` 与根文件系统隔离**：
+  - 支持本地目录及 `.tar` / `.tar.gz` / `.tgz` 归档（内置路径穿越与多级符号链接链越界校验）。
+  - 新建 mount namespace 内先递归将 `/` 设为 `MS_PRIVATE`，再自绑定 `rootfs` 后依次挂载独立 `proc`、只读 `sysfs`、独立 tmpfs `/dev`（最小设备节点 `null`/`zero`/`random`/`urandom`）以及按 `DiskMB` 限容的 `/tmp` tmpfs，最后 `PivotRoot` 并 `MNT_DETACH` 卸载旧根。
+- **自适应 Cgroup v1/v2 资源限额**：
+  - 通过检查 `<CgroupRoot>/cgroup.controllers` 是否为常规文件自动识别 v2 统一层级与 v1 多控制器挂载层级（兼容 `cpu,cpuacct` 等合并目录，v1 缺失 `pids` 控制器时告警降级）。
+  - 默认根路径 `/sys/fs/cgroup`、父前缀 `rail`、单容器默认 `PidsMax=256`；采用两阶段绑定（全部控制器先写限额再迁入 PID），避免中途失败留下非空目录引发 `EBUSY`。
+- **`vishvananda/netlink` 网桥、IPAM 与纯 Go TCP 代理**：
+  - 自动幂等创建网桥（默认 `rail0`，子网 `10.88.0.0/16`，网关 `.1`），通过线程安全位图 IPAM 分配唯一容器 IPv4。
+  - 基于 `containerID` 的 SHA-256 前缀生成确定性 `veth` 对名称（`vh<10hex>` / `vc<10hex>`，严格满足 `IFNAMSIZ <= 15`），宿主机端挂接网桥，容器端移入目标 netns 后重命名为 `eth0`、启用 `lo` 并配置默认路由。
+  - 采用纯 Go 用户态 TCP 转发代理实现宿主机端口映射（不支持 UDP），退出/回滚时逆序关闭代理、删除 `veth` 并归还端口与 IP。
+
+### 6.2 构建靶程序与最小 rootfs
+
+```bash
+# 1) 构建控制面、Agent、CLI 与静态编译靶程序 testworkload（CGO_ENABLED=0）
+make build
+make build-testworkload
+
+# 2) 构建最小 rootfs 目录（结构对齐 linux.BuildMinimalRootfs：bin/app、proc、sys、dev、tmp(1777)、etc/hosts、etc/hostname）
+mkdir -p /tmp/rail-rootfs/{bin,proc,sys,dev,tmp,etc}
+chmod 1777 /tmp/rail-rootfs/tmp
+install -m 0755 /tmp/container-provisioner-bin/testworkload /tmp/rail-rootfs/bin/app
+printf '127.0.0.1 localhost\n' > /tmp/rail-rootfs/etc/hosts
+printf 'container\n' > /tmp/rail-rootfs/etc/hostname
+```
+
+### 6.3 在特权 Linux 主机运行 `rail-agent -driver=linux`
+
+前置内核权限检查（需同时具备 `CAP_NET_ADMIN` 位 12 与 `CAP_SYS_ADMIN` 位 21，例如 `root` 或等效 capability）：
+
+```bash
+# 检查当前会话有效 capability 掩码（CapEff 需同时包含 bit 12 与 bit 21）
+grep '^CapEff:' /proc/self/status
+
+# 终端 1：启动控制面
+/tmp/container-provisioner-bin/rail-master \
+  -listen 127.0.0.1:9090 \
+  -data-dir /tmp/rail-master-data \
+  -strategy Spread
+
+# 终端 2：启动原生 Linux 容器节点（默认网桥 rail0 / 10.88.0.0/16，cgroup 前缀 rail）
+/tmp/container-provisioner-bin/rail-agent \
+  -node-id node-1 \
+  -master 127.0.0.1:9090 \
+  -driver linux \
+  -state-dir /tmp/rail-agent-node-1 \
+  -cpu 2000 -mem 2048 -disk 4096 \
+  -port-start 20000 -port-end 20999 \
+  -labels zone=a,driver=linux
+
+# 终端 3：创建容器并验证端口转发与日志流
+/tmp/container-provisioner-bin/railctl -master 127.0.0.1:9090 create \
+  -image /tmp/rail-rootfs \
+  -cmd "/bin/app -mode=serve -addr=:8080" \
+  -cpu 500 -mem 128 -disk 32 \
+  -port 8080 -restart OnFailure \
+  -selector driver=linux -name linux-web
+/tmp/container-provisioner-bin/railctl -master 127.0.0.1:9090 list
+/tmp/container-provisioner-bin/railctl -master 127.0.0.1:9090 logs <container-id> -tail 20
+curl -i http://127.0.0.1:<assigned-host-port>/
+```
+
+运行原生 Linux 运行时与全栈端到端验收测试（`test/linux_e2e/provision_linux_test.go` 在非特权环境自动 `SKIP` 真实隔离用例，仅执行无特权构建与节点注册预检；特权主机将自动创建隔离网桥 `raile2e1`/`raile2e2`、验证隔离/日志/`DrainNode` 迁移并在 `t.Cleanup` 中自动清理）：
+
+```bash
+make test-linux-priv
+```
+
+> 说明：单机多 `LinuxDriver` Agent 共存时，当前 `vethPairNames(containerID)` 仅基于 `containerID` 哈希命名，共享宿主机 netns 下的并发迁移窗口存在同名 `veth` 碰撞风险；生产部署应遵循每台宿主机（独立 netns）运行一个 `rail-agent` 节点。
+
+### 6.4 宿主机网络与 Cgroup 清理命令
+
+若测试或进程被 `SIGKILL` 异常中断，可按需手动清理残留网桥与 cgroup 父前缀目录：
+
+```bash
+# 删除默认网桥 rail0（及 E2E 测试网桥 raile2e1 / raile2e2，若存在）
+ip link del rail0
+ip link del raile2e1 2>/dev/null || true
+ip link del raile2e2 2>/dev/null || true
+
+# cgroup v2 环境：删除空父前缀目录
+rmdir /sys/fs/cgroup/rail 2>/dev/null || true
+rmdir /sys/fs/cgroup/rail-e2e-1 /sys/fs/cgroup/rail-e2e-2 2>/dev/null || true
+
+# cgroup v1 环境：按各控制器目录删除空父前缀目录
+for ctrl in cpu cpu,cpuacct memory pids; do
+  rmdir "/sys/fs/cgroup/${ctrl}/rail" 2>/dev/null || true
+  rmdir "/sys/fs/cgroup/${ctrl}/rail-e2e-1" "/sys/fs/cgroup/${ctrl}/rail-e2e-2" 2>/dev/null || true
+done
+```
