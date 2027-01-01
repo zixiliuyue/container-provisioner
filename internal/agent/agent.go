@@ -379,7 +379,9 @@ func (a *Agent) reconcilePendingHeartbeat(ctx context.Context, pending pendingHe
 		DesiredAssignments: pending.desired,
 		FenceStops:         pending.fences,
 	}, pending.hbSeq)
-	if ctx.Err() != nil || a.isStopping() {
+	// 若本轮对账期间已有更新的心跳响应到达（如空 DesiredAssignments 或新 FenceStop），
+	// 先让出执行权给下一轮循环消费权威指令，避免基于旧心跳视图误触发存活失败重启。
+	if ctx.Err() != nil || a.isStopping() || a.hasPendingHeartbeat() {
 		return
 	}
 	a.handleLivenessFailuresLocked(ctx)
@@ -513,6 +515,12 @@ func (a *Agent) enqueuePendingHeartbeat(resp *apiv1.HeartbeatResp, hbSeq uint64)
 	a.pendingHB.hasData = true
 	a.mu.Unlock()
 	a.signalWake()
+}
+
+func (a *Agent) hasPendingHeartbeat() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pendingHB.hasData
 }
 
 func (a *Agent) takePendingHeartbeat() (pendingHeartbeat, bool) {

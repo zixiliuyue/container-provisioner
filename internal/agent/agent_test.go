@@ -2277,3 +2277,656 @@ func TestNodeAgentGetStatsAndHeartbeatStats(t *testing.T) {
 		t.Fatalf("expected NotFound for missing container stats, got %v", err)
 	}
 }
+
+// hookedMaster 在 fakeMaster 之上增加可选的 Heartbeat 拦截钩子，便于在测试中精确制造“心跳在途”窗口。
+type hookedMaster struct {
+	*fakeMaster
+	mu          sync.Mutex
+	onHeartbeat func(req *apiv1.HeartbeatReq)
+}
+
+func (m *hookedMaster) Heartbeat(ctx context.Context, req *apiv1.HeartbeatReq) (*apiv1.HeartbeatResp, error) {
+	m.mu.Lock()
+	fn := m.onHeartbeat
+	m.mu.Unlock()
+	if fn != nil {
+		fn(req)
+	}
+	return m.fakeMaster.Heartbeat(ctx, req)
+}
+
+func (m *hookedMaster) setOnHeartbeat(fn func(req *apiv1.HeartbeatReq)) {
+	m.mu.Lock()
+	m.onHeartbeat = fn
+	m.mu.Unlock()
+}
+
+// gatedDriver 包装 *sim.Driver，提供 Stop、ExecuteProbe 与 Exec 钩子以确定性复现并发竞态。
+type gatedDriver struct {
+	*sim.Driver
+	onStop  func(ctx context.Context, id string, grace time.Duration)
+	onProbe func(ctx context.Context, id, kind string, spec domain.ProbeSpec) (bool, error)
+	onExec  func(ctx context.Context, id string, opts runtime.ExecOptions) (int, error)
+}
+
+func (d *gatedDriver) Stop(ctx context.Context, id string, grace time.Duration) error {
+	if d.onStop != nil {
+		d.onStop(ctx, id, grace)
+	}
+	return d.Driver.Stop(ctx, id, grace)
+}
+
+func (d *gatedDriver) ExecuteProbe(ctx context.Context, id, kind string, spec domain.ProbeSpec) (bool, error) {
+	if d.onProbe != nil {
+		return d.onProbe(ctx, id, kind, spec)
+	}
+	return d.Driver.ExecuteProbe(ctx, id, kind, spec)
+}
+
+func (d *gatedDriver) Exec(ctx context.Context, id string, opts runtime.ExecOptions) (int, error) {
+	if d.onExec != nil {
+		return d.onExec(ctx, id, opts)
+	}
+	return d.Driver.Exec(ctx, id, opts)
+}
+
+func closeOnce(ch chan struct{}, once *sync.Once) {
+	once.Do(func() { close(ch) })
+}
+
+// TestAgentProbeEdgesDoNotSkipImplicitStop 回归验证：心跳 RPC 在途期间发生 LivenessFailed、
+// ReadinessPassed 与 ReadinessFailed 边沿且控制面返回空 DesiredAssignments 时，
+// Step B 仍必须执行隐式停机，不得因探针递增 mutationSeq 而误跳过停机或误重启容器。
+func TestAgentProbeEdgesDoNotSkipImplicitStop(t *testing.T) {
+	baseMaster := newFakeMaster(200 * time.Millisecond)
+	master := &hookedMaster{fakeMaster: baseMaster}
+	_, dialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+	defer stopMaster()
+
+	blockerStopEntered := make(chan struct{})
+	var blockerStopEnteredOnce sync.Once
+	releaseBlockerStop := make(chan struct{})
+	var releaseBlockerStopOnce sync.Once
+
+	liveEntered := make(chan struct{})
+	var liveEnteredOnce sync.Once
+	releaseLive := make(chan struct{})
+	var releaseLiveOnce sync.Once
+	liveReturned := make(chan struct{})
+	var liveReturnedOnce sync.Once
+
+	readyFailEntered1 := make(chan struct{})
+	readyFailEntered2 := make(chan struct{})
+	releaseReadyFail1 := make(chan struct{})
+	releaseReadyFail2 := make(chan struct{})
+	var releaseReadyFail1Once, releaseReadyFail2Once sync.Once
+
+	readyPassEntered1 := make(chan struct{})
+	readyPassEntered2 := make(chan struct{})
+	releaseReadyPass1 := make(chan struct{})
+	releaseReadyPass2 := make(chan struct{})
+	var releaseReadyPass1Once, releaseReadyPass2Once sync.Once
+
+	hbInFlight := make(chan struct{})
+	var hbInFlightOnce sync.Once
+	releaseHB := make(chan struct{})
+	var releaseHBOnce sync.Once
+	hbReturned := make(chan struct{})
+	var hbReturnedOnce sync.Once
+
+	var probeMu sync.Mutex
+	calls := make(map[string]int)
+
+	simDrv := sim.NewDriver(sim.SimConfig{})
+	drv := &gatedDriver{
+		Driver: simDrv,
+		onStop: func(_ context.Context, id string, _ time.Duration) {
+			if id == "ctr-blocker" {
+				closeOnce(blockerStopEntered, &blockerStopEnteredOnce)
+				<-releaseBlockerStop
+			}
+		},
+		onProbe: func(_ context.Context, id, kind string, _ domain.ProbeSpec) (bool, error) {
+			key := id + ":" + kind
+			probeMu.Lock()
+			calls[key]++
+			n := calls[key]
+			probeMu.Unlock()
+
+			switch key {
+			case "ctr-live:liveness":
+				if n == 1 {
+					closeOnce(liveEntered, &liveEnteredOnce)
+					<-releaseLive
+					closeOnce(liveReturned, &liveReturnedOnce)
+					return true, errors.New("live boom")
+				}
+				return true, errors.New("live boom")
+			case "ctr-ready-fail:readiness":
+				if n == 1 {
+					close(readyFailEntered1)
+					<-releaseReadyFail1
+					return true, errors.New("ready boom")
+				}
+				if n == 2 {
+					close(readyFailEntered2)
+					<-releaseReadyFail2
+				}
+				return true, errors.New("ready boom")
+			case "ctr-ready-pass:readiness":
+				if n == 1 {
+					close(readyPassEntered1)
+					<-releaseReadyPass1
+					return true, nil
+				}
+				if n == 2 {
+					close(readyPassEntered2)
+					<-releaseReadyPass2
+				}
+				return true, nil
+			default:
+				return true, nil
+			}
+		},
+	}
+
+	ag, err := agent.New(agent.Config{
+		NodeID:      "node-probe-seq",
+		MasterAddr:  "passthrough:///bufconn",
+		Capacity:    domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4096},
+		BackoffBase: 20 * time.Millisecond,
+		BackoffMax:  80 * time.Millisecond,
+		DialOpts:    dialOpts,
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- ag.Run(ctx) }()
+	defer func() {
+		// 先放行所有阻塞钩子再取消并等待 agent.Run 退出，避免 t.Fatalf 早退时 reconcileMu 与 <-runDone 死锁。
+		closeOnce(releaseLive, &releaseLiveOnce)
+		closeOnce(releaseReadyFail1, &releaseReadyFail1Once)
+		closeOnce(releaseReadyFail2, &releaseReadyFail2Once)
+		closeOnce(releaseReadyPass1, &releaseReadyPass1Once)
+		closeOnce(releaseReadyPass2, &releaseReadyPass2Once)
+		closeOnce(releaseHB, &releaseHBOnce)
+		closeOnce(releaseBlockerStop, &releaseBlockerStopOnce)
+		cancel()
+		if err := <-runDone; err != nil {
+			t.Errorf("agent.Run failed: %v", err)
+		}
+	}()
+
+	liveSpec := baseSpec("app:live", domain.RestartOnFailure, 2)
+	liveSpec.LivenessProbe = &domain.ProbeSpec{
+		Type: domain.ProbeTCP, Port: 8080, Period: 15 * time.Millisecond, Timeout: 200 * time.Millisecond, FailureThreshold: 1, SuccessThreshold: 1,
+	}
+	readySpec := baseSpec("app:ready", domain.RestartNever, 0)
+	readySpec.ReadinessProbe = &domain.ProbeSpec{
+		Type: domain.ProbeHTTP, Port: 8080, Path: "/ready", Period: 15 * time.Millisecond, Timeout: 200 * time.Millisecond, FailureThreshold: 1, SuccessThreshold: 1,
+	}
+	blockerSpec := baseSpec("app:blocker", domain.RestartNever, 0)
+
+	master.setDesired(
+		apiv1.ContainerAssignment{ContainerID: "ctr-blocker", Epoch: 1, Spec: blockerSpec},
+		apiv1.ContainerAssignment{ContainerID: "ctr-live", Epoch: 1, Spec: liveSpec},
+		apiv1.ContainerAssignment{ContainerID: "ctr-ready-fail", Epoch: 1, Spec: readySpec},
+		apiv1.ContainerAssignment{ContainerID: "ctr-ready-pass", Epoch: 1, Spec: readySpec},
+	)
+
+	// 等待 4 个容器均已上报 Running，且 3 个探针均阻塞在各自第 1 次回调中。
+	waitFor(t, 2*time.Second, "all 4 containers running", func() bool {
+		for _, id := range []string{"ctr-blocker", "ctr-live", "ctr-ready-fail", "ctr-ready-pass"} {
+			rep, ok := master.latestReport(id)
+			if !ok || rep.ActualState != domain.ActualRunning {
+				return false
+			}
+		}
+		return true
+	})
+	for name, ch := range map[string]chan struct{}{
+		"live":       liveEntered,
+		"ready-fail": readyFailEntered1,
+		"ready-pass": readyPassEntered1,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s probe #1 to enter", name)
+		}
+	}
+
+	// 移出 ctr-blocker，使 reconcileWorker 阻塞在 Stop("ctr-blocker") 内持有 reconcileMu。
+	master.setDesired(
+		apiv1.ContainerAssignment{ContainerID: "ctr-live", Epoch: 1, Spec: liveSpec},
+		apiv1.ContainerAssignment{ContainerID: "ctr-ready-fail", Epoch: 1, Spec: readySpec},
+		apiv1.ContainerAssignment{ContainerID: "ctr-ready-pass", Epoch: 1, Spec: readySpec},
+	)
+	select {
+	case <-blockerStopEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ctr-blocker stop to hold reconcileMu")
+	}
+
+	// 拦截下一拍心跳：snapshotHeartbeatLocked 已采完 hbSeq，此时所有 3 个容器仍为 Running。
+	master.setOnHeartbeat(func(_ *apiv1.HeartbeatReq) {
+		hbInFlightOnce.Do(func() {
+			close(hbInFlight)
+			<-releaseHB
+			// 在本次响应返回前清空钩子，避免阻塞后续上报心跳，并通过 hbReturned 同步。
+			master.setOnHeartbeat(nil)
+			closeOnce(hbReturned, &hbReturnedOnce)
+		})
+	})
+	select {
+	case <-hbInFlight:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight heartbeat")
+	}
+
+	// 在心跳在途且 reconcileMu 被占用的窗口内触发 ReadinessPassed、ReadinessFailed 与 LivenessFailed。
+	closeOnce(releaseReadyPass1, &releaseReadyPass1Once)
+	closeOnce(releaseReadyFail1, &releaseReadyFail1Once)
+	for name, ch := range map[string]chan struct{}{
+		"ready-pass #2": readyPassEntered2,
+		"ready-fail #2": readyFailEntered2,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s (ensuring applyReadinessResult finished)", name)
+		}
+	}
+	closeOnce(releaseLive, &releaseLiveOnce)
+	<-liveReturned
+	// applyLivenessResult 仅执行极短内存赋值并退出循环，预留足够时间确保 livenessFailedGen 已落盘。
+	time.Sleep(50 * time.Millisecond)
+
+	// 让在途心跳返回空 DesiredAssignments，并等待 enqueuePendingHeartbeat 落盘后再释放 reconcileMu。
+	master.setDesired()
+	closeOnce(releaseHB, &releaseHBOnce)
+	select {
+	case <-hbReturned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight heartbeat to return")
+	}
+	// 等待极短窗口确保 HeartbeatResp 入队 pendingHB 后再放行 Stop("ctr-blocker")，
+	// 防止 reconcileWorker 先走 handleLivenessFailuresLocked 掩盖 Step B 的判定。
+	time.Sleep(20 * time.Millisecond)
+	prevHB := master.heartbeatCount()
+	closeOnce(releaseBlockerStop, &releaseBlockerStopOnce)
+
+	waitFor(t, 2*time.Second, "post-implicit-stop heartbeats flushed", func() bool {
+		return master.heartbeatCount() >= prevHB+2
+	})
+
+	// 确认两个就绪边沿事件确实在本次在途窗口内发生。
+	if !master.hasEvent("ctr-ready-pass", "ReadinessPassed") {
+		t.Fatalf("expected ReadinessPassed event for ctr-ready-pass, got events=%+v", master.allEvents())
+	}
+	if !master.hasEvent("ctr-ready-fail", "ReadinessFailed") {
+		t.Fatalf("expected ReadinessFailed event for ctr-ready-fail, got events=%+v", master.allEvents())
+	}
+
+	for _, id := range []string{"ctr-live", "ctr-ready-fail", "ctr-ready-pass"} {
+		rep, ok := master.latestReport(id)
+		if !ok || rep.ActualState != domain.ActualStopped {
+			t.Fatalf("expected %s to be implicitly stopped (ActualStopped), got ok=%v rep=%+v", id, ok, rep)
+		}
+		if got := simDrv.StartCount(id); got != 1 {
+			t.Fatalf("expected %s StartCount=1 (no restart), got %d", id, got)
+		}
+	}
+	if rep, _ := master.latestReport("ctr-live"); rep.RestartCount != 0 {
+		t.Fatalf("expected ctr-live RestartCount=0, got %d", rep.RestartCount)
+	}
+	if master.hasEvent("ctr-live", "Restarting") || master.hasEvent("ctr-live", "LivenessFailed") {
+		t.Fatalf("ctr-live must not restart or emit LivenessFailed after empty DesiredAssignments, got events=%+v", master.allEvents())
+	}
+	master.assertNoInvalidState(t)
+}
+
+// TestAgentLivenessFailureBlocksSameGenReadinessWrite 回归验证：
+// 存活失败已标记（livenessFailedGen == gen）但 reconcileMu 尚被占用时，
+// 同代次就绪探针不得将 Ready 改回 true、覆写 ProbeMessage 或发射多余 ReadinessPassed。
+func TestAgentLivenessFailureBlocksSameGenReadinessWrite(t *testing.T) {
+	runCase := func(t *testing.T, name string, passFirstReadiness bool) {
+		t.Run(name, func(t *testing.T) {
+			master := newFakeMaster(25 * time.Millisecond)
+			_, dialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+				apiv1.RegisterAgentControlServiceServer(gs, master)
+			})
+			defer stopMaster()
+
+			blockerStopEntered := make(chan struct{})
+			var blockerStopEnteredOnce sync.Once
+			releaseBlockerStop := make(chan struct{})
+			var releaseBlockerStopOnce sync.Once
+
+			liveEntered := make(chan struct{})
+			var liveEnteredOnce sync.Once
+			releaseLive := make(chan struct{})
+			var releaseLiveOnce sync.Once
+
+			readyGateEntered := make(chan struct{})
+			var readyGateEnteredOnce sync.Once
+			releaseReadyGate := make(chan struct{})
+			var releaseReadyGateOnce sync.Once
+			readyGateReturned := make(chan struct{})
+			var readyGateReturnedOnce sync.Once
+
+			var probeMu sync.Mutex
+			calls := make(map[string]int)
+
+			simDrv := sim.NewDriver(sim.SimConfig{})
+			drv := &gatedDriver{
+				Driver: simDrv,
+				onStop: func(_ context.Context, id string, _ time.Duration) {
+					if id == "ctr-blocker" {
+						closeOnce(blockerStopEntered, &blockerStopEnteredOnce)
+						<-releaseBlockerStop
+					}
+				},
+				onProbe: func(_ context.Context, id, kind string, _ domain.ProbeSpec) (bool, error) {
+					key := id + ":" + kind
+					probeMu.Lock()
+					calls[key]++
+					n := calls[key]
+					probeMu.Unlock()
+
+					if id != "ctr-both" {
+						return true, nil
+					}
+					if kind == "liveness" {
+						if n == 1 {
+							closeOnce(liveEntered, &liveEnteredOnce)
+							<-releaseLive
+						}
+						return true, errors.New("live boom")
+					}
+					// readiness
+					if passFirstReadiness && n == 1 {
+						return true, nil
+					}
+					gateRound := 1
+					if passFirstReadiness {
+						gateRound = 2
+					}
+					if n == gateRound {
+						closeOnce(readyGateEntered, &readyGateEnteredOnce)
+						<-releaseReadyGate
+						closeOnce(readyGateReturned, &readyGateReturnedOnce)
+					}
+					return true, nil
+				},
+			}
+
+			ag, err := agent.New(agent.Config{
+				NodeID:     "node-live-blocks-ready",
+				MasterAddr: "passthrough:///bufconn",
+				Capacity:   domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+				DialOpts:   dialOpts,
+			}, drv)
+			if err != nil {
+				t.Fatalf("agent.New failed: %v", err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			runDone := make(chan error, 1)
+			go func() { runDone <- ag.Run(ctx) }()
+			defer func() {
+				// 先放行所有阻塞钩子再取消并等待 agent.Run 退出，避免 t.Fatalf 早退时 reconcileMu 与 <-runDone 死锁。
+				closeOnce(releaseLive, &releaseLiveOnce)
+				closeOnce(releaseReadyGate, &releaseReadyGateOnce)
+				closeOnce(releaseBlockerStop, &releaseBlockerStopOnce)
+				cancel()
+				if err := <-runDone; err != nil {
+					t.Errorf("agent.Run failed: %v", err)
+				}
+			}()
+
+			bothSpec := baseSpec("app:both", domain.RestartNever, 0)
+			bothSpec.LivenessProbe = &domain.ProbeSpec{
+				Type: domain.ProbeTCP, Port: 8080, Period: 15 * time.Millisecond, Timeout: 200 * time.Millisecond, FailureThreshold: 1, SuccessThreshold: 1,
+			}
+			bothSpec.ReadinessProbe = &domain.ProbeSpec{
+				Type: domain.ProbeHTTP, Port: 8080, Path: "/ready", Period: 15 * time.Millisecond, Timeout: 200 * time.Millisecond, FailureThreshold: 1, SuccessThreshold: 1,
+			}
+			blockerSpec := baseSpec("app:blocker", domain.RestartNever, 0)
+			master.setDesired(
+				apiv1.ContainerAssignment{ContainerID: "ctr-blocker", Epoch: 1, Spec: blockerSpec},
+				apiv1.ContainerAssignment{ContainerID: "ctr-both", Epoch: 1, Spec: bothSpec},
+			)
+
+			select {
+			case <-liveEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for liveness probe to enter")
+			}
+			select {
+			case <-readyGateEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for readiness probe gate to enter")
+			}
+			if passFirstReadiness {
+				waitFor(t, 2*time.Second, "ctr-both initially Ready=true", func() bool {
+					rep, ok := master.latestReport("ctr-both")
+					return ok && rep.Ready && master.hasEvent("ctr-both", "ReadinessPassed")
+				})
+			}
+
+			// 阻塞 reconcileWorker 在 Stop("ctr-blocker") 内持有 reconcileMu。
+			master.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-both", Epoch: 1, Spec: bothSpec})
+			select {
+			case <-blockerStopEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for ctr-blocker stop")
+			}
+
+			// 先放行存活失败，并通过无锁心跳观测确认 livenessFailedGen 与 ProbeMessage 已写入。
+			closeOnce(releaseLive, &releaseLiveOnce)
+			waitFor(t, 2*time.Second, "liveness failure message observed in heartbeat", func() bool {
+				rep, ok := master.latestReport("ctr-both")
+				return ok && rep.ActualState == domain.ActualRunning && !rep.Ready && strings.Contains(rep.ProbeMessage, "live boom")
+			})
+
+			// 再放行同代次就绪成功，等待若干心跳后断言 Ready/ProbeMessage/ReadinessPassed 未被覆写。
+			closeOnce(releaseReadyGate, &releaseReadyGateOnce)
+			<-readyGateReturned
+			time.Sleep(50 * time.Millisecond)
+			prevHB := master.heartbeatCount()
+			waitFor(t, 2*time.Second, "heartbeats after readiness probe returned", func() bool {
+				return master.heartbeatCount() >= prevHB+2
+			})
+
+			rep, ok := master.latestReport("ctr-both")
+			if !ok || rep.ActualState != domain.ActualRunning {
+				t.Fatalf("expected ctr-both still ActualRunning while reconcileMu held, got ok=%v rep=%+v", ok, rep)
+			}
+			if rep.Ready {
+				t.Fatalf("same-generation readiness probe overwrote Ready back to true: %+v", rep)
+			}
+			if !strings.Contains(rep.ProbeMessage, "live boom") {
+				t.Fatalf("same-generation readiness probe overwrote ProbeMessage: %+v", rep)
+			}
+			if !passFirstReadiness && master.hasEvent("ctr-both", "ReadinessPassed") {
+				t.Fatalf("same-generation readiness probe emitted spurious ReadinessPassed: %+v", master.allEvents())
+			}
+
+			closeOnce(releaseBlockerStop, &releaseBlockerStopOnce)
+			waitFor(t, 2*time.Second, "liveness failure consumed after releasing reconcileMu", func() bool {
+				r, found := master.latestReport("ctr-both")
+				return found && r.ActualState == domain.ActualFailed && master.hasEvent("ctr-both", "LivenessFailed")
+			})
+			master.assertNoInvalidState(t)
+		})
+	}
+
+	runCase(t, "unknown-readiness-does-not-flip-ready", false)
+	runCase(t, "already-ready-does-not-clear-liveness-message", true)
+}
+
+type failSendServerStream struct {
+	grpc.ServerStream
+}
+
+func (f *failSendServerStream) SendMsg(any) error {
+	return status.Error(codes.Internal, "injected stream send failure")
+}
+
+// TestNodeAgentExecSendFailureClosesStdinEOF 回归验证：
+// 当 Exec 服务端 stream.Send 失败触发内部 cancel，而客户端未关闭发送端且 stream.Context() 仍存活时，
+// stdin 管道写端必须立即关闭，使驱动读协程收到正常 io.EOF 而非阻塞或错误关闭顺序。
+func TestNodeAgentExecSendFailureClosesStdinEOF(t *testing.T) {
+	master := newFakeMaster(25 * time.Millisecond)
+	_, masterDialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+	defer stopMaster()
+
+	readStarted := make(chan struct{})
+	var readStartedOnce sync.Once
+	stdinErrCh := make(chan error, 1)
+	drvCtxCanceled := make(chan bool, 1)
+	onExecErrCh := make(chan error, 1)
+
+	simDrv := sim.NewDriver(sim.SimConfig{})
+	drv := &gatedDriver{
+		Driver: simDrv,
+		onExec: func(ctx context.Context, _ string, opts runtime.ExecOptions) (int, error) {
+			go func() {
+				closeOnce(readStarted, &readStartedOnce)
+				buf := make([]byte, 32)
+				_, readErr := opts.Stdin.Read(buf)
+				stdinErrCh <- readErr
+			}()
+			<-readStarted
+			// 留出极短调度窗口让读协程进入 stdinR.Read 阻塞态。
+			time.Sleep(15 * time.Millisecond)
+
+			// 写 stdout 将触发 failSendServerStream.SendMsg 错误，进而触发 w.cancel()。
+			if _, werr := opts.Stdout.Write([]byte("trigger-send-fail")); werr == nil {
+				err := errors.New("expected stdout write to fail on injected SendMsg error")
+				onExecErrCh <- err
+				return 1, err
+			}
+			drvCtxCanceled <- errors.Is(ctx.Err(), context.Canceled)
+
+			// 故意不立即返回，验证 stdinW 在内部 cancel 时已立刻关闭（而非等待 Exec 返回）。
+			select {
+			case readErr := <-stdinErrCh:
+				if !errors.Is(readErr, io.EOF) {
+					err := fmt.Errorf("expected io.EOF from stdin after internal cancel, got %v", readErr)
+					onExecErrCh <- err
+					return 1, err
+				}
+				onExecErrCh <- nil
+				return 0, nil
+			case <-time.After(1 * time.Second):
+				err := errors.New("stdin pipe was not closed immediately on internal cancel")
+				onExecErrCh <- err
+				return 1, err
+			}
+		},
+	}
+
+	ag, err := agent.New(agent.Config{
+		NodeID:     "node-exec-send-fail",
+		MasterAddr: "passthrough:///bufconn",
+		Capacity:   domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+		DialOpts:   masterDialOpts,
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	lis := bufconn.Listen(testBufSize)
+	gs := apiv1.NewServer(grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if strings.HasSuffix(info.FullMethod, "/Exec") {
+			return handler(srv, &failSendServerStream{ServerStream: ss})
+		}
+		return handler(srv, ss)
+	}))
+	ag.RegisterOnGRPC(gs)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = gs.Serve(lis)
+	}()
+	defer func() {
+		gs.Stop()
+		_ = lis.Close()
+		<-serveDone
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- ag.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-runDone; err != nil {
+			t.Errorf("agent.Run failed: %v", err)
+		}
+	}()
+
+	const ctrID = "ctr-exec-send-fail"
+	master.setDesired(apiv1.ContainerAssignment{
+		ContainerID: ctrID,
+		Epoch:       1,
+		Spec:        baseSpec("app:exec", domain.RestartNever, 0),
+	})
+	waitFor(t, 2*time.Second, "container running before exec", func() bool {
+		st, ierr := simDrv.Inspect(ctx, ctrID)
+		return ierr == nil && st.State == runtime.StateRunning
+	})
+
+	conn, err := apiv1.Dial(ctx, "passthrough:///bufconn",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("dial agent failed: %v", err)
+	}
+	defer conn.Close()
+	client := apiv1.NewNodeAgentServiceClient(conn)
+
+	// 客户端故意不调用 CloseSend 且不取消 execCtx，确保 stream.Context() 在发送失败时保持存活。
+	execCtx, execCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer execCancel()
+	stream, err := client.Exec(execCtx)
+	if err != nil {
+		t.Fatalf("open exec stream failed: %v", err)
+	}
+	if err := stream.Send(&apiv1.ExecFrame{Init: &apiv1.ExecInit{
+		ContainerID: ctrID,
+		Command:     []string{"/bin/sh"},
+	}}); err != nil {
+		t.Fatalf("send init frame failed: %v", err)
+	}
+
+	_, recvErr := stream.Recv()
+	if status.Code(recvErr) != codes.Canceled {
+		t.Fatalf("expected codes.Canceled on internal cancel after send failure, got %v", recvErr)
+	}
+	select {
+	case canceled := <-drvCtxCanceled:
+		if !canceled {
+			t.Fatal("expected driver ctx to be canceled after SendMsg failure")
+		}
+	default:
+		t.Fatal("driver onExec did not reach send failure assertion")
+	}
+	select {
+	case onExecErr := <-onExecErrCh:
+		if onExecErr != nil {
+			t.Fatal(onExecErr)
+		}
+	default:
+		t.Fatal("driver onExec did not report result")
+	}
+}

@@ -199,11 +199,13 @@ func (a *Agent) probeTargetSnapshot(entry *managedContainer, epoch, gen uint64) 
 }
 
 func (a *Agent) isProbeGenerationCurrentLocked(entry *managedContainer, epoch, gen uint64) bool {
+	// 一旦本代次已标记存活失败等待 reconcileWorker 消费，立即屏蔽同代次探针（尤其是就绪探针）继续回写 Ready/ProbeMessage 或发射 ReadinessPassed。
 	return a.managed[entry.ID] == entry &&
 		entry.Epoch == epoch &&
 		entry.runGeneration == gen &&
 		entry.State == domain.ActualRunning &&
-		!entry.PermanentFail
+		!entry.PermanentFail &&
+		entry.livenessFailedGen != gen
 }
 
 func (a *Agent) applyReadinessResult(
@@ -228,7 +230,7 @@ func (a *Agent) applyReadinessResult(
 			nextReported = readinessReady
 			entry.Ready = true
 			entry.ProbeMessage = ""
-			entry.mutationSeq = a.nextSeqLocked()
+			// 探针状态边沿不属于生命周期/调度变更，不递增 mutationSeq，以免心跳在途时误跳过 Step B 隐式停机。
 			a.recordEventLocked(domain.EventNormal, "ReadinessPassed", entry.ID, epoch, "readiness probe passed")
 			wake = true
 		} else if entry.ProbeMessage != "" {
@@ -240,7 +242,6 @@ func (a *Agent) applyReadinessResult(
 		entry.ProbeMessage = msg
 		if reported != readinessNotReady {
 			nextReported = readinessNotReady
-			entry.mutationSeq = a.nextSeqLocked()
 			a.recordEventLocked(domain.EventWarning, "ReadinessFailed", entry.ID, epoch, msg)
 			wake = true
 		}
@@ -270,12 +271,12 @@ func (a *Agent) applyLivenessResult(
 		a.mu.Unlock()
 		return true
 	}
-	// 仅记录待处理的存活失败代次并唤醒 reconcileWorker，绝不在此处获取 reconcileMu 或直接停容器。
+	// 仅记录待处理的存活失败代次并唤醒 reconcileWorker，绝不在此处获取 reconcileMu 或直接停容器；
+	// 也不递增 mutationSeq，保证心跳在途时若控制面移出 DesiredAssignments，Step B 仍优先隐式停机而非误重启。
 	entry.Ready = false
 	entry.ProbeMessage = msg
 	entry.livenessFailedGen = gen
 	entry.livenessFailedMsg = msg
-	entry.mutationSeq = a.nextSeqLocked()
 	a.mu.Unlock()
 
 	a.signalWake()

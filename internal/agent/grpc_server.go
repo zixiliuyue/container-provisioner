@@ -398,11 +398,15 @@ func (s *grpcServer) Exec(stream apiv1.NodeAgentService_ExecServer) error {
 			_ = stdinW.Close()
 		})
 	}
-	// 退出前同时关闭写端与读端：关写端打断驱动内部 stdin 拷贝，关读端解除潜在阻塞的 recv 写入。
-	defer closeStdin()
+	// 按 LIFO 顺序退出：先关写端 stdinW 让驱动读协程收到正常 io.EOF，再关读端 stdinR 释放资源并解除潜在阻塞写入。
 	defer func() {
 		_ = stdinR.Close()
 	}()
+	defer closeStdin()
+	// 任意 ctx 取消（含 sendFrame 失败引发的内部 cancel）均立即关闭 stdinW，
+	// 避免客户端未关闭发送端时 stream.Recv() 协程阻塞导致驱动 stdin 无法及时收到 io.EOF。
+	stopAfter := context.AfterFunc(ctx, closeStdin)
+	defer stopAfter()
 
 	if first.CloseStdin {
 		closeStdin()
