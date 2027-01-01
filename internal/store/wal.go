@@ -1,0 +1,218 @@
+package store
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"os"
+
+	"container-provisioner/internal/domain"
+)
+
+const (
+	walFileName = "state.wal"
+	// walMagic 为 ASCII "RAIL"，用于快速识别 WAL 帧边界并拦截非 WAL 数据篡改。
+	walMagic uint32 = 0x5241494C
+	// walHeaderSize = Magic(4B) + PayloadLen(4B) + CRC32(4B)。
+	walHeaderSize = 12
+	// maxWALPayloadLen 限制单条 WAL 帧最大 64MiB，防止损坏长度字段引发 OOM。
+	maxWALPayloadLen = 64 * 1024 * 1024
+)
+
+// walRecordType 定义 WAL 原子变更的操作类型，仅用于可读性与排障审计。
+type walRecordType string
+
+const (
+	walOpUpsertNode      walRecordType = "upsert_node"
+	walOpCreateContainer walRecordType = "create_container"
+	walOpUpdateContainer walRecordType = "update_container"
+	walOpDeleteContainer walRecordType = "delete_container"
+)
+
+// walRecord 记录单次事务提交后的完整实体快照，确保回放与快照压缩结果 100% 幂等一致。
+// Nodes 使用切片而非单指针，以支持单帧原子提交跨节点迁移时的旧节点释放与新节点预扣。
+type walRecord struct {
+	Seq               uint64                     `json:"seq"`
+	Type              walRecordType              `json:"type"`
+	Nodes             []domain.NodeRecord        `json:"nodes,omitempty"`
+	Container         *domain.ContainerRecord    `json:"container,omitempty"`
+	DeleteContainerID string                     `json:"delete_container_id,omitempty"`
+	Idempotencies     []domain.IdempotencyRecord `json:"idempotencies,omitempty"`
+}
+
+// walLog 管理单写者（由 Store.mu 串行化）CRC32 WAL 文件的打开、回放、同步追加与重置。
+type walLog struct {
+	path   string
+	file   *os.File
+	offset int64
+}
+
+// openWAL 打开或创建 WAL 文件；启动时不会修改文件内容，需紧接着调用 replay 完成校验与尾截断。
+func openWAL(path string) (*walLog, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open wal %s: %w", path, err)
+	}
+	return &walLog{path: path, file: f}, nil
+}
+
+// replay 顺序扫描并校验 WAL 帧：
+//   - 若仅在文件末尾出现半帧（不足帧头或 payload 未落盘）或最后一条记录 CRC/JSON 损坏，
+//     视为掉电尾写中断，将文件截断回上一合法偏移以保留全部已提交前缀；
+//   - 若非末尾记录（或帧头 Magic/长度异常）损坏，视为磁盘/数据静默损坏，立即返回 ErrWALCorrupted 拒绝启动。
+func (w *walLog) replay() ([]walRecord, error) {
+	info, err := w.file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat wal %s: %w", w.path, err)
+	}
+	fileSize := info.Size()
+	if _, err := w.file.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("seek wal start: %w", err)
+	}
+
+	var (
+		offset    int64
+		records   []walRecord
+		headerBuf [walHeaderSize]byte
+		truncated bool
+	)
+
+	for offset < fileSize {
+		remaining := fileSize - offset
+		// 文件尾部不足完整 12 字节帧头，必定是未写完的尾帧，直接安全截断。
+		if remaining < walHeaderSize {
+			truncated = true
+			break
+		}
+		if _, err := io.ReadFull(w.file, headerBuf[:]); err != nil {
+			return nil, fmt.Errorf("read wal header at offset %d: %w", offset, err)
+		}
+
+		magic := binary.BigEndian.Uint32(headerBuf[0:4])
+		payloadLen := binary.BigEndian.Uint32(headerBuf[4:8])
+		storedCRC := binary.BigEndian.Uint32(headerBuf[8:12])
+
+		// 完整帧头存在但 Magic 或长度非法，无法安全判定为正常尾截断，必须显式报错拒绝启动。
+		if magic != walMagic {
+			return nil, fmt.Errorf("%w: bad magic 0x%08x at offset %d", ErrWALCorrupted, magic, offset)
+		}
+		if payloadLen == 0 || payloadLen > maxWALPayloadLen {
+			return nil, fmt.Errorf("%w: invalid payload length %d at offset %d", ErrWALCorrupted, payloadLen, offset)
+		}
+
+		// 帧头合法但剩余字节不足 payloadLen，说明写入 payload 中途掉电，回滚到该帧起点。
+		if int64(payloadLen) > remaining-walHeaderSize {
+			truncated = true
+			break
+		}
+
+		payload := make([]byte, payloadLen)
+		if _, err := io.ReadFull(w.file, payload); err != nil {
+			return nil, fmt.Errorf("read wal payload at offset %d: %w", offset, err)
+		}
+		frameEnd := offset + walHeaderSize + int64(payloadLen)
+
+		actualCRC := crc32.ChecksumIEEE(payload)
+		if actualCRC != storedCRC {
+			// 仅允许丢弃位于 EOF 处的最后一条损坏帧；中间帧损坏意味着历史数据被篡改，必须拒绝启动。
+			if frameEnd == fileSize {
+				truncated = true
+				break
+			}
+			return nil, fmt.Errorf("%w: crc mismatch at offset %d (stored=0x%08x actual=0x%08x)", ErrWALCorrupted, offset, storedCRC, actualCRC)
+		}
+
+		var rec walRecord
+		if err := json.Unmarshal(payload, &rec); err != nil {
+			if frameEnd == fileSize {
+				truncated = true
+				break
+			}
+			return nil, fmt.Errorf("%w: decode json at offset %d: %v", ErrWALCorrupted, offset, err)
+		}
+
+		records = append(records, rec)
+		offset = frameEnd
+	}
+
+	if truncated {
+		if err := w.file.Truncate(offset); err != nil {
+			return nil, fmt.Errorf("truncate wal tail to %d: %w", offset, err)
+		}
+		if err := w.file.Sync(); err != nil {
+			return nil, fmt.Errorf("sync truncated wal: %w", err)
+		}
+	}
+	if _, err := w.file.Seek(offset, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("seek wal end %d: %w", offset, err)
+	}
+	w.offset = offset
+	return records, nil
+}
+
+// append 将单条事务记录编码为带 CRC32 校验的 WAL 帧并同步刷盘。
+// 若写入或 Sync 失败，尝试回滚截断到上一合法偏移，避免后续正常写入接在半帧之后变成中间损坏。
+func (w *walLog) append(rec walRecord) error {
+	payload, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("marshal wal record seq=%d: %w", rec.Seq, err)
+	}
+	if len(payload) == 0 || len(payload) > maxWALPayloadLen {
+		return fmt.Errorf("wal record seq=%d payload size %d out of range", rec.Seq, len(payload))
+	}
+
+	frame := make([]byte, walHeaderSize+len(payload))
+	binary.BigEndian.PutUint32(frame[0:4], walMagic)
+	binary.BigEndian.PutUint32(frame[4:8], uint32(len(payload)))
+	binary.BigEndian.PutUint32(frame[8:12], crc32.ChecksumIEEE(payload))
+	copy(frame[walHeaderSize:], payload)
+
+	prevOffset := w.offset
+	if _, err := w.file.Write(frame); err != nil {
+		w.rollbackTo(prevOffset)
+		return fmt.Errorf("write wal frame seq=%d: %w", rec.Seq, err)
+	}
+	if err := w.file.Sync(); err != nil {
+		w.rollbackTo(prevOffset)
+		return fmt.Errorf("sync wal frame seq=%d: %w", rec.Seq, err)
+	}
+	w.offset = prevOffset + int64(len(frame))
+	return nil
+}
+
+// rollbackTo 在追加失败时尽最大努力截断并恢复写指针，防止文件尾部残留半帧。
+func (w *walLog) rollbackTo(offset int64) {
+	_ = w.file.Truncate(offset)
+	_, _ = w.file.Seek(offset, io.SeekStart)
+}
+
+// reset 在原子快照落盘成功后清空并刷盘 WAL，复用当前文件描述符降低路径切换竞态风险。
+func (w *walLog) reset() error {
+	if err := w.file.Truncate(0); err != nil {
+		return fmt.Errorf("truncate wal %s: %w", w.path, err)
+	}
+	if _, err := w.file.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek wal %s to start: %w", w.path, err)
+	}
+	if err := w.file.Sync(); err != nil {
+		return fmt.Errorf("sync reset wal %s: %w", w.path, err)
+	}
+	w.offset = 0
+	return nil
+}
+
+// close 关闭底层 WAL 文件句柄；允许对空接收者幂等调用。
+func (w *walLog) close() error {
+	if w == nil || w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	if err != nil && !errors.Is(err, os.ErrClosed) {
+		return fmt.Errorf("close wal %s: %w", w.path, err)
+	}
+	return nil
+}

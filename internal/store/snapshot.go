@@ -1,0 +1,109 @@
+package store
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"container-provisioner/internal/domain"
+)
+
+const (
+	snapFileName    = "state.snap"
+	snapTmpFileName = "state.snap.tmp"
+)
+
+// StateSnapshot 描述控制面全量状态的持久化快照，用于加速重启恢复与截断旧 WAL。
+type StateSnapshot struct {
+	LastSeq     uint64                              `json:"last_seq"`
+	Nodes       map[string]domain.NodeRecord        `json:"nodes"`
+	Containers  map[string]domain.ContainerRecord   `json:"containers"`
+	Idempotency map[string]domain.IdempotencyRecord `json:"idempotency"`
+}
+
+// newEmptySnapshot 构造所有 map 均已初始化的空快照，避免恢复后对 nil map 写入触发 panic。
+func newEmptySnapshot() StateSnapshot {
+	return StateSnapshot{
+		Nodes:       make(map[string]domain.NodeRecord),
+		Containers:  make(map[string]domain.ContainerRecord),
+		Idempotency: make(map[string]domain.IdempotencyRecord),
+	}
+}
+
+// loadSnapshot 读取并反序列化 state.snap。
+// 快照文件不存在属于首次启动正常场景，返回空快照；若文件存在但解析失败则显式报错，绝不静默丢数据。
+func loadSnapshot(path string) (StateSnapshot, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return newEmptySnapshot(), nil
+		}
+		return StateSnapshot{}, fmt.Errorf("read snapshot %s: %w", path, err)
+	}
+
+	var snap StateSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return StateSnapshot{}, fmt.Errorf("decode snapshot %s: %w", path, err)
+	}
+	if snap.Nodes == nil {
+		snap.Nodes = make(map[string]domain.NodeRecord)
+	}
+	if snap.Containers == nil {
+		snap.Containers = make(map[string]domain.ContainerRecord)
+	}
+	if snap.Idempotency == nil {
+		snap.Idempotency = make(map[string]domain.IdempotencyRecord)
+	}
+	return snap, nil
+}
+
+// saveSnapshot 采用“写临时文件 -> Sync 刷盘 -> Close -> 原子 Rename -> Sync 目录”流程保存快照。
+// 即使进程在任意步骤掉电，磁盘上也只会保留旧版完整快照或新版完整快照，不会出现半写入状态。
+func saveSnapshot(snapPath string, snap StateSnapshot) error {
+	dir := filepath.Dir(snapPath)
+	tmpPath := filepath.Join(dir, snapTmpFileName)
+
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return fmt.Errorf("marshal snapshot: %w", err)
+	}
+
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("open temp snapshot %s: %w", tmpPath, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write temp snapshot %s: %w", tmpPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync temp snapshot %s: %w", tmpPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temp snapshot %s: %w", tmpPath, err)
+	}
+
+	if err := os.Rename(tmpPath, snapPath); err != nil {
+		return fmt.Errorf("rename snapshot %s -> %s: %w", tmpPath, snapPath, err)
+	}
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync snapshot dir %s: %w", dir, err)
+	}
+	return nil
+}
+
+// syncDir 同步目录元数据，确保 os.Rename 产生的目录项变更在掉电后不会回滚。
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
