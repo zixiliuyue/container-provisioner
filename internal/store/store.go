@@ -30,6 +30,9 @@ var (
 	ErrNodeNotSchedulable = errors.New("node is not schedulable")
 	// ErrWALCorrupted 表示 WAL 非末尾记录或帧头校验失败，拒绝静默丢数据启动。
 	ErrWALCorrupted = errors.New("wal corrupted")
+	// ErrCompactFailed 表示业务事务已成功写入 WAL 并提交内存，仅随后的自动快照压缩失败；
+	// 调用方严禁将该错误当作未提交而重试写请求，否则可能引发 ErrVersionConflict 或重复递增版本。
+	ErrCompactFailed = errors.New("wal committed but auto compact failed")
 
 	errStoreClosed = errors.New("store is closed")
 )
@@ -131,6 +134,8 @@ func (s *Store) Close() error {
 // CreateContainer 创建待调度容器记录，并原子校验/持久化幂等键。
 // 若幂等键命中未删除且 specHash 一致的已有记录，直接返回原记录且 replayed=true；
 // 若命中不同 specHash 返回 ErrIdempotencyConflict；若命中已删除墓碑返回 ErrIdempotencyDeleted。
+// 为防止绕过节点资源与端口预扣，新建记录严禁预填 NodeID，且初始 ActualState 仅允许为空或 ActualPending。
+// 若返回 errors.Is(err, ErrCompactFailed)，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
 func (s *Store) CreateContainer(rec domain.ContainerRecord, idempotencyKey, specHash string) (domain.ContainerRecord, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -160,6 +165,13 @@ func (s *Store) CreateContainer(rec domain.ContainerRecord, idempotencyKey, spec
 	}
 	if _, exists := s.containers[rec.ID]; exists {
 		return domain.ContainerRecord{}, false, fmt.Errorf("container %s already exists", rec.ID)
+	}
+	// 创建入口只接受待调度容器，避免调用方预填 NodeID 或活跃状态绕过 AssignContainer 的资源/端口预扣。
+	if rec.NodeID != "" {
+		return domain.ContainerRecord{}, false, fmt.Errorf("create container %s must not pre-assign node_id %q", rec.ID, rec.NodeID)
+	}
+	if rec.ActualState != "" && rec.ActualState != domain.ActualPending {
+		return domain.ContainerRecord{}, false, fmt.Errorf("create container %s initial actual_state must be empty or %q, got %q", rec.ID, domain.ActualPending, rec.ActualState)
 	}
 
 	now := time.Now().UTC()
@@ -208,6 +220,7 @@ func (s *Store) CreateContainer(rec domain.ContainerRecord, idempotencyKey, spec
 // 校验容器版本、节点 Ready 且未 Draining、三维资源充足以及静态 HostPort 无冲突，
 // 同时递增 Container.Version 与 PlacementEpoch 并预扣节点资源与端口。
 // 若容器原先在同节点 Stopped/Failed 保留了 DiskMB，会先扣除旧持有再计入完整需求，避免原地唤醒双扣磁盘。
+// 若返回 errors.Is(err, ErrCompactFailed)，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
 func (s *Store) AssignContainer(containerID, nodeID string, expectedContainerVersion uint64) (domain.ContainerRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -293,6 +306,8 @@ func (s *Store) AssignContainer(containerID, nodeID string, expectedContainerVer
 //   - 进入 ActualPending 时强制清空 NodeID 与 AssignedPorts，并释放原节点全部资源（含 DiskMB）与端口；
 //   - 进入 ActualStopped/ActualFailed 时清空 AssignedPorts，释放 CPU/内存与全部端口，保留 DiskMB 直到删除或迁移；
 //   - 活跃状态下上报动态 AssignedPorts 时，原子校验冲突并同步更新 NodeRecord.AllocatedPorts。
+//
+// 若返回 errors.Is(err, ErrCompactFailed)，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
 func (s *Store) UpdateContainerState(containerID string, expectedVersion uint64, mutate func(*domain.ContainerRecord) error) (domain.ContainerRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -351,6 +366,7 @@ func (s *Store) UpdateContainerState(containerID string, expectedVersion uint64,
 
 // FinalizeDeleteContainer 在容器完成清理确认后释放其全部残余资源（含保留的 DiskMB）与端口，
 // 删除活跃容器记录，并将关联的幂等键标记为 Deleted=true 墓碑防止延迟重试误复活。
+// 若返回 errors.Is(err, ErrCompactFailed)，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
 func (s *Store) FinalizeDeleteContainer(containerID string, expectedVersion uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -401,6 +417,7 @@ func (s *Store) FinalizeDeleteContainer(containerID string, expectedVersion uint
 
 // UpsertNode 新增或替换节点记录，并自动维护单调递增的节点版本号。
 // 注意：若节点重连注册需保留既有 Allocated、AllocatedPorts 与 Draining 标记，调用方应使用 UpdateNode。
+// 若返回 errors.Is(err, ErrCompactFailed)，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
 func (s *Store) UpsertNode(node domain.NodeRecord) (domain.NodeRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -431,6 +448,7 @@ func (s *Store) UpsertNode(node domain.NodeRecord) (domain.NodeRecord, error) {
 }
 
 // UpdateNode 在 CAS 乐观锁保护下修改节点记录（如续约心跳、切换 Draining 或更新连通性状态）。
+// 若返回 errors.Is(err, ErrCompactFailed)，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
 func (s *Store) UpdateNode(nodeID string, expectedVersion uint64, mutate func(*domain.NodeRecord) error) (domain.NodeRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -551,7 +569,8 @@ func (s *Store) commitWAL(rec walRecord) (compactErr error, walErr error) {
 	s.walRecords++
 	if s.walRecords >= s.cfg.CompactThreshold {
 		if err := s.compactLocked(); err != nil {
-			return fmt.Errorf("auto compact after seq=%d failed: %w", rec.Seq, err), nil
+			// 包装 ErrCompactFailed 哨兵，让调用方明确区分“未提交”与“已提交但自动压缩失败”。
+			return fmt.Errorf("%w: after seq=%d: %w", ErrCompactFailed, rec.Seq, err), nil
 		}
 	}
 	return nil, nil

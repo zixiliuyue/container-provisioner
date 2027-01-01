@@ -43,11 +43,25 @@ type walRecord struct {
 	Idempotencies     []domain.IdempotencyRecord `json:"idempotencies,omitempty"`
 }
 
+// walFile 抽象底层 WAL 文件操作，生产环境直接由 *os.File 实现，单测中可注入部分 I/O 失败验证回滚与熔断。
+type walFile interface {
+	Read([]byte) (int, error)
+	WriteAt([]byte, int64) (int, error)
+	Seek(int64, int) (int64, error)
+	Truncate(int64) error
+	Sync() error
+	Stat() (os.FileInfo, error)
+	Close() error
+}
+
 // walLog 管理单写者（由 Store.mu 串行化）CRC32 WAL 文件的打开、回放、同步追加与重置。
+// 当 rollbackTo 或 reset 失败时置位 broken 并锁死后续写入，避免偏移失步恶化为中间损坏。
 type walLog struct {
-	path   string
-	file   *os.File
-	offset int64
+	path      string
+	file      walFile
+	offset    int64
+	broken    bool
+	brokenErr error
 }
 
 // openWAL 打开或创建 WAL 文件；启动时不会修改文件内容，需紧接着调用 replay 完成校验与尾截断。
@@ -154,8 +168,13 @@ func (w *walLog) replay() ([]walRecord, error) {
 }
 
 // append 将单条事务记录编码为带 CRC32 校验的 WAL 帧并同步刷盘。
-// 若写入或 Sync 失败，尝试回滚截断到上一合法偏移，避免后续正常写入接在半帧之后变成中间损坏。
+// 使用 WriteAt(frame, prevOffset) 显式指定写入偏移，消除对底层 fd 隐式 Seek 位置的依赖；
+// 若写入或 Sync 失败，立即执行 Truncate+Sync 回滚；一旦回滚本身失败则将 WAL 标记为 broken 拒绝后续追加。
 func (w *walLog) append(rec walRecord) error {
+	if w.broken {
+		return fmt.Errorf("wal %s is broken after prior failure: %w", w.path, w.brokenErr)
+	}
+
 	payload, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("marshal wal record seq=%d: %w", rec.Seq, err)
@@ -171,37 +190,66 @@ func (w *walLog) append(rec walRecord) error {
 	copy(frame[walHeaderSize:], payload)
 
 	prevOffset := w.offset
-	if _, err := w.file.Write(frame); err != nil {
-		w.rollbackTo(prevOffset)
+	if _, err := w.file.WriteAt(frame, prevOffset); err != nil {
+		if rbErr := w.rollbackTo(prevOffset); rbErr != nil {
+			w.markBroken(rbErr)
+			return fmt.Errorf("write wal frame seq=%d: %w; rollback failed: %w", rec.Seq, err, rbErr)
+		}
 		return fmt.Errorf("write wal frame seq=%d: %w", rec.Seq, err)
 	}
 	if err := w.file.Sync(); err != nil {
-		w.rollbackTo(prevOffset)
+		if rbErr := w.rollbackTo(prevOffset); rbErr != nil {
+			w.markBroken(rbErr)
+			return fmt.Errorf("sync wal frame seq=%d: %w; rollback failed: %w", rec.Seq, err, rbErr)
+		}
 		return fmt.Errorf("sync wal frame seq=%d: %w", rec.Seq, err)
 	}
 	w.offset = prevOffset + int64(len(frame))
 	return nil
 }
 
-// rollbackTo 在追加失败时尽最大努力截断并恢复写指针，防止文件尾部残留半帧。
-func (w *walLog) rollbackTo(offset int64) {
-	_ = w.file.Truncate(offset)
-	_, _ = w.file.Seek(offset, io.SeekStart)
+// rollbackTo 在追加失败时将文件截断回上一合法偏移并 Sync 落盘，防止残留半帧污染后续写入。
+func (w *walLog) rollbackTo(offset int64) error {
+	if err := w.file.Truncate(offset); err != nil {
+		return fmt.Errorf("truncate wal %s to %d: %w", w.path, offset, err)
+	}
+	if err := w.file.Sync(); err != nil {
+		return fmt.Errorf("sync rolled-back wal %s at %d: %w", w.path, offset, err)
+	}
+	w.offset = offset
+	return nil
 }
 
 // reset 在原子快照落盘成功后清空并刷盘 WAL，复用当前文件描述符降低路径切换竞态风险。
+// Truncate(0) 一旦成功即刻将 w.offset 归零，避免后续 Seek/Sync 失败导致内存偏移与真实文件长度失步。
+// 任意步骤失败都会将 WAL 标记为 broken，阻止后续写入在异常文件上继续追加。
 func (w *walLog) reset() error {
+	if w.broken {
+		return fmt.Errorf("wal %s is broken after prior failure: %w", w.path, w.brokenErr)
+	}
 	if err := w.file.Truncate(0); err != nil {
+		w.markBroken(err)
 		return fmt.Errorf("truncate wal %s: %w", w.path, err)
 	}
+	// 文件已被截断为 0 字节，必须在 Seek/Sync 之前立即同步更新内存偏移。
+	w.offset = 0
 	if _, err := w.file.Seek(0, io.SeekStart); err != nil {
+		w.markBroken(err)
 		return fmt.Errorf("seek wal %s to start: %w", w.path, err)
 	}
 	if err := w.file.Sync(); err != nil {
+		w.markBroken(err)
 		return fmt.Errorf("sync reset wal %s: %w", w.path, err)
 	}
-	w.offset = 0
 	return nil
+}
+
+// markBroken 将 WAL 永久置为不可写状态直至进程重启重新回放恢复。
+func (w *walLog) markBroken(err error) {
+	if !w.broken {
+		w.broken = true
+		w.brokenErr = err
+	}
 }
 
 // close 关闭底层 WAL 文件句柄；允许对空接收者幂等调用。

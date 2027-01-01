@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -623,5 +624,331 @@ func TestStoreSnapshotIdempotentReplayAfterCrashBetweenRenameAndTruncate(t *test
 	}
 	if got.StatusMessage != "from-snapshot" {
 		t.Fatalf("stale WAL record <= snap.LastSeq overwrote snapshot state: %+v", got)
+	}
+}
+
+// faultyWALFile 包裹真实 *os.File，用于确定性注入 WriteAt/Seek/Truncate/Sync 故障以验证 WAL 偏移一致与熔断。
+type faultyWALFile struct {
+	*os.File
+	writeAtFn  func(base *os.File, p []byte, off int64) (int, error)
+	seekFn     func(base *os.File, offset int64, whence int) (int64, error)
+	truncateFn func(base *os.File, size int64) error
+	syncFn     func(base *os.File) error
+}
+
+func (f *faultyWALFile) WriteAt(p []byte, off int64) (int, error) {
+	if f.writeAtFn != nil {
+		return f.writeAtFn(f.File, p, off)
+	}
+	return f.File.WriteAt(p, off)
+}
+
+func (f *faultyWALFile) Seek(offset int64, whence int) (int64, error) {
+	if f.seekFn != nil {
+		return f.seekFn(f.File, offset, whence)
+	}
+	return f.File.Seek(offset, whence)
+}
+
+func (f *faultyWALFile) Truncate(size int64) error {
+	if f.truncateFn != nil {
+		return f.truncateFn(f.File, size)
+	}
+	return f.File.Truncate(size)
+}
+
+func (f *faultyWALFile) Sync() error {
+	if f.syncFn != nil {
+		return f.syncFn(f.File)
+	}
+	return f.File.Sync()
+}
+
+func TestWALWriteAtRollbackResetPartialFailureAndBrokenGuard(t *testing.T) {
+	makeSampleRec := func(seq uint64) walRecord {
+		c := makeTestContainer("c1", 100, 128, 10)
+		return walRecord{Seq: seq, Type: walOpCreateContainer, Container: &c}
+	}
+
+	// 场景 1：底层 fd 隐式偏移被拨偏时，WriteAt 仍按 w.offset 连续落盘，不产生 \x00 空洞。
+	t.Run("WriteAt ignores drifted fd offset", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), walFileName)
+		w, err := openWAL(path)
+		if err != nil {
+			t.Fatalf("openWAL failed: %v", err)
+		}
+		defer w.close()
+		if err := w.append(makeSampleRec(1)); err != nil {
+			t.Fatalf("append #1 failed: %v", err)
+		}
+		if _, err := w.file.Seek(w.offset+512, io.SeekStart); err != nil {
+			t.Fatalf("drift seek failed: %v", err)
+		}
+		if err := w.append(makeSampleRec(2)); err != nil {
+			t.Fatalf("append #2 failed: %v", err)
+		}
+		recs, err := w.replay()
+		if err != nil || len(recs) != 2 {
+			t.Fatalf("expected 2 valid records without hole, got len=%d err=%v", len(recs), err)
+		}
+	})
+
+	// 场景 2：append 写失败但 rollbackTo 成功时，WAL 保持可写，后续写入可正常恢复。
+	t.Run("rollback succeeds keeps wal usable", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), walFileName)
+		raw, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+		if err != nil {
+			t.Fatalf("open file failed: %v", err)
+		}
+		failNext := false
+		w := &walLog{
+			path: path,
+			file: &faultyWALFile{
+				File: raw,
+				writeAtFn: func(base *os.File, p []byte, off int64) (int, error) {
+					if failNext {
+						failNext = false
+						// 模拟半帧写入后返回错误，验证 rollbackTo 会截断并 Sync 恢复。
+						_, _ = base.WriteAt(p[:5], off)
+						return 5, errors.New("injected partial write error")
+					}
+					return base.WriteAt(p, off)
+				},
+			},
+		}
+		defer w.close()
+
+		if err := w.append(makeSampleRec(1)); err != nil {
+			t.Fatalf("append #1 failed: %v", err)
+		}
+		failNext = true
+		if err := w.append(makeSampleRec(2)); err == nil {
+			t.Fatalf("expected append #2 write error")
+		}
+		if w.broken {
+			t.Fatalf("expected wal NOT broken when rollback succeeded")
+		}
+		if err := w.append(makeSampleRec(3)); err != nil {
+			t.Fatalf("append #3 after clean rollback failed: %v", err)
+		}
+		recs, err := w.replay()
+		if err != nil || len(recs) != 2 || recs[0].Seq != 1 || recs[1].Seq != 3 {
+			t.Fatalf("expected seq [1,3] recovered, got recs=%+v err=%v", recs, err)
+		}
+	})
+
+	// 场景 3：append 写失败且 rollbackTo 的 Truncate 也失败时，WAL 必须置为 broken 拒绝继续追加。
+	t.Run("rollback failure marks wal broken", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), walFileName)
+		raw, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+		if err != nil {
+			t.Fatalf("open file failed: %v", err)
+		}
+		writeErr := errors.New("injected write error")
+		truncErr := errors.New("injected truncate error")
+		w := &walLog{
+			path: path,
+			file: &faultyWALFile{
+				File: raw,
+				writeAtFn: func(_ *os.File, _ []byte, _ int64) (int, error) {
+					return 0, writeErr
+				},
+				truncateFn: func(_ *os.File, _ int64) error {
+					return truncErr
+				},
+			},
+		}
+		defer w.close()
+
+		err = w.append(makeSampleRec(1))
+		if !errors.Is(err, writeErr) || !errors.Is(err, truncErr) {
+			t.Fatalf("expected wrapped write & truncate error, got %v", err)
+		}
+		if !w.broken {
+			t.Fatalf("expected wal marked broken after rollback failure")
+		}
+		if err := w.append(makeSampleRec(2)); !errors.Is(err, truncErr) {
+			t.Fatalf("expected subsequent append refused with brokenErr, got %v", err)
+		}
+		if err := w.reset(); !errors.Is(err, truncErr) {
+			t.Fatalf("expected reset refused on broken wal, got %v", err)
+		}
+	})
+
+	// 场景 4：reset() 中 Truncate(0) 成功但 Seek 或 Sync 失败时，w.offset 必须立即归零且标记 broken 拒绝写入。
+	for _, tc := range []struct {
+		name     string
+		failSeek bool
+		failSync bool
+	}{
+		{name: "reset fails on seek", failSeek: true},
+		{name: "reset fails on sync", failSync: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), walFileName)
+			raw, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+			if err != nil {
+				t.Fatalf("open file failed: %v", err)
+			}
+			injectErr := errors.New("injected reset failure")
+			failReset := false
+			w := &walLog{
+				path: path,
+				file: &faultyWALFile{
+					File: raw,
+					seekFn: func(base *os.File, off int64, whence int) (int64, error) {
+						if failReset && tc.failSeek {
+							return 0, injectErr
+						}
+						return base.Seek(off, whence)
+					},
+					syncFn: func(base *os.File) error {
+						if failReset && tc.failSync {
+							return injectErr
+						}
+						return base.Sync()
+					},
+				},
+			}
+			defer w.close()
+
+			if err := w.append(makeSampleRec(1)); err != nil {
+				t.Fatalf("append #1 failed: %v", err)
+			}
+			if w.offset == 0 {
+				t.Fatalf("expected non-zero offset before reset")
+			}
+
+			failReset = true
+			if err := w.reset(); !errors.Is(err, injectErr) {
+				t.Fatalf("expected reset error %v, got %v", injectErr, err)
+			}
+			if w.offset != 0 {
+				t.Fatalf("expected offset synced to 0 immediately after Truncate(0), got %d", w.offset)
+			}
+			if !w.broken {
+				t.Fatalf("expected wal marked broken after partial reset failure")
+			}
+			if err := w.append(makeSampleRec(2)); !errors.Is(err, injectErr) {
+				t.Fatalf("expected subsequent append rejected on broken wal, got %v", err)
+			}
+		})
+	}
+}
+
+func TestStoreAutoCompactFailureReturnsErrCompactFailedAfterCommit(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 2})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	if _, err := st.UpsertNode(makeTestNode("node-1", 4000, 4096, 10240)); err != nil {
+		t.Fatalf("UpsertNode failed: %v", err)
+	}
+
+	// 注入故障：允许第 2 条记录 WAL append 正常落盘与 Sync，但让随后的 reset() Truncate(0) 失败。
+	rawFile, ok := st.wal.file.(*os.File)
+	if !ok {
+		t.Fatalf("expected *os.File backing wal")
+	}
+	truncErr := errors.New("injected wal reset truncate failure")
+	st.wal.file = &faultyWALFile{
+		File: rawFile,
+		truncateFn: func(_ *os.File, size int64) error {
+			if size == 0 {
+				return truncErr
+			}
+			return rawFile.Truncate(size)
+		},
+	}
+
+	created, replayed, err := st.CreateContainer(makeTestContainer("c1", 500, 256, 100), "k1", "h1")
+	if !errors.Is(err, ErrCompactFailed) {
+		t.Fatalf("expected ErrCompactFailed, got %v", err)
+	}
+	if !errors.Is(err, truncErr) {
+		t.Fatalf("expected underlying reset error wrapped, got %v", err)
+	}
+	if replayed || created.ID != "c1" {
+		t.Fatalf("expected committed container returned alongside ErrCompactFailed, got %+v replayed=%v", created, replayed)
+	}
+
+	// 事务已提交内存，不应被误视为未提交。
+	got, err := st.GetContainer("c1")
+	if err != nil || got.ID != "c1" {
+		t.Fatalf("expected c1 present in memory after ErrCompactFailed, got %+v err=%v", got, err)
+	}
+
+	// 由于 reset() 失败，WAL 已进入 broken 状态，后续写必须显式拒绝直到重启。
+	if _, _, err := st.CreateContainer(makeTestContainer("c2", 500, 256, 100), "k2", "h2"); err == nil {
+		t.Fatalf("expected write rejected while wal is broken")
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// 重启后可从已原子落盘的 state.snap 无损恢复 node-1 与 c1（且跳过 seq <= LastSeq 的旧 WAL）。
+	st2, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 100})
+	if err != nil {
+		t.Fatalf("reopen after ErrCompactFailed failed: %v", err)
+	}
+	defer st2.Close()
+	if _, err := st2.GetContainer("c1"); err != nil {
+		t.Fatalf("expected c1 recovered after reopen, got %v", err)
+	}
+	if _, err := st2.GetNode("node-1"); err != nil {
+		t.Fatalf("expected node-1 recovered after reopen, got %v", err)
+	}
+}
+
+func TestStoreCreateContainerRejectsPreassignedNodeAndInvalidState(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 100})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := st.UpsertNode(makeTestNode("node-1", 4000, 4096, 10240)); err != nil {
+		t.Fatalf("UpsertNode failed: %v", err)
+	}
+
+	withNode := makeTestContainer("c-node", 500, 256, 100)
+	withNode.NodeID = "node-1"
+	if _, _, err := st.CreateContainer(withNode, "k-node", "h-node"); err == nil {
+		t.Fatalf("expected error when CreateContainer receives pre-filled NodeID")
+	}
+	if _, err := st.GetContainer("c-node"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("rejected container must not be persisted, got %v", err)
+	}
+
+	for _, badState := range []domain.ActualState{
+		domain.ActualScheduled,
+		domain.ActualStarting,
+		domain.ActualRunning,
+		domain.ActualStopping,
+		domain.ActualStopped,
+		domain.ActualFailed,
+	} {
+		rec := makeTestContainer("c-bad-"+string(badState), 500, 256, 100)
+		rec.ActualState = badState
+		if _, _, err := st.CreateContainer(rec, "", ""); err == nil {
+			t.Fatalf("expected error for initial actual_state=%s", badState)
+		}
+		if _, err := st.GetContainer(rec.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("rejected container %s must not be persisted, got %v", rec.ID, err)
+		}
+	}
+
+	// 空 ActualState 或 ActualPending 且 NodeID 为空应正常创建并规范化为 ActualPending。
+	emptyState := makeTestContainer("c-empty-state", 500, 256, 100)
+	emptyState.ActualState = ""
+	got, _, err := st.CreateContainer(emptyState, "k-ok", "h-ok")
+	if err != nil {
+		t.Fatalf("expected empty ActualState allowed, got %v", err)
+	}
+	if got.ActualState != domain.ActualPending || got.NodeID != "" {
+		t.Fatalf("expected normalized Pending with empty NodeID, got %+v", got)
 	}
 }
