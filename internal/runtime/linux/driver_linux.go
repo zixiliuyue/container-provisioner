@@ -54,6 +54,8 @@ type linuxContainer struct {
 	containerDir string
 	pgid         int
 	exited       bool
+	removing     bool          // 标记正在锁外执行销毁，防止并发 CreateAndStart 覆盖或并发 Remove 提前返回
+	removeDone   chan struct{} // 本轮销毁尝试结束（无论成败）后关闭，用于唤醒等待中的并发 Remove
 	done         chan struct{} // 进程回收、网络/cgroup 销毁且状态更新完成后关闭
 	logs         *logBuffer
 }
@@ -69,6 +71,10 @@ type Driver struct {
 	initExe    string
 	logCap     int
 	containers map[string]*linuxContainer
+
+	// 以下可选钩子仅用于无特权单测注入权限判断与网络清理阻塞/失败，生产路径均为 nil。
+	hasPrivilegesFn   func() bool
+	teardownNetworkFn func(id string) error
 }
 
 // NewDriver 初始化 LinuxDriver 及其 Cgroup/Network 管理器，并确保 StateDir 存在。
@@ -148,7 +154,7 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	if err := ctx.Err(); err != nil {
 		return runtime.RuntimeStatus{}, err
 	}
-	if !HasContainerPrivileges() {
+	if !d.hasContainerPrivileges() {
 		return runtime.RuntimeStatus{}, fmt.Errorf("linux driver requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
 	}
 
@@ -159,10 +165,11 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 
 	containerDir := filepath.Join(d.stateDir, spec.ID)
 
-	// 先占位防止并发 CreateAndStart 同名 ID 相互覆盖 rootfs、cgroup 与网络状态。
+	// 先占位防止并发 CreateAndStart 同名 ID 相互覆盖 rootfs、cgroup 与网络状态；
+	// 旧终态条目若仍在执行 Remove 锁外清理，同样必须拒绝覆盖，避免新容器现场被旧 Remove 拆毁。
 	d.mu.Lock()
 	if prev, exists := d.containers[spec.ID]; exists {
-		if !prev.exited {
+		if !prev.exited || prev.removing {
 			d.mu.Unlock()
 			return runtime.RuntimeStatus{}, fmt.Errorf("%w: %s", runtime.ErrContainerExists, spec.ID)
 		}
@@ -400,12 +407,16 @@ func (d *Driver) reapProcess(id string, entry *linuxContainer, cmd *exec.Cmd, pg
 
 	// 必须先回收子进程并释放网络/cgroup，再将 entry.exited 置为 true 并关闭 entry.done，
 	// 保证 Stop 返回时进程、veth、端口代理与 cgroup 目录均已回收完毕。
-	if err := d.network.Teardown(id); err != nil {
+	if err := d.teardownNetwork(id); err != nil {
 		log.Printf("[WARN] linux driver reap: network teardown failed for %s: %v", id, err)
 	}
 	if err := d.cgroup.Destroy(id); err != nil {
 		log.Printf("[WARN] linux driver reap: cgroup destroy failed for %s: %v", id, err)
 	}
+
+	// 必须在置 entry.exited=true 与关闭 entry.done 之前排空 stdout/stderr 管道，
+	// 避免调用方在 Stop 返回后立即 Remove 关闭 entry.logs 时静默丢弃进程末尾输出。
+	drainIO(stdoutR, stderrR, ioWG)
 
 	d.mu.Lock()
 	entry.exited = true
@@ -421,7 +432,6 @@ func (d *Driver) reapProcess(id string, entry *linuxContainer, cmd *exec.Cmd, pg
 	close(entry.done)
 	d.mu.Unlock()
 
-	drainIO(stdoutR, stderrR, ioWG)
 	entry.logs.Close()
 }
 
@@ -468,39 +478,73 @@ func (d *Driver) Stop(ctx context.Context, id string, gracePeriod time.Duration)
 	}
 }
 
-// Remove 若容器仍在运行则先停止，再按顺序重试清理网络、cgroup 与 rootfs 目录；
-// 仅当 d.containers[id] 仍指向当前 entry 时执行销毁，防止误删已替换的同名新容器。
+// Remove 若容器仍在运行则先停止，再以 removing/removeDone 协调锁外资源销毁：
+// 1. 清理期间保留 d.containers[id] 记录并置 removing=true，阻断并发 CreateAndStart 复用同 ID 破坏清理现场；
+// 2. 并发 Remove 在锁外等待 removeDone（或响应 ctx.Done() 返回 ctx.Err()）后重检状态，避免提前返回 nil 或重复拆毁；
+// 3. 仅当全部清理无错且 d.containers[id] 仍指向当前 entry 时删除记录；任一步失败均保留记录并复位状态，供后续重试 Remove。
 func (d *Driver) Remove(ctx context.Context, id string) error {
-	d.mu.Lock()
-	entry, exists := d.containers[id]
-	if !exists {
-		d.mu.Unlock()
-		return nil
-	}
-	running := !entry.exited
-	containerDir := entry.containerDir
-	d.mu.Unlock()
-
-	if running {
-		if err := d.Stop(ctx, id, removeStopGrace); err != nil {
-			return err
+	var target *linuxContainer
+	for {
+		d.mu.Lock()
+		entry, exists := d.containers[id]
+		if !exists {
+			d.mu.Unlock()
+			return nil
 		}
-	}
+		if target != nil && entry != target {
+			// 原目标容器已销毁或被同名新容器替换，直接返回 nil 防止误停或误删新容器。
+			d.mu.Unlock()
+			return nil
+		}
+		target = entry
 
-	d.mu.Lock()
-	isCurrent := d.containers[id] == entry
-	if isCurrent {
-		delete(d.containers, id)
-	}
-	d.mu.Unlock()
+		if entry.removing {
+			done := entry.removeDone
+			d.mu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 
+		if !entry.exited {
+			d.mu.Unlock()
+			if err := d.Stop(ctx, id, removeStopGrace); err != nil {
+				return err
+			}
+			// Stop 释放锁期间条目可能已退出、被并发 Remove 接管或被替换，回到锁内重新校验。
+			continue
+		}
+
+		done := make(chan struct{})
+		entry.removing = true
+		entry.removeDone = done
+		containerDir := entry.containerDir
+		d.mu.Unlock()
+
+		removeErr := d.removeContainerResources(id, entry, containerDir)
+
+		d.mu.Lock()
+		if removeErr == nil && d.containers[id] == entry {
+			delete(d.containers, id)
+		}
+		entry.removing = false
+		entry.removeDone = nil
+		close(done)
+		d.mu.Unlock()
+		return removeErr
+	}
+}
+
+// removeContainerResources 在锁外执行容器日志关闭及网络、cgroup、rootfs、状态目录清理；
+// 所有步骤保持幂等，便于部分失败保留条目后安全重试。
+func (d *Driver) removeContainerResources(id string, entry *linuxContainer, containerDir string) error {
 	entry.logs.Close()
-	if !isCurrent {
-		return nil
-	}
 
 	var errs []error
-	if err := d.network.Teardown(id); err != nil {
+	if err := d.teardownNetwork(id); err != nil {
 		errs = append(errs, fmt.Errorf("teardown network for %s: %w", id, err))
 	}
 	if err := d.cgroup.Destroy(id); err != nil {
@@ -513,6 +557,20 @@ func (d *Driver) Remove(ctx context.Context, id string) error {
 		errs = append(errs, fmt.Errorf("remove container dir %s: %w", containerDir, err))
 	}
 	return errors.Join(errs...)
+}
+
+func (d *Driver) hasContainerPrivileges() bool {
+	if d.hasPrivilegesFn != nil {
+		return d.hasPrivilegesFn()
+	}
+	return HasContainerPrivileges()
+}
+
+func (d *Driver) teardownNetwork(id string) error {
+	if d.teardownNetworkFn != nil {
+		return d.teardownNetworkFn(id)
+	}
+	return d.network.Teardown(id)
 }
 
 // Inspect 返回指定容器状态快照的深拷贝；不存在时返回 ErrContainerNotFound。

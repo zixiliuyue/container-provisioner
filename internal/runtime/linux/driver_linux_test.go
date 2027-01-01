@@ -12,8 +12,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -325,8 +329,9 @@ func TestLinuxDriverPrivilegedIsolation(t *testing.T) {
 	}()
 
 	cgroupPrefix := fmt.Sprintf("rail-test-%d", os.Getpid())
+	stateDir := filepath.Join(tmpDir, "state")
 	drv, err := NewDriver(Config{
-		StateDir:      filepath.Join(tmpDir, "state"),
+		StateDir:      stateDir,
 		BridgeName:    bridgeName,
 		BridgeCIDR:    "10.199.0.0/24",
 		CgroupPrefix:  cgroupPrefix,
@@ -376,10 +381,14 @@ func TestLinuxDriverPrivilegedIsolation(t *testing.T) {
 	if !strings.Contains(output, "RAIL_TEST=isolated") {
 		t.Fatalf("expected custom env in container info output, got %q", output)
 	}
-	if !strings.Contains(output, "ROOT=") || !strings.Contains(output, "bin") || !strings.Contains(output, "proc") {
-		t.Fatalf("expected isolated root entries in output, got %q", output)
+	// 校验 ROOT= 严格等于 BuildMinimalRootfs 的最小根条目集合，防止 pivot_root 未生效时漏过宿主机根目录项（usr/var/home 等）。
+	gotRootEntries, foundRoot := parseInfoRootEntries(output)
+	wantRootEntries := []string{"bin", "dev", "etc", "proc", "sys", "tmp"}
+	if !foundRoot || !reflect.DeepEqual(gotRootEntries, wantRootEntries) {
+		t.Fatalf("expected isolated ROOT entries %v, got found=%v entries=%v (raw=%q)", wantRootEntries, foundRoot, gotRootEntries, output)
 	}
 
+	infoExited := false
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		st, err := drv.Inspect(ctx, infoID)
@@ -390,9 +399,13 @@ func TestLinuxDriverPrivilegedIsolation(t *testing.T) {
 			if st.ExitCode != 0 {
 				t.Fatalf("expected exit code 0, got %d (msg=%s)", st.ExitCode, st.Message)
 			}
+			infoExited = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if !infoExited {
+		t.Fatalf("timed out waiting for info container %s to exit", infoID)
 	}
 	if err := drv.Stop(ctx, infoID, 2*time.Second); err != nil {
 		t.Fatalf("Stop info container failed: %v", err)
@@ -422,6 +435,9 @@ func TestLinuxDriverPrivilegedIsolation(t *testing.T) {
 	}
 	if len(st.AssignedPorts) != 1 || st.AssignedPorts[0].HostPort <= 0 {
 		t.Fatalf("expected dynamic assigned host port, got %+v", st.AssignedPorts)
+	}
+	if st.Pid <= 0 {
+		t.Fatalf("expected positive serve container pid, got %d", st.Pid)
 	}
 	hostPort := st.AssignedPorts[0].HostPort
 	hostVeth, _ := vethPairNames(serveID)
@@ -453,6 +469,13 @@ func TestLinuxDriverPrivilegedIsolation(t *testing.T) {
 		t.Fatalf("Remove serve container failed: %v", err)
 	}
 
+	if killErr := syscall.Kill(st.Pid, 0); !errors.Is(killErr, syscall.ESRCH) {
+		t.Fatalf("expected serve container pid %d to disappear (ESRCH), got %v", st.Pid, killErr)
+	}
+	serveDir := filepath.Join(stateDir, serveID)
+	if _, err := os.Stat(serveDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected serve container dir %s to be deleted, got err=%v", serveDir, err)
+	}
 	if _, err := netlink.LinkByName(hostVeth); err == nil {
 		t.Fatalf("expected host veth %s to be deleted after Stop/Remove", hostVeth)
 	}
@@ -464,4 +487,327 @@ func TestLinuxDriverPrivilegedIsolation(t *testing.T) {
 		t.Fatalf("expected host port %d to be released after Stop/Remove, got %v", hostPort, err)
 	}
 	_ = ln.Close()
+}
+
+func parseInfoRootEntries(output string) ([]string, bool) {
+	for _, field := range strings.Fields(output) {
+		if strings.HasPrefix(field, "ROOT=") {
+			raw := strings.TrimPrefix(field, "ROOT=")
+			if raw == "" {
+				return nil, true
+			}
+			return strings.Split(raw, ","), true
+		}
+	}
+	return nil, false
+}
+
+func newTestDriverForLifecycle(t *testing.T) (*Driver, string) {
+	t.Helper()
+	stateDir := t.TempDir()
+	drv, err := NewDriver(Config{
+		StateDir:      stateDir,
+		BridgeName:    "rlhook0",
+		BridgeCIDR:    "10.197.0.0/24",
+		CgroupRoot:    filepath.Join(stateDir, "cgroup"),
+		CgroupPrefix:  "rail-hook",
+		PortAllocator: runtime.NewPortAllocator(39100, 39150, false),
+	})
+	if err != nil {
+		t.Fatalf("NewDriver failed: %v", err)
+	}
+	return drv, stateDir
+}
+
+func seedExitedContainer(t *testing.T, drv *Driver, stateDir, id string) string {
+	t.Helper()
+	containerDir := filepath.Join(stateDir, id)
+	markerPath := filepath.Join(containerDir, "rootfs", "marker.txt")
+	if err := os.MkdirAll(filepath.Dir(markerPath), 0o755); err != nil {
+		t.Fatalf("mkdir marker parent: %v", err)
+	}
+	if err := os.WriteFile(markerPath, []byte("ok"), 0o644); err != nil {
+		t.Fatalf("write marker: %v", err)
+	}
+
+	done := make(chan struct{})
+	close(done)
+	drv.mu.Lock()
+	drv.containers[id] = &linuxContainer{
+		status: runtime.RuntimeStatus{
+			ID:        id,
+			State:     runtime.StateExited,
+			UpdatedAt: time.Now(),
+		},
+		containerDir: containerDir,
+		exited:       true,
+		done:         done,
+		logs:         newLogBuffer(8),
+	}
+	drv.mu.Unlock()
+	return containerDir
+}
+
+func TestLinuxDriverRemoveConcurrencyAndRetry(t *testing.T) {
+	ctx := context.Background()
+	imgDir := t.TempDir()
+
+	t.Run("in-flight remove blocks CreateAndStart, waits concurrent Remove, respects ctx, and retries after failure", func(t *testing.T) {
+		drv, stateDir := newTestDriverForLifecycle(t)
+		const id = "rm-concurrent"
+		containerDir := seedExitedContainer(t, drv, stateDir, id)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var attempts atomic.Int32
+		drv.hasPrivilegesFn = func() bool { return true }
+		drv.teardownNetworkFn = func(gotID string) error {
+			if gotID != id {
+				return fmt.Errorf("unexpected id %s", gotID)
+			}
+			n := attempts.Add(1)
+			if n == 1 {
+				close(entered)
+				<-release
+				return errors.New("transient netlink busy")
+			}
+			return nil
+		}
+
+		rm1ErrCh := make(chan error, 1)
+		go func() {
+			rm1ErrCh <- drv.Remove(ctx, id)
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for first Remove to enter teardown")
+		}
+
+		// 清理进行中时同名 CreateAndStart 必须被 ErrContainerExists 拒绝，防止覆盖条目或并发重建。
+		if _, err := drv.CreateAndStart(ctx, runtime.ContainerSpec{
+			ID:      id,
+			Image:   imgDir,
+			Command: []string{"/bin/app"},
+		}); !errors.Is(err, runtime.ErrContainerExists) {
+			t.Fatalf("CreateAndStart during Remove err = %v, want ErrContainerExists", err)
+		}
+
+		// 并发 Remove 必须等待清理完成后再返回，不能提前返回 nil。
+		rm2ErrCh := make(chan error, 1)
+		go func() {
+			rm2ErrCh <- drv.Remove(ctx, id)
+		}()
+		select {
+		case err := <-rm2ErrCh:
+			t.Fatalf("concurrent Remove returned early while teardown in progress: %v", err)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		// 等待中的 Remove 若 ctx 取消，必须及时返回 ctx.Err()。
+		cancelCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancel()
+		if err := drv.Remove(cancelCtx, id); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("cancelled concurrent Remove err = %v, want DeadlineExceeded", err)
+		}
+
+		close(release)
+
+		rm1Err := <-rm1ErrCh
+		if rm1Err == nil || !strings.Contains(rm1Err.Error(), "transient netlink busy") {
+			t.Fatalf("first Remove err = %v, want transient netlink busy", rm1Err)
+		}
+		if err := <-rm2ErrCh; err != nil {
+			t.Fatalf("second Remove after first failure should retry and succeed, got %v", err)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("teardown attempts = %d, want 2", got)
+		}
+		if _, err := drv.Inspect(ctx, id); !errors.Is(err, runtime.ErrContainerNotFound) {
+			t.Fatalf("expected %s to be deleted after retry success, got %v", id, err)
+		}
+		if _, err := os.Stat(containerDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected containerDir %s to be removed, got err=%v", containerDir, err)
+		}
+	})
+
+	t.Run("failed remove preserves entry for subsequent retry", func(t *testing.T) {
+		drv, stateDir := newTestDriverForLifecycle(t)
+		const id = "rm-retry"
+		containerDir := seedExitedContainer(t, drv, stateDir, id)
+
+		var attempts atomic.Int32
+		drv.teardownNetworkFn = func(string) error {
+			if attempts.Add(1) == 1 {
+				return errors.New("boom")
+			}
+			return nil
+		}
+
+		if err := drv.Remove(ctx, id); err == nil || !strings.Contains(err.Error(), "boom") {
+			t.Fatalf("first Remove err = %v, want boom", err)
+		}
+		if _, err := drv.Inspect(ctx, id); err != nil {
+			t.Fatalf("expected entry %s to remain after failed Remove, got %v", id, err)
+		}
+		drv.mu.Lock()
+		entry := drv.containers[id]
+		removing := entry != nil && entry.removing
+		removeDoneSet := entry != nil && entry.removeDone != nil
+		drv.mu.Unlock()
+		if removing || removeDoneSet {
+			t.Fatalf("expected removing=%v removeDoneSet=%v to be reset after failure", removing, removeDoneSet)
+		}
+
+		if err := drv.Remove(ctx, id); err != nil {
+			t.Fatalf("retry Remove err = %v, want nil", err)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("teardown attempts = %d, want 2", got)
+		}
+		if _, err := drv.Inspect(ctx, id); !errors.Is(err, runtime.ErrContainerNotFound) {
+			t.Fatalf("expected entry %s removed after retry, got %v", id, err)
+		}
+		if _, err := os.Stat(containerDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected containerDir %s deleted after retry, got err=%v", containerDir, err)
+		}
+	})
+
+	t.Run("concurrent remove returns nil once first remove succeeds without duplicate teardown", func(t *testing.T) {
+		drv, stateDir := newTestDriverForLifecycle(t)
+		const id = "rm-dedup"
+		containerDir := seedExitedContainer(t, drv, stateDir, id)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var attempts atomic.Int32
+		drv.teardownNetworkFn = func(string) error {
+			attempts.Add(1)
+			close(entered)
+			<-release
+			return nil
+		}
+
+		rm1ErrCh := make(chan error, 1)
+		go func() {
+			rm1ErrCh <- drv.Remove(ctx, id)
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for first Remove to enter teardown")
+		}
+
+		rm2ErrCh := make(chan error, 1)
+		go func() {
+			rm2ErrCh <- drv.Remove(ctx, id)
+		}()
+		select {
+		case err := <-rm2ErrCh:
+			t.Fatalf("second Remove returned before first finished: %v", err)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		close(release)
+		if err := <-rm1ErrCh; err != nil {
+			t.Fatalf("first Remove err = %v, want nil", err)
+		}
+		if err := <-rm2ErrCh; err != nil {
+			t.Fatalf("second Remove err = %v, want nil", err)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("teardown attempts = %d, want 1", got)
+		}
+		if _, err := drv.Inspect(ctx, id); !errors.Is(err, runtime.ErrContainerNotFound) {
+			t.Fatalf("expected entry %s removed, got %v", id, err)
+		}
+		if _, err := os.Stat(containerDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected containerDir %s deleted, got err=%v", containerDir, err)
+		}
+	})
+}
+
+func TestReapProcessDrainsIOBeforeClosingDone(t *testing.T) {
+	drv, stateDir := newTestDriverForLifecycle(t)
+	drv.teardownNetworkFn = func(string) error { return nil }
+
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	defer stdoutW.Close()
+
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdoutR.Close()
+		t.Fatalf("stderr pipe: %v", err)
+	}
+	_ = stderrW.Close()
+
+	cmd := exec.Command("sh", "-c", "exit 0")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		t.Fatalf("start child: %v", err)
+	}
+
+	const id = "reap-drain"
+	entry := &linuxContainer{
+		status: runtime.RuntimeStatus{
+			ID:        id,
+			State:     runtime.StateRunning,
+			Pid:       cmd.Process.Pid,
+			UpdatedAt: time.Now(),
+		},
+		containerDir: filepath.Join(stateDir, id),
+		pgid:         cmd.Process.Pid,
+		done:         make(chan struct{}),
+		logs:         newLogBuffer(16),
+	}
+	drv.mu.Lock()
+	drv.containers[id] = entry
+	drv.mu.Unlock()
+
+	var ioWG sync.WaitGroup
+	ioWG.Add(2)
+	go pumpStream(stdoutR, "stdout", entry.logs, &ioWG)
+	go pumpStream(stderrR, "stderr", entry.logs, &ioWG)
+
+	go drv.reapProcess(id, entry, cmd, cmd.Process.Pid, stdoutR, stderrR, &ioWG)
+
+	// 保持 stdoutW 打开短暂时间（远小于 ioDrainTimeout），验证 reapProcess 不会在 drainIO 完成前提前关闭 entry.done。
+	select {
+	case <-entry.done:
+		t.Fatalf("entry.done closed before stdout pipe was drained")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	if _, err := stdoutW.Write([]byte("tail-output\n")); err != nil {
+		t.Fatalf("write tail output: %v", err)
+	}
+	if err := stdoutW.Close(); err != nil {
+		t.Fatalf("close stdoutW: %v", err)
+	}
+
+	select {
+	case <-entry.done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for entry.done after closing stdoutW")
+	}
+
+	// 模拟 Stop 返回后调用方立即 Remove 关闭 entry.logs：末尾输出必须已经落入缓冲。
+	entry.logs.Close()
+	ch, err := drv.StreamLogs(context.Background(), id, false)
+	if err != nil {
+		t.Fatalf("StreamLogs failed: %v", err)
+	}
+	var got []string
+	for line := range ch {
+		got = append(got, line.Line)
+	}
+	if len(got) != 1 || got[0] != "tail-output" {
+		t.Fatalf("expected captured tail-output, got %v", got)
+	}
 }
