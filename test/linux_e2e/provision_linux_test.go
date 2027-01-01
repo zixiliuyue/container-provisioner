@@ -173,7 +173,8 @@ func TestLinuxE2EFullStackProvisionAndFailover(t *testing.T) {
 		PortRangeStart: e2ePortStart1,
 		PortRangeEnd:   e2ePortEnd1,
 		Labels:         map[string]string{"zone": "a", "driver": "linux"},
-		// 单机双 Agent 共享宿主 netns 时，迁移窗口若遇同名 veth EEXIST 冲突，留出足够退避等待旧节点收到围栏指令完成清理。
+		// BackoffBase 仅控制 CreateAndStart 失败后的重试退避间隔（首次拉起无退避）；
+		// 单机双 Agent 共享宿主 netns 且 vethPairNames 尚未按网桥/节点隔离时，仍可能存在迁移窗口同名 veth 冲突风险。
 		BackoffBase: 400 * time.Millisecond,
 		BackoffMax:  1 * time.Second,
 	}, node1Drv)

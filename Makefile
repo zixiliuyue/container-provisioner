@@ -1,4 +1,4 @@
-.PHONY: test test-race build build-testworkload test-linux-priv demo-cluster clean
+.PHONY: test test-race build build-testworkload build-linux-e2e test-linux-priv demo-cluster clean
 
 BIN_DIR ?= /tmp/container-provisioner-bin
 
@@ -18,6 +18,11 @@ build:
 build-testworkload:
 	mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 go build -o $(BIN_DIR)/testworkload ./cmd/testworkload
+
+# 预先构建静态靶程序与全栈 Linux E2E 测试二进制，便于离线同步到具备特权的 Linux 主机执行验收。
+build-linux-e2e: build-testworkload
+	mkdir -p $(BIN_DIR)
+	go test -c -o $(BIN_DIR)/linux_e2e.test ./test/linux_e2e
 
 # 运行 Linux 原生运行时与全栈端到端验收；真实隔离用例需具备 CAP_SYS_ADMIN/CAP_NET_ADMIN 特权，非特权环境会自动 SKIP。
 test-linux-priv:

@@ -192,6 +192,9 @@ Phase 2 在 `internal/runtime/linux`（`//go:build linux`）中直接基于 Linu
 make build
 make build-testworkload
 
+# （可选）同时预编译 Linux E2E 测试二进制到 /tmp/container-provisioner-bin/linux_e2e.test（便于离线拷贝到特权主机执行）
+make build-linux-e2e
+
 # 2) 构建最小 rootfs 目录（结构对齐 linux.BuildMinimalRootfs：bin/app、proc、sys、dev、tmp(1777)、etc/hosts、etc/hostname）
 mkdir -p /tmp/rail-rootfs/{bin,proc,sys,dev,tmp,etc}
 chmod 1777 /tmp/rail-rootfs/tmp
@@ -244,23 +247,36 @@ make test-linux-priv
 
 > 说明：单机多 `LinuxDriver` Agent 共存时，当前 `vethPairNames(containerID)` 仅基于 `containerID` 哈希命名，共享宿主机 netns 下的并发迁移窗口存在同名 `veth` 碰撞风险；生产部署应遵循每台宿主机（独立 netns）运行一个 `rail-agent` 节点。
 
-### 6.4 宿主机网络与 Cgroup 清理命令
+### 6.4 宿主机网络、进程与 Cgroup 清理命令
 
-若测试或进程被 `SIGKILL` 异常中断，可按需手动清理残留网桥与 cgroup 父前缀目录：
+若测试或进程被 `SIGKILL` 异常中断，内核删除网桥时**只会解绑 slave，不会自动销毁孤儿 `veth` 或存活容器进程**。按“先查进程与网卡、确认仅匹配本次测试残留后再清理”的顺序执行：
 
 ```bash
-# 删除默认网桥 rail0（及 E2E 测试网桥 raile2e1 / raile2e2，若存在）
-ip link del rail0
+# 1) 先排查残留的 rail-agent / 容器自举 / 靶程序进程（确认 PID 属于目标实例后再执行 kill）
+pgrep -af 'rail-agent|__container-init__|/bin/app' || true
+# 确认无误后按具体 PID 停止（示例：先 TERM，仍未退出再 KILL）
+# kill -TERM <pid1> <pid2>
+# kill -KILL <pid1> <pid2>
+
+# 2) 先预览并清理孤儿宿主机端 veth（精确匹配 vh + 10 位小写十六进制命名，避免误删宿主机无关网卡）
+ip -o link show type veth | awk -F': ' '$2 ~ /^vh[0-9a-f]{10}(@|$)/{print $2}' | cut -d@ -f1
+# 确认列表仅含本次残留 veth 后删除：
+ip -o link show type veth | awk -F': ' '$2 ~ /^vh[0-9a-f]{10}(@|$)/{print $2}' | cut -d@ -f1 | xargs -r -n1 ip link del
+
+# 3) 删除默认网桥 rail0 及 E2E 测试网桥 raile2e1 / raile2e2（加容错避免目标不存在时中断脚本）
+ip link del rail0 2>/dev/null || true
 ip link del raile2e1 2>/dev/null || true
 ip link del raile2e2 2>/dev/null || true
 
-# cgroup v2 环境：删除空父前缀目录
+# 4) cgroup v2 环境：删除空父前缀目录（若报 Device or resource busy，说明仍有存活进程未迁出或未终止）
 rmdir /sys/fs/cgroup/rail 2>/dev/null || true
 rmdir /sys/fs/cgroup/rail-e2e-1 /sys/fs/cgroup/rail-e2e-2 2>/dev/null || true
 
-# cgroup v1 环境：按各控制器目录删除空父前缀目录
+# 5) cgroup v1 环境：按各控制器目录删除空父前缀目录
 for ctrl in cpu cpu,cpuacct memory pids; do
   rmdir "/sys/fs/cgroup/${ctrl}/rail" 2>/dev/null || true
   rmdir "/sys/fs/cgroup/${ctrl}/rail-e2e-1" "/sys/fs/cgroup/${ctrl}/rail-e2e-2" 2>/dev/null || true
 done
 ```
+
+> 风险提示：`ip link del` 会立即销毁匹配到的宿主机端 `veth`（连带销毁容器端 `eth0`），执行删除前务必先核对第 2 步预览列表，确保未混入其他生产或无关容器网卡。
