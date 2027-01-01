@@ -764,8 +764,8 @@ func (d *Driver) Stats(ctx context.Context, id string) (domain.ContainerStats, e
 }
 
 // Exec 进入运行中容器的命名空间执行命令，支持非 TTY 管道与 Linux PTY 模式。
-// CGO 构建路径通过 syncPipe 确保 cgroup.AttachPID 先于 setns/fork 生效；
-// !cgo 构建路径回退至 nsenter 并在启动后尽力 AttachPID。
+// CGO（nsexec）与 !cgo（nsenter 包装器）两条构建路径均通过 syncPipe 握手，
+// 确保 cgroup.AttachPID 先于 setns/nsenter 执行与 fork 生效，防止子进程逃逸容器 cgroup。
 func (d *Driver) Exec(ctx context.Context, id string, opts runtime.ExecOptions) (int, error) {
 	d.mu.Lock()
 	entry, exists := d.containers[id]
@@ -877,13 +877,60 @@ func (d *Driver) Exec(ctx context.Context, id string, opts runtime.ExecOptions) 
 	closeIfNotNil(slave)
 
 	execPgid := cmd.Process.Pid
+	var (
+		sigMu  sync.Mutex
+		reaped bool
+	)
+	signalFn := d.signalPGIDFn
+	if signalFn == nil {
+		signalFn = signalProcessGroup
+	}
+	waitIDFn := d.waitMainProcessFn
+	if waitIDFn == nil {
+		waitIDFn = waitMainProcessWithoutReaping
+	}
+	// 与 reapProcess/signalIfAlive 保持一致：持 sigMu 确认主进程尚未被 cmd.Wait 回收后再发信号，
+	// 防止 cmd.Wait() 释放 execPgid 后、close(stopCtx) 前因 ctx 取消误杀内核复用的 PGID。
+	signalExecIfAlive := func(sig syscall.Signal) {
+		sigMu.Lock()
+		defer sigMu.Unlock()
+		if reaped || execPgid <= 0 {
+			return
+		}
+		_ = signalFn(execPgid, sig)
+	}
+	waitExecAndMarkReaped := func() error {
+		waitIDErr := waitIDFn(execPgid)
+		if waitIDErr == nil || errors.Is(waitIDErr, syscall.ECHILD) {
+			if waitIDErr == nil {
+				// 趁主进程仍为僵尸态（WNOWAIT）清理同进程组残余孙进程，防止 pgid 复用误杀。
+				signalExecIfAlive(syscall.SIGKILL)
+			}
+			// waitid 已确认主进程退出或无对应子进程（ECHILD），cmd.Wait() 会立即返回不阻塞，
+			// 因此在 sigMu 保护下原子完成回收与置 reaped=true，阻断 cancelDone 向复用 PGID 误发 SIGKILL。
+			sigMu.Lock()
+			waitErr := cmd.Wait()
+			reaped = true
+			sigMu.Unlock()
+			return waitErr
+		}
+		// waitid 失败且非 ECHILD（如 EPERM/ENOSYS）时主进程存活状态未知；
+		// 严禁持 sigMu 阻塞于 cmd.Wait()，否则 cancelDone 会卡在 sigMu.Lock() 而无法发出 SIGKILL。
+		log.Printf("[WARN] linux driver exec: waitid without reaping failed for %s (pgid=%d), waiting without sigMu: %v", id, execPgid, waitIDErr)
+		waitErr := cmd.Wait()
+		sigMu.Lock()
+		reaped = true
+		sigMu.Unlock()
+		return waitErr
+	}
+
 	stopCtx := make(chan struct{})
 	cancelDone := make(chan struct{})
 	go func() {
 		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
-			_ = signalProcessGroup(execPgid, syscall.SIGKILL)
+			signalExecIfAlive(syscall.SIGKILL)
 			closeMaster()
 		case <-stopCtx:
 		}
@@ -963,7 +1010,7 @@ func (d *Driver) Exec(ctx context.Context, id string, opts runtime.ExecOptions) 
 
 	var readyCh chan error
 	abortHelper := func() {
-		_ = signalProcessGroup(execPgid, syscall.SIGKILL)
+		signalExecIfAlive(syscall.SIGKILL)
 		_ = closeSyncW()
 		if plan.pipes != nil {
 			closeIfNotNil(plan.pipes.readyR)
@@ -974,7 +1021,7 @@ func (d *Driver) Exec(ctx context.Context, id string, opts runtime.ExecOptions) 
 		if cfgDone != nil {
 			<-cfgDone
 		}
-		_ = cmd.Wait()
+		_ = waitExecAndMarkReaped()
 		if outDone != nil {
 			timer := time.NewTimer(ioDrainTimeout)
 			select {
@@ -1046,11 +1093,7 @@ func (d *Driver) Exec(ctx context.Context, id string, opts runtime.ExecOptions) 
 		closeIfNotNil(plan.pipes.readyR)
 	}
 
-	if err := waitMainProcessWithoutReaping(execPgid); err == nil {
-		// 趁主进程仍为僵尸态清理同进程组残余孙进程，防止 pgid 复用误杀。
-		_ = signalProcessGroup(execPgid, syscall.SIGKILL)
-	}
-	waitErr := cmd.Wait()
+	waitErr := waitExecAndMarkReaped()
 
 	if outDone != nil {
 		drainTimer := time.NewTimer(ioDrainTimeout)

@@ -64,7 +64,7 @@ type execConfig struct {
 	WorkDir string            `json:"work_dir"`
 }
 
-// execPipes 管理 Exec CGO 辅助握手所需的 3 组匿名管道。
+// execPipes 管理 Exec 辅助握手（CGO nsexec 与 !cgo nsenter 包装器共用）所需的 3 组匿名管道。
 type execPipes struct {
 	syncR  *os.File
 	syncW  *os.File
@@ -224,52 +224,6 @@ func RunContainerInit() {
 	argv = append(argv, cfg.Args...)
 
 	if err := syscall.Exec(execPath, argv, envSlice); err != nil {
-		failInit(readyFile, fmt.Sprintf("exec %s: %v", execPath, err))
-	}
-}
-
-// RunContainerExec 在 CGO C 构造函数完成 setns(ipc/uts/net/pid/mnt) 与 fork 后接管孙进程，永不返回：
-//  1. 恢复 configFD（fd 4）与 readyFD（fd 5）的 CLOEXEC（fd 3 已由 C 构造函数关闭），
-//     确保 syscall.Exec 成功时内核原子关闭 readyFD 并向父进程传递 0 字节 EOF；
-//  2. 读取 JSON execConfig，切换容器内 WorkDir（默认 "/"），构造隔离环境变量；
-//  3. 在容器 rootfs 视角下解析目标命令并执行 syscall.Exec；任一步失败均经 readyFD 回传根因文本。
-func RunContainerExec() {
-	runtime.LockOSThread()
-
-	syscall.CloseOnExec(execConfigFD)
-	syscall.CloseOnExec(execReadyFD)
-
-	cfgFile := os.NewFile(uintptr(execConfigFD), "exec-config")
-	readyFile := os.NewFile(uintptr(execReadyFD), "exec-ready")
-
-	rawCfg, err := io.ReadAll(cfgFile)
-	_ = cfgFile.Close()
-	if err != nil {
-		failInit(readyFile, fmt.Sprintf("read exec config: %v", err))
-	}
-	var cfg execConfig
-	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
-		failInit(readyFile, fmt.Sprintf("decode exec config: %v", err))
-	}
-	if len(cfg.Command) == 0 || strings.TrimSpace(cfg.Command[0]) == "" {
-		failInit(readyFile, "exec config missing command")
-	}
-
-	targetDir := cfg.WorkDir
-	if targetDir == "" {
-		targetDir = "/"
-	}
-	if err := os.Chdir(targetDir); err != nil {
-		failInit(readyFile, fmt.Sprintf("chdir %q: %v", targetDir, err))
-	}
-
-	envSlice, pathVal := buildInitEnv(cfg.Env)
-	execPath, err := resolveExecutable(cfg.Command[0], pathVal)
-	if err != nil {
-		failInit(readyFile, err.Error())
-	}
-
-	if err := syscall.Exec(execPath, cfg.Command, envSlice); err != nil {
 		failInit(readyFile, fmt.Sprintf("exec %s: %v", execPath, err))
 	}
 }

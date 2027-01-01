@@ -1375,6 +1375,7 @@ type stubCgroupManager struct {
 	statsIdx    int
 	statsErr    error
 	attachErr   error
+	attachFn    func(id string, pid int) error
 	attachCalls []int
 	attachIDs   []string
 }
@@ -1405,10 +1406,15 @@ func (s *stubCgroupManager) ReadStats(string) (CgroupStats, error) {
 }
 func (s *stubCgroupManager) AttachPID(id string, pid int) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.attachIDs = append(s.attachIDs, id)
 	s.attachCalls = append(s.attachCalls, pid)
-	return s.attachErr
+	fn := s.attachFn
+	err := s.attachErr
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(id, pid)
+	}
+	return err
 }
 
 func TestLinuxDriverStatsCalculationAndExitedZero(t *testing.T) {
@@ -1564,4 +1570,289 @@ func TestLinuxDriverExecValidationAndPrivileged(t *testing.T) {
 	if !HasContainerPrivileges() {
 		t.Skip("requires CAP_SYS_ADMIN")
 	}
+}
+
+// blockingExecWriter 在首次写入时通知测试并阻塞等待放行，
+// 用于稳定把 Driver.Exec 停留在 cmd.Wait() 回收之后、close(stopCtx) 之前的 outDone 排空窗口。
+type blockingExecWriter struct {
+	once    sync.Once
+	entered chan struct{}
+	release <-chan struct{}
+}
+
+func (w *blockingExecWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	return len(p), nil
+}
+
+// waitPIDReaped 轮询 syscall.Kill(pid, 0) 直至内核返回 ESRCH，
+// 确认 cmd.Wait() 已将僵尸进程从内核回收（此时 PGID 已可被内核复用）。
+func waitPIDReaped(t *testing.T, pid int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for pid %d to be reaped (ESRCH)", pid)
+}
+
+func TestExecCancelAfterReapSkipsSignalAndRespectsWaitIDError(t *testing.T) {
+	const runID = "exec-reap-race"
+	seedRunning := func(t *testing.T) (*Driver, *stubCgroupManager) {
+		t.Helper()
+		drv, stateDir := newTestDriverForLifecycle(t)
+		stub := &stubCgroupManager{}
+		drv.cgroup = stub
+		drv.hasPrivilegesFn = func() bool { return true }
+		drv.mu.Lock()
+		drv.containers[runID] = &linuxContainer{
+			status: runtime.RuntimeStatus{
+				ID:        runID,
+				Epoch:     1,
+				State:     runtime.StateRunning,
+				Pid:       12345,
+				UpdatedAt: time.Now(),
+			},
+			containerDir: filepath.Join(stateDir, runID),
+			done:         make(chan struct{}),
+			logs:         newLogBuffer(8),
+		}
+		drv.mu.Unlock()
+		return drv, stub
+	}
+
+	t.Run("normal exit skips SIGKILL when ctx cancels after cmd.Wait reaps process", func(t *testing.T) {
+		drv, _ := seedRunning(t)
+		stdoutEntered := make(chan struct{})
+		releaseStdout := make(chan struct{})
+		defer func() {
+			select {
+			case <-releaseStdout:
+			default:
+				close(releaseStdout)
+			}
+		}()
+
+		pidCh := make(chan int, 1)
+		drv.waitMainProcessFn = func(pid int) error {
+			err := waitMainProcessWithoutReaping(pid)
+			select {
+			case pidCh <- pid:
+			default:
+			}
+			return err
+		}
+
+		var (
+			reapedReached    atomic.Bool
+			postReapSigCalls atomic.Int32
+		)
+		drv.signalPGIDFn = func(pgid int, sig syscall.Signal) error {
+			if reapedReached.Load() {
+				postReapSigCalls.Add(1)
+			}
+			return signalProcessGroup(pgid, sig)
+		}
+
+		drv.execCmdFn = func(pid int, workDir string, command []string, env map[string]string) (*execPlan, error) {
+			return &execPlan{
+				cmd:       exec.Command("sh", "-c", "echo ready; sleep 0.05"),
+				needsSync: false,
+			}, nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		execErrCh := make(chan error, 1)
+		go func() {
+			_, err := drv.Exec(ctx, runID, runtime.ExecOptions{
+				Command: []string{"sh"},
+				TTY:     true,
+				Stdout:  &blockingExecWriter{entered: stdoutEntered, release: releaseStdout},
+			})
+			execErrCh <- err
+		}()
+
+		select {
+		case <-stdoutEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for PTY output writer to block")
+		}
+		var execPid int
+		select {
+		case execPid = <-pidCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for waitMainProcessFn")
+		}
+
+		// 等待内核完成 cmd.Wait() 回收后立刻取消 ctx，此时 outDone 仍阻塞，stopCtx 尚未关闭。
+		waitPIDReaped(t, execPid, 2*time.Second)
+		reapedReached.Store(true)
+		cancel()
+		time.Sleep(50 * time.Millisecond)
+
+		if got := postReapSigCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 signalPGIDFn calls after process reaped, got %d", got)
+		}
+		close(releaseStdout)
+
+		select {
+		case err := <-execErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Exec err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Exec to return")
+		}
+	})
+
+	t.Run("abortHelper skips SIGKILL when ctx cancels after cmd.Wait reaps process", func(t *testing.T) {
+		drv, stub := seedRunning(t)
+		stdoutEntered := make(chan struct{})
+		releaseStdout := make(chan struct{})
+		defer func() {
+			select {
+			case <-releaseStdout:
+			default:
+				close(releaseStdout)
+			}
+		}()
+
+		// 等 PTY 输出协程确实阻塞在 Write 后再让 AttachPID 失败，
+		// 使 abortHelper 在 cmd.Wait() 回收之后仍停留在 outDone 等待窗口。
+		stub.attachFn = func(id string, pid int) error {
+			select {
+			case <-stdoutEntered:
+			case <-time.After(2 * time.Second):
+				return errors.New("timed out waiting for stdout block before attach failure")
+			}
+			return errors.New("injected attach failure")
+		}
+
+		pidCh := make(chan int, 1)
+		drv.waitMainProcessFn = func(pid int) error {
+			err := waitMainProcessWithoutReaping(pid)
+			select {
+			case pidCh <- pid:
+			default:
+			}
+			return err
+		}
+
+		var (
+			reapedReached    atomic.Bool
+			postReapSigCalls atomic.Int32
+		)
+		drv.signalPGIDFn = func(pgid int, sig syscall.Signal) error {
+			if reapedReached.Load() {
+				postReapSigCalls.Add(1)
+			}
+			return signalProcessGroup(pgid, sig)
+		}
+
+		drv.execCmdFn = func(pid int, workDir string, command []string, env map[string]string) (*execPlan, error) {
+			return &execPlan{
+				cmd:       exec.Command("sh", "-c", "echo abort-ready; sleep 30"),
+				needsSync: false,
+			}, nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		execErrCh := make(chan error, 1)
+		go func() {
+			_, err := drv.Exec(ctx, runID, runtime.ExecOptions{
+				Command: []string{"sh"},
+				TTY:     true,
+				Stdout:  &blockingExecWriter{entered: stdoutEntered, release: releaseStdout},
+			})
+			execErrCh <- err
+		}()
+
+		var execPid int
+		select {
+		case execPid = <-pidCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for waitMainProcessFn in abortHelper")
+		}
+
+		waitPIDReaped(t, execPid, 2*time.Second)
+		reapedReached.Store(true)
+		cancel()
+		time.Sleep(50 * time.Millisecond)
+
+		if got := postReapSigCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 signalPGIDFn calls after abortHelper reaped process, got %d", got)
+		}
+		close(releaseStdout)
+
+		select {
+		case err := <-execErrCh:
+			if err == nil || !strings.Contains(err.Error(), "injected attach failure") {
+				t.Fatalf("Exec err = %v, want injected attach failure", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for abortHelper Exec to return")
+		}
+	})
+
+	t.Run("ctx cancel while exec is running sends SIGKILL and waitid EPERM does not deadlock", func(t *testing.T) {
+		drv, _ := seedRunning(t)
+		waitIDEntered := make(chan struct{})
+		drv.waitMainProcessFn = func(pid int) error {
+			close(waitIDEntered)
+			return syscall.EPERM
+		}
+		var sigKillCalls atomic.Int32
+		drv.signalPGIDFn = func(pgid int, sig syscall.Signal) error {
+			if sig == syscall.SIGKILL {
+				sigKillCalls.Add(1)
+			}
+			return signalProcessGroup(pgid, sig)
+		}
+		drv.execCmdFn = func(pid int, workDir string, command []string, env map[string]string) (*execPlan, error) {
+			return &execPlan{
+				cmd:       exec.Command("sh", "-c", "sleep 30"),
+				needsSync: false,
+			}, nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		execErrCh := make(chan error, 1)
+		go func() {
+			_, err := drv.Exec(ctx, runID, runtime.ExecOptions{
+				Command: []string{"sleep", "30"},
+			})
+			execErrCh <- err
+		}()
+
+		select {
+		case <-waitIDEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for waitMainProcessFn")
+		}
+		// 留出窗口确保 Exec 已进入无 sigMu 的 cmd.Wait() 阻塞态；若误持 sigMu，下面 cancel 将死锁。
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-execErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Exec err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Exec deadlocked on sigMu when waitid returned EPERM")
+		}
+		if got := sigKillCalls.Load(); got == 0 {
+			t.Fatal("expected SIGKILL to be delivered while exec was running")
+		}
+	})
 }

@@ -86,28 +86,47 @@ static int read_sync_byte(int sync_fd) {
 	}
 }
 
+static int copy_env_buf(const char *name, char *dst, size_t dst_size, int *is_set) {
+	dst[0] = '\0';
+	*is_set = 0;
+	const char *val = getenv(name);
+	if (val == NULL || val[0] == '\0') {
+		return 0;
+	}
+	*is_set = 1;
+	size_t n = strlen(val);
+	if (n >= dst_size) {
+		memcpy(dst, val, dst_size - 1);
+		dst[dst_size - 1] = '\0';
+		return -1;
+	}
+	memcpy(dst, val, n + 1);
+	return 0;
+}
+
 __attribute__((constructor))
 static void rail_nsexec(void) {
 	// Go 运行时在 ELF 构造函数之后才启动调度器与多线程；
 	// 此处进程严格单线程，满足 Linux setns(CLONE_NEWNS) 的内核约束。
 	// 未注入 _RAIL_EXEC_PID 的常规进程立即返回，零额外开销。
-	const char *pid_env = getenv("_RAIL_EXEC_PID");
-	if (pid_env == NULL || pid_env[0] == '\0') {
+	char pid_buf[64];
+	char sync_buf[64];
+	char cfg_buf[64];
+	char ready_buf[64];
+	int pid_set = 0;
+	int sync_set = 0;
+	int cfg_set = 0;
+	int ready_set = 0;
+
+	// POSIX 允许后续 getenv()/unsetenv() 使此前返回的指针失效或覆盖其缓冲区，
+	// 因此每次 getenv() 后立即拷贝至独立栈缓冲区，后续校验与错误输出均不再接触 getenv() 指针。
+	int pid_copy_ok = copy_env_buf("_RAIL_EXEC_PID", pid_buf, sizeof(pid_buf), &pid_set);
+	if (!pid_set) {
 		return;
 	}
-
-	const char *sync_env = getenv("_RAIL_EXEC_SYNC_FD");
-	const char *cfg_env = getenv("_RAIL_EXEC_CONFIG_FD");
-	const char *ready_env = getenv("_RAIL_EXEC_READY_FD");
-
-	int pid_val = 0;
-	int sync_fd = -1;
-	int cfg_fd = -1;
-	int ready_fd = -1;
-	int pid_ok = parse_positive_int(pid_env, &pid_val);
-	int sync_ok = (sync_env == NULL || sync_env[0] == '\0') ? 0 : parse_positive_int(sync_env, &sync_fd);
-	int cfg_ok = (cfg_env == NULL || cfg_env[0] == '\0') ? 0 : parse_positive_int(cfg_env, &cfg_fd);
-	int ready_ok = (ready_env == NULL || ready_env[0] == '\0') ? 0 : parse_positive_int(ready_env, &ready_fd);
+	int sync_copy_ok = copy_env_buf("_RAIL_EXEC_SYNC_FD", sync_buf, sizeof(sync_buf), &sync_set);
+	int cfg_copy_ok = copy_env_buf("_RAIL_EXEC_CONFIG_FD", cfg_buf, sizeof(cfg_buf), &cfg_set);
+	int ready_copy_ok = copy_env_buf("_RAIL_EXEC_READY_FD", ready_buf, sizeof(ready_buf), &ready_set);
 
 	// 立即清除所有引导环境变量，避免污染容器内子进程或触发意外递归。
 	unsetenv("_RAIL_EXEC_PID");
@@ -115,17 +134,26 @@ static void rail_nsexec(void) {
 	unsetenv("_RAIL_EXEC_CONFIG_FD");
 	unsetenv("_RAIL_EXEC_READY_FD");
 
+	int pid_val = 0;
+	int sync_fd = -1;
+	int cfg_fd = -1;
+	int ready_fd = -1;
+	int pid_ok = (pid_copy_ok == 0) ? parse_positive_int(pid_buf, &pid_val) : -1;
+	int sync_ok = !sync_set ? 0 : ((sync_copy_ok == 0) ? parse_positive_int(sync_buf, &sync_fd) : -1);
+	int cfg_ok = !cfg_set ? 0 : ((cfg_copy_ok == 0) ? parse_positive_int(cfg_buf, &cfg_fd) : -1);
+	int ready_ok = !ready_set ? -1 : ((ready_copy_ok == 0) ? parse_positive_int(ready_buf, &ready_fd) : -1);
+
 	if (ready_ok != 0 || ready_fd < 3) {
 		ready_fd = -1;
 	}
 	if (pid_ok != 0) {
-		fail_nsexec(ready_fd, "parse pid", pid_env, 0);
+		fail_nsexec(ready_fd, "parse pid", pid_buf, 0);
 	}
-	if (sync_ok != 0 || (sync_env != NULL && sync_env[0] != '\0' && sync_fd < 3)) {
-		fail_nsexec(ready_fd, "parse sync fd", sync_env, 0);
+	if (sync_ok != 0 || (sync_set && sync_fd < 3)) {
+		fail_nsexec(ready_fd, "parse sync fd", sync_buf, 0);
 	}
-	if (cfg_ok != 0 || (cfg_env != NULL && cfg_env[0] != '\0' && cfg_fd < 3)) {
-		fail_nsexec(ready_fd, "parse config fd", cfg_env, 0);
+	if (cfg_ok != 0 || (cfg_set && cfg_fd < 3)) {
+		fail_nsexec(ready_fd, "parse config fd", cfg_buf, 0);
 	}
 
 	// 先等待父进程通过 syncPipe 放行：确保父进程已完成 cgroup.AttachPID，
@@ -236,10 +264,60 @@ import "C"
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
+	"strings"
+	"syscall"
 )
+
+// RunContainerExec 在 CGO C 构造函数完成 setns(ipc/uts/net/pid/mnt) 与 fork 后接管孙进程，永不返回：
+//  1. 恢复 configFD（fd 4）与 readyFD（fd 5）的 CLOEXEC（fd 3 已由 C 构造函数关闭），
+//     确保 syscall.Exec 成功时内核原子关闭 readyFD 并向父进程传递 0 字节 EOF；
+//  2. 读取 JSON execConfig，切换容器内 WorkDir（默认 "/"），构造隔离环境变量；
+//  3. 在容器 rootfs 视角下解析目标命令并执行 syscall.Exec；任一步失败均经 readyFD 回传根因文本。
+func RunContainerExec() {
+	runtime.LockOSThread()
+
+	syscall.CloseOnExec(execConfigFD)
+	syscall.CloseOnExec(execReadyFD)
+
+	cfgFile := os.NewFile(uintptr(execConfigFD), "exec-config")
+	readyFile := os.NewFile(uintptr(execReadyFD), "exec-ready")
+
+	rawCfg, err := io.ReadAll(cfgFile)
+	_ = cfgFile.Close()
+	if err != nil {
+		failInit(readyFile, fmt.Sprintf("read exec config: %v", err))
+	}
+	var cfg execConfig
+	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+		failInit(readyFile, fmt.Sprintf("decode exec config: %v", err))
+	}
+	if len(cfg.Command) == 0 || strings.TrimSpace(cfg.Command[0]) == "" {
+		failInit(readyFile, "exec config missing command")
+	}
+
+	targetDir := cfg.WorkDir
+	if targetDir == "" {
+		targetDir = "/"
+	}
+	if err := os.Chdir(targetDir); err != nil {
+		failInit(readyFile, fmt.Sprintf("chdir %q: %v", targetDir, err))
+	}
+
+	envSlice, pathVal := buildInitEnv(cfg.Env)
+	execPath, err := resolveExecutable(cfg.Command[0], pathVal)
+	if err != nil {
+		failInit(readyFile, err.Error())
+	}
+
+	if err := syscall.Exec(execPath, cfg.Command, envSlice); err != nil {
+		failInit(readyFile, fmt.Sprintf("exec %s: %v", execPath, err))
+	}
+}
 
 // buildExecPlan 构造 CGO nsexec 辅助启动计划：
 // 通过 /proc/self/exe __container-exec__ 配合引导环境变量触发单线程 C 构造函数 setns，
