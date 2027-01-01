@@ -1,0 +1,298 @@
+package domain
+
+import (
+	"math"
+	"testing"
+	"time"
+)
+
+func TestValidateContainerSpec(t *testing.T) {
+	validSpec := func() ContainerSpec {
+		return ContainerSpec{
+			Image:   "alpine:3.19",
+			Command: []string{"/bin/sh"},
+			Args:    []string{"-c", "sleep 10"},
+			Resources: ResourceSpec{
+				CPUMillis: 500,
+				MemoryMB:  256,
+				DiskMB:    1024,
+			},
+			Ports: []PortMapping{
+				{ContainerPort: 8080, HostPort: 0, Protocol: "tcp"},
+				{ContainerPort: 9090, HostPort: 19090, Protocol: ""},
+			},
+			RestartPolicy: RestartOnFailure,
+			MaxRestarts:   3,
+		}
+	}
+
+	if err := ValidateContainerSpec(validSpec()); err != nil {
+		t.Fatalf("expected valid spec to pass, got error: %v", err)
+	}
+
+	// DiskMB == 0 允许（无需额外磁盘限额或仅内存工作负载）
+	zeroDisk := validSpec()
+	zeroDisk.Resources.DiskMB = 0
+	if err := ValidateContainerSpec(zeroDisk); err != nil {
+		t.Fatalf("expected DiskMB=0 to pass, got error: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*ContainerSpec)
+	}{
+		{
+			name:   "empty image",
+			mutate: func(s *ContainerSpec) { s.Image = "" },
+		},
+		{
+			name:   "whitespace image",
+			mutate: func(s *ContainerSpec) { s.Image = "   " },
+		},
+		{
+			name:   "zero cpu",
+			mutate: func(s *ContainerSpec) { s.Resources.CPUMillis = 0 },
+		},
+		{
+			name:   "negative cpu",
+			mutate: func(s *ContainerSpec) { s.Resources.CPUMillis = -100 },
+		},
+		{
+			name:   "zero memory",
+			mutate: func(s *ContainerSpec) { s.Resources.MemoryMB = 0 },
+		},
+		{
+			name:   "negative memory",
+			mutate: func(s *ContainerSpec) { s.Resources.MemoryMB = -64 },
+		},
+		{
+			name:   "negative disk",
+			mutate: func(s *ContainerSpec) { s.Resources.DiskMB = -1 },
+		},
+		{
+			name: "container port <= 0",
+			mutate: func(s *ContainerSpec) {
+				s.Ports = []PortMapping{{ContainerPort: 0, HostPort: 8080}}
+			},
+		},
+		{
+			name: "container port > 65535",
+			mutate: func(s *ContainerSpec) {
+				s.Ports = []PortMapping{{ContainerPort: 65536, HostPort: 0}}
+			},
+		},
+		{
+			name: "host port < 0",
+			mutate: func(s *ContainerSpec) {
+				s.Ports = []PortMapping{{ContainerPort: 80, HostPort: -1}}
+			},
+		},
+		{
+			name: "host port > 65535",
+			mutate: func(s *ContainerSpec) {
+				s.Ports = []PortMapping{{ContainerPort: 80, HostPort: 70000}}
+			},
+		},
+		{
+			name: "invalid restart policy",
+			mutate: func(s *ContainerSpec) {
+				s.RestartPolicy = RestartPolicy("InvalidPolicy")
+			},
+		},
+		{
+			name: "empty restart policy",
+			mutate: func(s *ContainerSpec) {
+				s.RestartPolicy = ""
+			},
+		},
+		{
+			name: "invalid protocol",
+			mutate: func(s *ContainerSpec) {
+				s.Ports = []PortMapping{{ContainerPort: 80, HostPort: 8080, Protocol: "sctp"}}
+			},
+		},
+		{
+			name: "duplicate static host port",
+			mutate: func(s *ContainerSpec) {
+				s.Ports = []PortMapping{
+					{ContainerPort: 80, HostPort: 8080, Protocol: "tcp"},
+					{ContainerPort: 81, HostPort: 8080, Protocol: "tcp"},
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := validSpec()
+			tc.mutate(&s)
+			if err := ValidateContainerSpec(s); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestStateTransitions(t *testing.T) {
+	validChain := []ActualState{
+		ActualPending,
+		ActualScheduled,
+		ActualStarting,
+		ActualRunning,
+		ActualStopping,
+		ActualStopped,
+	}
+	for i := 0; i < len(validChain)-1; i++ {
+		from, to := validChain[i], validChain[i+1]
+		if !CanTransitionActual(from, to) {
+			t.Fatalf("expected transition %s -> %s to be valid", from, to)
+		}
+	}
+
+	// 不可恢复校验或调度失败允许从 Pending 直接转入 Failed
+	if !CanTransitionActual(ActualPending, ActualFailed) {
+		t.Fatal("expected Pending -> Failed to be valid")
+	}
+
+	// 禁止从 Stopped 直接跳变为 Running，必须经过 Pending/Scheduled/Starting
+	if CanTransitionActual(ActualStopped, ActualRunning) {
+		t.Fatal("expected Stopped -> Running direct transition to be invalid")
+	}
+	if CanTransitionActual(ActualPending, ActualRunning) {
+		t.Fatal("expected Pending -> Running direct transition to be invalid")
+	}
+	if CanTransitionActual(ActualFailed, ActualRunning) {
+		t.Fatal("expected Failed -> Running direct transition to be invalid")
+	}
+	if CanTransitionActual(ActualState("Unknown"), ActualRunning) {
+		t.Fatal("expected unknown state transition to be invalid")
+	}
+	if !CanTransitionActual(ActualRunning, ActualRunning) {
+		t.Fatal("expected idempotent Running -> Running transition to be valid")
+	}
+}
+
+func TestRestartPolicyAndBackoff(t *testing.T) {
+	// RestartNever 无论退出码为何均不重启
+	if ShouldRestart(RestartNever, 1, 0, 3) {
+		t.Fatal("RestartNever should not restart on failure")
+	}
+	if ShouldRestart(RestartNever, 0, 0, 3) {
+		t.Fatal("RestartNever should not restart on zero exit")
+	}
+
+	// RestartOnFailure 仅在非零退出且未达 MaxRestarts 时重启
+	if ShouldRestart(RestartOnFailure, 0, 0, 3) {
+		t.Fatal("RestartOnFailure should not restart when exitCode == 0")
+	}
+	if !ShouldRestart(RestartOnFailure, 1, 0, 3) {
+		t.Fatal("RestartOnFailure should restart when exitCode == 1 and restartCount < maxRestarts")
+	}
+	if !ShouldRestart(RestartOnFailure, 137, 2, 3) {
+		t.Fatal("RestartOnFailure should restart when restartCount == 2 < 3")
+	}
+	if ShouldRestart(RestartOnFailure, 1, 3, 3) {
+		t.Fatal("RestartOnFailure should not restart when restartCount >= maxRestarts")
+	}
+
+	// RestartAlways 在 exitCode == 0 时也重启；maxRestarts <= 0 表示不封顶
+	if !ShouldRestart(RestartAlways, 0, 0, 3) {
+		t.Fatal("RestartAlways should restart on exitCode == 0 when within maxRestarts")
+	}
+	if ShouldRestart(RestartAlways, 0, 3, 3) {
+		t.Fatal("RestartAlways should stop when maxRestarts > 0 and restartCount >= maxRestarts")
+	}
+	if !ShouldRestart(RestartAlways, 0, 100, 0) {
+		t.Fatal("RestartAlways with maxRestarts <= 0 should allow unlimited restarts")
+	}
+	if !ShouldRestart(RestartAlways, 1, 100, -1) {
+		t.Fatal("RestartAlways with negative maxRestarts should allow unlimited restarts")
+	}
+
+	// 退避指数翻倍并被 max 封顶，且大 attempt 不会溢出
+	base := 500 * time.Millisecond
+	maxWait := 10 * time.Second
+	if got := CalcRestartBackoff(0, base, maxWait); got != 500*time.Millisecond {
+		t.Fatalf("attempt 0: want 500ms, got %v", got)
+	}
+	if got := CalcRestartBackoff(1, base, maxWait); got != 1*time.Second {
+		t.Fatalf("attempt 1: want 1s, got %v", got)
+	}
+	if got := CalcRestartBackoff(2, base, maxWait); got != 2*time.Second {
+		t.Fatalf("attempt 2: want 2s, got %v", got)
+	}
+	if got := CalcRestartBackoff(4, base, maxWait); got != 8*time.Second {
+		t.Fatalf("attempt 4: want 8s, got %v", got)
+	}
+	if got := CalcRestartBackoff(5, base, maxWait); got != maxWait {
+		t.Fatalf("attempt 5: want %v (capped), got %v", maxWait, got)
+	}
+	if got := CalcRestartBackoff(1000, base, maxWait); got != maxWait {
+		t.Fatalf("attempt 1000: want %v (overflow-safe cap), got %v", maxWait, got)
+	}
+	if got := CalcRestartBackoff(math.MaxInt, base, maxWait); got != maxWait {
+		t.Fatalf("attempt MaxInt: want %v (overflow-safe cap), got %v", maxWait, got)
+	}
+}
+
+func TestPlacementEpochFencing(t *testing.T) {
+	if IsFenced("node-b", 2, "node-b", 2) {
+		t.Fatal("matching node and epoch should not be fenced")
+	}
+	if !IsFenced("node-b", 2, "node-a", 2) {
+		t.Fatal("mismatched node should be fenced")
+	}
+	if !IsFenced("node-b", 2, "node-b", 1) {
+		t.Fatal("stale epoch should be fenced")
+	}
+	if !IsFenced("", 1, "node-a", 1) {
+		t.Fatal("unassigned container should be fenced")
+	}
+}
+
+func TestResourceSpecAndFits(t *testing.T) {
+	capRes := ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 10240}
+	alloc := ResourceSpec{CPUMillis: 3000, MemoryMB: 2048, DiskMB: 8192}
+
+	if !ResourceFits(capRes, alloc, ResourceSpec{CPUMillis: 1000, MemoryMB: 2048, DiskMB: 2048}) {
+		t.Fatal("exact remaining capacity should fit")
+	}
+	if ResourceFits(capRes, alloc, ResourceSpec{CPUMillis: 1001, MemoryMB: 512, DiskMB: 512}) {
+		t.Fatal("CPU over-allocation should not fit")
+	}
+	if ResourceFits(capRes, alloc, ResourceSpec{CPUMillis: 500, MemoryMB: 2049, DiskMB: 512}) {
+		t.Fatal("Memory over-allocation should not fit")
+	}
+	if ResourceFits(capRes, alloc, ResourceSpec{CPUMillis: 500, MemoryMB: 512, DiskMB: 2049}) {
+		t.Fatal("Disk over-allocation should not fit")
+	}
+
+	// Sub 应保护下溢不为负
+	sub := ResourceSpec{CPUMillis: 500, MemoryMB: 1024, DiskMB: 2048}.Sub(ResourceSpec{
+		CPUMillis: 1000,
+		MemoryMB:  512,
+		DiskMB:    4096,
+	})
+	if sub.CPUMillis != 0 || sub.MemoryMB != 512 || sub.DiskMB != 0 {
+		t.Fatalf("unexpected Sub result with underflow protection: %+v", sub)
+	}
+
+	// PortMapping 默认协议规范化
+	pm := (PortMapping{ContainerPort: 80, HostPort: 8080}).Normalized()
+	if pm.Protocol != "tcp" {
+		t.Fatalf("expected default protocol tcp, got %q", pm.Protocol)
+	}
+	specNorm := (ContainerSpec{
+		Image: "alpine",
+		Ports: []PortMapping{{ContainerPort: 80, HostPort: 0, Protocol: " UDP "}},
+	}).Normalized()
+	if specNorm.Ports[0].Protocol != "udp" {
+		t.Fatalf("expected normalized protocol udp, got %q", specNorm.Ports[0].Protocol)
+	}
+	if ResourceFits(capRes, alloc, ResourceSpec{CPUMillis: -1}) {
+		t.Fatal("negative resource request should not fit")
+	}
+	if ResourceFits(ResourceSpec{CPUMillis: 100}, ResourceSpec{CPUMillis: 200}, ResourceSpec{CPUMillis: 1}) {
+		t.Fatal("allocated exceeding capacity should not fit")
+	}
+}

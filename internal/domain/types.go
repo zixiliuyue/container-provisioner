@@ -1,0 +1,204 @@
+package domain
+
+import (
+	"strings"
+	"time"
+)
+
+// NodeConnectivity 表示节点与控制面的心跳连通性状态。
+// 将连通性与运维排空（Draining）拆分为独立字段，避免节点断线重连恢复 Ready 时误清除人工排空标记。
+type NodeConnectivity string
+
+const (
+	// NodeReady 表示节点租约在有效期内，可正常上报状态（是否接收新调度还需结合 Draining 判断）。
+	NodeReady NodeConnectivity = "Ready"
+	// NodeUnreachable 表示节点租约超时失联，控制面会触发该节点上运行容器的故障转移重调度。
+	NodeUnreachable NodeConnectivity = "Unreachable"
+	// NodeOffline 表示节点已通过 DeregisterNode 优雅下线，不再参与调度或等待租约过期。
+	NodeOffline NodeConnectivity = "Offline"
+)
+
+// DesiredState 表示控制面记录的容器期望终态，由用户 API（Create/Start/Stop/Delete）驱动。
+// 与 ActualState 严格分离，使控制面与 Agent 可基于声明式差量持续对账收敛。
+type DesiredState string
+
+const (
+	// DesiredRunning 期望容器处于运行状态（若尚未调度或因节点故障脱离，需由控制面调度并拉起）。
+	DesiredRunning DesiredState = "Running"
+	// DesiredStopped 期望容器停止运行并释放 CPU/内存/端口，但保留磁盘预占与元数据以便后续唤醒。
+	DesiredStopped DesiredState = "Stopped"
+	// DesiredDeleted 期望彻底删除容器；需等待 Agent 清理或所属节点下线后再移除活跃记录与磁盘预占。
+	DesiredDeleted DesiredState = "Deleted"
+)
+
+// ActualState 表示容器在执行面反馈的真实生命周期状态。
+type ActualState string
+
+const (
+	// ActualPending 容器已入库但尚未绑定节点（或因故障转移/唤醒重新等待调度）。
+	ActualPending ActualState = "Pending"
+	// ActualScheduled 已完成调度并绑定目标节点与 PlacementEpoch，等待节点拉取启动。
+	ActualScheduled ActualState = "Scheduled"
+	// ActualStarting 节点已接单正在创建运行时环境或退避重启中。
+	ActualStarting ActualState = "Starting"
+	// ActualRunning 容器主进程正在节点上运行。
+	ActualRunning ActualState = "Running"
+	// ActualStopping 正在执行优雅停止（SIGTERM -> 超时 SIGKILL）与端口释放。
+	ActualStopping ActualState = "Stopping"
+	// ActualStopped 容器已停止且未处于重启流程（包括手动停止与 OnFailure/Never 下退出码为 0）。
+	ActualStopped ActualState = "Stopped"
+	// ActualFailed 容器因不可恢复错误或超过 MaxRestarts 进入永久失败终态。
+	ActualFailed ActualState = "Failed"
+)
+
+// RestartPolicy 定义容器进程退出后节点 Agent 的本地重启策略。
+type RestartPolicy string
+
+const (
+	// RestartNever 进程退出后永不自动重启；非零退出直接转为 ActualFailed，零退出转为 ActualStopped。
+	RestartNever RestartPolicy = "Never"
+	// RestartOnFailure 仅在非零退出码且未超出 MaxRestarts 时按指数退避重启（默认服务策略）。
+	RestartOnFailure RestartPolicy = "OnFailure"
+	// RestartAlways 无论退出码是否为 0 均持续重启（MaxRestarts > 0 时受次数上限约束，<= 0 表示不封顶）。
+	RestartAlways RestartPolicy = "Always"
+)
+
+// ScheduleStrategy 定义调度器在多候选节点打分阶段使用的资源布局策略。
+type ScheduleStrategy string
+
+const (
+	// StrategyBinPack 优先选择利用率更高的节点紧凑装箱，降低资源碎片，便于腾出整机节点。
+	StrategyBinPack ScheduleStrategy = "BinPack"
+	// StrategySpread 优先选择利用率更低的节点打散部署，提升多节点高可用隔离度。
+	StrategySpread ScheduleStrategy = "Spread"
+)
+
+// ResourceSpec 描述节点容量或容器占用的三维计算与存储资源配额。
+type ResourceSpec struct {
+	CPUMillis int64 `json:"cpu_millis"`
+	MemoryMB  int64 `json:"memory_mb"`
+	DiskMB    int64 `json:"disk_mb"`
+}
+
+// Add 将两个 ResourceSpec 按维度相加，用于节点资源预扣与累计记账。
+func (r ResourceSpec) Add(other ResourceSpec) ResourceSpec {
+	return ResourceSpec{
+		CPUMillis: r.CPUMillis + other.CPUMillis,
+		MemoryMB:  r.MemoryMB + other.MemoryMB,
+		DiskMB:    r.DiskMB + other.DiskMB,
+	}
+}
+
+// Sub 从当前资源中扣减 other，并对各维度执行下溢保护（低于 0 时归零）。
+// 防止因异常重复释放或历史数据修正导致节点 Allocated 出现负数，进而误放大可用容量。
+func (r ResourceSpec) Sub(other ResourceSpec) ResourceSpec {
+	res := ResourceSpec{
+		CPUMillis: r.CPUMillis - other.CPUMillis,
+		MemoryMB:  r.MemoryMB - other.MemoryMB,
+		DiskMB:    r.DiskMB - other.DiskMB,
+	}
+	if res.CPUMillis < 0 {
+		res.CPUMillis = 0
+	}
+	if res.MemoryMB < 0 {
+		res.MemoryMB = 0
+	}
+	if res.DiskMB < 0 {
+		res.DiskMB = 0
+	}
+	return res
+}
+
+// PortMapping 定义容器端口到宿主机端口的映射契约。
+// HostPort == 0 表示由节点 Agent 端口池动态分配；HostPort > 0 表示静态指定并由调度器原子预留。
+type PortMapping struct {
+	ContainerPort int32  `json:"container_port"`
+	HostPort      int32  `json:"host_port"`
+	Protocol      string `json:"protocol"`
+}
+
+// Normalized 返回规范化后的端口映射副本：空协议默认补全为 "tcp"，并将协议统一转为小写。
+func (p PortMapping) Normalized() PortMapping {
+	proto := strings.ToLower(strings.TrimSpace(p.Protocol))
+	if proto == "" {
+		proto = "tcp"
+	}
+	return PortMapping{
+		ContainerPort: p.ContainerPort,
+		HostPort:      p.HostPort,
+		Protocol:      proto,
+	}
+}
+
+// ContainerSpec 描述用户声明的容器运行规格与调度约束。
+type ContainerSpec struct {
+	Image         string            `json:"image"`
+	Command       []string          `json:"command,omitempty"`
+	Args          []string          `json:"args,omitempty"`
+	Env           map[string]string `json:"env,omitempty"`
+	Resources     ResourceSpec      `json:"resources"`
+	Ports         []PortMapping     `json:"ports,omitempty"`
+	NodeSelector  map[string]string `json:"node_selector,omitempty"`
+	RestartPolicy RestartPolicy     `json:"restart_policy"`
+	MaxRestarts   int               `json:"max_restarts"`
+}
+
+// Normalized 返回端口协议已补全默认值的 ContainerSpec 浅拷贝，避免未规范化协议影响持久化与匹配。
+func (s ContainerSpec) Normalized() ContainerSpec {
+	out := s
+	if len(s.Ports) > 0 {
+		out.Ports = make([]PortMapping, len(s.Ports))
+		for i, p := range s.Ports {
+			out.Ports[i] = p.Normalized()
+		}
+	}
+	return out
+}
+
+// NodeRecord 表示控制面持久化的工作节点状态、资源账本与租约信息。
+type NodeRecord struct {
+	ID             string            `json:"id"`
+	Address        string            `json:"address"`
+	Connectivity   NodeConnectivity  `json:"connectivity"`
+	Draining       bool              `json:"draining"`
+	Capacity       ResourceSpec      `json:"capacity"`
+	Allocated      ResourceSpec      `json:"allocated"`
+	AllocatedPorts map[int32]string  `json:"allocated_ports,omitempty"`
+	PortRangeStart int32             `json:"port_range_start"`
+	PortRangeEnd   int32             `json:"port_range_end"`
+	Labels         map[string]string `json:"labels,omitempty"`
+	LeaseTTL       time.Duration     `json:"lease_ttl"`
+	LastHeartbeat  time.Time         `json:"last_heartbeat"`
+	LeaseExpiresAt time.Time         `json:"lease_expires_at"`
+	Version        uint64            `json:"version"`
+}
+
+// ContainerRecord 表示控制面持久化的容器完整状态与调度围栏信息。
+// PlacementEpoch 在每次新调度或迁移至新节点时单调递增，用于拦截失联旧节点重连后的僵尸心跳。
+type ContainerRecord struct {
+	ID             string        `json:"id"`
+	Name           string        `json:"name,omitempty"`
+	Spec           ContainerSpec `json:"spec"`
+	NodeID         string        `json:"node_id,omitempty"`
+	DesiredState   DesiredState  `json:"desired_state"`
+	ActualState    ActualState   `json:"actual_state"`
+	AssignedPorts  []PortMapping `json:"assigned_ports,omitempty"`
+	PlacementEpoch uint64        `json:"placement_epoch"`
+	RestartCount   int           `json:"restart_count"`
+	Version        uint64        `json:"version"`
+	StatusMessage  string        `json:"status_message,omitempty"`
+	Pid            int           `json:"pid,omitempty"`
+	ExitCode       int           `json:"exit_code,omitempty"`
+	CreatedAt      time.Time     `json:"created_at"`
+	UpdatedAt      time.Time     `json:"updated_at"`
+}
+
+// IdempotencyRecord 持久化创建请求的幂等键与规格指纹。
+// Deleted 置为 true 作为墓碑保留，防止已彻底删除容器的延迟重试请求误触发容器“复活”。
+type IdempotencyRecord struct {
+	Key         string    `json:"key"`
+	SpecHash    string    `json:"spec_hash"`
+	ContainerID string    `json:"container_id"`
+	Deleted     bool      `json:"deleted"`
+	CreatedAt   time.Time `json:"created_at"`
+}
