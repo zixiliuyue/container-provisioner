@@ -1,0 +1,600 @@
+//go:build linux
+
+package linux
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"container-provisioner/internal/domain"
+)
+
+const (
+	defaultCgroupRoot    = "/sys/fs/cgroup"
+	defaultCgroupPrefix  = "rail"
+	cpuPeriodUS          = int64(100000)
+	cpuQuotaMultiplier   = int64(100) // 1m CPU = 0.001 核 = 每 100000us 周期内 100us 配额
+	bytesPerMB           = int64(1024 * 1024)
+	subtreeControlTokens = "+cpu +memory +pids"
+	// Linux 内核 statfs(2) 文件系统魔数，用于区分真实 cgroupfs 与单测临时目录。
+	cgroupSuperMagic  = 0x27e0eb
+	cgroup2SuperMagic = 0x63677270
+)
+
+var (
+	subtreeControlList = []string{"+cpu", "+memory", "+pids"}
+	// v1 销毁时按创建逆序清理控制器目录，保证异常回滚与正常销毁顺序一致。
+	v1DestroyOrder = []string{"pids", "memory", "cpu"}
+	// 仅在非真实 cgroupfs 的普通目录（如 t.TempDir() 模拟环境）遇到 ENOTEMPTY 时按白名单清理这些常规控制文件。
+	knownControlFiles = map[string]struct{}{
+		"cpu.max":               {},
+		"memory.max":            {},
+		"pids.max":              {},
+		"cgroup.procs":          {},
+		"memory.current":        {},
+		"cpu.cfs_period_us":     {},
+		"cpu.cfs_quota_us":      {},
+		"memory.limit_in_bytes": {},
+		"memory.usage_in_bytes": {},
+		"tasks":                 {},
+	}
+)
+
+// CgroupVersion 标识宿主机 cgroup 挂载层级版本（v1 多子系统层级或 v2 统一层级）。
+type CgroupVersion string
+
+const (
+	// CgroupV1 表示传统多控制器挂载层级（如 Linux 3.10/CentOS 7 常见布局）。
+	CgroupV1 CgroupVersion = "v1"
+	// CgroupV2 表示统一层级（存在常规文件 <baseRoot>/cgroup.controllers）。
+	CgroupV2 CgroupVersion = "v2"
+)
+
+// CgroupManager 定义容器资源限额控制器的最小操作契约，便于单测注入或后续替换实现。
+type CgroupManager interface {
+	// DetectVersion 探测当前 baseRoot 对应的 cgroup 版本。
+	DetectVersion() CgroupVersion
+	// Apply 为指定容器创建 cgroup、写入 CPU/内存/PID 上限并将 pid（>0 时）加入进程列表；中途失败需自动回滚。
+	Apply(containerID string, pid int, limits domain.ResourceSpec, pidsMax int64) error
+	// Destroy 幂等清理指定容器在 v2 或全部 v1 控制器下的 cgroup 目录。
+	Destroy(containerID string) error
+	// ReadMemoryUsage 读取容器当前内存占用字节数。
+	ReadMemoryUsage(containerID string) (int64, error)
+}
+
+// FSGroupManager 基于 sysfs 目录读写实现自适应 Cgroup v1/v2 资源限额管理。
+type FSGroupManager struct {
+	baseRoot    string
+	groupPrefix string
+}
+
+var _ CgroupManager = (*FSGroupManager)(nil)
+
+// NewCgroupManager 构造基于文件系统的 Cgroup 管理器；
+// baseRoot 为空时默认 "/sys/fs/cgroup"，groupPrefix 为空时默认 "rail"。
+func NewCgroupManager(baseRoot, groupPrefix string) (*FSGroupManager, error) {
+	if strings.TrimSpace(baseRoot) == "" {
+		baseRoot = defaultCgroupRoot
+	}
+	if strings.TrimSpace(groupPrefix) == "" {
+		groupPrefix = defaultCgroupPrefix
+	}
+	if err := validateGroupPrefix(groupPrefix); err != nil {
+		return nil, err
+	}
+	return &FSGroupManager{
+		baseRoot:    filepath.Clean(baseRoot),
+		groupPrefix: groupPrefix,
+	}, nil
+}
+
+// DetectVersion 通过检查 <baseRoot>/cgroup.controllers 是否为常规文件判定 v2/v1：
+// 统一层级规范要求根目录下暴露 cgroup.controllers，限制 IsRegular 可避免同名目录误判。
+func (m *FSGroupManager) DetectVersion() CgroupVersion {
+	info, err := os.Stat(filepath.Join(m.baseRoot, "cgroup.controllers"))
+	if err == nil && info.Mode().IsRegular() {
+		return CgroupV2
+	}
+	return CgroupV1
+}
+
+// Apply 校验参数与资源上限溢出后，按探测到的 cgroup 版本下发限额并绑定进程；
+// 任意步骤失败都会调用 Destroy 回滚已创建的控制器目录，避免宿主机残留孤儿 cgroup。
+func (m *FSGroupManager) Apply(containerID string, pid int, limits domain.ResourceSpec, pidsMax int64) error {
+	if err := validateContainerID(containerID); err != nil {
+		return err
+	}
+	cpuQuota, memBytes, err := validateApplyArgs(pid, limits, pidsMax)
+	if err != nil {
+		return err
+	}
+
+	rootInfo, err := os.Stat(m.baseRoot)
+	if err != nil {
+		return fmt.Errorf("stat cgroup root %s: %w", m.baseRoot, err)
+	}
+	if !rootInfo.IsDir() {
+		return fmt.Errorf("cgroup root %s is not a directory", m.baseRoot)
+	}
+
+	if m.DetectVersion() == CgroupV2 {
+		return m.applyV2(containerID, pid, limits, cpuQuota, memBytes, pidsMax)
+	}
+	return m.applyV1(containerID, pid, limits, cpuQuota, memBytes, pidsMax)
+}
+
+// Destroy 幂等移除容器对应的 cgroup 目录；
+// v1 按已创建控制器逆序（pids -> memory -> cpu）逐个尽力删除，避免单控制器报错阻断其他控制器回收。
+func (m *FSGroupManager) Destroy(containerID string) error {
+	if err := validateContainerID(containerID); err != nil {
+		return err
+	}
+
+	if m.DetectVersion() == CgroupV2 {
+		parentDir := filepath.Join(m.baseRoot, m.groupPrefix)
+		groupDir := filepath.Join(parentDir, containerID)
+		if err := ensureDirectChild(parentDir, groupDir); err != nil {
+			return err
+		}
+		return removeCgroupDir(groupDir)
+	}
+
+	var errs []error
+	for _, controller := range v1DestroyOrder {
+		ctrlDir, err := m.findV1ControllerDir(controller)
+		if err != nil {
+			// baseRoot 不存在时视为已清理完成，保持 Destroy 幂等。
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			errs = append(errs, fmt.Errorf("lookup v1 controller %s: %w", controller, err))
+			continue
+		}
+		if ctrlDir == "" {
+			continue
+		}
+		parentDir := filepath.Join(ctrlDir, m.groupPrefix)
+		groupDir := filepath.Join(parentDir, containerID)
+		if err := ensureDirectChild(parentDir, groupDir); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := removeCgroupDir(groupDir); err != nil {
+			errs = append(errs, fmt.Errorf("destroy v1 %s cgroup %s: %w", controller, groupDir, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// ReadMemoryUsage 从 v2 的 memory.current 或 v1 的 memory.usage_in_bytes 读取容器当前内存用量（字节）。
+func (m *FSGroupManager) ReadMemoryUsage(containerID string) (int64, error) {
+	if err := validateContainerID(containerID); err != nil {
+		return 0, err
+	}
+
+	var usagePath string
+	if m.DetectVersion() == CgroupV2 {
+		parentDir := filepath.Join(m.baseRoot, m.groupPrefix)
+		groupDir := filepath.Join(parentDir, containerID)
+		if err := ensureDirectChild(parentDir, groupDir); err != nil {
+			return 0, err
+		}
+		usagePath = filepath.Join(groupDir, "memory.current")
+	} else {
+		memDir, err := m.findV1ControllerDir("memory")
+		if err != nil {
+			return 0, fmt.Errorf("lookup v1 memory controller: %w", err)
+		}
+		if memDir == "" {
+			return 0, fmt.Errorf("cgroup v1 memory controller not found under %s", m.baseRoot)
+		}
+		parentDir := filepath.Join(memDir, m.groupPrefix)
+		groupDir := filepath.Join(parentDir, containerID)
+		if err := ensureDirectChild(parentDir, groupDir); err != nil {
+			return 0, err
+		}
+		usagePath = filepath.Join(groupDir, "memory.usage_in_bytes")
+	}
+
+	raw, err := os.ReadFile(usagePath)
+	if err != nil {
+		return 0, fmt.Errorf("read memory usage %s: %w", usagePath, err)
+	}
+	val, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse memory usage from %s (%q): %w", usagePath, strings.TrimSpace(string(raw)), err)
+	}
+	if val < 0 {
+		return 0, fmt.Errorf("invalid negative memory usage %d in %s", val, usagePath)
+	}
+	return val, nil
+}
+
+func (m *FSGroupManager) applyV2(containerID string, pid int, limits domain.ResourceSpec, cpuQuota, memBytes, pidsMax int64) (retErr error) {
+	parentDir := filepath.Join(m.baseRoot, m.groupPrefix)
+	groupDir := filepath.Join(parentDir, containerID)
+	if err := ensureDirectChild(parentDir, groupDir); err != nil {
+		return err
+	}
+
+	// 真实 cgroup v2 需先在根层级与父级 group 的 subtree_control 中委派控制器，否则子目录不会暴露 cpu.max/memory.max/pids.max。
+	enableSubtreeControl(filepath.Join(m.baseRoot, "cgroup.subtree_control"))
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return fmt.Errorf("create v2 parent group %s: %w", parentDir, err)
+	}
+	enableSubtreeControl(filepath.Join(parentDir, "cgroup.subtree_control"))
+
+	created := false
+	defer func() {
+		if retErr != nil && created {
+			if dErr := m.Destroy(containerID); dErr != nil {
+				retErr = fmt.Errorf("%w (rollback destroy failed: %v)", retErr, dErr)
+			}
+		}
+	}()
+
+	created = true
+	if err := os.MkdirAll(groupDir, 0o755); err != nil {
+		return fmt.Errorf("create v2 group %s: %w", groupDir, err)
+	}
+
+	// 先写入全部限额文件再将 PID 迁入 cgroup.procs，避免进程在配额生效前短暂无限制运行。
+	if limits.CPUMillis > 0 {
+		cpuMax := fmt.Sprintf("%d %d", cpuQuota, cpuPeriodUS)
+		if err := os.WriteFile(filepath.Join(groupDir, "cpu.max"), []byte(cpuMax), 0o644); err != nil {
+			return fmt.Errorf("write v2 cpu.max: %w", err)
+		}
+	}
+	if limits.MemoryMB > 0 {
+		if err := os.WriteFile(filepath.Join(groupDir, "memory.max"), []byte(strconv.FormatInt(memBytes, 10)), 0o644); err != nil {
+			return fmt.Errorf("write v2 memory.max: %w", err)
+		}
+	}
+	if pidsMax > 0 {
+		if err := os.WriteFile(filepath.Join(groupDir, "pids.max"), []byte(strconv.FormatInt(pidsMax, 10)), 0o644); err != nil {
+			return fmt.Errorf("write v2 pids.max: %w", err)
+		}
+	}
+	if pid > 0 {
+		if err := os.WriteFile(filepath.Join(groupDir, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0o644); err != nil {
+			return fmt.Errorf("write v2 cgroup.procs: %w", err)
+		}
+	}
+	return nil
+}
+
+func (m *FSGroupManager) applyV1(containerID string, pid int, limits domain.ResourceSpec, cpuQuota, memBytes, pidsMax int64) (retErr error) {
+	// 创建任何目录前先探测全部所需控制器，使缺少 cpu/memory 时快速失败而不留下半成品目录。
+	var cpuCtrlDir, memCtrlDir, pidsCtrlDir string
+	var err error
+	if limits.CPUMillis > 0 {
+		cpuCtrlDir, err = m.findV1ControllerDir("cpu")
+		if err != nil {
+			return fmt.Errorf("lookup v1 cpu controller: %w", err)
+		}
+		if cpuCtrlDir == "" {
+			return fmt.Errorf("cgroup v1 cpu controller not found under %s", m.baseRoot)
+		}
+	}
+	if limits.MemoryMB > 0 {
+		memCtrlDir, err = m.findV1ControllerDir("memory")
+		if err != nil {
+			return fmt.Errorf("lookup v1 memory controller: %w", err)
+		}
+		if memCtrlDir == "" {
+			return fmt.Errorf("cgroup v1 memory controller not found under %s", m.baseRoot)
+		}
+	}
+	if pidsMax > 0 {
+		pidsCtrlDir, err = m.findV1ControllerDir("pids")
+		if err != nil {
+			return fmt.Errorf("lookup v1 pids controller: %w", err)
+		}
+		// 较老的 Linux 3.10 或定制内核可能未启用 pids 控制器，记录告警并优雅降级而不阻断容器启动。
+		if pidsCtrlDir == "" {
+			log.Printf("[WARN] cgroup v1: pids controller not found under %s, degrading gracefully without pids.max=%d for container %s", m.baseRoot, pidsMax, containerID)
+		}
+	}
+
+	created := false
+	defer func() {
+		if retErr != nil && created {
+			if dErr := m.Destroy(containerID); dErr != nil {
+				retErr = fmt.Errorf("%w (rollback destroy failed: %v)", retErr, dErr)
+			}
+		}
+	}()
+
+	if cpuCtrlDir != "" {
+		parentDir := filepath.Join(cpuCtrlDir, m.groupPrefix)
+		groupDir := filepath.Join(parentDir, containerID)
+		if err := ensureDirectChild(parentDir, groupDir); err != nil {
+			return err
+		}
+		created = true
+		if err := os.MkdirAll(groupDir, 0o755); err != nil {
+			return fmt.Errorf("create v1 cpu group %s: %w", groupDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(groupDir, "cpu.cfs_period_us"), []byte(strconv.FormatInt(cpuPeriodUS, 10)), 0o644); err != nil {
+			return fmt.Errorf("write v1 cpu.cfs_period_us: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(groupDir, "cpu.cfs_quota_us"), []byte(strconv.FormatInt(cpuQuota, 10)), 0o644); err != nil {
+			return fmt.Errorf("write v1 cpu.cfs_quota_us: %w", err)
+		}
+		if pid > 0 {
+			if err := writeV1Procs(groupDir, pid); err != nil {
+				return fmt.Errorf("attach pid %d to v1 cpu group %s: %w", pid, groupDir, err)
+			}
+		}
+	}
+
+	if memCtrlDir != "" {
+		parentDir := filepath.Join(memCtrlDir, m.groupPrefix)
+		groupDir := filepath.Join(parentDir, containerID)
+		if err := ensureDirectChild(parentDir, groupDir); err != nil {
+			return err
+		}
+		created = true
+		if err := os.MkdirAll(groupDir, 0o755); err != nil {
+			return fmt.Errorf("create v1 memory group %s: %w", groupDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(groupDir, "memory.limit_in_bytes"), []byte(strconv.FormatInt(memBytes, 10)), 0o644); err != nil {
+			return fmt.Errorf("write v1 memory.limit_in_bytes: %w", err)
+		}
+		if pid > 0 {
+			if err := writeV1Procs(groupDir, pid); err != nil {
+				return fmt.Errorf("attach pid %d to v1 memory group %s: %w", pid, groupDir, err)
+			}
+		}
+	}
+
+	if pidsCtrlDir != "" {
+		parentDir := filepath.Join(pidsCtrlDir, m.groupPrefix)
+		groupDir := filepath.Join(parentDir, containerID)
+		if err := ensureDirectChild(parentDir, groupDir); err != nil {
+			return err
+		}
+		created = true
+		if err := os.MkdirAll(groupDir, 0o755); err != nil {
+			return fmt.Errorf("create v1 pids group %s: %w", groupDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(groupDir, "pids.max"), []byte(strconv.FormatInt(pidsMax, 10)), 0o644); err != nil {
+			return fmt.Errorf("write v1 pids.max: %w", err)
+		}
+		if pid > 0 {
+			if err := writeV1Procs(groupDir, pid); err != nil {
+				return fmt.Errorf("attach pid %d to v1 pids group %s: %w", pid, groupDir, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+// findV1ControllerDir 在 baseRoot 下按优先级查找控制器目录：
+// 1. 精确目录名或同名符号链接（如 cpu、memory、pids）；
+// 2. 逗号分隔的合并挂载目录（如 Linux 3.10 常见的 cpu,cpuacct）；
+// 3. 符号链接目标 basename 按逗号拆分后命中控制器名（防止自定义别名链接）。
+// 通过逗号切分做精确 token 匹配，避免将 cpuset 误判为 cpu；并用 os.Stat 过滤悬空链接与非目录项。
+func (m *FSGroupManager) findV1ControllerDir(controller string) (string, error) {
+	entries, err := os.ReadDir(m.baseRoot)
+	if err != nil {
+		return "", err
+	}
+
+	var mergedMatch string
+	var symlinkMatch string
+	for _, entry := range entries {
+		name := entry.Name()
+		candidate := filepath.Join(m.baseRoot, name)
+		info, statErr := os.Stat(candidate)
+		if statErr != nil || !info.IsDir() {
+			continue
+		}
+		if name == controller {
+			return candidate, nil
+		}
+		if mergedMatch == "" && hasControllerToken(name, controller) {
+			mergedMatch = candidate
+			continue
+		}
+		if symlinkMatch == "" && entry.Type()&os.ModeSymlink != 0 {
+			target, linkErr := os.Readlink(candidate)
+			if linkErr == nil && hasControllerToken(filepath.Base(target), controller) {
+				symlinkMatch = candidate
+			}
+		}
+	}
+
+	if mergedMatch != "" {
+		return mergedMatch, nil
+	}
+	return symlinkMatch, nil
+}
+
+func hasControllerToken(name, controller string) bool {
+	for _, token := range strings.Split(name, ",") {
+		if token == controller {
+			return true
+		}
+	}
+	return false
+}
+
+// enableSubtreeControl 尽力向已存在的 cgroup.subtree_control 写入 "+cpu +memory +pids"：
+// 使用 O_WRONLY（不带 O_CREATE）避免在模拟临时目录中凭空创建文件；
+// 若批量写入失败（如宿主机某控制器不可委派或测试环境只读），记录告警并回退逐项尝试，不阻断 Apply。
+func enableSubtreeControl(path string) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[WARN] cgroup v2: cannot open %s for delegation: %v", path, err)
+		}
+		return
+	}
+	_, writeErr := f.WriteString(subtreeControlTokens)
+	closeErr := f.Close()
+	if writeErr == nil && closeErr == nil {
+		return
+	}
+	if writeErr != nil {
+		log.Printf("[WARN] cgroup v2: write %q to %s failed: %v; trying individual controllers", subtreeControlTokens, path, writeErr)
+	}
+	for _, token := range subtreeControlList {
+		tf, openErr := os.OpenFile(path, os.O_WRONLY, 0)
+		if openErr != nil {
+			return
+		}
+		_, _ = tf.WriteString(token)
+		_ = tf.Close()
+	}
+}
+
+// writeV1Procs 优先写入 cgroup.procs（按进程组 TGID 迁移整个进程）；
+// 若遇到极老内核缺失 cgroup.procs 等失败且目录内存在 tasks 文件，则回退写入 tasks。
+func writeV1Procs(groupDir string, pid int) error {
+	pidBytes := []byte(strconv.Itoa(pid))
+	procsPath := filepath.Join(groupDir, "cgroup.procs")
+	procsErr := os.WriteFile(procsPath, pidBytes, 0o644)
+	if procsErr == nil {
+		return nil
+	}
+
+	tasksPath := filepath.Join(groupDir, "tasks")
+	tf, openErr := os.OpenFile(tasksPath, os.O_WRONLY|os.O_TRUNC, 0)
+	if openErr != nil {
+		return procsErr
+	}
+	_, writeErr := tf.Write(pidBytes)
+	closeErr := tf.Close()
+	if writeErr != nil {
+		return procsErr
+	}
+	if closeErr != nil {
+		return procsErr
+	}
+	return nil
+}
+
+// removeCgroupDir 优先直接调用 os.Remove 满足真实 cgroupfs 只能 rmdir 的内核语义；
+// 若在非 cgroupfs 文件系统（如 t.TempDir() 单测目录）返回 ENOTEMPTY/EEXIST，
+// 仅按白名单清理本模块创建的常规控制文件后重试 os.Remove，绝不盲目 RemoveAll 未知子目录。
+func removeCgroupDir(dir string) error {
+	err := os.Remove(dir)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if (errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST)) && !isCgroupFS(dir) {
+		entries, readErr := os.ReadDir(dir)
+		if readErr != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			if _, ok := knownControlFiles[entry.Name()]; !ok {
+				continue
+			}
+			if rmErr := os.Remove(filepath.Join(dir, entry.Name())); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return rmErr
+			}
+		}
+		err = os.Remove(dir)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	return err
+}
+
+func isCgroupFS(path string) bool {
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(path, &stat); err != nil {
+		return false
+	}
+	return stat.Type == cgroupSuperMagic || stat.Type == cgroup2SuperMagic
+}
+
+func validateGroupPrefix(prefix string) error {
+	if strings.ContainsRune(prefix, '\x00') || strings.Contains(prefix, "\\") {
+		return fmt.Errorf("invalid cgroup prefix %q", prefix)
+	}
+	if strings.HasPrefix(prefix, "/") {
+		return fmt.Errorf("cgroup prefix must be relative: %q", prefix)
+	}
+	for _, seg := range strings.Split(prefix, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("invalid segment in cgroup prefix %q", prefix)
+		}
+	}
+	return nil
+}
+
+func validateContainerID(containerID string) error {
+	if strings.TrimSpace(containerID) == "" {
+		return fmt.Errorf("containerID must not be empty")
+	}
+	if strings.TrimSpace(containerID) != containerID {
+		return fmt.Errorf("containerID must not have leading or trailing whitespace: %q", containerID)
+	}
+	if containerID == "." || strings.Contains(containerID, "..") {
+		return fmt.Errorf("containerID path traversal rejected: %q", containerID)
+	}
+	if strings.ContainsAny(containerID, "/\\\x00") {
+		return fmt.Errorf("containerID contains forbidden separator: %q", containerID)
+	}
+	return nil
+}
+
+func validateApplyArgs(pid int, limits domain.ResourceSpec, pidsMax int64) (cpuQuota, memBytes int64, err error) {
+	if pid < 0 {
+		return 0, 0, fmt.Errorf("pid must be non-negative, got %d", pid)
+	}
+	if limits.CPUMillis < 0 {
+		return 0, 0, fmt.Errorf("CPUMillis must be non-negative, got %d", limits.CPUMillis)
+	}
+	if limits.MemoryMB < 0 {
+		return 0, 0, fmt.Errorf("MemoryMB must be non-negative, got %d", limits.MemoryMB)
+	}
+	if limits.DiskMB < 0 {
+		return 0, 0, fmt.Errorf("DiskMB must be non-negative, got %d", limits.DiskMB)
+	}
+	if pidsMax < 0 {
+		return 0, 0, fmt.Errorf("pidsMax must be non-negative, got %d", pidsMax)
+	}
+	if limits.CPUMillis > math.MaxInt64/cpuQuotaMultiplier {
+		return 0, 0, fmt.Errorf("CPUMillis %d overflows int64 quota", limits.CPUMillis)
+	}
+	if limits.MemoryMB > math.MaxInt64/bytesPerMB {
+		return 0, 0, fmt.Errorf("MemoryMB %d overflows int64 bytes", limits.MemoryMB)
+	}
+	return limits.CPUMillis * cpuQuotaMultiplier, limits.MemoryMB * bytesPerMB, nil
+}
+
+// ensureDirectChild 双重校验目标目录确为 parentDir 的直接子项，阻断任何路径穿越越界操作。
+func ensureDirectChild(parentDir, groupDir string) error {
+	absParent, err := filepath.Abs(parentDir)
+	if err != nil {
+		return fmt.Errorf("resolve parent cgroup dir %s: %w", parentDir, err)
+	}
+	absGroup, err := filepath.Abs(groupDir)
+	if err != nil {
+		return fmt.Errorf("resolve container cgroup dir %s: %w", groupDir, err)
+	}
+	rel, err := filepath.Rel(absParent, absGroup)
+	if err != nil {
+		return fmt.Errorf("check relative cgroup path: %w", err)
+	}
+	if rel == "." || rel == ".." || strings.ContainsRune(rel, filepath.Separator) {
+		return fmt.Errorf("cgroup path %s escapes parent %s", absGroup, absParent)
+	}
+	return nil
+}
