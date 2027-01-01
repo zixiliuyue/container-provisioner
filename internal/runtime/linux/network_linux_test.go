@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -368,6 +369,275 @@ func TestNetworkManagerRejectsUnsupportedProtocolAndBadArgs(t *testing.T) {
 	if _, err := NewNetworkManager("this-bridge-name-is-too-long", "", nil); err == nil {
 		t.Fatal("expected error for bridge name exceeding IFNAMSIZ")
 	}
+}
+
+type faultInjectListener struct {
+	net.Listener
+	mu       sync.Mutex
+	errs     []error
+	calls    atomic.Int32
+	closed   atomic.Bool
+	closedCh chan struct{}
+	once     sync.Once
+}
+
+func newFaultInjectListener(t *testing.T, errs ...error) *faultInjectListener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp for fault injector: %v", err)
+	}
+	return &faultInjectListener{
+		Listener: ln,
+		errs:     errs,
+		closedCh: make(chan struct{}),
+	}
+}
+
+func (l *faultInjectListener) Accept() (net.Conn, error) {
+	l.calls.Add(1)
+	l.mu.Lock()
+	if len(l.errs) > 0 {
+		err := l.errs[0]
+		l.errs = l.errs[1:]
+		l.mu.Unlock()
+		return nil, err
+	}
+	l.mu.Unlock()
+	return l.Listener.Accept()
+}
+
+func (l *faultInjectListener) Close() error {
+	l.closed.Store(true)
+	l.once.Do(func() { close(l.closedCh) })
+	return l.Listener.Close()
+}
+
+func TestPortProxyAcceptErrorHandling(t *testing.T) {
+	t.Run("recovers from transient EMFILE ENFILE and ECONNABORTED", func(t *testing.T) {
+		backendAddr := startTCPEchoServer(t)
+		ln := newFaultInjectListener(t, syscall.EMFILE, syscall.ENFILE, syscall.ECONNABORTED)
+		proxy, err := newTCPProxyWithListener(ln, backendAddr)
+		if err != nil {
+			t.Fatalf("newTCPProxyWithListener failed: %v", err)
+		}
+		defer func() { _ = proxy.Close() }()
+
+		conn, err := net.DialTimeout("tcp", proxy.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy after transient errors failed: %v", err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		msg := []byte("recovered-after-emfile")
+		if _, err := conn.Write(msg); err != nil {
+			t.Fatalf("write after recovery failed: %v", err)
+		}
+		buf := make([]byte, len(msg))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			t.Fatalf("read after recovery failed: %v", err)
+		}
+		if !bytes.Equal(buf, msg) {
+			t.Fatalf("echo mismatch: got %q want %q", buf, msg)
+		}
+		if ln.calls.Load() < 4 {
+			t.Fatalf("expected at least 4 Accept calls (3 transient errors + 1 conn), got %d", ln.calls.Load())
+		}
+		if ln.closed.Load() {
+			t.Fatal("listener must remain open after transient accept errors")
+		}
+	})
+
+	t.Run("fatal accept error closes listener without deadlock", func(t *testing.T) {
+		ln := newFaultInjectListener(t, fmt.Errorf("simulated fatal accept error"))
+		proxy, err := newTCPProxyWithListener(ln, "127.0.0.1:1")
+		if err != nil {
+			t.Fatalf("newTCPProxyWithListener failed: %v", err)
+		}
+
+		select {
+		case <-ln.closedCh:
+		case <-time.After(time.Second):
+			t.Fatal("expected listener to be closed on fatal accept error")
+		}
+		if !ln.closed.Load() {
+			t.Fatal("expected listener closed flag to be true")
+		}
+		// Close 必须能立即返回而不会与 acceptLoop 死锁。
+		if err := proxy.Close(); err != nil {
+			t.Fatalf("proxy.Close after fatal accept error failed: %v", err)
+		}
+	})
+}
+
+func TestValidateDistinctNetNSRejectsHostNamespace(t *testing.T) {
+	origNS, err := netns.Get()
+	if err != nil {
+		t.Fatalf("netns.Get failed: %v", err)
+	}
+	defer func() { _ = origNS.Close() }()
+
+	selfNS, err := netns.GetFromPid(os.Getpid())
+	if err != nil {
+		t.Fatalf("netns.GetFromPid(self) failed: %v", err)
+	}
+	defer func() { _ = selfNS.Close() }()
+
+	if err := validateDistinctNetNS(origNS, selfNS, os.Getpid()); err == nil {
+		t.Fatal("expected validateDistinctNetNS to reject host network namespace")
+	} else if !strings.Contains(err.Error(), "host network namespace") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+
+	if err := validateDistinctNetNS(netns.None(), selfNS, os.Getpid()); err == nil {
+		t.Fatal("expected error for closed origNS")
+	}
+	if err := validateDistinctNetNS(origNS, netns.None(), os.Getpid()); err == nil {
+		t.Fatal("expected error for closed targetNS")
+	}
+
+	// configureContainerNetNS 入口必须再次校验并拒绝与宿主相同的 netns。
+	ipNet := &net.IPNet{IP: net.ParseIP("10.88.0.2"), Mask: net.CIDRMask(16, 32)}
+	if err := configureContainerNetNS(selfNS, "lo", ipNet, net.ParseIP("10.88.0.1")); err == nil {
+		t.Fatal("expected configureContainerNetNS to reject host network namespace")
+	} else if !strings.Contains(err.Error(), "host network namespace") {
+		t.Fatalf("unexpected configureContainerNetNS error: %v", err)
+	}
+}
+
+func TestNetworkManagerSetupTeardownConcurrency(t *testing.T) {
+	t.Run("teardown cancels blocked setup and waits for rollback", func(t *testing.T) {
+		// 使用 /30（仅 1 个可用 IP）验证回滚完全结束后 IPAM 槽位可立即复用。
+		nm, err := NewNetworkManager("rltconc", "10.91.0.0/30", appruntime.NewPortAllocator(29400, 29410, true))
+		if err != nil {
+			t.Fatalf("NewNetworkManager failed: %v", err)
+		}
+		entered := make(chan struct{})
+		allowReturn := make(chan struct{})
+		var setupFinished atomic.Bool
+		nm.provisionNetFn = func(ctx context.Context, containerID string, pid int, hostName, peerName string, containerIPNet *net.IPNet) (bool, error) {
+			close(entered)
+			<-ctx.Done()
+			<-allowReturn
+			return false, ctx.Err()
+		}
+
+		setupErrCh := make(chan error, 1)
+		go func() {
+			_, _, err := nm.Setup(context.Background(), "ctr-block", 12345, nil)
+			setupFinished.Store(true)
+			setupErrCh <- err
+		}()
+		<-entered
+
+		teardownDone := make(chan error, 1)
+		go func() {
+			teardownDone <- nm.Teardown("ctr-block")
+		}()
+
+		// Teardown 必须等待仍在回滚中的 Setup 收敛，不能提前返回。
+		select {
+		case err := <-teardownDone:
+			t.Fatalf("Teardown returned before pending Setup finished (err=%v)", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(allowReturn)
+		if err := <-teardownDone; err != nil {
+			t.Fatalf("Teardown failed: %v", err)
+		}
+		if !setupFinished.Load() {
+			t.Fatal("expected Setup to finish before Teardown returned")
+		}
+		if err := <-setupErrCh; err == nil {
+			t.Fatal("expected canceled Setup to return an error")
+		}
+
+		nm.mu.Lock()
+		pendingLen, containersLen := len(nm.pending), len(nm.containers)
+		nm.mu.Unlock()
+		if pendingLen != 0 || containersLen != 0 {
+			t.Fatalf("expected clean maps after teardown, pending=%d containers=%d", pendingLen, containersLen)
+		}
+		reusedIP, err := nm.ipam.Allocate("ctr-after")
+		if err != nil {
+			t.Fatalf("expected /30 IP to be released after rollback, got: %v", err)
+		}
+		nm.ipam.Release("ctr-after")
+		if reusedIP.String() != "10.91.0.2" {
+			t.Fatalf("unexpected reused IP: %s", reusedIP.String())
+		}
+	})
+
+	t.Run("racing setup with real proxy and teardown leaves no orphan", func(t *testing.T) {
+		for iter := 0; iter < 20; iter++ {
+			portStart := int32(29600 + iter)
+			portAlloc := appruntime.NewPortAllocator(portStart, portStart, true)
+			nm, err := NewNetworkManager("rltrace", "10.92.0.0/30", portAlloc)
+			if err != nil {
+				t.Fatalf("NewNetworkManager failed: %v", err)
+			}
+			nm.listenHost = "127.0.0.1"
+			nm.provisionNetFn = func(ctx context.Context, containerID string, pid int, hostName, peerName string, containerIPNet *net.IPNet) (bool, error) {
+				return false, ctx.Err()
+			}
+
+			var (
+				setupAssigned []domain.PortMapping
+				wg            sync.WaitGroup
+			)
+			start := make(chan struct{})
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, assigned, _ := nm.Setup(context.Background(), "ctr-race", 12345, []domain.PortMapping{
+					{ContainerPort: 8080, HostPort: 0, Protocol: "tcp"},
+				})
+				setupAssigned = assigned
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if err := nm.Teardown("ctr-race"); err != nil {
+					t.Errorf("iter %d Teardown failed: %v", iter, err)
+				}
+			}()
+			close(start)
+			wg.Wait()
+
+			// 无论竞争先后，最终执行一次幂等 Teardown 后绝不允许残留代理、端口或 IP。
+			if err := nm.Teardown("ctr-race"); err != nil {
+				t.Fatalf("iter %d final Teardown failed: %v", iter, err)
+			}
+
+			nm.mu.Lock()
+			pendingLen, containersLen := len(nm.pending), len(nm.containers)
+			nm.mu.Unlock()
+			if pendingLen != 0 || containersLen != 0 {
+				t.Fatalf("iter %d state leak: pending=%d containers=%d", iter, pendingLen, containersLen)
+			}
+
+			if len(setupAssigned) == 1 {
+				addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(setupAssigned[0].HostPort)))
+				if c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond); err == nil {
+					_ = c.Close()
+					t.Fatalf("iter %d orphan tcp proxy still listening on %s", iter, addr)
+				}
+			}
+
+			if _, err := nm.ipam.Allocate("verify-ip"); err != nil {
+				t.Fatalf("iter %d IP leaked after race: %v", iter, err)
+			}
+			nm.ipam.Release("verify-ip")
+			if _, err := portAlloc.Allocate("verify-port", []domain.PortMapping{{ContainerPort: 8080, HostPort: 0, Protocol: "tcp"}}); err != nil {
+				t.Fatalf("iter %d port leaked after race: %v", iter, err)
+			}
+			portAlloc.Release("verify-port")
+		}
+	})
 }
 
 func hasRequiredNetCapsForTest() bool {

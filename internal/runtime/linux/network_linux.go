@@ -30,6 +30,8 @@ const (
 	defaultProxyListenHost  = "0.0.0.0"
 	defaultProxyDialTimeout = 5 * time.Second
 	maxProxyBindRetries     = 5
+	acceptBackoffMin        = 5 * time.Millisecond
+	acceptBackoffMax        = 100 * time.Millisecond
 
 	// Linux IFNAMSIZ 为 16 字节（含结尾 NUL），因此网卡名最多 15 字节。
 	linuxIfNameMaxLen = 15
@@ -222,6 +224,13 @@ func newTCPProxy(listenAddr, targetAddr string) (*tcpProxy, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newTCPProxyWithListener(ln, targetAddr)
+}
+
+func newTCPProxyWithListener(ln net.Listener, targetAddr string) (*tcpProxy, error) {
+	if ln == nil {
+		return nil, fmt.Errorf("tcp proxy listener must not be nil")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &tcpProxy{
 		ln:     ln,
@@ -243,29 +252,77 @@ func (p *tcpProxy) Addr() net.Addr {
 
 func (p *tcpProxy) acceptLoop() {
 	defer p.wg.Done()
+	backoff := acceptBackoffMin
 	for {
 		client, err := p.ln.Accept()
 		if err != nil {
-			if p.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			if p.ctx.Err() != nil || errors.Is(err, net.ErrClosed) || p.isClosed() {
 				return
 			}
-			// 临时超时错误做短退避，避免文件句柄耗尽等瞬间异常触发忙等占满 CPU。
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			// Linux 下 EMFILE/ENFILE/ECONNABORTED 的 net.Error.Timeout() 返回 false，
+			// 若不显式退避重试会导致 acceptLoop 静默退出但监听 socket 继续占坑。
+			if isRetryableAcceptError(err) {
+				timer := time.NewTimer(backoff)
 				select {
 				case <-p.ctx.Done():
+					timer.Stop()
 					return
-				case <-time.After(10 * time.Millisecond):
-					continue
+				case <-timer.C:
 				}
+				backoff *= 2
+				if backoff > acceptBackoffMax {
+					backoff = acceptBackoffMax
+				}
+				continue
 			}
+			// 不可恢复错误必须显式记录日志并主动关闭监听器及在途连接，避免端口静默失活占坑。
+			// 此处不可调用 p.Close()（内部 wg.Wait 会与 acceptLoop 自身形成死锁）。
+			log.Printf("[ERROR] tcp proxy on %s encountered fatal accept error, closing listener: %v", p.ln.Addr(), err)
+			p.shutdownFromAcceptLoop()
 			return
 		}
+		backoff = acceptBackoffMin
 		if !p.trackConn(client) {
 			_ = client.Close()
 			return
 		}
 		p.wg.Add(1)
 		go p.handleConn(client)
+	}
+}
+
+func isRetryableAcceptError(err error) bool {
+	if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func (p *tcpProxy) isClosed() bool {
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	return closed
+}
+
+// shutdownFromAcceptLoop 在 acceptLoop 遇到致命错误时关闭监听器并断开已有连接，
+// 与 Close() 解耦以避免在 acceptLoop 自身内执行 wg.Wait 引发死锁。
+func (p *tcpProxy) shutdownFromAcceptLoop() {
+	p.mu.Lock()
+	p.closed = true
+	active := make([]net.Conn, 0, len(p.conns))
+	for c := range p.conns {
+		active = append(active, c)
+	}
+	p.mu.Unlock()
+
+	p.cancel()
+	if err := p.ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Printf("[WARN] tcp proxy on %s failed to close listener after fatal error: %v", p.ln.Addr(), err)
+	}
+	for _, c := range active {
+		_ = c.Close()
 	}
 }
 
@@ -361,6 +418,11 @@ type containerNetState struct {
 	proxies  []*tcpProxy
 }
 
+type pendingSetup struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 // NetworkManager 通过 pure-Go netlink/netns 管理容器网桥、veth 对、IPAM 与用户态 TCP 端口代理，
 // 全程不依赖外部 ip 或 iptables 命令行工具。
 type NetworkManager struct {
@@ -373,9 +435,14 @@ type NetworkManager struct {
 	// bridgeMu 串行化网桥创建与地址初始化，避免多容器并发 Setup 竞争创建同一网桥。
 	bridgeMu sync.Mutex
 	mu       sync.Mutex
-	// pending 占位防止同一 containerID 并发执行两次 Setup 导致 veth/IPAM 状态竞争。
-	pending    map[string]struct{}
+	// pending 记录在途 Setup 的取消函数与完成信号，供并发 Teardown 取消并等待其收敛后再清理，
+	// 防止 Teardown 提前释放资源而 Setup 随后写回损坏状态或遗留孤儿代理。
+	pending    map[string]*pendingSetup
 	containers map[string]*containerNetState
+
+	// provisionNetFn 仅用于单测替代需要 CAP_NET_ADMIN/CAP_SYS_ADMIN 的网桥/veth/netns 步骤，
+	// 生产环境下为 nil。
+	provisionNetFn func(ctx context.Context, containerID string, pid int, hostName, peerName string, containerIPNet *net.IPNet) (hostVethCreated bool, err error)
 }
 
 // NewNetworkManager 构造网络管理器；bridgeName 默认 "rail0"，cidr 默认 "10.88.0.0/16"，
@@ -403,7 +470,7 @@ func NewNetworkManager(bridgeName, cidr string, portAlloc *appruntime.PortAlloca
 		listenHost: defaultProxyListenHost,
 		ipam:       ipam,
 		portAlloc:  portAlloc,
-		pending:    make(map[string]struct{}),
+		pending:    make(map[string]*pendingSetup),
 		containers: make(map[string]*containerNetState),
 	}, nil
 }
@@ -411,7 +478,7 @@ func NewNetworkManager(bridgeName, cidr string, portAlloc *appruntime.PortAlloca
 // Setup 为已创建独立 network namespace 的容器进程（pid）完成网络初始化：
 // 1. 确保宿主机网桥存在、配置网关 IP 并置 UP；
 // 2. 通过 IPAM 分配容器 IPv4；
-// 3. 创建 veth 对并将宿主机端挂接网桥置 UP；
+// 3. 校验目标 netns 与宿主机不同后创建 veth 对，宿主机端挂接网桥置 UP；
 // 4. 将容器端移入 /proc/<pid>/ns/net，重命名为 eth0、启用 lo、配置 IP 与默认网关；
 // 5. 为请求映射的 TCP 端口分配宿主机端口并启动用户态转发代理。
 // 任意步骤失败都会按逆序完整回滚（关代理 -> 删 host veth -> 释放端口 -> 释放 IP）。
@@ -431,27 +498,37 @@ func (m *NetworkManager) Setup(ctx context.Context, containerID string, pid int,
 		return "", nil, err
 	}
 
+	setupCtx, setupCancel := context.WithCancel(ctx)
+	entry := &pendingSetup{
+		cancel: setupCancel,
+		done:   make(chan struct{}),
+	}
+
 	m.mu.Lock()
 	if _, exists := m.containers[containerID]; exists {
 		m.mu.Unlock()
+		setupCancel()
 		return "", nil, fmt.Errorf("network already set up for container %q", containerID)
 	}
 	if _, busy := m.pending[containerID]; busy {
 		m.mu.Unlock()
+		setupCancel()
 		return "", nil, fmt.Errorf("network setup already in progress for container %q", containerID)
 	}
-	m.pending[containerID] = struct{}{}
+	m.pending[containerID] = entry
 	m.mu.Unlock()
 
 	hostName, peerName := vethPairNames(containerID)
 	var (
+		committed       bool
 		allocatedIP     bool
 		allocatedPorts  bool
 		hostVethCreated bool
 		proxies         []*tcpProxy
 	)
 	defer func() {
-		if retErr == nil {
+		setupCancel()
+		if committed {
 			return
 		}
 		for i := len(proxies) - 1; i >= 0; i-- {
@@ -469,18 +546,25 @@ func (m *NetworkManager) Setup(ctx context.Context, containerID string, pid int,
 		if allocatedIP {
 			m.ipam.Release(containerID)
 		}
+		// 回滚彻底完成后再移除 pending 并关闭 done，确保并发 Teardown 唤醒时资源已全部收敛。
 		m.mu.Lock()
-		delete(m.pending, containerID)
+		if m.pending[containerID] == entry {
+			delete(m.pending, containerID)
+		}
+		close(entry.done)
 		m.mu.Unlock()
 	}()
 
-	// 步骤 1：确保网桥存在并配置网关 IP。
-	bridgeLink, err := m.ensureBridge()
-	if err != nil {
-		return "", nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return "", nil, err
+	var bridgeLink netlink.Link
+	if m.provisionNetFn == nil {
+		// 步骤 1：确保网桥存在并配置网关 IP。
+		bridgeLink, err = m.ensureBridge()
+		if err != nil {
+			return "", nil, err
+		}
+		if err := setupCtx.Err(); err != nil {
+			return "", nil, err
+		}
 	}
 
 	// 步骤 2：分配容器唯一 IP。
@@ -492,86 +576,132 @@ func (m *NetworkManager) Setup(ctx context.Context, containerID string, pid int,
 	containerIPStr := allocIP.String()
 	containerIPNet := &net.IPNet{IP: allocIP, Mask: m.ipam.Mask()}
 
-	// 步骤 3：创建 veth 对并将宿主机端挂载至网桥置 UP。
-	veth := &netlink.Veth{
-		LinkAttrs: netlink.LinkAttrs{Name: hostName},
-		PeerName:  peerName,
+	// 步骤 3 & 4：创建 veth 并配置容器 netns。
+	if m.provisionNetFn != nil {
+		hostVethCreated, err = m.provisionNetFn(setupCtx, containerID, pid, hostName, peerName, containerIPNet)
+		if err != nil {
+			return "", nil, err
+		}
+	} else {
+		hostVethCreated, err = m.attachVethAndNetNS(setupCtx, bridgeLink, containerID, pid, hostName, peerName, containerIPNet)
+		if err != nil {
+			return "", nil, err
+		}
 	}
-	if err := netlink.LinkAdd(veth); err != nil {
-		return "", nil, fmt.Errorf("create veth pair (%s, %s): %w", hostName, peerName, err)
-	}
-	hostVethCreated = true
-
-	hostLink, err := netlink.LinkByName(hostName)
-	if err != nil {
-		return "", nil, fmt.Errorf("lookup host veth %s: %w", hostName, err)
-	}
-	if err := netlink.LinkSetMaster(hostLink, bridgeLink); err != nil {
-		return "", nil, fmt.Errorf("attach veth %s to bridge %s: %w", hostName, m.bridgeName, err)
-	}
-	if err := netlink.LinkSetUp(hostLink); err != nil {
-		return "", nil, fmt.Errorf("set host veth %s up: %w", hostName, err)
-	}
-	if err := ctx.Err(); err != nil {
-		return "", nil, err
-	}
-
-	// 步骤 4：打开容器 netns，移入 peer 并在容器 netns 内完成 eth0 与默认路由配置。
-	peerLink, err := netlink.LinkByName(peerName)
-	if err != nil {
-		return "", nil, fmt.Errorf("lookup peer veth %s: %w", peerName, err)
-	}
-	targetNS, err := netns.GetFromPid(pid)
-	if err != nil {
-		return "", nil, fmt.Errorf("open netns for pid %d: %w", pid, err)
-	}
-	defer func() { _ = targetNS.Close() }()
-
-	if err := netlink.LinkSetNsFd(peerLink, int(targetNS)); err != nil {
-		return "", nil, fmt.Errorf("move veth %s into pid %d netns: %w", peerName, pid, err)
-	}
-	if err := configureContainerNetNS(targetNS, peerName, containerIPNet, m.ipam.Gateway()); err != nil {
-		return "", nil, fmt.Errorf("configure container %s netns (pid %d): %w", containerID, pid, err)
-	}
-	if err := ctx.Err(); err != nil {
+	if err := setupCtx.Err(); err != nil {
 		return "", nil, err
 	}
 
 	// 步骤 5：分配宿主机端口并启动纯 Go TCP 转发代理。
 	if len(normalizedPorts) > 0 {
-		assigned, proxies, err = m.setupPortProxies(ctx, containerID, containerIPStr, normalizedPorts)
+		assigned, proxies, err = m.setupPortProxies(setupCtx, containerID, containerIPStr, normalizedPorts)
 		if err != nil {
 			return "", nil, err
 		}
 		allocatedPorts = true
 	}
 
-	if err := ctx.Err(); err != nil {
+	// 提交前在持锁状态下复核 setupCtx.Err()：
+	// 由于 Teardown 在释放 m.mu 前已调用 pending.cancel()，此处可原子消除提交与取消的竞争窗口，
+	// 确保被取消的 Setup 绝不写回 m.containers 或留下孤儿代理。
+	m.mu.Lock()
+	if err := setupCtx.Err(); err != nil {
+		m.mu.Unlock()
 		return "", nil, err
 	}
-
-	m.mu.Lock()
+	committed = true
 	delete(m.pending, containerID)
 	m.containers[containerID] = &containerNetState{
 		hostVeth: hostName,
 		ip:       containerIPStr,
 		proxies:  proxies,
 	}
+	close(entry.done)
 	m.mu.Unlock()
 
 	return containerIPStr, assigned, nil
 }
 
+func (m *NetworkManager) attachVethAndNetNS(ctx context.Context, bridgeLink netlink.Link, containerID string, pid int, hostName, peerName string, containerIPNet *net.IPNet) (hostVethCreated bool, err error) {
+	// 在创建 veth 与执行 LinkSetNsFd 之前先校验目标 netns 与宿主机不同，
+	// 防止误传宿主 PID 造成无效网卡创建或污染宿主机eth0/默认路由。
+	targetNS, err := netns.GetFromPid(pid)
+	if err != nil {
+		return false, fmt.Errorf("open netns for pid %d: %w", pid, err)
+	}
+	defer func() { _ = targetNS.Close() }()
+
+	origNS, err := netns.Get()
+	if err != nil {
+		return false, fmt.Errorf("get current host netns: %w", err)
+	}
+	distinctErr := validateDistinctNetNS(origNS, targetNS, pid)
+	_ = origNS.Close()
+	if distinctErr != nil {
+		return false, distinctErr
+	}
+
+	// 步骤 3：创建 veth 对并将宿主机端挂载至网桥置 UP。
+	veth := &netlink.Veth{
+		LinkAttrs: netlink.LinkAttrs{Name: hostName},
+		PeerName:  peerName,
+	}
+	if err := netlink.LinkAdd(veth); err != nil {
+		return false, fmt.Errorf("create veth pair (%s, %s): %w", hostName, peerName, err)
+	}
+	hostVethCreated = true
+
+	hostLink, err := netlink.LinkByName(hostName)
+	if err != nil {
+		return hostVethCreated, fmt.Errorf("lookup host veth %s: %w", hostName, err)
+	}
+	if err := netlink.LinkSetMaster(hostLink, bridgeLink); err != nil {
+		return hostVethCreated, fmt.Errorf("attach veth %s to bridge %s: %w", hostName, m.bridgeName, err)
+	}
+	if err := netlink.LinkSetUp(hostLink); err != nil {
+		return hostVethCreated, fmt.Errorf("set host veth %s up: %w", hostName, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return hostVethCreated, err
+	}
+
+	// 步骤 4：移入 peer 并在容器 netns 内完成 eth0 与默认路由配置。
+	peerLink, err := netlink.LinkByName(peerName)
+	if err != nil {
+		return hostVethCreated, fmt.Errorf("lookup peer veth %s: %w", peerName, err)
+	}
+	if err := netlink.LinkSetNsFd(peerLink, int(targetNS)); err != nil {
+		return hostVethCreated, fmt.Errorf("move veth %s into pid %d netns: %w", peerName, pid, err)
+	}
+	if err := configureContainerNetNS(targetNS, peerName, containerIPNet, m.ipam.Gateway()); err != nil {
+		return hostVethCreated, fmt.Errorf("configure container %s netns (pid %d): %w", containerID, pid, err)
+	}
+	return hostVethCreated, nil
+}
+
 // Teardown 幂等关闭容器对应的端口代理、删除宿主机端 veth 并释放端口与 IP 租约。
+// 若目标容器仍有在途 Setup，先触发其取消并在释放全局锁后等待其彻底收敛，避免并发状态错乱与孤儿代理。
 func (m *NetworkManager) Teardown(containerID string) error {
 	if err := validateContainerID(containerID); err != nil {
 		return err
 	}
 
-	m.mu.Lock()
-	state := m.containers[containerID]
-	delete(m.containers, containerID)
-	m.mu.Unlock()
+	var state *containerNetState
+	for {
+		m.mu.Lock()
+		if pending, ok := m.pending[containerID]; ok {
+			// 在持锁期间发起 cancel，保证与 Setup 的持锁提交复核严格有序。
+			pending.cancel()
+			done := pending.done
+			m.mu.Unlock()
+			<-done
+			continue
+		}
+		state = m.containers[containerID]
+		delete(m.containers, containerID)
+		m.mu.Unlock()
+		break
+	}
 
 	var errs []error
 	if state != nil {
@@ -654,6 +784,19 @@ func (m *NetworkManager) ensureBridge() (netlink.Link, error) {
 	return link, nil
 }
 
+// validateDistinctNetNS 拒绝容器与宿主机共享同一 network namespace：
+// 若误传宿主机进程 PID（或未开启 CLONE_NEWNET 的子进程），继续执行 LinkSetNsFd、
+// 重命名 eth0 或写入 0.0.0.0/0 默认路由将直接污染宿主机网络栈。
+func validateDistinctNetNS(origNS, targetNS netns.NsHandle, pid int) error {
+	if !origNS.IsOpen() || !targetNS.IsOpen() {
+		return fmt.Errorf("invalid network namespace handle for pid %d", pid)
+	}
+	if origNS.Equal(targetNS) {
+		return fmt.Errorf("refusing to modify host network namespace: pid %d shares netns with host", pid)
+	}
+	return nil
+}
+
 // configureContainerNetNS 切换当前 OS 线程到目标容器网络命名空间完成 lo/eth0/路由配置。
 // 必须配合 runtime.LockOSThread 使用，否则 Go 调度器可能在 netns.Set 期间把协程迁移到其他线程，
 // 或将停留在容器 netns 的污染线程分配给其他无关协程。
@@ -673,6 +816,12 @@ func configureContainerNetNS(targetNS netns.NsHandle, peerName string, ipNet *ne
 		return fmt.Errorf("get current host netns: %w", err)
 	}
 	defer func() { _ = origNS.Close() }()
+
+	// 进入 targetNS 前做纵深防御校验，确保直接调用 configureContainerNetNS 也不会误改宿主网络栈。
+	if err := validateDistinctNetNS(origNS, targetNS, 0); err != nil {
+		restoreOK = true
+		return err
+	}
 
 	if err := netns.Set(targetNS); err != nil {
 		restoreOK = true
