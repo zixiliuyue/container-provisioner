@@ -955,3 +955,15 @@ func TestProcDriverStatsDoesNotRegressBaseline(t *testing.T) {
 		t.Fatalf("并发 Stats 后基线时间回退: final=%v maxCollected=%v", finalSampleAt, maxCollected)
 	}
 }
+
+// TestCountPgroupProcessesRespectsContextCancel 验证进程组统计在 ctx 已取消时立即中止并返回上下文错误，
+// 防止上层心跳共享 Stats 超时后仍继续全量扫描 /proc。
+func TestCountPgroupProcessesRespectsContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cnt, err := countPgroupProcesses(ctx, os.Getpid())
+	if !errors.Is(err, context.Canceled) || cnt != 0 {
+		t.Fatalf("期望已取消 ctx 返回 (0, context.Canceled)，实际 cnt=%d err=%v", cnt, err)
+	}
+}

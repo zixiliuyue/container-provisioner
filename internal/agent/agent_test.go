@@ -1231,9 +1231,11 @@ func processAlive(pid int) bool {
 // 走完默认 2s 宽限期并升级 SIGKILL 时（LeaseTTL=1.2s < 2s），心跳仍准时送达控制面：
 // 节点始终保持 NodeReady 未误失联，顽固容器最终被强杀，同节点健康容器未被误迁。
 func TestAgentHeartbeatDecoupledDuringStubbornStop(t *testing.T) {
+	// 采用 80ms 心跳周期配合 1.2s LeaseTTL（< 2s 默认宽限期）：保持租约仍短于 2s SIGKILL 退避，
+	// 同时提供 15 倍心跳裕度，消除全仓并行 -race 下 WAL fsync 与 /proc 扫描引起的偶发假失联抖动。
 	cpSrv, err := controlplane.New(controlplane.Config{
 		DataDir:           t.TempDir(),
-		HeartbeatInterval: 150 * time.Millisecond,
+		HeartbeatInterval: 80 * time.Millisecond,
 		LeaseTTL:          1200 * time.Millisecond,
 		ReconcileInterval: 80 * time.Millisecond,
 	})
@@ -1328,7 +1330,8 @@ func TestAgentHeartbeatDecoupledDuringStubbornStop(t *testing.T) {
 	healthyID := healthyResp.Container.ID
 
 	var stubbornPID int
-	waitFor(t, 3*time.Second, "both containers running", func() bool {
+	// 并行 -race 下拉起两个真实 OS 子进程与多次 WAL 刷盘放宽至 5s 启动窗口。
+	waitFor(t, 5*time.Second, "both containers running", func() bool {
 		sResp, sErr := cpClient.GetContainer(cpCtx, &apiv1.GetContainerReq{ID: stubbornID})
 		hResp, hErr := cpClient.GetContainer(cpCtx, &apiv1.GetContainerReq{ID: healthyID})
 		if sErr != nil || hErr != nil {

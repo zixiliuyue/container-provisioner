@@ -474,7 +474,10 @@ func (d *Driver) Stats(ctx context.Context, id string) (domain.ContainerStats, e
 		return domain.ContainerStats{}, fmt.Errorf("parse rss pages for pid %d: %w", pid, err)
 	}
 	memBytes := rssPages * int64(os.Getpagesize())
-	pidsCurrent := countPgroupProcesses(pgid)
+	pidsCurrent, err := countPgroupProcesses(ctx, pgid)
+	if err != nil {
+		return domain.ContainerStats{}, err
+	}
 
 	var cpuPercent float64
 	d.mu.Lock()
@@ -784,17 +787,26 @@ func parseProcStat(data []byte) (utime uint64, stime uint64, pgrp int, err error
 }
 
 // countPgroupProcesses 扫描 /proc/[0-9]*/stat 统计属于目标进程组 pgid 的存活进程数；
-// 扫描期间其他进程可能随时退出，因此忽略单个 stat 文件的读取与解析错误。
-func countPgroupProcesses(pgid int) int64 {
+// 扫描期间其他进程可能随时退出，因此忽略单个 stat 文件的读取与解析错误，
+// 同时周期性检查 ctx 取消，避免高负载下全量扫描 /proc 超出上层 Stats 采样预算。
+func countPgroupProcesses(ctx context.Context, pgid int) (int64, error) {
 	if pgid <= 0 {
-		return 0
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return 0
+		return 0, nil
 	}
 	var count int64
-	for _, ent := range entries {
+	for i, ent := range entries {
+		if i&0xF == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
 		name := ent.Name()
 		if !isAllDigits(name) {
 			continue
@@ -808,7 +820,7 @@ func countPgroupProcesses(pgid int) int64 {
 			count++
 		}
 	}
-	return count
+	return count, nil
 }
 
 func isAllDigits(s string) bool {
