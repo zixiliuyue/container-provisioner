@@ -37,12 +37,32 @@ var (
 	errStoreClosed = errors.New("store is closed")
 )
 
-const defaultCompactThreshold = 128
+const (
+	defaultCompactThreshold = 128
+	defaultMaxEvents        = 1000
+	defaultEventListLimit   = 200
+	maxEventListLimit       = 1000
+	defaultEventSubBufSize  = 64
+)
 
-// StoreConfig 定义存储引擎的落盘目录与 WAL 自动压缩阈值。
+// StoreConfig 定义存储引擎的落盘目录、WAL 自动压缩阈值与有界事件账本容量。
 type StoreConfig struct {
 	DataDir          string
 	CompactThreshold int
+	// MaxEvents 限制内存、WAL 回放与快照中保留的最大事件条数；<= 0 时回落至 defaultMaxEvents(1000)。
+	MaxEvents int
+}
+
+// EventFilter 定义集群事件查询过滤与游标分页条件；空字符串字段表示不限制对应维度。
+// SinceSeq == 0 时按尾部窗口返回最新 Limit 条（结果仍保持 Seq 升序）；
+// SinceSeq > 0 时按前向游标返回 Seq > SinceSeq 中最早的 Limit 条（结果保持 Seq 升序）。
+type EventFilter struct {
+	ResourceKind string
+	ResourceID   string
+	NodeID       string
+	Reason       string
+	SinceSeq     uint64
+	Limit        int
 }
 
 // ContainerFilter 定义容器列表查询的等值过滤条件；空字段表示不限制该维度。
@@ -65,6 +85,11 @@ type Store struct {
 	nodes       map[string]domain.NodeRecord
 	containers  map[string]domain.ContainerRecord
 	idempotency map[string]domain.IdempotencyRecord
+	// eventSeq 为独立于 WAL 事务 lastSeq 的事件单调序列号，避免节点/容器变更造成事件游标无谓跳号。
+	eventSeq    uint64
+	events      []domain.EventRecord
+	nextSubID   uint64
+	subscribers map[uint64]chan domain.EventRecord
 	closed      bool
 }
 
@@ -75,6 +100,9 @@ func Open(cfg StoreConfig) (*Store, error) {
 	}
 	if cfg.CompactThreshold <= 0 {
 		cfg.CompactThreshold = defaultCompactThreshold
+	}
+	if cfg.MaxEvents <= 0 {
+		cfg.MaxEvents = defaultMaxEvents
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create store data dir %s: %w", cfg.DataDir, err)
@@ -107,7 +135,16 @@ func Open(cfg StoreConfig) (*Store, error) {
 		nodes:       snap.Nodes,
 		containers:  snap.Containers,
 		idempotency: snap.Idempotency,
+		events:      cloneEventsSlice(snap.Events),
+		subscribers: make(map[uint64]chan domain.EventRecord),
 	}
+	// 先从快照事件中恢复最大 Seq，再执行裁剪；这样即使重启时调小了 MaxEvents，也不会丢失序列号单调性。
+	for _, ev := range s.events {
+		if ev.Seq > s.eventSeq {
+			s.eventSeq = ev.Seq
+		}
+	}
+	s.trimEventsLocked()
 
 	for _, rec := range records {
 		// 若上次 Compact 已完成 state.snap 原子重命名但在清空 WAL 前崩溃，
@@ -120,7 +157,7 @@ func Open(cfg StoreConfig) (*Store, error) {
 	return s, nil
 }
 
-// Close 幂等关闭底层 WAL 文件句柄，并阻止后续写入。
+// Close 幂等关闭所有事件订阅通道与底层 WAL 文件句柄，并阻止后续写入。
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -128,6 +165,11 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
+	// 持写锁摘除并关闭全部订阅者通道，防止与并发 unsubscribe() 或 AppendEvent 广播产生 double-close/send-on-closed 竞态。
+	for id, ch := range s.subscribers {
+		delete(s.subscribers, id)
+		close(ch)
+	}
 	return s.wal.close()
 }
 
@@ -595,6 +637,120 @@ func (s *Store) ListNodes() []domain.NodeRecord {
 	return out
 }
 
+// AppendEvent 为事件分配单调递增的 Seq，经 WAL 同步落盘后更新有界事件账本并向订阅者非阻塞广播。
+// 当返回 errors.Is(err, ErrCompactFailed) 时，WAL 刷盘、内存更新与订阅者广播均已完成，调用方不应重试追加。
+func (s *Store) AppendEvent(ev domain.EventRecord) (domain.EventRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.EventRecord{}, errStoreClosed
+	}
+
+	next := cloneEvent(ev)
+	next.Seq = s.eventSeq + 1
+	if next.ID == "" {
+		next.ID = fmt.Sprintf("ev-%d", next.Seq)
+	}
+	if next.Timestamp.IsZero() {
+		next.Timestamp = time.Now().UTC()
+	}
+	if next.Type == "" {
+		// 未显式指定严重级别时默认归为 Normal，避免空枚举值污染展示与过滤。
+		next.Type = domain.EventNormal
+	}
+
+	walRec := walRecord{
+		Seq:   s.lastSeq + 1,
+		Type:  walOpAppendEvent,
+		Event: ptrEvent(cloneEvent(next)),
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.EventRecord{}, err
+	}
+	return cloneEvent(next), compactErr
+}
+
+// ListEvents 按过滤条件与游标窗口返回事件副本切片，结果始终按 Seq 升序排列。
+// SinceSeq == 0 时从尾部倒序扫描最新 Limit 条后反转，确保监控看板与 CLI 默认看到最新动态；
+// SinceSeq > 0 时从头正序扫描 Seq > SinceSeq 中最早的 Limit 条，保障游标翻页无遗漏。
+func (s *Store) ListEvents(filter EventFilter) []domain.EventRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = defaultEventListLimit
+	} else if limit > maxEventListLimit {
+		limit = maxEventListLimit
+	}
+
+	if filter.SinceSeq > 0 {
+		out := make([]domain.EventRecord, 0, min(limit, len(s.events)))
+		for _, ev := range s.events {
+			if ev.Seq <= filter.SinceSeq || !matchEvent(ev, filter) {
+				continue
+			}
+			out = append(out, cloneEvent(ev))
+			if len(out) >= limit {
+				break
+			}
+		}
+		return out
+	}
+
+	out := make([]domain.EventRecord, 0, min(limit, len(s.events)))
+	for i := len(s.events) - 1; i >= 0; i-- {
+		ev := s.events[i]
+		if !matchEvent(ev, filter) {
+			continue
+		}
+		out = append(out, cloneEvent(ev))
+		if len(out) >= limit {
+			break
+		}
+	}
+	// 倒序采集后原地反转，使返回窗口保持与其他查询一致的 Seq 升序契约。
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+// SubscribeEvents 注册实时事件订阅通道并返回幂等的 unsubscribe 函数。
+// 慢消费者缓冲满时新事件会被丢弃而非阻塞 AppendEvent；通道会在 unsubscribe 或 Store.Close 时安全关闭。
+func (s *Store) SubscribeEvents(bufSize int) (<-chan domain.EventRecord, func()) {
+	if bufSize <= 0 {
+		bufSize = defaultEventSubBufSize
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		closedCh := make(chan domain.EventRecord)
+		close(closedCh)
+		return closedCh, func() {}
+	}
+
+	id := s.nextSubID
+	s.nextSubID++
+	ch := make(chan domain.EventRecord, bufSize)
+	s.subscribers[id] = ch
+
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			// 与 Close() 共用写锁并复核存在性，确保并发退订与关闭时通道只会关闭一次。
+			if sub, ok := s.subscribers[id]; ok {
+				delete(s.subscribers, id)
+				close(sub)
+			}
+		})
+	}
+	return ch, unsubscribe
+}
+
 // Compact 持锁生成当前全量内存状态的原子快照并清空已覆盖的 WAL。
 func (s *Store) Compact() error {
 	s.mu.Lock()
@@ -605,13 +761,17 @@ func (s *Store) Compact() error {
 	return s.compactLocked()
 }
 
-// commitWAL 严格遵循“先 WAL 刷盘再改内存”，提交后若达到压缩阈值则立即执行原子快照压缩。
+// commitWAL 严格遵循“先 WAL 刷盘再改内存”，提交后广播实时事件，若达到压缩阈值则立即执行原子快照压缩。
+// 广播必须在 compactLocked 之前执行，确保即使返回 ErrCompactFailed，订阅者也已收到该已提交事件。
 // 返回值拆分 compactErr 与 walErr：walErr 非空表示事务未提交；compactErr 非空表示事务已提交但后台压缩失败。
 func (s *Store) commitWAL(rec walRecord) (compactErr error, walErr error) {
 	if err := s.wal.append(rec); err != nil {
 		return nil, err
 	}
 	s.applyWALRecord(rec)
+	if rec.Event != nil {
+		s.broadcastEventLocked(*rec.Event)
+	}
 	s.walRecords++
 	if s.walRecords >= s.cfg.CompactThreshold {
 		if err := s.compactLocked(); err != nil {
@@ -639,7 +799,39 @@ func (s *Store) applyWALRecord(rec walRecord) {
 	for _, key := range rec.DeleteIdempotencyKeys {
 		delete(s.idempotency, key)
 	}
+	if rec.Event != nil {
+		ev := cloneEvent(*rec.Event)
+		if ev.Seq > s.eventSeq {
+			s.eventSeq = ev.Seq
+		}
+		s.events = append(s.events, ev)
+		s.trimEventsLocked()
+	}
 	s.lastSeq = rec.Seq
+}
+
+// trimEventsLocked 在超出 MaxEvents 时淘汰最旧头部事件并拷贝至新切片，
+// 避免长期只前移切片头指针导致旧底层数组无法被 GC 回收。
+func (s *Store) trimEventsLocked() {
+	if len(s.events) <= s.cfg.MaxEvents {
+		return
+	}
+	excess := len(s.events) - s.cfg.MaxEvents
+	trimmed := make([]domain.EventRecord, s.cfg.MaxEvents)
+	copy(trimmed, s.events[excess:])
+	s.events = trimmed
+}
+
+// broadcastEventLocked 在持有 Store.mu 写锁期间向全部活跃订阅者非阻塞投递事件。
+// 因 Close 与 unsubscribe 同样持写锁移除并关闭通道，此处发送不存在向已关闭通道写入的竞态。
+func (s *Store) broadcastEventLocked(ev domain.EventRecord) {
+	for _, ch := range s.subscribers {
+		select {
+		case ch <- cloneEvent(ev):
+		default:
+			// 慢消费者缓冲已满时直接丢弃，防止单个客户端卡死 Store 写锁。
+		}
+	}
 }
 
 // compactLocked 在持有 Store.mu 写锁期间执行快照替换与 WAL 轮转，防止并发写入在压缩窗口内丢失。
@@ -649,6 +841,7 @@ func (s *Store) compactLocked() error {
 		Nodes:       make(map[string]domain.NodeRecord, len(s.nodes)),
 		Containers:  make(map[string]domain.ContainerRecord, len(s.containers)),
 		Idempotency: make(map[string]domain.IdempotencyRecord, len(s.idempotency)),
+		Events:      cloneEventsSlice(s.events),
 	}
 	for k, v := range s.nodes {
 		snap.Nodes[k] = cloneNode(v)
@@ -877,6 +1070,40 @@ func normalizePorts(ports []domain.PortMapping) []domain.PortMapping {
 
 func ptrContainer(c domain.ContainerRecord) *domain.ContainerRecord {
 	return &c
+}
+
+func ptrEvent(ev domain.EventRecord) *domain.EventRecord {
+	return &ev
+}
+
+func matchEvent(ev domain.EventRecord, filter EventFilter) bool {
+	if filter.ResourceKind != "" && ev.ResourceKind != filter.ResourceKind {
+		return false
+	}
+	if filter.ResourceID != "" && ev.ResourceID != filter.ResourceID {
+		return false
+	}
+	if filter.NodeID != "" && ev.NodeID != filter.NodeID {
+		return false
+	}
+	if filter.Reason != "" && ev.Reason != filter.Reason {
+		return false
+	}
+	return true
+}
+
+// cloneEvent 当前 EventRecord 仅包含值类型字段，独立封装以保持与 cloneNode/cloneContainer 一致的隔离契约。
+func cloneEvent(ev domain.EventRecord) domain.EventRecord {
+	return ev
+}
+
+func cloneEventsSlice(src []domain.EventRecord) []domain.EventRecord {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]domain.EventRecord, len(src))
+	copy(out, src)
+	return out
 }
 
 func cloneNode(n domain.NodeRecord) domain.NodeRecord {

@@ -20,6 +20,8 @@ type StateSnapshot struct {
 	Nodes       map[string]domain.NodeRecord        `json:"nodes"`
 	Containers  map[string]domain.ContainerRecord   `json:"containers"`
 	Idempotency map[string]domain.IdempotencyRecord `json:"idempotency"`
+	// Events 持久化经 MaxEvents 容量裁剪后的最近集群事件切片（按 Seq 升序）。
+	Events []domain.EventRecord `json:"events,omitempty"`
 }
 
 // newEmptySnapshot 构造所有 map 均已初始化的空快照，避免恢复后对 nil map 写入触发 panic。

@@ -31,6 +31,7 @@ const (
 	walOpUpdateContainer   walRecordType = "update_container"
 	walOpDeleteContainer   walRecordType = "delete_container"
 	walOpRollbackContainer walRecordType = "rollback_container"
+	walOpAppendEvent       walRecordType = "append_event"
 )
 
 // walRecord 记录单次事务提交后的完整实体快照，确保回放与快照压缩结果 100% 幂等一致。
@@ -43,6 +44,8 @@ type walRecord struct {
 	DeleteContainerID     string                     `json:"delete_container_id,omitempty"`
 	Idempotencies         []domain.IdempotencyRecord `json:"idempotencies,omitempty"`
 	DeleteIdempotencyKeys []string                   `json:"delete_idempotency_keys,omitempty"`
+	// Event 记录集群事件追加帧；Event.Seq 使用独立于 WAL 事务 Seq 的事件单调序列号。
+	Event *domain.EventRecord `json:"event,omitempty"`
 }
 
 // walFile 抽象底层 WAL 文件操作，生产环境直接由 *os.File 实现，单测中可注入部分 I/O 失败验证回滚与熔断。

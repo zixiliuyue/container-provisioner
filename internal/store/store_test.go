@@ -1027,3 +1027,294 @@ func TestStoreRollbackUnscheduledContainer(t *testing.T) {
 		t.Fatalf("expected c2 preserved after reopen, got %v", err)
 	}
 }
+
+func TestStoreEventsBoundedEvictionReplayAndPagination(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 100, MaxEvents: 5})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	// 追加 8 条混合 ResourceID / Reason / NodeID 的事件，验证单调 Seq 与 MaxEvents=5 头部淘汰。
+	specs := []domain.EventRecord{
+		{Type: domain.EventNormal, Reason: "Created", ResourceKind: "Container", ResourceID: "c1", NodeID: "", Message: "m1"},
+		{Type: domain.EventNormal, Reason: "Scheduled", ResourceKind: "Container", ResourceID: "c1", NodeID: "n1", Message: "m2"},
+		{Type: domain.EventNormal, Reason: "Started", ResourceKind: "Container", ResourceID: "c1", NodeID: "n1", Message: "m3"},
+		{Type: domain.EventWarning, Reason: "ReadinessFailed", ResourceKind: "Container", ResourceID: "c1", NodeID: "n1", Message: "m4"},
+		{Type: domain.EventNormal, Reason: "Created", ResourceKind: "Container", ResourceID: "c2", NodeID: "", Message: "m5"},
+		{Type: domain.EventNormal, Reason: "Scheduled", ResourceKind: "Container", ResourceID: "c2", NodeID: "n2", Message: "m6"},
+		{Type: domain.EventWarning, Reason: "LivenessFailed", ResourceKind: "Container", ResourceID: "c1", NodeID: "n1", Message: "m7"},
+		{Type: domain.EventWarning, Reason: "Restarting", ResourceKind: "Container", ResourceID: "c1", NodeID: "n1", Message: "m8"},
+	}
+	for i, ev := range specs {
+		got, err := st.AppendEvent(ev)
+		if err != nil {
+			t.Fatalf("AppendEvent #%d failed: %v", i+1, err)
+		}
+		wantSeq := uint64(i + 1)
+		if got.Seq != wantSeq {
+			t.Fatalf("event #%d seq mismatch: got %d want %d", i+1, got.Seq, wantSeq)
+		}
+		if got.ID == "" || got.Timestamp.IsZero() {
+			t.Fatalf("event #%d expected generated ID and Timestamp, got %+v", i+1, got)
+		}
+	}
+
+	assertSeqs := func(name string, events []domain.EventRecord, want []uint64) {
+		t.Helper()
+		if len(events) != len(want) {
+			t.Fatalf("%s length mismatch: got %d (%+v) want %d (%v)", name, len(events), events, len(want), want)
+		}
+		for i, w := range want {
+			if events[i].Seq != w {
+				t.Fatalf("%s[%d].Seq = %d, want %d", name, i, events[i].Seq, w)
+			}
+		}
+	}
+
+	// SinceSeq == 0 时默认返回最新 5 条并按 Seq 升序排列。
+	assertSeqs("default tail", st.ListEvents(EventFilter{}), []uint64{4, 5, 6, 7, 8})
+	// SinceSeq == 0 且 Limit=3 时返回最新 3 条（Seq 6..8 升序）。
+	assertSeqs("tail limit 3", st.ListEvents(EventFilter{Limit: 3}), []uint64{6, 7, 8})
+	// SinceSeq > 0 时返回游标之后最早的 Limit=2 条（Seq 5..6 升序）。
+	assertSeqs("cursor since 4 limit 2", st.ListEvents(EventFilter{SinceSeq: 4, Limit: 2}), []uint64{5, 6})
+	// 维度过滤条件需同时生效。
+	assertSeqs("filter resource c1", st.ListEvents(EventFilter{ResourceKind: "Container", ResourceID: "c1", NodeID: "n1"}), []uint64{4, 7, 8})
+	assertSeqs("filter reason", st.ListEvents(EventFilter{Reason: "Scheduled"}), []uint64{6})
+
+	// 修改返回切片元素不得污染 Store 内部账本。
+	snapshotCopy := st.ListEvents(EventFilter{Limit: 1})
+	snapshotCopy[0].Message = "mutated"
+	if after := st.ListEvents(EventFilter{Limit: 1}); after[0].Message != "m8" {
+		t.Fatalf("expected internal event slice isolated from caller mutation, got %q", after[0].Message)
+	}
+
+	// 未压缩直接重启：依赖 WAL 回放恢复 Seq 4..8 与 eventSeq=8。
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close before WAL replay failed: %v", err)
+	}
+	st2, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 100, MaxEvents: 5})
+	if err != nil {
+		t.Fatalf("Open #2 (WAL replay) failed: %v", err)
+	}
+	assertSeqs("after WAL replay", st2.ListEvents(EventFilter{}), []uint64{4, 5, 6, 7, 8})
+
+	// 追加第 9 条事件：应获得 Seq=9 并淘汰 Seq=4，仅保留 Seq 5..9。
+	ev9, err := st2.AppendEvent(domain.EventRecord{
+		Type:         domain.EventNormal,
+		Reason:       "Started",
+		ResourceKind: "Container",
+		ResourceID:   "c1",
+		NodeID:       "n1",
+		Message:      "m9",
+	})
+	if err != nil {
+		t.Fatalf("AppendEvent #9 failed: %v", err)
+	}
+	if ev9.Seq != 9 {
+		t.Fatalf("expected seq=9 after WAL replay, got %d", ev9.Seq)
+	}
+	assertSeqs("after append #9", st2.ListEvents(EventFilter{}), []uint64{5, 6, 7, 8, 9})
+
+	// 压缩快照后再次重启：应精准保留 Seq 5..9 与 eventSeq=9。
+	if err := st2.Compact(); err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatalf("Close #2 failed: %v", err)
+	}
+	st3, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 100, MaxEvents: 5})
+	if err != nil {
+		t.Fatalf("Open #3 (snapshot replay) failed: %v", err)
+	}
+	assertSeqs("after snapshot reopen", st3.ListEvents(EventFilter{}), []uint64{5, 6, 7, 8, 9})
+
+	// 验证订阅实时投递、慢消费者满缓冲非阻塞丢弃、幂等退订与 Close() 并发安全关闭。
+	fastCh, fastUnsub := st3.SubscribeEvents(4)
+	slowCh, slowUnsub := st3.SubscribeEvents(4)
+
+	// 追加 1 条验证实时到达（Seq=10）。
+	ev10, err := st3.AppendEvent(domain.EventRecord{
+		Type:         domain.EventNormal,
+		Reason:       "ReadinessPassed",
+		ResourceKind: "Container",
+		ResourceID:   "c1",
+		NodeID:       "n1",
+		Message:      "m10",
+	})
+	if err != nil {
+		t.Fatalf("AppendEvent #10 failed: %v", err)
+	}
+	if ev10.Seq != 10 {
+		t.Fatalf("expected seq=10 after snapshot reopen, got %d", ev10.Seq)
+	}
+	select {
+	case got := <-fastCh:
+		if got.Seq != 10 || got.Reason != "ReadinessPassed" {
+			t.Fatalf("unexpected live event on fastCh: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for live event #10 on fastCh")
+	}
+
+	// 不读取 slowCh，连续写入 6 条（超过 bufSize=4），验证慢消费者丢弃且 AppendEvent 绝不阻塞。
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; i <= 6; i++ {
+			if _, err := st3.AppendEvent(domain.EventRecord{
+				Type:         domain.EventNormal,
+				Reason:       "Burst",
+				ResourceKind: "Cluster",
+				ResourceID:   "cluster",
+				Message:      "burst",
+			}); err != nil {
+				t.Errorf("burst AppendEvent #%d failed: %v", i, err)
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("AppendEvent blocked by slow subscriber channel")
+	}
+
+	// 退订 fastCh 后应可排空已缓冲的 4 条事件并立即可观测到 channel 关闭，且重复调用必须幂等。
+	fastUnsub()
+	fastUnsub()
+	fastClosed := make(chan int, 1)
+	go func() {
+		count := 0
+		for range fastCh {
+			count++
+		}
+		fastClosed <- count
+	}()
+	select {
+	case count := <-fastClosed:
+		if count != 4 {
+			t.Fatalf("expected fastCh buffered 4 burst events before close, got %d", count)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected fastCh closed after unsubscribe")
+	}
+
+	// 并发执行 slowUnsub() 与 st3.Close()，验证无 double-close panic 与竞态。
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		slowUnsub()
+		slowUnsub()
+	}()
+	go func() {
+		defer wg.Done()
+		if err := st3.Close(); err != nil {
+			t.Errorf("Close #3 failed: %v", err)
+		}
+	}()
+	wg.Wait()
+
+	// 读尽 slowCh 缓冲后必须观测到通道正常关闭，且最多只收到 4 条（缓冲容量上限）。
+	drained := 0
+	for range slowCh {
+		drained++
+	}
+	if drained != 4 {
+		t.Fatalf("expected slowCh buffered exactly 4 events before drop, got %d", drained)
+	}
+
+	// 对已关闭的 Store 订阅应立即返回已关闭通道且 unsub 幂等安全。
+	closedCh, closedUnsub := st3.SubscribeEvents(2)
+	if _, ok := <-closedCh; ok {
+		t.Fatalf("expected SubscribeEvents on closed store to return closed channel")
+	}
+	closedUnsub()
+}
+
+func TestStoreAppendEventDefaultsAndCompactFailureBroadcastsAfterCommit(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 2})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	if st.cfg.MaxEvents != defaultMaxEvents {
+		t.Fatalf("expected default MaxEvents=%d, got %d", defaultMaxEvents, st.cfg.MaxEvents)
+	}
+
+	if _, err := st.AppendEvent(domain.EventRecord{
+		Type:         domain.EventNormal,
+		Reason:       "NodeRegistered",
+		ResourceKind: "Node",
+		ResourceID:   "n1",
+		NodeID:       "n1",
+		Message:      "registered",
+	}); err != nil {
+		t.Fatalf("first AppendEvent failed: %v", err)
+	}
+
+	subCh, unsub := st.SubscribeEvents(2)
+	defer unsub()
+
+	// 注入 reset Truncate(0) 失败，使第 2 条事件 WAL append + 内存写入 + 订阅广播成功后自动压缩报错。
+	rawFile, ok := st.wal.file.(*os.File)
+	if !ok {
+		t.Fatalf("expected *os.File backing wal")
+	}
+	truncErr := errors.New("injected wal reset truncate failure")
+	st.wal.file = &faultyWALFile{
+		File: rawFile,
+		truncateFn: func(_ *os.File, size int64) error {
+			if size == 0 {
+				return truncErr
+			}
+			return rawFile.Truncate(size)
+		},
+	}
+
+	got, err := st.AppendEvent(domain.EventRecord{
+		Reason:       "NodeDrained",
+		ResourceKind: "Node",
+		ResourceID:   "n1",
+		NodeID:       "n1",
+		Message:      "drained",
+	})
+	if !errors.Is(err, ErrCompactFailed) {
+		t.Fatalf("expected ErrCompactFailed, got %v", err)
+	}
+	if !errors.Is(err, truncErr) {
+		t.Fatalf("expected wrapped truncErr, got %v", err)
+	}
+	if got.Seq != 2 || got.Type != domain.EventNormal {
+		t.Fatalf("expected seq=2 and default EventNormal, got %+v", got)
+	}
+
+	// 内存状态与订阅通道均应已收到该已提交事件。
+	listed := st.ListEvents(EventFilter{})
+	if len(listed) != 2 || listed[1].Seq != 2 {
+		t.Fatalf("expected committed event #2 visible in memory, got %+v", listed)
+	}
+	select {
+	case ev := <-subCh:
+		if ev.Seq != 2 || ev.Reason != "NodeDrained" {
+			t.Fatalf("unexpected broadcast event on ErrCompactFailed: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected subscriber to receive event #2 before ErrCompactFailed returned")
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// 重启后从原子快照恢复，验证两条事件与 eventSeq=2 均无损保留。
+	st2, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 100})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer st2.Close()
+	if gotAfter := st2.ListEvents(EventFilter{}); len(gotAfter) != 2 || gotAfter[1].Seq != 2 {
+		t.Fatalf("expected 2 events recovered after ErrCompactFailed reopen, got %+v", gotAfter)
+	}
+}
