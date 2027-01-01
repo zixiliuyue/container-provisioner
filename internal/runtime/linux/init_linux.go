@@ -1,0 +1,260 @@
+//go:build linux
+
+package linux
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+const (
+	// InitSentinel 是 rail-agent re-exec 自举时约定的首参数哨兵值，
+	// main() 与测试 TestMain 必须在 flag 解析前检测并转入 RunContainerInit。
+	InitSentinel = "__container-init__"
+
+	// exec.Cmd.ExtraFiles 按索引依次映射到子进程 fd 3、4、5。
+	initSyncFD   = 3
+	initConfigFD = 4
+	initReadyFD  = 5
+
+	// Linux capability 位偏移（定义于 linux/capability.h）。
+	capNetAdminBit   = 12
+	capSysAdminBit   = 21
+	requiredCapsMask = (uint64(1) << capNetAdminBit) | (uint64(1) << capSysAdminBit)
+
+	maxInitErrorBytes    = 4096
+	defaultContainerPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+)
+
+// initConfig 通过独立匿名管道（fd 4）以 JSON 形式从父进程传递至容器自举子进程，
+// 避免大容量 Env 或路径参数污染宿主机/子进程 os.Environ() 或触发 ARG_MAX 限制。
+type initConfig struct {
+	Hostname  string            `json:"hostname"`
+	RootfsDir string            `json:"rootfs_dir"`
+	DiskMB    int64             `json:"disk_mb"`
+	Command   []string          `json:"command"`
+	Args      []string          `json:"args"`
+	Env       map[string]string `json:"env"`
+	WorkDir   string            `json:"work_dir"`
+}
+
+// HasContainerPrivileges 实时解析 /proc/self/status 的 CapEff 位掩码，
+// 同时校验 CAP_SYS_ADMIN（mount/pivot_root/namespace）与 CAP_NET_ADMIN（网桥/veth/路由）均已生效。
+func HasContainerPrivileges() bool {
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return false
+	}
+	return parseCapEffHasPrivileges(string(raw))
+}
+
+func parseCapEffHasPrivileges(status string) bool {
+	for _, line := range strings.Split(status, "\n") {
+		if !strings.HasPrefix(line, "CapEff:") {
+			continue
+		}
+		hexVal := strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
+		caps, err := strconv.ParseUint(hexVal, 16, 64)
+		if err != nil {
+			return false
+		}
+		return (caps & requiredCapsMask) == requiredCapsMask
+	}
+	return false
+}
+
+// RunContainerInit 接管处于新建命名空间（UTS/PID/Mount/IPC/Net）中的子进程自举流程，永不返回：
+//  1. 为 fd 3/4/5 重新设置 CLOEXEC（Go os/exec 启动 ExtraFiles 时会清除 CLOEXEC），
+//     确保 syscall.Exec 成功瞬间内核原子关闭 readyPipe（fd 5），父进程收到 0 字节 EOF 即确认 PID 1 就绪；
+//  2. 先阻塞等待 syncPipe（fd 3）放行信号 "1"，保证父进程已完成 Cgroup 绑定与 NetNS 网络配置；
+//     若收到 EOF 说明父进程初始化失败或取消，直接退出而不触碰 rootfs；
+//  3. 从 configPipe（fd 4）读取 JSON 配置，设置 hostname、执行 PivotRootAndMount、切换 WorkDir、
+//     构造隔离环境变量，并在新根内解析目标可执行文件后调用 syscall.Exec 替换当前进程为 PID 1。
+func RunContainerInit() {
+	// 锁定当前 OS 线程，防止 Go 调度器在 Chdir/PivotRoot/Exec 期间迁移线程。
+	runtime.LockOSThread()
+
+	// os/exec 为使 ExtraFiles 跨 execve 存活会清掉 O_CLOEXEC；
+	// 必须显式恢复 CLOEXEC，尤其是 readyFD（fd 5），否则 syscall.Exec 成功后父进程会永久阻塞。
+	syscall.CloseOnExec(initSyncFD)
+	syscall.CloseOnExec(initConfigFD)
+	syscall.CloseOnExec(initReadyFD)
+
+	syncFile := os.NewFile(uintptr(initSyncFD), "init-sync")
+	cfgFile := os.NewFile(uintptr(initConfigFD), "init-config")
+	readyFile := os.NewFile(uintptr(initReadyFD), "init-ready")
+
+	// syncPipe 未收到放行字节（如父进程 cgroup/network 失败关闭写端触发 EOF）时静默退出，
+	// 避免覆盖父进程已掌握的根因错误。
+	if err := readSyncSignal(syncFile); err != nil {
+		_ = syncFile.Close()
+		_ = cfgFile.Close()
+		_ = readyFile.Close()
+		os.Exit(1)
+	}
+	_ = syncFile.Close()
+
+	// 读取至 EOF 后再反序列化，确保父进程异步写入大 JSON 配置时管道缓冲被完整排空，不触发误报 EPIPE。
+	rawCfg, err := io.ReadAll(cfgFile)
+	_ = cfgFile.Close()
+	if err != nil {
+		failInit(readyFile, fmt.Sprintf("read init config: %v", err))
+	}
+	var cfg initConfig
+	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+		failInit(readyFile, fmt.Sprintf("decode init config: %v", err))
+	}
+
+	if strings.TrimSpace(cfg.RootfsDir) == "" {
+		failInit(readyFile, "init config missing rootfs_dir")
+	}
+	if len(cfg.Command) == 0 || strings.TrimSpace(cfg.Command[0]) == "" {
+		failInit(readyFile, "init config missing command")
+	}
+
+	if cfg.Hostname != "" {
+		if err := syscall.Sethostname([]byte(cfg.Hostname)); err != nil {
+			failInit(readyFile, fmt.Sprintf("sethostname %q: %v", cfg.Hostname, err))
+		}
+	}
+
+	if err := PivotRootAndMount(cfg.RootfsDir, cfg.DiskMB); err != nil {
+		failInit(readyFile, fmt.Sprintf("pivot_root and mount: %v", err))
+	}
+
+	if cfg.WorkDir != "" {
+		if err := os.Chdir(cfg.WorkDir); err != nil {
+			failInit(readyFile, fmt.Sprintf("chdir %q: %v", cfg.WorkDir, err))
+		}
+	}
+
+	envSlice, pathVal := buildInitEnv(cfg.Env)
+
+	// 必须在 PivotRootAndMount 之后再解析可执行文件路径：
+	// 此前路径仍指向宿主机根文件系统，无法正确命中容器镜像内的 /bin/app 或 PATH 目录。
+	execPath, err := resolveExecutable(cfg.Command[0], pathVal)
+	if err != nil {
+		failInit(readyFile, err.Error())
+	}
+
+	argv := make([]string, 0, len(cfg.Command)+len(cfg.Args))
+	argv = append(argv, cfg.Command...)
+	argv = append(argv, cfg.Args...)
+
+	if err := syscall.Exec(execPath, argv, envSlice); err != nil {
+		failInit(readyFile, fmt.Sprintf("exec %s: %v", execPath, err))
+	}
+}
+
+func failInit(readyFile *os.File, msg string) {
+	trimmed := strings.TrimSpace(msg)
+	if len(trimmed) > maxInitErrorBytes {
+		trimmed = trimmed[:maxInitErrorBytes]
+	}
+	if readyFile != nil {
+		_, _ = io.WriteString(readyFile, trimmed+"\n")
+		_ = readyFile.Close()
+	}
+	fmt.Fprintf(os.Stderr, "container-init error: %s\n", trimmed)
+	os.Exit(1)
+}
+
+// readSyncSignal 严格读取 1 字节放行信号 "1"；EOF 或任意其他字节均视为父进程中止启动。
+func readSyncSignal(r io.Reader) error {
+	var buf [1]byte
+	n, err := io.ReadFull(r, buf[:])
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return fmt.Errorf("sync pipe closed before go signal")
+		}
+		return fmt.Errorf("read sync pipe: %w", err)
+	}
+	if n != 1 || buf[0] != '1' {
+		return fmt.Errorf("unexpected sync signal byte %q", buf[0])
+	}
+	return nil
+}
+
+// readReadyError 读取 CLOEXEC readyPipe 读端：0 字节 EOF 表示子进程已成功 syscall.Exec，
+// 非空内容表示子进程在初始化或 exec 阶段失败并回传了根因文本。
+func readReadyError(r io.Reader) error {
+	data, err := io.ReadAll(io.LimitReader(r, maxInitErrorBytes))
+	if err != nil {
+		return fmt.Errorf("read init ready pipe: %w", err)
+	}
+	if len(data) > 0 {
+		return fmt.Errorf("container init failed: %s", strings.TrimSpace(string(data)))
+	}
+	return nil
+}
+
+// buildInitEnv 仅使用容器显式声明的 Env 构造隔离环境（不继承宿主机 os.Environ()），
+// 若调用方未提供 PATH 则补全标准默认值，便于后续在新根内按 PATH 解析命令。
+func buildInitEnv(overlay map[string]string) ([]string, string) {
+	merged := make(map[string]string, len(overlay)+1)
+	for k, v := range overlay {
+		if k == "" || strings.ContainsRune(k, '=') {
+			continue
+		}
+		merged[k] = v
+	}
+	pathVal := merged["PATH"]
+	if pathVal == "" {
+		pathVal = defaultContainerPath
+		merged["PATH"] = pathVal
+	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+merged[k])
+	}
+	return out, pathVal
+}
+
+// resolveExecutable 在当前根文件系统视角下查找可执行文件；
+// 不依赖 os.Setenv("PATH")，也跳过空 PATH 段（避免相对当前目录意外执行）。
+func resolveExecutable(cmd, pathEnv string) (string, error) {
+	if strings.Contains(cmd, "/") {
+		if err := checkExecutableFile(cmd); err != nil {
+			return "", fmt.Errorf("executable %q invalid: %w", cmd, err)
+		}
+		return cmd, nil
+	}
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			continue
+		}
+		candidate := filepath.Join(dir, cmd)
+		if err := checkExecutableFile(candidate); err == nil {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("executable %q not found in PATH %q", cmd, pathEnv)
+}
+
+func checkExecutableFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("is a directory")
+	}
+	if info.Mode()&0o111 == 0 {
+		return fmt.Errorf("permission denied (not executable)")
+	}
+	return nil
+}

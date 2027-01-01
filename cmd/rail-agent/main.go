@@ -14,17 +14,26 @@ import (
 	"container-provisioner/internal/agent"
 	"container-provisioner/internal/domain"
 	"container-provisioner/internal/runtime"
+	"container-provisioner/internal/runtime/linux"
 	"container-provisioner/internal/runtime/proc"
 	"container-provisioner/internal/runtime/sim"
 )
 
 func main() {
+	// 必须在 flag.Parse() 之前检测容器自举哨兵参数：
+	// LinuxDriver 会 re-exec /proc/self/exe __container-init__ 拉起隔离命名空间内的 PID 1，
+	// 若误入正常 flag 解析流程将破坏双管道握手。
+	if len(os.Args) > 1 && os.Args[1] == linux.InitSentinel {
+		linux.RunContainerInit()
+		return
+	}
+
 	nodeID := flag.String("node-id", "", "节点唯一标识（为空时默认回退到主机名）")
 	masterAddr := flag.String("master", "127.0.0.1:9090", "控制面 rail-master gRPC 地址")
 	listenAddr := flag.String("listen", "127.0.0.1:0", "NodeAgentService 本地监听地址")
 	advertiseAddr := flag.String("advertise", "", "上报给控制面的可回连地址（留空则自动推导）")
-	driverName := flag.String("driver", "proc", "容器运行时驱动: sim 或 proc")
-	stateDir := flag.String("state-dir", "", "ProcDriver 容器工作目录（默认 /tmp/rail-agent-<node-id>）")
+	driverName := flag.String("driver", "proc", "容器运行时驱动: sim、proc 或 linux")
+	stateDir := flag.String("state-dir", "", "容器工作目录（proc/linux 驱动默认 /tmp/rail-agent-<node-id>）")
 	cpuMillis := flag.Int64("cpu", 4000, "节点 CPU 容量（毫核）")
 	memMB := flag.Int64("mem", 4096, "节点内存容量（MB）")
 	diskMB := flag.Int64("disk", 20480, "节点磁盘容量（MB）")
@@ -86,8 +95,8 @@ func main() {
 	}
 }
 
-// buildDriver 根据 -driver 选择纯内存 SimDriver 或宿主机子进程 ProcDriver。
-// SimDriver 关闭 OS 真实端口探测，便于单机多节点模拟而不受本地占用端口干扰；ProcDriver 默认开启探测。
+// buildDriver 根据 -driver 选择纯内存 SimDriver、宿主机子进程 ProcDriver 或原生隔离 LinuxDriver。
+// SimDriver 关闭 OS 真实端口探测，便于单机多节点模拟而不受本地占用端口干扰；ProcDriver/LinuxDriver 默认开启探测。
 func buildDriver(name, nodeID, stateDir string, portStart, portEnd int32) (runtime.RuntimeDriver, string, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "sim":
@@ -104,8 +113,25 @@ func buildDriver(name, nodeID, stateDir string, portStart, portEnd int32) (runti
 			return nil, "", fmt.Errorf("init proc driver: %w", err)
 		}
 		return drv, dir, nil
+	case "linux":
+		dir := strings.TrimSpace(stateDir)
+		if dir == "" {
+			dir = fmt.Sprintf("/tmp/rail-agent-%s", nodeID)
+		}
+		alloc := runtime.NewPortAllocator(portStart, portEnd, true)
+		drv, err := linux.NewDriver(linux.Config{
+			StateDir:      dir,
+			PortAllocator: alloc,
+		})
+		if err != nil {
+			return nil, "", fmt.Errorf("init linux driver: %w", err)
+		}
+		if !linux.HasContainerPrivileges() {
+			log.Printf("rail-agent[%s]: WARNING linux driver lacks CAP_SYS_ADMIN/CAP_NET_ADMIN; CreateAndStart will fail until granted", nodeID)
+		}
+		return drv, dir, nil
 	default:
-		return nil, "", fmt.Errorf("invalid driver %q (supported: sim, proc)", name)
+		return nil, "", fmt.Errorf("invalid driver %q (supported: sim, proc, linux)", name)
 	}
 }
 

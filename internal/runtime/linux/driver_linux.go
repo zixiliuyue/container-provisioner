@@ -1,0 +1,825 @@
+//go:build linux
+
+package linux
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"container-provisioner/internal/domain"
+	"container-provisioner/internal/runtime"
+)
+
+const (
+	defaultPidsMax     = int64(256)
+	defaultInitExe     = "/proc/self/exe"
+	defaultLogCapacity = 512
+	maxLogLineBytes    = 1024 * 1024
+	removeStopGrace    = 100 * time.Millisecond
+	ioDrainTimeout     = 300 * time.Millisecond
+)
+
+// 编译期断言确保 LinuxDriver 严格满足 RuntimeDriver 契约。
+var _ runtime.RuntimeDriver = (*Driver)(nil)
+
+// Config 描述 LinuxDriver 的初始化参数；未指定的可选字段均回退到安全默认值。
+type Config struct {
+	StateDir      string
+	BridgeName    string
+	BridgeCIDR    string
+	CgroupRoot    string
+	CgroupPrefix  string
+	PortAllocator *runtime.PortAllocator
+	PidsMax       int64
+	InitExe       string
+	LogCapacity   int
+}
+
+type linuxContainer struct {
+	status       runtime.RuntimeStatus
+	containerDir string
+	pgid         int
+	exited       bool
+	done         chan struct{} // 进程回收、网络/cgroup 销毁且状态更新完成后关闭
+	logs         *logBuffer
+}
+
+// Driver 基于 Linux Namespace（UTS/PID/Mount/IPC/Net）、pivot_root、Cgroup v1/v2 与 Netlink/TCP 代理
+// 实现原生容器隔离运行时。
+type Driver struct {
+	mu         sync.Mutex
+	stateDir   string
+	cgroup     *FSGroupManager
+	network    *NetworkManager
+	pidsMax    int64
+	initExe    string
+	logCap     int
+	containers map[string]*linuxContainer
+}
+
+// NewDriver 初始化 LinuxDriver 及其 Cgroup/Network 管理器，并确保 StateDir 存在。
+// 构造阶段不主动触发内核特权操作，使无特权环境也可完成校验与单测。
+func NewDriver(cfg Config) (*Driver, error) {
+	if strings.TrimSpace(cfg.StateDir) == "" {
+		return nil, fmt.Errorf("StateDir must not be empty")
+	}
+	if cfg.PidsMax < 0 {
+		return nil, fmt.Errorf("PidsMax must be non-negative, got %d", cfg.PidsMax)
+	}
+
+	absStateDir, err := filepath.Abs(cfg.StateDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve StateDir: %w", err)
+	}
+	if err := os.MkdirAll(absStateDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create StateDir %s: %w", absStateDir, err)
+	}
+
+	pidsMax := cfg.PidsMax
+	if pidsMax == 0 {
+		pidsMax = defaultPidsMax
+	}
+	initExe := strings.TrimSpace(cfg.InitExe)
+	if initExe == "" {
+		initExe = defaultInitExe
+	}
+	logCap := cfg.LogCapacity
+	if logCap <= 0 {
+		logCap = defaultLogCapacity
+	}
+
+	cgMgr, err := NewCgroupManager(cfg.CgroupRoot, cfg.CgroupPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("init cgroup manager: %w", err)
+	}
+	netMgr, err := NewNetworkManager(cfg.BridgeName, cfg.BridgeCIDR, cfg.PortAllocator)
+	if err != nil {
+		return nil, fmt.Errorf("init network manager: %w", err)
+	}
+
+	return &Driver{
+		stateDir:   absStateDir,
+		cgroup:     cgMgr,
+		network:    netMgr,
+		pidsMax:    pidsMax,
+		initExe:    initExe,
+		logCap:     logCap,
+		containers: make(map[string]*linuxContainer),
+	}, nil
+}
+
+// Name 返回驱动标识 "linux"。
+func (d *Driver) Name() string {
+	return "linux"
+}
+
+// CreateAndStart 完成 rootfs 准备、命名空间子进程派生、Cgroup/Network 配置与双管道握手：
+// - syncPipe（fd 3）：阻塞子进程直至父进程完成 Cgroup.Apply 与 Network.Setup，再写 "1" 放行或关闭触发 EOF 退出；
+// - configPipe（fd 4）：独立 goroutine 异步写入 JSON 配置，防止大容量 Env 阻塞超过 64KB 管道缓冲；
+// - readyPipe（fd 5）：依赖 CLOEXEC 语义，syscall.Exec 成功时父进程收到 0 字节 EOF，失败时收到根因错误文本。
+// 任意阶段失败或 ctx 取消都会按逆序 kill/reap/teardown/destroy/cleanup，确保零资源残留。
+func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec) (runtime.RuntimeStatus, error) {
+	if err := validateContainerID(spec.ID); err != nil {
+		return runtime.RuntimeStatus{}, err
+	}
+	if strings.TrimSpace(spec.Image) == "" {
+		return runtime.RuntimeStatus{}, fmt.Errorf("container %s requires Image (rootfs dir or tar archive)", spec.ID)
+	}
+	if len(spec.Command) == 0 || strings.TrimSpace(spec.Command[0]) == "" {
+		return runtime.RuntimeStatus{}, fmt.Errorf("container %s requires Command", spec.ID)
+	}
+	if spec.PidsMax < 0 {
+		return runtime.RuntimeStatus{}, fmt.Errorf("container %s PidsMax must be non-negative, got %d", spec.ID, spec.PidsMax)
+	}
+	if err := ctx.Err(); err != nil {
+		return runtime.RuntimeStatus{}, err
+	}
+	if !HasContainerPrivileges() {
+		return runtime.RuntimeStatus{}, fmt.Errorf("linux driver requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
+	}
+
+	pidsMax := spec.PidsMax
+	if pidsMax == 0 {
+		pidsMax = d.pidsMax
+	}
+
+	containerDir := filepath.Join(d.stateDir, spec.ID)
+
+	// 先占位防止并发 CreateAndStart 同名 ID 相互覆盖 rootfs、cgroup 与网络状态。
+	d.mu.Lock()
+	if prev, exists := d.containers[spec.ID]; exists {
+		if !prev.exited {
+			d.mu.Unlock()
+			return runtime.RuntimeStatus{}, fmt.Errorf("%w: %s", runtime.ErrContainerExists, spec.ID)
+		}
+		prev.logs.Close()
+	}
+	entry := &linuxContainer{
+		status: runtime.RuntimeStatus{
+			ID:        spec.ID,
+			Epoch:     spec.Epoch,
+			State:     runtime.StateCreating,
+			UpdatedAt: time.Now(),
+		},
+		containerDir: containerDir,
+		done:         make(chan struct{}),
+		logs:         newLogBuffer(d.logCap),
+	}
+	d.containers[spec.ID] = entry
+	d.mu.Unlock()
+
+	cleanupPlaceholder := func() {
+		d.mu.Lock()
+		entry.exited = true
+		entry.status.State = runtime.StateFailed
+		if d.containers[spec.ID] == entry {
+			delete(d.containers, spec.ID)
+		}
+		close(entry.done)
+		d.mu.Unlock()
+		entry.logs.Close()
+	}
+
+	rootfsDir, err := PrepareContainerRootfs(containerDir, spec.Image)
+	if err != nil {
+		_ = os.RemoveAll(containerDir)
+		cleanupPlaceholder()
+		return runtime.RuntimeStatus{}, fmt.Errorf("prepare rootfs for %s: %w", spec.ID, err)
+	}
+
+	cfgBytes, err := json.Marshal(initConfig{
+		Hostname:  spec.ID,
+		RootfsDir: rootfsDir,
+		DiskMB:    spec.Resources.DiskMB,
+		Command:   spec.Command,
+		Args:      spec.Args,
+		Env:       spec.Env,
+		WorkDir:   spec.WorkDir,
+	})
+	if err != nil {
+		_ = CleanupRootfs(containerDir)
+		_ = os.RemoveAll(containerDir)
+		cleanupPlaceholder()
+		return runtime.RuntimeStatus{}, fmt.Errorf("marshal init config for %s: %w", spec.ID, err)
+	}
+
+	pipes, err := openContainerPipes()
+	if err != nil {
+		_ = CleanupRootfs(containerDir)
+		_ = os.RemoveAll(containerDir)
+		cleanupPlaceholder()
+		return runtime.RuntimeStatus{}, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		pipes.closeAll()
+		_ = CleanupRootfs(containerDir)
+		_ = os.RemoveAll(containerDir)
+		cleanupPlaceholder()
+		return runtime.RuntimeStatus{}, err
+	}
+
+	cmd := exec.Command(d.initExe, InitSentinel)
+	// 显式置为空切片（而非 nil），防止 os/exec 默认透传宿主机完整 os.Environ() 进入自举子进程。
+	cmd.Env = []string{}
+	cmd.Stdout = pipes.stdoutW
+	cmd.Stderr = pipes.stderrW
+	// ExtraFiles 严格按顺序映射为子进程 fd 3 (syncR)、fd 4 (cfgR)、fd 5 (readyW)。
+	cmd.ExtraFiles = []*os.File{pipes.syncR, pipes.cfgR, pipes.readyW}
+	// 同时启用 UTS/PID/Mount/IPC/Net 命名空间隔离，并设置 Setpgid=true 让子进程成为进程组长，
+	// 便于后续 Stop/回滚向 -pgid 发送信号一次性清理整棵进程树。
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags: syscall.CLONE_NEWUTS |
+			syscall.CLONE_NEWPID |
+			syscall.CLONE_NEWNS |
+			syscall.CLONE_NEWIPC |
+			syscall.CLONE_NEWNET,
+		Setpgid: true,
+	}
+
+	if err := cmd.Start(); err != nil {
+		pipes.closeAll()
+		_ = CleanupRootfs(containerDir)
+		_ = os.RemoveAll(containerDir)
+		cleanupPlaceholder()
+		return runtime.RuntimeStatus{}, fmt.Errorf("start container init for %s: %w", spec.ID, err)
+	}
+	// 父进程必须立即关闭所有子进程端 fd，否则子进程退出或 exec 后读端无法观察到 EOF。
+	pipes.closeChildEnds()
+
+	pid := cmd.Process.Pid
+	var ioWG sync.WaitGroup
+	ioWG.Add(2)
+	go pumpStream(pipes.stdoutR, "stdout", entry.logs, &ioWG)
+	go pumpStream(pipes.stderrR, "stderr", entry.logs, &ioWG)
+
+	// 异步写入 JSON 配置并立即关闭 cfgW：若配置超过 64KB 管道容量，
+	// 写入协程不会阻塞父进程后续的 Cgroup/Network 配置与 syncW 放行；
+	// 子进程被杀或退出时 cfgR 关闭会使写入协程立即因 EPIPE 收敛退出。
+	cfgDone := make(chan error, 1)
+	go func() {
+		_, writeErr := pipes.cfgW.Write(cfgBytes)
+		closeErr := pipes.cfgW.Close()
+		if writeErr != nil {
+			cfgDone <- writeErr
+			return
+		}
+		cfgDone <- closeErr
+	}()
+
+	syncClosed := false
+	closeSyncW := func() error {
+		if syncClosed {
+			return nil
+		}
+		syncClosed = true
+		return pipes.syncW.Close()
+	}
+
+	var readyCh chan error
+	abortAndRollback := func(cgroupAttempted, netAttempted bool, cause error) (runtime.RuntimeStatus, error) {
+		_ = signalProcessGroup(pid, syscall.SIGKILL)
+		_ = closeSyncW()
+		_ = pipes.readyR.Close()
+		// 仅等待尚未接收结果的通道，避免在 select 循环已取走结果后再读导致永久阻塞。
+		if readyCh != nil {
+			<-readyCh
+		}
+		if cfgDone != nil {
+			<-cfgDone
+		}
+		// 必须先回收子进程，否则内核可能因 cgroup 非空导致 Destroy 返回 EBUSY。
+		_ = cmd.Wait()
+		drainIO(pipes.stdoutR, pipes.stderrR, &ioWG)
+
+		// 严格按启动逆序回滚网络 -> cgroup -> rootfs，保证宿主机零残留。
+		if netAttempted {
+			if rbErr := d.network.Teardown(spec.ID); rbErr != nil {
+				log.Printf("[WARN] linux driver rollback: network teardown failed for %s: %v", spec.ID, rbErr)
+			}
+		}
+		if cgroupAttempted {
+			if rbErr := d.cgroup.Destroy(spec.ID); rbErr != nil {
+				log.Printf("[WARN] linux driver rollback: cgroup destroy failed for %s: %v", spec.ID, rbErr)
+			}
+		}
+		_ = CleanupRootfs(containerDir)
+		_ = os.RemoveAll(containerDir)
+		cleanupPlaceholder()
+		return runtime.RuntimeStatus{}, cause
+	}
+
+	if err := d.cgroup.Apply(spec.ID, pid, spec.Resources, pidsMax); err != nil {
+		return abortAndRollback(true, false, fmt.Errorf("apply cgroup for %s: %w", spec.ID, err))
+	}
+
+	ip, assignedPorts, err := d.network.Setup(ctx, spec.ID, pid, spec.Ports)
+	if err != nil {
+		return abortAndRollback(true, true, fmt.Errorf("setup network for %s: %w", spec.ID, err))
+	}
+
+	if err := ctx.Err(); err != nil {
+		return abortAndRollback(true, true, err)
+	}
+
+	// Cgroup 与 Network 均就绪后向 syncPipe 写入 "1" 放行子进程执行 sethostname/pivot_root/exec。
+	if _, err := pipes.syncW.Write([]byte("1")); err != nil {
+		return abortAndRollback(true, true, fmt.Errorf("signal container init %s: %w", spec.ID, err))
+	}
+	if err := closeSyncW(); err != nil {
+		return abortAndRollback(true, true, fmt.Errorf("close sync pipe for %s: %w", spec.ID, err))
+	}
+
+	readyCh = make(chan error, 1)
+	go func() {
+		readyCh <- readReadyError(pipes.readyR)
+	}()
+
+	var cfgErr error
+	for cfgDone != nil || readyCh != nil {
+		select {
+		case err := <-readyCh:
+			readyCh = nil
+			if err != nil {
+				return abortAndRollback(true, true, err)
+			}
+		case err := <-cfgDone:
+			cfgDone = nil
+			cfgErr = err
+		case <-ctx.Done():
+			return abortAndRollback(true, true, ctx.Err())
+		}
+	}
+	_ = pipes.readyR.Close()
+	if cfgErr != nil {
+		return abortAndRollback(true, true, fmt.Errorf("write init config for %s: %w", spec.ID, cfgErr))
+	}
+
+	d.mu.Lock()
+	entry.pgid = pid
+	entry.status.State = runtime.StateRunning
+	entry.status.Pid = pid
+	entry.status.AssignedPorts = clonePorts(assignedPorts)
+	entry.status.IPAddress = ip
+	entry.status.Message = "running"
+	entry.status.UpdatedAt = time.Now()
+	st := cloneStatus(entry.status)
+	d.mu.Unlock()
+
+	go d.reapProcess(spec.ID, entry, cmd, pid, pipes.stdoutR, pipes.stderrR, &ioWG)
+	return st, nil
+}
+
+// reapProcess 在容器主进程退出后先清杀同进程组残留孙进程并回收僵尸态，
+// 在标记 entry.exited = true 之前完成网络与 cgroup 清理（锁外执行以避免阻塞全局锁），
+// 从而杜绝“旧容器回收器误删同名新容器网络/cgroup”的竞态问题。
+func (d *Driver) reapProcess(id string, entry *linuxContainer, cmd *exec.Cmd, pgid int, stdoutR, stderrR *os.File, ioWG *sync.WaitGroup) {
+	if err := waitMainProcessWithoutReaping(pgid); err == nil {
+		_ = signalProcessGroup(pgid, syscall.SIGKILL)
+	}
+
+	waitErr := cmd.Wait()
+	exitCode := -1
+	if cmd.ProcessState != nil {
+		exitCode = cmd.ProcessState.ExitCode()
+	}
+
+	// 必须先回收子进程并释放网络/cgroup，再将 entry.exited 置为 true 并关闭 entry.done，
+	// 保证 Stop 返回时进程、veth、端口代理与 cgroup 目录均已回收完毕。
+	if err := d.network.Teardown(id); err != nil {
+		log.Printf("[WARN] linux driver reap: network teardown failed for %s: %v", id, err)
+	}
+	if err := d.cgroup.Destroy(id); err != nil {
+		log.Printf("[WARN] linux driver reap: cgroup destroy failed for %s: %v", id, err)
+	}
+
+	d.mu.Lock()
+	entry.exited = true
+	entry.status.State = runtime.StateExited
+	entry.status.Pid = 0
+	entry.status.ExitCode = exitCode
+	entry.status.UpdatedAt = time.Now()
+	if waitErr != nil {
+		entry.status.Message = waitErr.Error()
+	} else {
+		entry.status.Message = "exited"
+	}
+	close(entry.done)
+	d.mu.Unlock()
+
+	drainIO(stdoutR, stderrR, ioWG)
+	entry.logs.Close()
+}
+
+// Stop 向容器进程组（-pgid）先发送 SIGTERM，超时 gracePeriod 后升级 SIGKILL；
+// 容器不存在或已退出时幂等返回 nil。
+func (d *Driver) Stop(ctx context.Context, id string, gracePeriod time.Duration) error {
+	d.mu.Lock()
+	entry, exists := d.containers[id]
+	if !exists || entry.exited {
+		d.mu.Unlock()
+		return nil
+	}
+	pgid := entry.pgid
+	done := entry.done
+	d.mu.Unlock()
+
+	if pgid <= 0 {
+		// 严禁对 pgid<=0 调用 syscall.Kill(-pgid)，否则可能误杀当前进程组。
+		return fmt.Errorf("container %s is still starting", id)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	_ = signalProcessGroup(pgid, syscall.SIGTERM)
+
+	if gracePeriod <= 0 {
+		_ = signalProcessGroup(pgid, syscall.SIGKILL)
+		return waitExit(ctx, done)
+	}
+
+	timer := time.NewTimer(gracePeriod)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		// 容器 PID 1 若未注册 SIGTERM 处理器（Linux 内核默认忽略），需升级 SIGKILL 确保彻底终止。
+		_ = signalProcessGroup(pgid, syscall.SIGKILL)
+		return waitExit(ctx, done)
+	}
+}
+
+// Remove 若容器仍在运行则先停止，再按顺序重试清理网络、cgroup 与 rootfs 目录；
+// 仅当 d.containers[id] 仍指向当前 entry 时执行销毁，防止误删已替换的同名新容器。
+func (d *Driver) Remove(ctx context.Context, id string) error {
+	d.mu.Lock()
+	entry, exists := d.containers[id]
+	if !exists {
+		d.mu.Unlock()
+		return nil
+	}
+	running := !entry.exited
+	containerDir := entry.containerDir
+	d.mu.Unlock()
+
+	if running {
+		if err := d.Stop(ctx, id, removeStopGrace); err != nil {
+			return err
+		}
+	}
+
+	d.mu.Lock()
+	isCurrent := d.containers[id] == entry
+	if isCurrent {
+		delete(d.containers, id)
+	}
+	d.mu.Unlock()
+
+	entry.logs.Close()
+	if !isCurrent {
+		return nil
+	}
+
+	var errs []error
+	if err := d.network.Teardown(id); err != nil {
+		errs = append(errs, fmt.Errorf("teardown network for %s: %w", id, err))
+	}
+	if err := d.cgroup.Destroy(id); err != nil {
+		errs = append(errs, fmt.Errorf("destroy cgroup for %s: %w", id, err))
+	}
+	if err := CleanupRootfs(containerDir); err != nil {
+		errs = append(errs, fmt.Errorf("cleanup rootfs for %s: %w", id, err))
+	}
+	if err := os.RemoveAll(containerDir); err != nil && !os.IsNotExist(err) {
+		errs = append(errs, fmt.Errorf("remove container dir %s: %w", containerDir, err))
+	}
+	return errors.Join(errs...)
+}
+
+// Inspect 返回指定容器状态快照的深拷贝；不存在时返回 ErrContainerNotFound。
+func (d *Driver) Inspect(_ context.Context, id string) (runtime.RuntimeStatus, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	entry, exists := d.containers[id]
+	if !exists {
+		return runtime.RuntimeStatus{}, fmt.Errorf("%w: %s", runtime.ErrContainerNotFound, id)
+	}
+	return cloneStatus(entry.status), nil
+}
+
+// List 返回所有受管容器状态快照（按 ID 字典序排列）。
+func (d *Driver) List(_ context.Context) ([]runtime.RuntimeStatus, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	out := make([]runtime.RuntimeStatus, 0, len(d.containers))
+	for _, entry := range d.containers {
+		out = append(out, cloneStatus(entry.status))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+// StreamLogs 回放历史环形日志；follow=true 时持续追尾直至输出关闭或 ctx 取消。
+func (d *Driver) StreamLogs(ctx context.Context, id string, follow bool) (<-chan runtime.LogLine, error) {
+	d.mu.Lock()
+	entry, exists := d.containers[id]
+	d.mu.Unlock()
+	if !exists {
+		return nil, fmt.Errorf("%w: %s", runtime.ErrContainerNotFound, id)
+	}
+	return entry.logs.Stream(ctx, follow), nil
+}
+
+type containerPipes struct {
+	stdoutR *os.File
+	stdoutW *os.File
+	stderrR *os.File
+	stderrW *os.File
+	syncR   *os.File
+	syncW   *os.File
+	cfgR    *os.File
+	cfgW    *os.File
+	readyR  *os.File
+	readyW  *os.File
+}
+
+func openContainerPipes() (*containerPipes, error) {
+	p := &containerPipes{}
+	var err error
+	if p.stdoutR, p.stdoutW, err = os.Pipe(); err != nil {
+		return nil, fmt.Errorf("create stdout pipe: %w", err)
+	}
+	if p.stderrR, p.stderrW, err = os.Pipe(); err != nil {
+		p.closeAll()
+		return nil, fmt.Errorf("create stderr pipe: %w", err)
+	}
+	if p.syncR, p.syncW, err = os.Pipe(); err != nil {
+		p.closeAll()
+		return nil, fmt.Errorf("create sync pipe: %w", err)
+	}
+	if p.cfgR, p.cfgW, err = os.Pipe(); err != nil {
+		p.closeAll()
+		return nil, fmt.Errorf("create config pipe: %w", err)
+	}
+	if p.readyR, p.readyW, err = os.Pipe(); err != nil {
+		p.closeAll()
+		return nil, fmt.Errorf("create ready pipe: %w", err)
+	}
+	return p, nil
+}
+
+func (p *containerPipes) closeChildEnds() {
+	closeIfNotNil(p.stdoutW)
+	closeIfNotNil(p.stderrW)
+	closeIfNotNil(p.syncR)
+	closeIfNotNil(p.cfgR)
+	closeIfNotNil(p.readyW)
+}
+
+func (p *containerPipes) closeAll() {
+	closeIfNotNil(p.stdoutR)
+	closeIfNotNil(p.stdoutW)
+	closeIfNotNil(p.stderrR)
+	closeIfNotNil(p.stderrW)
+	closeIfNotNil(p.syncR)
+	closeIfNotNil(p.syncW)
+	closeIfNotNil(p.cfgR)
+	closeIfNotNil(p.cfgW)
+	closeIfNotNil(p.readyR)
+	closeIfNotNil(p.readyW)
+}
+
+func closeIfNotNil(f *os.File) {
+	if f != nil {
+		_ = f.Close()
+	}
+}
+
+func drainIO(stdoutR, stderrR *os.File, ioWG *sync.WaitGroup) {
+	ioDone := make(chan struct{})
+	go func() {
+		ioWG.Wait()
+		close(ioDone)
+	}()
+
+	timer := time.NewTimer(ioDrainTimeout)
+	select {
+	case <-ioDone:
+		timer.Stop()
+	case <-timer.C:
+		// 若极少数脱离进程组（setsid）的孙进程继续持有写端，主动关闭读端唤醒阻塞中的 scanner。
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		<-ioDone
+	}
+}
+
+// waitMainProcessWithoutReaping 调用 Linux waitid(P_PID, pid, WEXITED|WNOWAIT) 等待主进程退出但暂留僵尸项，
+// 防止向 -pgid 发送 SIGKILL 清理孙进程之前该 pgid 被系统回收复用。
+func waitMainProcessWithoutReaping(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	const (
+		pPID    = 1
+		wExited = 0x4
+		wNoWait = 0x01000000
+	)
+	var siginfo [16]uint64
+	for {
+		_, _, errno := syscall.Syscall6(
+			syscall.SYS_WAITID,
+			pPID,
+			uintptr(pid),
+			uintptr(unsafe.Pointer(&siginfo[0])),
+			wExited|wNoWait,
+			0,
+			0,
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		return nil
+	}
+}
+
+func signalProcessGroup(pgid int, sig syscall.Signal) error {
+	err := syscall.Kill(-pgid, sig)
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	return err
+}
+
+func waitExit(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func pumpStream(r io.ReadCloser, stream string, buf *logBuffer, wg *sync.WaitGroup) {
+	defer wg.Done()
+	defer r.Close()
+
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLogLineBytes)
+	for scanner.Scan() {
+		buf.Append(runtime.LogLine{
+			Timestamp: time.Now(),
+			Stream:    stream,
+			Line:      scanner.Text(),
+		})
+	}
+}
+
+func cloneStatus(st runtime.RuntimeStatus) runtime.RuntimeStatus {
+	st.AssignedPorts = clonePorts(st.AssignedPorts)
+	return st
+}
+
+func clonePorts(ports []domain.PortMapping) []domain.PortMapping {
+	if len(ports) == 0 {
+		return nil
+	}
+	cp := make([]domain.PortMapping, len(ports))
+	copy(cp, ports)
+	return cp
+}
+
+// logBuffer 是基于固定容量环形数组与广播 notify channel 的线程安全日志缓冲。
+type logBuffer struct {
+	mu      sync.Mutex
+	lines   []runtime.LogLine
+	cap     int
+	start   int
+	count   int
+	baseSeq uint64
+	nextSeq uint64
+	closed  bool
+	notify  chan struct{}
+}
+
+func newLogBuffer(capacity int) *logBuffer {
+	if capacity <= 0 {
+		capacity = defaultLogCapacity
+	}
+	return &logBuffer{
+		lines:  make([]runtime.LogLine, capacity),
+		cap:    capacity,
+		notify: make(chan struct{}),
+	}
+}
+
+func (b *logBuffer) Append(line runtime.LogLine) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	if b.count < b.cap {
+		b.lines[(b.start+b.count)%b.cap] = line
+		b.count++
+	} else {
+		b.lines[b.start] = line
+		b.start = (b.start + 1) % b.cap
+		b.baseSeq++
+	}
+	b.nextSeq++
+	close(b.notify)
+	b.notify = make(chan struct{})
+}
+
+func (b *logBuffer) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.closed = true
+	close(b.notify)
+}
+
+func (b *logBuffer) snapshotFrom(sinceSeq uint64) ([]runtime.LogLine, uint64, bool, <-chan struct{}) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if sinceSeq < b.baseSeq {
+		sinceSeq = b.baseSeq
+	}
+	n := int(b.nextSeq - sinceSeq)
+	var batch []runtime.LogLine
+	if n > 0 {
+		batch = make([]runtime.LogLine, n)
+		offset := int(sinceSeq - b.baseSeq)
+		for i := 0; i < n; i++ {
+			batch[i] = b.lines[(b.start+offset+i)%b.cap]
+		}
+	}
+	return batch, b.nextSeq, b.closed, b.notify
+}
+
+func (b *logBuffer) Stream(ctx context.Context, follow bool) <-chan runtime.LogLine {
+	if !follow {
+		batch, _, _, _ := b.snapshotFrom(0)
+		out := make(chan runtime.LogLine, len(batch))
+		for _, line := range batch {
+			out <- line
+		}
+		close(out)
+		return out
+	}
+
+	out := make(chan runtime.LogLine, 64)
+	go func() {
+		defer close(out)
+		var seq uint64
+		for {
+			batch, nextSeq, closed, notify := b.snapshotFrom(seq)
+			seq = nextSeq
+			for _, line := range batch {
+				select {
+				case out <- line:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if closed {
+				return
+			}
+			select {
+			case <-notify:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
