@@ -851,6 +851,12 @@ func setupSimulatedV2CgroupRoot(t *testing.T) string {
 	return cgRoot
 }
 
+// TestCreateAndStartRollbackDoesNotDoubleTeardown 验证各启动阶段失败时的回滚语义与单次 teardown。
+// 注意：以下 3 个子测试均通过 buildSysProcAttrFn 去掉命名空间隔离标记以在无特权主机跑通启动流程，
+// 且都在向 syncW 写入 "1" 之前触发 abortAndRollback（子测试 1/2 分别在 Apply/Setup 失败，
+// 子测试 3 由 syncW.Write 前的命名空间隔离守卫拒绝放行；不在 provisionNetFn 中调用 cancel，
+// 因为 NetworkManager.Setup 会在返回前检查 setupCtx.Err() 并以 netAttempted=false 提前回滚），
+// 因此即便在特权/root 主机上运行，子进程也只会在 syncPipe EOF 处安全退出，绝不会执行 sethostname/pivot_root。
 func TestCreateAndStartRollbackDoesNotDoubleTeardown(t *testing.T) {
 	ctx := context.Background()
 	imgDir := t.TempDir()
@@ -987,16 +993,17 @@ func TestCreateAndStartRollbackDoesNotDoubleTeardown(t *testing.T) {
 			return false, nil
 		}
 
-		// 空 imgDir 下无 /nonexistent/app（无特权下 sethostname/pivot_root 也会先失败），
-		// 因此放行 syncPipe 后 readyPipe 必然返回错误，覆盖 Setup 成功后的回滚路径。
+		// Setup 成功后不向 syncPipe 写入 "1"：由 CreateAndStart 的命名空间隔离守卫在放行前拒绝，
+		// 既确保特权/root 主机上子进程绝不在宿主机命名空间执行 sethostname/pivot_root，
+		// 也确定性覆盖 Setup 成功后的 abortAndRollback(true, true, err) 回滚路径。
 		_, err = drv.CreateAndStart(ctx, runtime.ContainerSpec{
 			ID:        id,
 			Image:     imgDir,
 			Command:   []string{"/nonexistent/app"},
 			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64},
 		})
-		if err == nil {
-			t.Fatal("expected init failure after network setup succeeded")
+		if err == nil || !strings.Contains(err.Error(), "without UTS/Mount namespace isolation") {
+			t.Fatalf("expected namespace isolation refusal after network setup succeeded, got %v", err)
 		}
 		if got := teardownCalls.Load(); got != 1 {
 			t.Fatalf("expected exactly 1 teardownNetwork hook call after Setup succeeded, got %d", got)
@@ -1004,6 +1011,9 @@ func TestCreateAndStartRollbackDoesNotDoubleTeardown(t *testing.T) {
 		groupDir := filepath.Join(cgRoot, prefix, id)
 		if _, statErr := os.Stat(groupDir); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("expected cgroup dir %s destroyed on post-setup failure, got %v", groupDir, statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(stateDir, id)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected containerDir removed after rollback, got %v", statErr)
 		}
 	})
 }
@@ -1164,6 +1174,163 @@ func TestSignalIfAliveAndStopEntryGuards(t *testing.T) {
 		close(releaseTeardown)
 		if err := <-stopDone; err != nil {
 			t.Fatalf("Stop failed: %v", err)
+		}
+	})
+
+	t.Run("reapProcess does not hold sigMu when waitid fails so Stop can signal", func(t *testing.T) {
+		drv, stateDir := newTestDriverForLifecycle(t)
+		waitIDEntered := make(chan struct{})
+		drv.waitMainProcessFn = func(pid int) error {
+			close(waitIDEntered)
+			return syscall.EPERM
+		}
+		var sigCalls atomic.Int32
+		drv.signalPGIDFn = func(pgid int, sig syscall.Signal) error {
+			sigCalls.Add(1)
+			return signalProcessGroup(pgid, sig)
+		}
+
+		stdoutR, stdoutW, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("stdout pipe: %v", err)
+		}
+		_ = stdoutW.Close()
+		stderrR, stderrW, err := os.Pipe()
+		if err != nil {
+			_ = stdoutR.Close()
+			t.Fatalf("stderr pipe: %v", err)
+		}
+		_ = stderrW.Close()
+
+		// 启动仍在运行的进程组；若 reapProcess 在 waitid 返回 EPERM 后仍持 sigMu 阻塞于 cmd.Wait()，
+		// 并发 Stop 将永远卡在 entry.sigMu.Lock() 而无法发出 SIGTERM 唤醒退出。
+		cmd := exec.Command("sh", "-c", "sleep 30")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+			t.Fatalf("start child: %v", err)
+		}
+		defer func() {
+			_ = signalProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
+		}()
+
+		const id = "reap-waitid-eperm"
+		entry := &linuxContainer{
+			status: runtime.RuntimeStatus{
+				ID:        id,
+				State:     runtime.StateRunning,
+				Pid:       cmd.Process.Pid,
+				UpdatedAt: time.Now(),
+			},
+			containerDir: filepath.Join(stateDir, id),
+			pgid:         cmd.Process.Pid,
+			done:         make(chan struct{}),
+			logs:         newLogBuffer(8),
+		}
+		drv.mu.Lock()
+		drv.containers[id] = entry
+		drv.mu.Unlock()
+
+		var ioWG sync.WaitGroup
+		ioWG.Add(2)
+		go pumpStream(stdoutR, "stdout", entry.logs, &ioWG)
+		go pumpStream(stderrR, "stderr", entry.logs, &ioWG)
+		go drv.reapProcess(id, entry, cmd, cmd.Process.Pid, stdoutR, stderrR, &ioWG)
+
+		select {
+		case <-waitIDEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reapProcess to invoke waitid")
+		}
+		// 留出短暂窗口确保 reapProcess 已进入无锁 cmd.Wait() 阻塞态。
+		time.Sleep(50 * time.Millisecond)
+
+		stopDone := make(chan error, 1)
+		go func() {
+			stopDone <- drv.Stop(ctx, id, time.Second)
+		}()
+		select {
+		case err := <-stopDone:
+			if err != nil {
+				t.Fatalf("Stop failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Stop deadlocked waiting for sigMu while reapProcess blocked in cmd.Wait")
+		}
+		if got := sigCalls.Load(); got == 0 {
+			t.Fatal("expected Stop to send termination signal while reapProcess waited without sigMu")
+		}
+		entry.sigMu.Lock()
+		reaped := entry.reaped
+		entry.sigMu.Unlock()
+		if !reaped {
+			t.Fatal("expected entry.reaped to be true after reapProcess completed")
+		}
+	})
+
+	t.Run("reapProcess skips kill and reaps under sigMu on ECHILD", func(t *testing.T) {
+		drv, stateDir := newTestDriverForLifecycle(t)
+		drv.waitMainProcessFn = func(pid int) error {
+			return syscall.ECHILD
+		}
+		var sigCalls atomic.Int32
+		drv.signalPGIDFn = func(pgid int, sig syscall.Signal) error {
+			sigCalls.Add(1)
+			return nil
+		}
+
+		stdoutR, stdoutW, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("stdout pipe: %v", err)
+		}
+		_ = stdoutW.Close()
+		stderrR, stderrW, err := os.Pipe()
+		if err != nil {
+			_ = stdoutR.Close()
+			t.Fatalf("stderr pipe: %v", err)
+		}
+		_ = stderrW.Close()
+
+		cmd := exec.Command("sh", "-c", "exit 0")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+			t.Fatalf("start child: %v", err)
+		}
+
+		const id = "reap-waitid-echild"
+		entry := &linuxContainer{
+			status: runtime.RuntimeStatus{
+				ID:        id,
+				State:     runtime.StateRunning,
+				Pid:       cmd.Process.Pid,
+				UpdatedAt: time.Now(),
+			},
+			containerDir: filepath.Join(stateDir, id),
+			pgid:         cmd.Process.Pid,
+			done:         make(chan struct{}),
+			logs:         newLogBuffer(8),
+		}
+		drv.mu.Lock()
+		drv.containers[id] = entry
+		drv.mu.Unlock()
+
+		var ioWG sync.WaitGroup
+		ioWG.Add(2)
+		go pumpStream(stdoutR, "stdout", entry.logs, &ioWG)
+		go pumpStream(stderrR, "stderr", entry.logs, &ioWG)
+		drv.reapProcess(id, entry, cmd, cmd.Process.Pid, stdoutR, stderrR, &ioWG)
+
+		if got := sigCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 signals when waitid returned ECHILD, got %d", got)
+		}
+		entry.sigMu.Lock()
+		reaped := entry.reaped
+		entry.sigMu.Unlock()
+		if !reaped {
+			t.Fatal("expected entry.reaped to be true after ECHILD reap")
 		}
 	})
 }

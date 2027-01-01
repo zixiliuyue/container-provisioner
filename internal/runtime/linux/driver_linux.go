@@ -74,11 +74,12 @@ type Driver struct {
 	logCap     int
 	containers map[string]*linuxContainer
 
-	// 以下可选钩子仅用于无特权单测注入权限判断、进程属性、网络清理与信号发送，生产路径均为 nil。
+	// 以下可选钩子仅用于无特权单测注入权限判断、进程属性、网络清理、信号发送与 waitid 行为，生产路径均为 nil。
 	hasPrivilegesFn    func() bool
 	buildSysProcAttrFn func() *syscall.SysProcAttr
 	teardownNetworkFn  func(id string) error
 	signalPGIDFn       func(pgid int, sig syscall.Signal) error
+	waitMainProcessFn  func(pid int) error
 }
 
 // NewDriver 初始化 LinuxDriver 及其 Cgroup/Network 管理器，并确保 StateDir 存在。
@@ -358,6 +359,13 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 		return abortAndRollback(true, true, err)
 	}
 
+	// 防御性守卫：当单测通过 buildSysProcAttrFn 覆盖进程属性且缺少 UTS/Mount 命名空间隔离时，
+	// 严禁向 syncPipe 写入 "1" 放行 RunContainerInit 在宿主机命名空间执行 sethostname/pivot_root。
+	const requiredHostIsolationFlags = syscall.CLONE_NEWUTS | syscall.CLONE_NEWNS
+	if d.buildSysProcAttrFn != nil && (cmd.SysProcAttr == nil || cmd.SysProcAttr.Cloneflags&requiredHostIsolationFlags != requiredHostIsolationFlags) {
+		return abortAndRollback(true, true, fmt.Errorf("refusing to release container init %s without UTS/Mount namespace isolation", spec.ID))
+	}
+
 	// Cgroup 与 Network 均就绪后向 syncPipe 写入 "1" 放行子进程执行 sethostname/pivot_root/exec。
 	if _, err := pipes.syncW.Write([]byte("1")); err != nil {
 		return abortAndRollback(true, true, fmt.Errorf("signal container init %s: %w", spec.ID, err))
@@ -410,16 +418,33 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 // 在标记 entry.exited = true 之前完成网络与 cgroup 清理（锁外执行以避免阻塞全局锁），
 // 从而杜绝“旧容器回收器误删同名新容器网络/cgroup”的竞态问题。
 func (d *Driver) reapProcess(id string, entry *linuxContainer, cmd *exec.Cmd, pgid int, stdoutR, stderrR *os.File, ioWG *sync.WaitGroup) {
-	if err := waitMainProcessWithoutReaping(pgid); err == nil {
-		_, _ = d.signalIfAlive(entry, pgid, syscall.SIGKILL)
+	waitIDFn := d.waitMainProcessFn
+	if waitIDFn == nil {
+		waitIDFn = waitMainProcessWithoutReaping
 	}
-
-	// 仅在 cmd.Wait() 与置 entry.reaped = true 期间持有 sigMu，不包裹后续耗时的网络/cgroup/IO 清理，
-	// 既阻断 Stop 在主进程回收后向内核复用的 PGID 误发信号，也避免长时间阻塞并发检查。
-	entry.sigMu.Lock()
-	waitErr := cmd.Wait()
-	entry.reaped = true
-	entry.sigMu.Unlock()
+	waitIDErr := waitIDFn(pgid)
+	var waitErr error
+	if waitIDErr == nil || errors.Is(waitIDErr, syscall.ECHILD) {
+		if waitIDErr == nil {
+			// 主进程已确认退出但僵尸项仍保留（WNOWAIT），先清杀同进程组残留孙进程可避免 PGID 复用误杀。
+			_, _ = d.signalIfAlive(entry, pgid, syscall.SIGKILL)
+		}
+		// waitid 已确认主进程退出或无对应子进程（ECHILD），cmd.Wait() 会立即返回不阻塞，
+		// 因此在 sigMu 保护下原子完成回收与置 entry.reaped = true，阻断并发 Stop 向复用 PGID 误发信号。
+		entry.sigMu.Lock()
+		waitErr = cmd.Wait()
+		entry.reaped = true
+		entry.sigMu.Unlock()
+	} else {
+		// waitid 失败且非 ECHILD（如 EPERM/ENOSYS）时主进程存活状态未知，可能仍在运行；
+		// 严禁持 sigMu 阻塞于 cmd.Wait()，否则并发 Stop/Remove 会卡死在 sigMu.Lock() 而无法发信号。
+		// 待 cmd.Wait() 返回后再加 sigMu 置 entry.reaped = true（以极短竞态窗口换取不死锁）。
+		log.Printf("[WARN] linux driver reap: waitid without reaping failed for %s (pgid=%d), waiting without sigMu: %v", id, pgid, waitIDErr)
+		waitErr = cmd.Wait()
+		entry.sigMu.Lock()
+		entry.reaped = true
+		entry.sigMu.Unlock()
+	}
 	exitCode := -1
 	if cmd.ProcessState != nil {
 		exitCode = cmd.ProcessState.ExitCode()
