@@ -259,7 +259,9 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		NodeID:       strings.TrimSpace(q.Get("node_id")),
 		Reason:       strings.TrimSpace(q.Get("reason")),
 	}
-	if rawSeq := strings.TrimSpace(q.Get("since_seq")); rawSeq != "" {
+	rawSeq := strings.TrimSpace(q.Get("since_seq"))
+	hasSinceSeq := rawSeq != ""
+	if hasSinceSeq {
 		seq, err := strconv.ParseUint(rawSeq, 10, 64)
 		if err != nil {
 			http.Error(w, "invalid since_seq parameter", http.StatusBadRequest)
@@ -277,7 +279,7 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if parseBoolFlag(q.Get("follow")) {
-		s.serveEventsSSE(w, r, filter)
+		s.serveEventsSSE(w, r, filter, hasSinceSeq)
 		return
 	}
 
@@ -295,22 +297,25 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// serveEventsSSE 先订阅实时通道再读取快照，并维护单调 lastSentSeq 去重，
-// 以闭合回放与实时推送之间的竞态窗口；SinceSeq > 0 时按最大页循环追平，防止小 Limit 制造 Seq 缺口。
-func (s *server) serveEventsSSE(w http.ResponseWriter, r *http.Request, filter store.EventFilter) {
+// serveEventsSSE 先校验 Flusher 并完成实时通道订阅，再刷出 200 OK 响应头与读取快照，
+// 配合单调 lastSentSeq 去重闭合建连与回放之间的竞态窗口；
+// 显式传入 since_seq=0 或 since_seq>0 时均按保留窗口无缺口追平，忽略小 limit 防止产生 Seq 断档。
+func (s *server) serveEventsSSE(w http.ResponseWriter, r *http.Request, filter store.EventFilter, hasSinceSeq bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
 
+	// 必须先注册实时订阅再刷出 200 OK 响应头，避免客户端观察到建连成功后
+	// 立刻触发的写操作事件落入订阅前窗口而永久丢失。
+	subCh, unsubscribe := s.inspector.SubscribeEvents(eventSSEBufSize)
+	defer unsubscribe()
+
 	setSSEHeaders(w)
 	w.WriteHeader(http.StatusOK)
 	// 立即刷新响应头，确保客户端与代理在首条事件到达前完成 SSE 建连。
 	flusher.Flush()
-
-	subCh, unsubscribe := s.inspector.SubscribeEvents(eventSSEBufSize)
-	defer unsubscribe()
 
 	ctx := r.Context()
 	var lastSentSeq uint64
@@ -339,6 +344,23 @@ func (s *server) serveEventsSSE(w http.ResponseWriter, r *http.Request, filter s
 			if len(history) < eventReplayPageSize {
 				break
 			}
+		}
+	} else if hasSinceSeq {
+		// 空集群首屏会以 since_seq=0 建连；此处区分“显式传 0”与“未传参数”，
+		// 按最大保留窗口升序回放已有事件，补齐 overview 返回与 SSE 订阅之间产生的早期事件（如 seq=1）。
+		replayFilter := filter
+		replayFilter.SinceSeq = 0
+		replayFilter.Limit = eventReplayPageSize
+		history := s.inspector.SnapshotEvents(replayFilter)
+		for i := range history {
+			if ctx.Err() != nil {
+				return
+			}
+			ev := history[i]
+			if err := writeSSEJSON(w, flusher, ev); err != nil {
+				return
+			}
+			lastSentSeq = ev.Seq
 		}
 	} else if filter.Limit > 0 {
 		history := s.inspector.SnapshotEvents(filter)

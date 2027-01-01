@@ -547,7 +547,10 @@
       const POLL_INTERVAL_MS = 10000;
 
       const state = {
-        latestSeq: 0,
+        // overviewSeq 仅用于顶部 KPI 展示；sseCursorSeq 仅在事件实际入表或筛选快照确认后推进，
+        // 避免轮询/防抖的 /api/v1/overview 提前抬高去重游标而静默丢弃后续到达的 SSE 事件。
+        overviewSeq: 0,
+        sseCursorSeq: 0,
         events: [],
         eventSource: null,
         eventFilter: {
@@ -819,11 +822,62 @@
         return true;
       }
 
+      function hasEventFilter() {
+        return Boolean(
+          state.eventFilter.resource_kind ||
+          state.eventFilter.resource_id ||
+          state.eventFilter.node_id ||
+          state.eventFilter.reason
+        );
+      }
+
+      function displaySeq() {
+        return Math.max(state.overviewSeq, state.sseCursorSeq);
+      }
+
+      // 将无筛选的 overview 事件按 seq 去重合并入表（降序截断），
+      // 仅在事件真正入表合并时推进 sseCursorSeq，确保 KPI 与事件表不出现静默断档。
+      function mergeEvents(items) {
+        if (!Array.isArray(items) || items.length === 0) return false;
+        const bySeq = new Map();
+        for (const existing of state.events) {
+          if (existing && typeof existing.seq === "number") {
+            bySeq.set(existing.seq, existing);
+          }
+        }
+        let changed = false;
+        let maxMergedSeq = state.sseCursorSeq;
+        for (const ev of items) {
+          if (!ev || typeof ev.seq !== "number") continue;
+          if (!bySeq.has(ev.seq)) {
+            bySeq.set(ev.seq, ev);
+            changed = true;
+          }
+          if (ev.seq > maxMergedSeq) {
+            maxMergedSeq = ev.seq;
+          }
+        }
+        if (maxMergedSeq > state.sseCursorSeq) {
+          state.sseCursorSeq = maxMergedSeq;
+        }
+        if (!changed) return false;
+
+        const merged = Array.from(bySeq.values());
+        merged.sort(function (a, b) {
+          return b.seq - a.seq;
+        });
+        if (merged.length > MAX_EVENTS) {
+          merged.length = MAX_EVENTS;
+        }
+        state.events = merged;
+        return true;
+      }
+
       function prependLiveEvent(ev) {
         if (!ev || typeof ev.seq !== "number") return;
-        if (ev.seq <= state.latestSeq) return;
-        state.latestSeq = ev.seq;
-        el.kpiSeqSub.textContent = "Seq " + state.latestSeq;
+        if (ev.seq <= state.sseCursorSeq) return;
+        state.sseCursorSeq = ev.seq;
+        el.kpiSeqSub.textContent = "Seq " + displaySeq();
 
         if (!eventMatchesFilter(ev, state.eventFilter)) return;
         state.events.unshift(ev);
@@ -869,7 +923,7 @@
         closeEventStream();
         const params = buildFilterParams({
           follow: 1,
-          since_seq: state.latestSeq
+          since_seq: state.sseCursorSeq
         });
         setSSEBadge("SSE 连接中", "");
         const src = new EventSource("/api/v1/events?" + params.toString());
@@ -900,9 +954,10 @@
         const items = Array.isArray(data.events) ? data.events.slice() : [];
         items.reverse();
         state.events = items;
-        if (typeof data.latest_seq === "number" && data.latest_seq > state.latestSeq) {
-          state.latestSeq = data.latest_seq;
-        }
+        // 筛选视图以筛选接口返回的 latest_seq 对齐 SSE 游标，
+        // 既避免被全局 overviewSeq 提前抬高而漏事件，也保证切换筛选后从正确游标续传。
+        state.sseCursorSeq = typeof data.latest_seq === "number" ? data.latest_seq : 0;
+        el.kpiSeqSub.textContent = "Seq " + displaySeq();
         renderEvents();
       }
 
@@ -919,24 +974,21 @@
           const stats = data.stats || {};
           const latestSeq = typeof data.latest_seq === "number" ? data.latest_seq : 0;
 
-          if (latestSeq > state.latestSeq) {
-            state.latestSeq = latestSeq;
-          }
-          renderSummary(summary, state.latestSeq);
+          // overview 的 latest_seq 仅更新 KPI 展示游标，绝不提前抬高 SSE 去重游标 state.sseCursorSeq。
+          state.overviewSeq = latestSeq;
+          renderSummary(summary, displaySeq());
           renderNodes(nodes);
           renderContainers(containers, stats);
 
-          const hasFilter = Boolean(
-            state.eventFilter.resource_kind ||
-            state.eventFilter.resource_id ||
-            state.eventFilter.node_id ||
-            state.eventFilter.reason
-          );
-          if (!hasFilter && Array.isArray(data.events) && reconnectSSE) {
-            const copy = data.events.slice();
-            copy.reverse();
-            state.events = copy;
-            renderEvents();
+          if (!hasEventFilter()) {
+            const changed = mergeEvents(data.events);
+            if (changed || reconnectSSE) {
+              renderEvents();
+            }
+            el.kpiSeqSub.textContent = "Seq " + displaySeq();
+          } else if (reconnectSSE) {
+            // 带筛选条件下手动刷新时同步重拉筛选事件列表，防止事件表停留在旧结果且重连游标失真。
+            await fetchFilteredEvents();
           }
 
           el.lastUpdated.textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });

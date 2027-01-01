@@ -157,6 +157,12 @@ func (m *mockInspector) SubscribeEvents(bufSize int) (<-chan domain.EventRecord,
 	}
 }
 
+func (m *mockInspector) subscriberCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.subscribers)
+}
+
 func (m *mockInspector) publishEvent(ev domain.EventRecord) {
 	m.mu.Lock()
 	m.events = append(m.events, ev)
@@ -295,14 +301,25 @@ func TestWebUIOverviewSSEAndPrometheusMetrics(t *testing.T) {
 			t.Fatalf("read /: %v", err)
 		}
 		html := string(raw)
-		for _, want := range []string{"Rail Provisioner", "textContent", "createElement", "/api/v1/overview", "/api/v1/events", "/metrics"} {
+		for _, want := range []string{"Rail Provisioner", "textContent", "createElement", "/api/v1/overview", "/api/v1/events", "/metrics", "overviewSeq", "sseCursorSeq", "mergeEvents", "await fetchFilteredEvents()"} {
 			if !strings.Contains(html, want) {
 				t.Fatalf("dashboard HTML missing marker %q", want)
 			}
 		}
-		for _, forbidden := range []string{"innerHTML", "outerHTML", "document.write", "https://", "http://"} {
+		for _, forbidden := range []string{"innerHTML", "outerHTML", "document.write", "https://", "http://", "state.latestSeq"} {
 			if strings.Contains(html, forbidden) {
 				t.Fatalf("dashboard HTML contains forbidden marker %q", forbidden)
+			}
+		}
+		overviewIdx := strings.Index(html, "async function fetchOverview(")
+		stopLogIdx := strings.Index(html, "function stopLogStream(")
+		if overviewIdx < 0 || stopLogIdx <= overviewIdx {
+			t.Fatalf("dashboard HTML missing fetchOverview section boundaries")
+		}
+		overviewBody := html[overviewIdx:stopLogIdx]
+		for _, want := range []string{"mergeEvents(data.events)", "await fetchFilteredEvents()", "state.overviewSeq = latestSeq"} {
+			if !strings.Contains(overviewBody, want) {
+				t.Fatalf("fetchOverview missing expected marker %q", want)
 			}
 		}
 	})
@@ -653,6 +670,267 @@ func TestWebUISSEDeduplicatesOverlapAndGaplessReplay(t *testing.T) {
 	}
 }
 
+type hookedSSEWriter struct {
+	header       http.Header
+	statusCode   int
+	pw           *io.PipeWriter
+	flushOnce    sync.Once
+	onFirstFlush func(statusCode int)
+}
+
+func newHookedSSEWriter(pw *io.PipeWriter, onFirstFlush func(statusCode int)) *hookedSSEWriter {
+	return &hookedSSEWriter{
+		header:       make(http.Header),
+		pw:           pw,
+		onFirstFlush: onFirstFlush,
+	}
+}
+
+func (w *hookedSSEWriter) Header() http.Header {
+	return w.header
+}
+
+func (w *hookedSSEWriter) WriteHeader(code int) {
+	w.statusCode = code
+}
+
+func (w *hookedSSEWriter) Write(p []byte) (int, error) {
+	return w.pw.Write(p)
+}
+
+func (w *hookedSSEWriter) Flush() {
+	w.flushOnce.Do(func() {
+		if w.onFirstFlush != nil {
+			w.onFirstFlush(w.statusCode)
+		}
+	})
+}
+
+func TestWebUISSESubscribesBeforeFlush(t *testing.T) {
+	now := time.Date(2027, 1, 1, 15, 30, 0, 0, time.UTC)
+	mock := newMockInspector()
+	handler := webui.NewHandler(mock)
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+
+	var (
+		mu              sync.Mutex
+		subCountAtFlush int
+		statusAtFlush   int
+	)
+	writer := newHookedSSEWriter(pw, func(statusCode int) {
+		mu.Lock()
+		statusAtFlush = statusCode
+		subCountAtFlush = mock.subscriberCount()
+		mu.Unlock()
+		// 模拟客户端收到 200 OK 响应头后立刻触发写操作产生新事件，必须在订阅生效后发布。
+		mock.publishEvent(domain.EventRecord{
+			ID:           "ev-1",
+			Seq:          1,
+			Timestamp:    now,
+			Type:         domain.EventNormal,
+			Reason:       "Created",
+			ResourceKind: "Container",
+			ResourceID:   "c-race",
+		})
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/events?follow=1", nil).WithContext(ctx)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer pw.Close()
+		handler.ServeHTTP(writer, req)
+	}()
+
+	evCh := make(chan domain.EventRecord, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		ev, err := readNextSSEEventErr(bufio.NewReader(pr))
+		if err != nil {
+			errCh <- err
+			return
+		}
+		evCh <- ev
+	}()
+
+	var gotEvent domain.EventRecord
+	select {
+	case gotEvent = <-evCh:
+	case err := <-errCh:
+		cancel()
+		<-done
+		t.Fatalf("SSE read failed before receiving immediate post-header event: %v", err)
+	case <-time.After(1 * time.Second):
+		cancel()
+		_ = pr.Close()
+		<-done
+		mu.Lock()
+		sc, sub := statusAtFlush, subCountAtFlush
+		mu.Unlock()
+		t.Fatalf("timed out waiting for immediate post-header event (statusAtFlush=%d, subCountAtFlush=%d)", sc, sub)
+	}
+
+	cancel()
+	_ = pr.Close()
+	<-done
+
+	mu.Lock()
+	sc, sub := statusAtFlush, subCountAtFlush
+	mu.Unlock()
+	if sc != http.StatusOK {
+		t.Fatalf("statusAtFlush = %d, want 200", sc)
+	}
+	if sub != 1 {
+		t.Fatalf("subCountAtFlush = %d, want 1 (must subscribe before flushing 200 OK)", sub)
+	}
+	if gotEvent.Seq != 1 || gotEvent.ResourceID != "c-race" {
+		t.Fatalf("got event = %+v, want seq=1 c-race", gotEvent)
+	}
+}
+
+func TestWebUISSEReplaysWhenSinceSeqZeroExplicit(t *testing.T) {
+	now := time.Date(2027, 1, 1, 16, 0, 0, 0, time.UTC)
+
+	t.Run("explicit since_seq=0 replays retained events then streams live", func(t *testing.T) {
+		mock := newMockInspector()
+		mock.events = []domain.EventRecord{
+			{ID: "ev-1", Seq: 1, Timestamp: now, Type: domain.EventNormal, Reason: "Created", ResourceKind: "Container", ResourceID: "c1"},
+			{ID: "ev-2", Seq: 2, Timestamp: now, Type: domain.EventNormal, Reason: "Started", ResourceKind: "Container", ResourceID: "c1"},
+		}
+		ts := httptest.NewServer(webui.NewHandler(mock))
+		defer ts.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		// 同时携带 limit=1 验证显式 since_seq=0 同样执行全量保留窗口无缺口追平。
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events?follow=1&since_seq=0&limit=1", nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET events sse since_seq=0: %v", err)
+		}
+		defer resp.Body.Close()
+
+		reader := bufio.NewReader(resp.Body)
+		ev1 := readNextSSEEvent(t, reader)
+		ev2 := readNextSSEEvent(t, reader)
+		mock.publishEvent(domain.EventRecord{
+			ID:           "ev-3",
+			Seq:          3,
+			Timestamp:    now.Add(time.Second),
+			Type:         domain.EventNormal,
+			Reason:       "ReadinessPassed",
+			ResourceKind: "Container",
+			ResourceID:   "c1",
+		})
+		ev3 := readNextSSEEvent(t, reader)
+
+		if ev1.Seq != 1 || ev2.Seq != 2 || ev3.Seq != 3 {
+			t.Fatalf("expected [1,2,3] for explicit since_seq=0, got [%d,%d,%d]", ev1.Seq, ev2.Seq, ev3.Seq)
+		}
+	})
+
+	t.Run("omitted since_seq without limit only streams new events", func(t *testing.T) {
+		mock := newMockInspector()
+		mock.events = []domain.EventRecord{
+			{ID: "ev-1", Seq: 1, Timestamp: now, Type: domain.EventNormal, Reason: "Created", ResourceKind: "Container", ResourceID: "c1"},
+			{ID: "ev-2", Seq: 2, Timestamp: now, Type: domain.EventNormal, Reason: "Started", ResourceKind: "Container", ResourceID: "c1"},
+		}
+		ts := httptest.NewServer(webui.NewHandler(mock))
+		defer ts.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events?follow=1", nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET events sse without since_seq: %v", err)
+		}
+		defer resp.Body.Close()
+
+		mock.publishEvent(domain.EventRecord{
+			ID:           "ev-3",
+			Seq:          3,
+			Timestamp:    now.Add(time.Second),
+			Type:         domain.EventNormal,
+			Reason:       "ReadinessPassed",
+			ResourceKind: "Container",
+			ResourceID:   "c1",
+		})
+
+		reader := bufio.NewReader(resp.Body)
+		ev3 := readNextSSEEvent(t, reader)
+		if ev3.Seq != 3 {
+			t.Fatalf("expected live-only event seq=3 when since_seq omitted, got seq=%d", ev3.Seq)
+		}
+	})
+
+	t.Run("explicit since_seq=0 deduplicates overlap during snapshot", func(t *testing.T) {
+		mock := newMockInspector()
+		mock.events = []domain.EventRecord{
+			{ID: "ev-1", Seq: 1, Timestamp: now, Type: domain.EventNormal, Reason: "Created", ResourceKind: "Container", ResourceID: "c1"},
+			{ID: "ev-2", Seq: 2, Timestamp: now, Type: domain.EventNormal, Reason: "Started", ResourceKind: "Container", ResourceID: "c1"},
+		}
+		mock.onSnapshot = func() {
+			mock.publishEvent(domain.EventRecord{
+				ID:           "ev-3",
+				Seq:          3,
+				Timestamp:    now.Add(time.Second),
+				Type:         domain.EventNormal,
+				Reason:       "ProbeOK",
+				ResourceKind: "Container",
+				ResourceID:   "c1",
+			})
+		}
+		ts := httptest.NewServer(webui.NewHandler(mock))
+		defer ts.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events?follow=1&since_seq=0", nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET events sse since_seq=0 overlap: %v", err)
+		}
+		defer resp.Body.Close()
+
+		reader := bufio.NewReader(resp.Body)
+		ev1 := readNextSSEEvent(t, reader)
+		ev2 := readNextSSEEvent(t, reader)
+		ev3 := readNextSSEEvent(t, reader)
+		mock.publishEvent(domain.EventRecord{
+			ID:           "ev-4",
+			Seq:          4,
+			Timestamp:    now.Add(2 * time.Second),
+			Type:         domain.EventNormal,
+			Reason:       "ReadinessPassed",
+			ResourceKind: "Container",
+			ResourceID:   "c1",
+		})
+		ev4 := readNextSSEEvent(t, reader)
+
+		if ev1.Seq != 1 || ev2.Seq != 2 || ev3.Seq != 3 || ev4.Seq != 4 {
+			t.Fatalf("expected strictly monotonic [1,2,3,4], got [%d,%d,%d,%d]", ev1.Seq, ev2.Seq, ev3.Seq, ev4.Seq)
+		}
+	})
+}
+
 func TestControlPlaneAdapterIntegration(t *testing.T) {
 	srv, err := controlplane.New(controlplane.Config{
 		DataDir: t.TempDir(),
@@ -716,13 +994,12 @@ func TestControlPlaneAdapterIntegration(t *testing.T) {
 	}
 }
 
-func readNextSSEEvent(t *testing.T, reader *bufio.Reader) domain.EventRecord {
-	t.Helper()
+func readNextSSEEventErr(reader *bufio.Reader) (domain.EventRecord, error) {
 	var dataLine string
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
-			t.Fatalf("read SSE line: %v", err)
+			return domain.EventRecord{}, err
 		}
 		trimmed := strings.TrimRight(line, "\r\n")
 		if strings.HasPrefix(trimmed, "data: ") {
@@ -730,9 +1007,18 @@ func readNextSSEEvent(t *testing.T, reader *bufio.Reader) domain.EventRecord {
 		} else if trimmed == "" && dataLine != "" {
 			var ev domain.EventRecord
 			if err := json.Unmarshal([]byte(dataLine), &ev); err != nil {
-				t.Fatalf("unmarshal SSE event %q: %v", dataLine, err)
+				return domain.EventRecord{}, fmt.Errorf("unmarshal SSE event %q: %w", dataLine, err)
 			}
-			return ev
+			return ev, nil
 		}
 	}
+}
+
+func readNextSSEEvent(t *testing.T, reader *bufio.Reader) domain.EventRecord {
+	t.Helper()
+	ev, err := readNextSSEEventErr(reader)
+	if err != nil {
+		t.Fatalf("read SSE event: %v", err)
+	}
+	return ev
 }
