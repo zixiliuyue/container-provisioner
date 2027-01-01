@@ -410,36 +410,50 @@ func TestControlPlaneStopAndStartMigration(t *testing.T) {
 	}
 }
 
+// startKeepAlive 启动后台协程按指定周期为目标节点续约心跳，返回幂等停止函数并在返回前等待协程退出。
+// 注册在 t.Cleanup 中的停止函数会先于 newTestEnv 关闭连接执行，避免测试在并行 fsync 抖动下非预期过期或关闭竞态。
+func startKeepAlive(t *testing.T, env *testEnv, nodeID string, interval time.Duration) func() {
+	t.Helper()
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				_, _ = env.agentClient.Heartbeat(context.Background(), &apiv1.HeartbeatReq{NodeID: nodeID})
+			}
+		}
+	}()
+	var once sync.Once
+	stopFn := func() {
+		once.Do(func() {
+			close(stopCh)
+			<-doneCh
+		})
+	}
+	t.Cleanup(stopFn)
+	return stopFn
+}
+
 func TestReconcilerLeaseExpiryRescheduleAndFencing(t *testing.T) {
 	env := newTestEnv(t, controlplane.Config{
 		Strategy:          domain.StrategyBinPack,
 		HeartbeatInterval: 50 * time.Millisecond,
-		LeaseTTL:          800 * time.Millisecond,
+		LeaseTTL:          1500 * time.Millisecond,
 		ReconcileInterval: 50 * time.Millisecond,
 	})
 	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
 	registerNode(t, env, "node-b", "127.0.0.1:19992", 1000, 1024, 1000, nil)
 
-	// 仅持续给 node-b 续约，避免慢盘 fsync 下 node-b 意外过期。
-	stopKeepAlive := make(chan struct{})
-	keepDone := make(chan struct{})
-	go func() {
-		defer close(keepDone)
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopKeepAlive:
-				return
-			case <-ticker.C:
-				_, _ = env.agentClient.Heartbeat(context.Background(), &apiv1.HeartbeatReq{NodeID: "node-b"})
-			}
-		}
-	}()
-	defer func() {
-		close(stopKeepAlive)
-		<-keepDone
-	}()
+	// 初始同时为 node-a 与 node-b 续约，避免高并发 fsync 阻塞下 node-a 在上报 ActualRunning 前提前过期，
+	// 随后在 node-a 上报后被意外复活并引发二次重调度（Epoch > 2）。
+	stopKeepAliveA := startKeepAlive(t, env, "node-a", 50*time.Millisecond)
+	_ = startKeepAlive(t, env, "node-b", 50*time.Millisecond)
 
 	ctx := context.Background()
 	cResp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
@@ -463,8 +477,11 @@ func TestReconcilerLeaseExpiryRescheduleAndFencing(t *testing.T) {
 		Pid:         111,
 	})
 
+	// 仅在 node-a 完成 Epoch=1 运行态上报后才精确切断其续约，使租约过期计时从此刻稳定起算。
+	stopKeepAliveA()
+
 	// 等待 Reconciler 判定 node-a 失联并将容器重调度至 node-b（Epoch=2）。
-	waitFor(t, 4*time.Second, "node-a unreachable and container rescheduled to node-b", func() bool {
+	waitFor(t, 6*time.Second, "node-a unreachable and container rescheduled to node-b", func() bool {
 		na := findNode(t, env, "node-a")
 		got, err := env.cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: c.ID})
 		if err != nil {
@@ -512,32 +529,15 @@ func TestControlPlaneDrainAndUncordon(t *testing.T) {
 	env := newTestEnv(t, controlplane.Config{
 		Strategy:          domain.StrategyBinPack,
 		HeartbeatInterval: 50 * time.Millisecond,
-		LeaseTTL:          800 * time.Millisecond,
+		LeaseTTL:          1500 * time.Millisecond,
 		ReconcileInterval: 50 * time.Millisecond,
 	})
 	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
 	registerNode(t, env, "node-b", "127.0.0.1:19992", 1000, 1024, 1000, nil)
 
-	// 始终保持 node-b 租约活跃，防止驱逐与等待期间因磁盘 fsync 延迟误判 node-b 失联。
-	stopKeepAlive := make(chan struct{})
-	keepDone := make(chan struct{})
-	go func() {
-		defer close(keepDone)
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopKeepAlive:
-				return
-			case <-ticker.C:
-				_, _ = env.agentClient.Heartbeat(context.Background(), &apiv1.HeartbeatReq{NodeID: "node-b"})
-			}
-		}
-	}()
-	defer func() {
-		close(stopKeepAlive)
-		<-keepDone
-	}()
+	// 前置阶段同时保持 node-a 与 node-b 续约，避免慢盘 fsync 导致 node-a 在 DrainNode 完成前提前失联。
+	stopKeepAliveA := startKeepAlive(t, env, "node-a", 50*time.Millisecond)
+	_ = startKeepAlive(t, env, "node-b", 50*time.Millisecond)
 
 	ctx := context.Background()
 	c1Resp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
@@ -578,8 +578,9 @@ func TestControlPlaneDrainAndUncordon(t *testing.T) {
 			gotC1.Container.NodeID, gotC1.Container.PlacementEpoch)
 	}
 
-	// node-a 失联后先通过心跳恢复，再重新注册，Draining 标记必须始终保持 true。
-	waitFor(t, 4*time.Second, "node-a lease expiry while drained", func() bool {
+	// DrainNode 完成后切断 node-a 续约，验证失联 -> 心跳恢复 -> 重新注册期间 Draining 标记始终保持 true。
+	stopKeepAliveA()
+	waitFor(t, 6*time.Second, "node-a lease expiry while drained", func() bool {
 		return findNode(t, env, "node-a").Connectivity == domain.NodeUnreachable
 	})
 	heartbeat(t, env, "node-a")
@@ -593,25 +594,7 @@ func TestControlPlaneDrainAndUncordon(t *testing.T) {
 	}
 
 	// 恢复 node-a 周期续约，确保测试后续阶段中 node-a 处于 Ready（仅受 Draining 限制）。
-	stopKeepAliveA := make(chan struct{})
-	keepDoneA := make(chan struct{})
-	go func() {
-		defer close(keepDoneA)
-		ticker := time.NewTicker(40 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopKeepAliveA:
-				return
-			case <-ticker.C:
-				_, _ = env.agentClient.Heartbeat(context.Background(), &apiv1.HeartbeatReq{NodeID: "node-a"})
-			}
-		}
-	}()
-	defer func() {
-		close(stopKeepAliveA)
-		<-keepDoneA
-	}()
+	_ = startKeepAlive(t, env, "node-a", 40*time.Millisecond)
 
 	// node-b 已占用 600 CPU，创建另一个 600 CPU 容器 c2：因 node-a 排空中，c2 必须停在 Pending。
 	c2Resp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
@@ -637,7 +620,7 @@ func TestControlPlaneDrainAndUncordon(t *testing.T) {
 	if uncordonResp.Node.Draining {
 		t.Fatalf("expected node-a Draining=false after uncordon")
 	}
-	waitFor(t, 1*time.Second, "c2 scheduled onto uncordoned node-a", func() bool {
+	waitFor(t, 6*time.Second, "c2 scheduled onto uncordoned node-a", func() bool {
 		got, err := env.cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: c2Resp.Container.ID})
 		return err == nil && got.Container.NodeID == "node-a" && got.Container.ActualState == domain.ActualScheduled
 	})

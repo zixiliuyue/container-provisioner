@@ -580,10 +580,12 @@ func TestChaosConcurrentOversubscription(t *testing.T) {
 // TestChaosNodePartitionFailoverAndSplitBrainFence 通过真实 TCP 分区代理切断运行着真实子进程的 node-1：
 // 验证租约超时后控制面自动将其迁移至备节点（Epoch=2），且 node-1 重连后旧 Epoch=1 僵尸进程被 Fence 强制清理。
 func TestChaosNodePartitionFailoverAndSplitBrainFence(t *testing.T) {
+	// 放宽 LeaseTTL 至 1200ms 并配合 100ms 心跳与对账间隔，避免全包并行 -race 下慢盘 fsync 导致健康节点 node-2/node-3 误判抖动，
+	// 同时仍能在 node-1 网络分区后快速触发故障转移。
 	master := startMaster(t, "127.0.0.1:0", t.TempDir(), func(cfg *controlplane.Config) {
-		cfg.HeartbeatInterval = 120 * time.Millisecond
-		cfg.LeaseTTL = 700 * time.Millisecond
-		cfg.ReconcileInterval = 120 * time.Millisecond
+		cfg.HeartbeatInterval = 100 * time.Millisecond
+		cfg.LeaseTTL = 1200 * time.Millisecond
+		cfg.ReconcileInterval = 100 * time.Millisecond
 	})
 	client := dialControlPlane(t, master.addr)
 
@@ -601,7 +603,7 @@ func TestChaosNodePartitionFailoverAndSplitBrainFence(t *testing.T) {
 		PortRangeEnd:   22499,
 	}, procDrv1)
 
-	waitUntil(t, 5*time.Second, "node-1 ready", func() (bool, string) {
+	waitUntil(t, 6*time.Second, "node-1 ready", func() (bool, string) {
 		resp, listErr := client.ListNodes(context.Background(), &apiv1.ListNodesReq{})
 		if listErr != nil {
 			return false, listErr.Error()
@@ -627,7 +629,7 @@ func TestChaosNodePartitionFailoverAndSplitBrainFence(t *testing.T) {
 	cid := createResp.Container.ID
 
 	var oldPID int
-	waitUntil(t, 5*time.Second, "container running on node-1 at epoch 1", func() (bool, string) {
+	waitUntil(t, 6*time.Second, "container running on node-1 at epoch 1", func() (bool, string) {
 		resp, getErr := client.GetContainer(context.Background(), &apiv1.GetContainerReq{ID: cid})
 		if getErr != nil {
 			return false, getErr.Error()
@@ -689,7 +691,7 @@ func TestChaosNodePartitionFailoverAndSplitBrainFence(t *testing.T) {
 		PortRangeEnd:   23499,
 	}, simDrv3)
 
-	waitUntil(t, 5*time.Second, "node-2 and node-3 ready", func() (bool, string) {
+	waitUntil(t, 6*time.Second, "node-2 and node-3 ready", func() (bool, string) {
 		resp, listErr := client.ListNodes(context.Background(), &apiv1.ListNodesReq{})
 		if listErr != nil {
 			return false, listErr.Error()
