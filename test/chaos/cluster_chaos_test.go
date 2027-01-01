@@ -1,0 +1,1178 @@
+package chaos_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	apiv1 "container-provisioner/api/v1"
+	"container-provisioner/internal/agent"
+	"container-provisioner/internal/controlplane"
+	"container-provisioner/internal/domain"
+	"container-provisioner/internal/runtime"
+	"container-provisioner/internal/runtime/proc"
+	"container-provisioner/internal/runtime/sim"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+)
+
+// partitionProxy 是可动态断开与恢复的本地 TCP 转发代理，用于在单机测试中真实模拟
+// Agent 到 Master 的网络分区（而非 cancel ctx 触发优雅 DeregisterNode）。
+type partitionProxy struct {
+	targetAddr string
+	lis        net.Listener
+
+	mu     sync.Mutex
+	broken bool
+	closed bool
+	conns  map[net.Conn]struct{}
+	wg     sync.WaitGroup
+}
+
+func newPartitionProxy(t *testing.T, targetAddr string) *partitionProxy {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen partition proxy: %v", err)
+	}
+	p := &partitionProxy{
+		targetAddr: targetAddr,
+		lis:        lis,
+		conns:      make(map[net.Conn]struct{}),
+	}
+	p.wg.Add(1)
+	go p.acceptLoop()
+	t.Cleanup(p.Close)
+	return p
+}
+
+func (p *partitionProxy) Addr() string {
+	return p.lis.Addr().String()
+}
+
+// Cut 模拟网络断开：拒绝新连接并立即强制关闭全部既有长连接，迫使 HTTP/2 心跳断流超时。
+func (p *partitionProxy) Cut() {
+	p.mu.Lock()
+	p.broken = true
+	toClose := make([]net.Conn, 0, len(p.conns))
+	for c := range p.conns {
+		toClose = append(toClose, c)
+	}
+	p.conns = make(map[net.Conn]struct{})
+	p.mu.Unlock()
+
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+}
+
+// Heal 恢复网络连通性，允许 Agent 重新建立到 Master 的 TCP/HTTP2 连接。
+func (p *partitionProxy) Heal() {
+	p.mu.Lock()
+	p.broken = false
+	p.mu.Unlock()
+}
+
+func (p *partitionProxy) Close() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.broken = true
+	toClose := make([]net.Conn, 0, len(p.conns))
+	for c := range p.conns {
+		toClose = append(toClose, c)
+	}
+	p.conns = make(map[net.Conn]struct{})
+	p.mu.Unlock()
+
+	_ = p.lis.Close()
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	p.wg.Wait()
+}
+
+func (p *partitionProxy) acceptLoop() {
+	defer p.wg.Done()
+	for {
+		src, err := p.lis.Accept()
+		if err != nil {
+			return
+		}
+		p.mu.Lock()
+		if p.broken || p.closed {
+			p.mu.Unlock()
+			_ = src.Close()
+			continue
+		}
+		p.conns[src] = struct{}{}
+		p.mu.Unlock()
+
+		p.wg.Add(1)
+		go func(clientConn net.Conn) {
+			defer p.wg.Done()
+			defer p.dropConn(clientConn)
+
+			dst, dialErr := net.DialTimeout("tcp", p.targetAddr, time.Second)
+			if dialErr != nil {
+				return
+			}
+			p.mu.Lock()
+			if p.broken || p.closed {
+				p.mu.Unlock()
+				_ = dst.Close()
+				return
+			}
+			p.conns[dst] = struct{}{}
+			p.mu.Unlock()
+			defer p.dropConn(dst)
+
+			done := make(chan struct{}, 2)
+			go func() {
+				_, _ = io.Copy(dst, clientConn)
+				done <- struct{}{}
+			}()
+			go func() {
+				_, _ = io.Copy(clientConn, dst)
+				done <- struct{}{}
+			}()
+			<-done
+		}(src)
+	}
+}
+
+func (p *partitionProxy) dropConn(c net.Conn) {
+	p.mu.Lock()
+	delete(p.conns, c)
+	p.mu.Unlock()
+	_ = c.Close()
+}
+
+type masterHandle struct {
+	srv      *controlplane.Server
+	addr     string
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopOnce sync.Once
+	serveErr error
+}
+
+func (h *masterHandle) stop() error {
+	h.stopOnce.Do(func() {
+		h.cancel()
+		h.srv.Stop()
+		<-h.done
+	})
+	return h.serveErr
+}
+
+func startMaster(t *testing.T, addr, dataDir string, cfgMod func(*controlplane.Config)) *masterHandle {
+	t.Helper()
+	cfg := controlplane.Config{
+		ListenAddr:        addr,
+		DataDir:           dataDir,
+		Strategy:          domain.StrategyBinPack,
+		HeartbeatInterval: 100 * time.Millisecond,
+		LeaseTTL:          600 * time.Millisecond,
+		ReconcileInterval: 100 * time.Millisecond,
+		CompactThreshold:  64,
+	}
+	if cfgMod != nil {
+		cfgMod(&cfg)
+	}
+	srv, err := controlplane.New(cfg)
+	if err != nil {
+		t.Fatalf("create controlplane server: %v", err)
+	}
+	lis, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		srv.Stop()
+		t.Fatalf("listen controlplane %s: %v", cfg.ListenAddr, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	h := &masterHandle{
+		srv:    srv,
+		addr:   lis.Addr().String(),
+		cancel: cancel,
+		done:   done,
+	}
+	go func() {
+		defer close(done)
+		h.serveErr = srv.ServeListener(ctx, lis)
+	}()
+	t.Cleanup(func() {
+		_ = h.stop()
+	})
+	return h
+}
+
+func stopMaster(t *testing.T, h *masterHandle) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.stop()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("master exited with error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for master stop")
+	}
+}
+
+type agentHandle struct {
+	ag     *agent.Agent
+	cancel context.CancelFunc
+	done   chan error
+}
+
+func startAgent(t *testing.T, cfg agent.Config, drv runtime.RuntimeDriver) *agentHandle {
+	t.Helper()
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = "127.0.0.1:0"
+	}
+	if cfg.BackoffBase == 0 {
+		cfg.BackoffBase = 100 * time.Millisecond
+	}
+	if cfg.BackoffMax == 0 {
+		cfg.BackoffMax = 500 * time.Millisecond
+	}
+	ag, err := agent.New(cfg, drv)
+	if err != nil {
+		t.Fatalf("create agent %s: %v", cfg.NodeID, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- ag.Run(ctx)
+	}()
+	h := &agentHandle{ag: ag, cancel: cancel, done: done}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("timed out waiting for agent %s exit", cfg.NodeID)
+		}
+	})
+	return h
+}
+
+func dialControlPlane(t *testing.T, addr string) apiv1.ControlPlaneServiceClient {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cc, err := apiv1.Dial(ctx, addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
+	if err != nil {
+		t.Fatalf("dial controlplane %s: %v", addr, err)
+	}
+	t.Cleanup(func() { _ = cc.Close() })
+	return apiv1.NewControlPlaneServiceClient(cc)
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() (bool, string)) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var lastMsg string
+	for {
+		ok, msg := cond()
+		if ok {
+			return
+		}
+		lastMsg = msg
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s: %s", desc, lastMsg)
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+}
+
+// pickFreeStaticPort 在非 Linux 临时端口区间 [25300, 25999] 内探测空闲端口，
+// 避免与内核出站 ephemeral port 撞车或与其他测试的动态端口池重叠。
+func pickFreeStaticPort(t *testing.T, avoid ...int32) int32 {
+	t.Helper()
+	skip := make(map[int32]bool, len(avoid))
+	for _, p := range avoid {
+		skip[p] = true
+	}
+	for port := int32(25300); port < 26000; port++ {
+		if skip[port] {
+			continue
+		}
+		lis, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+		if err != nil {
+			continue
+		}
+		_ = lis.Close()
+		return port
+	}
+	t.Fatal("failed to allocate free static port in [25300, 25999]")
+	return 0
+}
+
+func pickFreeTCPPort(t *testing.T) int32 {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick free tcp port: %v", err)
+	}
+	port := int32(lis.Addr().(*net.TCPAddr).Port)
+	_ = lis.Close()
+	return port
+}
+
+func nodeMap(nodes []domain.NodeRecord) map[string]domain.NodeRecord {
+	m := make(map[string]domain.NodeRecord, len(nodes))
+	for _, n := range nodes {
+		m[n.ID] = n
+	}
+	return m
+}
+
+// TestChaosConcurrentOversubscription 验证高并发争抢超出集群容量 3 倍的容器与冲突静态端口时，
+// 控制面与调度器在原子事务下保持零超卖、同节点无静态端口碰撞、溢出请求停留在 Pending 且 FailFast 返回 ResourceExhausted。
+func TestChaosConcurrentOversubscription(t *testing.T) {
+	master := startMaster(t, "127.0.0.1:0", t.TempDir(), func(cfg *controlplane.Config) {
+		cfg.Strategy = domain.StrategyBinPack
+		cfg.HeartbeatInterval = 150 * time.Millisecond
+		cfg.LeaseTTL = 6 * time.Second
+		cfg.ReconcileInterval = 150 * time.Millisecond
+	})
+	client := dialControlPlane(t, master.addr)
+
+	// 3 节点总容量：CPU=3000, Mem=3072, Disk=6144；每容器占 500/512/512，全集群最多承载 6 个容器。
+	capPerNode := domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 2048}
+	for _, spec := range []struct {
+		id     string
+		labels map[string]string
+	}{
+		{"node-1", map[string]string{"role": "ingress"}},
+		{"node-2", map[string]string{"role": "worker"}},
+		{"node-3", map[string]string{"role": "worker"}},
+	} {
+		drv := sim.NewDriver(sim.SimConfig{
+			PortAllocator: runtime.NewPortAllocator(21000, 21999, false),
+		})
+		startAgent(t, agent.Config{
+			NodeID:         spec.id,
+			MasterAddr:     master.addr,
+			Capacity:       capPerNode,
+			PortRangeStart: 21000,
+			PortRangeEnd:   21999,
+			Labels:         spec.labels,
+		}, drv)
+	}
+
+	waitUntil(t, 5*time.Second, "all 3 nodes ready", func() (bool, string) {
+		resp, err := client.ListNodes(context.Background(), &apiv1.ListNodesReq{})
+		if err != nil {
+			return false, err.Error()
+		}
+		if len(resp.Nodes) != 3 {
+			return false, fmt.Sprintf("got %d nodes", len(resp.Nodes))
+		}
+		for _, n := range resp.Nodes {
+			if n.Connectivity != domain.NodeReady {
+				return false, fmt.Sprintf("node %s connectivity=%s", n.ID, n.Connectivity)
+			}
+		}
+		return true, ""
+	})
+
+	const (
+		totalReqs       = 20
+		conflictReqs    = 5
+		staticPort      = int32(25001)
+		expectScheduled = 5 // node-1 因端口 25001 唯一最多 1 个；node-2/node-3 各 2 个共 4 个
+	)
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, totalReqs)
+
+	for i := 0; i < totalReqs; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+
+			reqSpec := domain.ContainerSpec{
+				Image: "svc:v1",
+				Resources: domain.ResourceSpec{
+					CPUMillis: 500,
+					MemoryMB:  512,
+					DiskMB:    512,
+				},
+				RestartPolicy: domain.RestartOnFailure,
+				MaxRestarts:   3,
+			}
+			// 前 5 个请求争抢唯一 ingress 节点的静态 HostPort=25001（必有且仅有 1 个成功）；
+			// 后 15 个请求争抢 2 个 worker 节点的 4 个容量槽位，总需求达到全集群总容量的 3.33 倍。
+			// 通过角色分区避免 worker 请求在并发乱序下提前占满 ingress 节点，确保静态端口竞态必被命中。
+			if idx < conflictReqs {
+				reqSpec.NodeSelector = map[string]string{"role": "ingress"}
+				reqSpec.Ports = []domain.PortMapping{{ContainerPort: 8080, HostPort: staticPort, Protocol: "tcp"}}
+			} else {
+				reqSpec.NodeSelector = map[string]string{"role": "worker"}
+			}
+			// 在 -race 与全仓并发测试引发的慢盘 fsync 抖动下，20 路并发写 WAL 串行排队可能超过 5s。
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			_, err := client.CreateContainer(ctx, &apiv1.CreateContainerReq{
+				IdempotencyKey: fmt.Sprintf("chaos-over-%d", idx),
+				Name:           fmt.Sprintf("svc-%d", idx),
+				Spec:           reqSpec,
+			})
+			if err != nil {
+				errs <- fmt.Errorf("req %d: %w", idx, err)
+			}
+		}(i)
+	}
+
+	close(startGate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("unexpected CreateContainer error: %v", err)
+	}
+
+	// 验证全部已调度容器收敛到 Running 后，集群资源账本与静态端口占用仍然零超卖、零冲突。
+	waitUntil(t, 8*time.Second, "scheduled containers running", func() (bool, string) {
+		resp, err := client.ListContainers(context.Background(), &apiv1.ListContainersReq{})
+		if err != nil {
+			return false, err.Error()
+		}
+		var scheduled, running int
+		for _, c := range resp.Containers {
+			if c.NodeID != "" {
+				scheduled++
+				if c.ActualState == domain.ActualRunning {
+					running++
+				}
+			}
+		}
+		if scheduled != expectScheduled {
+			return false, fmt.Sprintf("expected %d scheduled containers, got %d", expectScheduled, scheduled)
+		}
+		if running != scheduled {
+			return false, fmt.Sprintf("running=%d scheduled=%d", running, scheduled)
+		}
+		return true, ""
+	})
+
+	nodesResp, err := client.ListNodes(context.Background(), &apiv1.ListNodesReq{})
+	if err != nil {
+		t.Fatalf("ListNodes: %v", err)
+	}
+	ctrsResp, err := client.ListContainers(context.Background(), &apiv1.ListContainersReq{})
+	if err != nil {
+		t.Fatalf("ListContainers: %v", err)
+	}
+	if len(ctrsResp.Containers) != totalReqs {
+		t.Fatalf("expected %d containers, got %d", totalReqs, len(ctrsResp.Containers))
+	}
+
+	ledgerByNode := make(map[string]domain.ResourceSpec, 3)
+	portOwners := make(map[string]map[int32]string)
+	var scheduledCount, pendingCount, staticPortHolders int
+	for _, c := range ctrsResp.Containers {
+		if c.NodeID == "" {
+			pendingCount++
+			if c.ActualState != domain.ActualPending {
+				t.Fatalf("unassigned container %s has state %s, want Pending", c.ID, c.ActualState)
+			}
+			continue
+		}
+		scheduledCount++
+		ledgerByNode[c.NodeID] = ledgerByNode[c.NodeID].Add(c.Spec.Resources)
+		if portOwners[c.NodeID] == nil {
+			portOwners[c.NodeID] = make(map[int32]string)
+		}
+		for _, p := range c.AssignedPorts {
+			if prev, dup := portOwners[c.NodeID][p.HostPort]; dup {
+				t.Fatalf("port collision on node %s port %d between %s and %s", c.NodeID, p.HostPort, prev, c.ID)
+			}
+			portOwners[c.NodeID][p.HostPort] = c.ID
+			if p.HostPort == staticPort {
+				staticPortHolders++
+				if c.NodeID != "node-1" {
+					t.Fatalf("static port holder %s landed on %s, want node-1", c.ID, c.NodeID)
+				}
+			}
+		}
+	}
+	if scheduledCount != expectScheduled || pendingCount != totalReqs-expectScheduled {
+		t.Fatalf("unexpected distribution: scheduled=%d pending=%d", scheduledCount, pendingCount)
+	}
+	if staticPortHolders != 1 {
+		t.Fatalf("expected exactly 1 container holding static port %d, got %d", staticPort, staticPortHolders)
+	}
+
+	for _, n := range nodesResp.Nodes {
+		if n.Allocated.CPUMillis > n.Capacity.CPUMillis ||
+			n.Allocated.MemoryMB > n.Capacity.MemoryMB ||
+			n.Allocated.DiskMB > n.Capacity.DiskMB {
+			t.Fatalf("node %s overcommitted: allocated=%+v capacity=%+v", n.ID, n.Allocated, n.Capacity)
+		}
+		expected := ledgerByNode[n.ID]
+		if n.Allocated != expected {
+			t.Fatalf("node %s ledger mismatch: node.Allocated=%+v expected=%+v", n.ID, n.Allocated, expected)
+		}
+		for port, owner := range portOwners[n.ID] {
+			if got := n.AllocatedPorts[port]; got != owner {
+				t.Fatalf("node %s AllocatedPorts[%d]=%q, want %q", n.ID, port, got, owner)
+			}
+		}
+	}
+
+	// 容量打满或静态端口冲突时再发起 FailFast 请求，必须直接拒绝并返回 ResourceExhausted。
+	_, ffCapErr := client.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		IdempotencyKey: "chaos-over-failfast-cap",
+		Name:           "overflow-ff-cap",
+		FailFast:       true,
+		Spec: domain.ContainerSpec{
+			Image:         "svc:v1",
+			Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 512, DiskMB: 512},
+			NodeSelector:  map[string]string{"role": "worker"},
+			RestartPolicy: domain.RestartOnFailure,
+			MaxRestarts:   3,
+		},
+	})
+	if status.Code(ffCapErr) != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted for worker FailFast overflow, got %v", ffCapErr)
+	}
+	_, ffPortErr := client.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		IdempotencyKey: "chaos-over-failfast-port",
+		Name:           "overflow-ff-port",
+		FailFast:       true,
+		Spec: domain.ContainerSpec{
+			Image:         "svc:v1",
+			Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 512, DiskMB: 512},
+			Ports:         []domain.PortMapping{{ContainerPort: 8080, HostPort: staticPort, Protocol: "tcp"}},
+			NodeSelector:  map[string]string{"role": "ingress"},
+			RestartPolicy: domain.RestartOnFailure,
+			MaxRestarts:   3,
+		},
+	})
+	if status.Code(ffPortErr) != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted for ingress static-port FailFast conflict, got %v", ffPortErr)
+	}
+}
+
+// TestChaosNodePartitionFailoverAndSplitBrainFence 通过真实 TCP 分区代理切断运行着真实子进程的 node-1：
+// 验证租约超时后控制面自动将其迁移至备节点（Epoch=2），且 node-1 重连后旧 Epoch=1 僵尸进程被 Fence 强制清理。
+func TestChaosNodePartitionFailoverAndSplitBrainFence(t *testing.T) {
+	master := startMaster(t, "127.0.0.1:0", t.TempDir(), func(cfg *controlplane.Config) {
+		cfg.HeartbeatInterval = 120 * time.Millisecond
+		cfg.LeaseTTL = 700 * time.Millisecond
+		cfg.ReconcileInterval = 120 * time.Millisecond
+	})
+	client := dialControlPlane(t, master.addr)
+
+	proxy := newPartitionProxy(t, master.addr)
+
+	procDrv1, err := proc.NewDriver(t.TempDir(), runtime.NewPortAllocator(22000, 22499, true))
+	if err != nil {
+		t.Fatalf("init procDrv1: %v", err)
+	}
+	startAgent(t, agent.Config{
+		NodeID:         "node-1",
+		MasterAddr:     proxy.Addr(),
+		Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 4096},
+		PortRangeStart: 22000,
+		PortRangeEnd:   22499,
+	}, procDrv1)
+
+	waitUntil(t, 5*time.Second, "node-1 ready", func() (bool, string) {
+		resp, listErr := client.ListNodes(context.Background(), &apiv1.ListNodesReq{})
+		if listErr != nil {
+			return false, listErr.Error()
+		}
+		nm := nodeMap(resp.Nodes)
+		n, ok := nm["node-1"]
+		return ok && n.Connectivity == domain.NodeReady, fmt.Sprintf("nodes=%+v", resp.Nodes)
+	})
+
+	createResp, err := client.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		IdempotencyKey: "partition-app-1",
+		Name:           "partition-app",
+		Spec: domain.ContainerSpec{
+			Image:         "busybox",
+			Command:       []string{"/bin/sh", "-c", "echo alive; sleep 30"},
+			Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 512},
+			RestartPolicy: domain.RestartAlways,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer: %v", err)
+	}
+	cid := createResp.Container.ID
+
+	var oldPID int
+	waitUntil(t, 5*time.Second, "container running on node-1 at epoch 1", func() (bool, string) {
+		resp, getErr := client.GetContainer(context.Background(), &apiv1.GetContainerReq{ID: cid})
+		if getErr != nil {
+			return false, getErr.Error()
+		}
+		c := resp.Container
+		if c.NodeID == "node-1" && c.PlacementEpoch == 1 && c.ActualState == domain.ActualRunning && c.Pid > 0 {
+			oldPID = c.Pid
+			return true, ""
+		}
+		return false, fmt.Sprintf("node=%s epoch=%d actual=%s pid=%d", c.NodeID, c.PlacementEpoch, c.ActualState, c.Pid)
+	})
+
+	// 确认日志流代理也能真实读取到 ProcDriver 输出。
+	logStream, err := client.StreamContainerLogs(context.Background(), &apiv1.StreamLogsReq{
+		ContainerID: cid,
+		Follow:      false,
+		Tail:        10,
+	})
+	if err != nil {
+		t.Fatalf("StreamContainerLogs: %v", err)
+	}
+	var gotAlive bool
+	for {
+		entry, recvErr := logStream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("StreamContainerLogs recv: %v", recvErr)
+		}
+		if strings.Contains(entry.Line, "alive") {
+			gotAlive = true
+		}
+	}
+	if !gotAlive {
+		t.Fatal("expected container logs to contain 'alive'")
+	}
+
+	// 启动备节点：node-2 用真实 ProcDriver，node-3 用 SimDriver（混测）。
+	procDrv2, err := proc.NewDriver(t.TempDir(), runtime.NewPortAllocator(22500, 22999, true))
+	if err != nil {
+		t.Fatalf("init procDrv2: %v", err)
+	}
+	simDrv3 := sim.NewDriver(sim.SimConfig{
+		PortAllocator: runtime.NewPortAllocator(23000, 23499, false),
+	})
+	startAgent(t, agent.Config{
+		NodeID:         "node-2",
+		MasterAddr:     master.addr,
+		Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 4096},
+		PortRangeStart: 22500,
+		PortRangeEnd:   22999,
+	}, procDrv2)
+	startAgent(t, agent.Config{
+		NodeID:         "node-3",
+		MasterAddr:     master.addr,
+		Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 4096},
+		PortRangeStart: 23000,
+		PortRangeEnd:   23499,
+	}, simDrv3)
+
+	waitUntil(t, 5*time.Second, "node-2 and node-3 ready", func() (bool, string) {
+		resp, listErr := client.ListNodes(context.Background(), &apiv1.ListNodesReq{})
+		if listErr != nil {
+			return false, listErr.Error()
+		}
+		nm := nodeMap(resp.Nodes)
+		return nm["node-2"].Connectivity == domain.NodeReady && nm["node-3"].Connectivity == domain.NodeReady,
+			fmt.Sprintf("nodes=%+v", resp.Nodes)
+	})
+
+	// 制造真实网络分区：node-1 进程仍存活且不会发送 DeregisterNode，其 Epoch=1 子进程持续运行。
+	proxy.Cut()
+
+	// 等待租约过期触发控制面故障转移至备节点（Epoch=2）。
+	var newNodeID string
+	waitUntil(t, 8*time.Second, "failover to backup node at epoch 2", func() (bool, string) {
+		nResp, nErr := client.ListNodes(context.Background(), &apiv1.ListNodesReq{})
+		if nErr != nil {
+			return false, nErr.Error()
+		}
+		nm := nodeMap(nResp.Nodes)
+		if nm["node-1"].Connectivity != domain.NodeUnreachable {
+			return false, fmt.Sprintf("node-1 connectivity=%s", nm["node-1"].Connectivity)
+		}
+		cResp, cErr := client.GetContainer(context.Background(), &apiv1.GetContainerReq{ID: cid})
+		if cErr != nil {
+			return false, cErr.Error()
+		}
+		c := cResp.Container
+		if c.NodeID != "" && c.NodeID != "node-1" && c.PlacementEpoch == 2 && c.ActualState == domain.ActualRunning {
+			newNodeID = c.NodeID
+			return true, ""
+		}
+		return false, fmt.Sprintf("node=%s epoch=%d actual=%s", c.NodeID, c.PlacementEpoch, c.ActualState)
+	})
+
+	// 断言分区愈合前旧 Epoch=1 子进程确实仍存活（模拟真实脑裂窗口）。
+	staleStatus, inspectErr := procDrv1.Inspect(context.Background(), cid)
+	if inspectErr != nil || staleStatus.State != runtime.StateRunning {
+		t.Fatalf("expected stale epoch=1 container to remain running during partition, status=%+v err=%v", staleStatus, inspectErr)
+	}
+
+	// 恢复网络：node-1 心跳携带旧 Epoch=1 上报，控制面返回 FenceStops 强制清理僵尸实例。
+	proxy.Heal()
+
+	waitUntil(t, 8*time.Second, "node-1 reconnected and fenced stale container", func() (bool, string) {
+		nResp, nErr := client.ListNodes(context.Background(), &apiv1.ListNodesReq{})
+		if nErr != nil {
+			return false, nErr.Error()
+		}
+		nm := nodeMap(nResp.Nodes)
+		if nm["node-1"].Connectivity != domain.NodeReady {
+			return false, fmt.Sprintf("node-1 connectivity=%s", nm["node-1"].Connectivity)
+		}
+		_, stErr := procDrv1.Inspect(context.Background(), cid)
+		if !errors.Is(stErr, runtime.ErrContainerNotFound) {
+			return false, fmt.Sprintf("stale container still present on node-1: err=%v", stErr)
+		}
+		return true, ""
+	})
+
+	// 确认旧 PID 在操作系统侧已退出，且三节点运行时汇总恰有 1 个运行实例。
+	waitUntil(t, 3*time.Second, "stale pid exited", func() (bool, string) {
+		err := syscall.Kill(oldPID, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return true, ""
+		}
+		return false, fmt.Sprintf("old pid %d still alive (err=%v)", oldPID, err)
+	})
+
+	var totalRunning int
+	for _, entry := range []struct {
+		name string
+		drv  runtime.RuntimeDriver
+	}{
+		{"node-1", procDrv1},
+		{"node-2", procDrv2},
+		{"node-3", simDrv3},
+	} {
+		list, listErr := entry.drv.List(context.Background())
+		if listErr != nil {
+			t.Fatalf("list driver %s: %v", entry.name, listErr)
+		}
+		for _, st := range list {
+			if st.State == runtime.StateRunning {
+				totalRunning++
+			}
+		}
+	}
+	if totalRunning != 1 {
+		t.Fatalf("expected exactly 1 running container across cluster after fence, got %d (newNode=%s)", totalRunning, newNodeID)
+	}
+}
+
+// TestChaosMasterCrashRestartWALRecovery 验证控制面在运行与已删除容器并存时停机重启，
+// 从同一 DataDir 的 WAL/Snapshot 中无损恢复节点资源账本、端口占用、容器 Epoch 与幂等键墓碑。
+func TestChaosMasterCrashRestartWALRecovery(t *testing.T) {
+	dataDir := t.TempDir()
+	master1 := startMaster(t, "127.0.0.1:0", dataDir, func(cfg *controlplane.Config) {
+		cfg.HeartbeatInterval = 120 * time.Millisecond
+		cfg.LeaseTTL = 3 * time.Second
+		cfg.ReconcileInterval = 120 * time.Millisecond
+		cfg.CompactThreshold = 8
+	})
+	masterAddr := master1.addr
+	client1 := dialControlPlane(t, masterAddr)
+
+	port1 := pickFreeStaticPort(t)
+	port2 := pickFreeStaticPort(t, port1)
+
+	procDrv, err := proc.NewDriver(t.TempDir(), runtime.NewPortAllocator(24000, 24499, true))
+	if err != nil {
+		t.Fatalf("init procDrv: %v", err)
+	}
+	simDrv := sim.NewDriver(sim.SimConfig{
+		PortAllocator: runtime.NewPortAllocator(24500, 24999, false),
+	})
+	startAgent(t, agent.Config{
+		NodeID:         "node-a",
+		MasterAddr:     masterAddr,
+		Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 4096},
+		PortRangeStart: 24000,
+		PortRangeEnd:   24499,
+		Labels:         map[string]string{"kind": "proc"},
+	}, procDrv)
+	startAgent(t, agent.Config{
+		NodeID:         "node-b",
+		MasterAddr:     masterAddr,
+		Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 4096},
+		PortRangeStart: 24500,
+		PortRangeEnd:   24999,
+		Labels:         map[string]string{"kind": "sim"},
+	}, simDrv)
+
+	waitUntil(t, 5*time.Second, "agents ready on master1", func() (bool, string) {
+		resp, listErr := client1.ListNodes(context.Background(), &apiv1.ListNodesReq{})
+		if listErr != nil {
+			return false, listErr.Error()
+		}
+		nm := nodeMap(resp.Nodes)
+		return nm["node-a"].Connectivity == domain.NodeReady && nm["node-b"].Connectivity == domain.NodeReady,
+			fmt.Sprintf("nodes=%+v", resp.Nodes)
+	})
+
+	specActive := domain.ContainerSpec{
+		Image:         "busybox",
+		Command:       []string{"/bin/sh", "-c", "echo wal-ok; sleep 30"},
+		Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 512},
+		Ports:         []domain.PortMapping{{ContainerPort: 8080, HostPort: port1, Protocol: "tcp"}},
+		NodeSelector:  map[string]string{"kind": "proc"},
+		RestartPolicy: domain.RestartAlways,
+	}
+	c1Resp, err := client1.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		IdempotencyKey: "key-active-1",
+		Name:           "active-wal",
+		Spec:           specActive,
+	})
+	if err != nil {
+		t.Fatalf("create c1: %v", err)
+	}
+	c1ID := c1Resp.Container.ID
+
+	specDeleted := domain.ContainerSpec{
+		Image:         "svc:del",
+		Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 512},
+		Ports:         []domain.PortMapping{{ContainerPort: 9090, HostPort: port2, Protocol: "tcp"}},
+		NodeSelector:  map[string]string{"kind": "sim"},
+		RestartPolicy: domain.RestartOnFailure,
+		MaxRestarts:   3,
+	}
+	c2Resp, err := client1.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		IdempotencyKey: "key-deleted-1",
+		Name:           "deleted-wal",
+		Spec:           specDeleted,
+	})
+	if err != nil {
+		t.Fatalf("create c2: %v", err)
+	}
+	c2ID := c2Resp.Container.ID
+
+	waitUntil(t, 5*time.Second, "c1 and c2 running", func() (bool, string) {
+		r1, e1 := client1.GetContainer(context.Background(), &apiv1.GetContainerReq{ID: c1ID})
+		r2, e2 := client1.GetContainer(context.Background(), &apiv1.GetContainerReq{ID: c2ID})
+		if e1 != nil || e2 != nil {
+			return false, fmt.Sprintf("e1=%v e2=%v", e1, e2)
+		}
+		return r1.Container.ActualState == domain.ActualRunning && r2.Container.ActualState == domain.ActualRunning,
+			fmt.Sprintf("c1=%s c2=%s", r1.Container.ActualState, r2.Container.ActualState)
+	})
+
+	if _, err := client1.DeleteContainer(context.Background(), &apiv1.DeleteContainerReq{ID: c2ID}); err != nil {
+		t.Fatalf("delete c2: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "c2 finalized deleted", func() (bool, string) {
+		_, getErr := client1.GetContainer(context.Background(), &apiv1.GetContainerReq{ID: c2ID})
+		if status.Code(getErr) == codes.NotFound {
+			return true, ""
+		}
+		return false, fmt.Sprintf("c2 err=%v", getErr)
+	})
+
+	beforeNodesResp, err := client1.ListNodes(context.Background(), &apiv1.ListNodesReq{})
+	if err != nil {
+		t.Fatalf("ListNodes before restart: %v", err)
+	}
+	beforeC1Resp, err := client1.GetContainer(context.Background(), &apiv1.GetContainerReq{ID: c1ID})
+	if err != nil {
+		t.Fatalf("GetContainer c1 before restart: %v", err)
+	}
+
+	// 停止 master1 并在完全相同的 DataDir 与监听地址上拉起全新 master2。
+	stopMaster(t, master1)
+	master2 := startMaster(t, masterAddr, dataDir, func(cfg *controlplane.Config) {
+		cfg.HeartbeatInterval = 120 * time.Millisecond
+		cfg.LeaseTTL = 3 * time.Second
+		cfg.ReconcileInterval = 120 * time.Millisecond
+		cfg.CompactThreshold = 8
+	})
+	client2 := dialControlPlane(t, master2.addr)
+
+	afterNodesResp, err := client2.ListNodes(context.Background(), &apiv1.ListNodesReq{})
+	if err != nil {
+		t.Fatalf("ListNodes after restart: %v", err)
+	}
+	beforeNodes := nodeMap(beforeNodesResp.Nodes)
+	afterNodes := nodeMap(afterNodesResp.Nodes)
+	for _, nid := range []string{"node-a", "node-b"} {
+		bn, okB := beforeNodes[nid]
+		an, okA := afterNodes[nid]
+		if !okB || !okA {
+			t.Fatalf("node %s missing across restart: before=%v after=%v", nid, okB, okA)
+		}
+		if an.Allocated != bn.Allocated {
+			t.Fatalf("node %s Allocated mismatch after restart: got=%+v want=%+v", nid, an.Allocated, bn.Allocated)
+		}
+	}
+	if afterNodes["node-a"].AllocatedPorts[port1] != c1ID {
+		t.Fatalf("node-a lost reserved port %d after restart: %+v", port1, afterNodes["node-a"].AllocatedPorts)
+	}
+	if _, leaked := afterNodes["node-b"].AllocatedPorts[port2]; leaked {
+		t.Fatalf("node-b leaked deleted container port %d after restart: %+v", port2, afterNodes["node-b"].AllocatedPorts)
+	}
+
+	afterC1Resp, err := client2.GetContainer(context.Background(), &apiv1.GetContainerReq{ID: c1ID})
+	if err != nil {
+		t.Fatalf("GetContainer c1 after restart: %v", err)
+	}
+	if afterC1Resp.Container.NodeID != beforeC1Resp.Container.NodeID ||
+		afterC1Resp.Container.PlacementEpoch != beforeC1Resp.Container.PlacementEpoch {
+		t.Fatalf("c1 placement changed across restart: before=(%s,%d) after=(%s,%d)",
+			beforeC1Resp.Container.NodeID, beforeC1Resp.Container.PlacementEpoch,
+			afterC1Resp.Container.NodeID, afterC1Resp.Container.PlacementEpoch)
+	}
+
+	// 验证活跃容器幂等键重放命中同一 ID。
+	replayResp, err := client2.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		IdempotencyKey: "key-active-1",
+		Name:           "active-wal",
+		Spec:           specActive,
+	})
+	if err != nil {
+		t.Fatalf("replay active key after restart: %v", err)
+	}
+	if !replayResp.Replayed || replayResp.Container.ID != c1ID {
+		t.Fatalf("unexpected replay resp: replayed=%v id=%s want=%s", replayResp.Replayed, replayResp.Container.ID, c1ID)
+	}
+
+	// 验证已删除容器幂等墓碑在重启后仍阻止误复活。
+	_, tombstoneErr := client2.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		IdempotencyKey: "key-deleted-1",
+		Name:           "deleted-wal",
+		Spec:           specDeleted,
+	})
+	if status.Code(tombstoneErr) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition for deleted idempotency tombstone, got %v", tombstoneErr)
+	}
+
+	// 验证重启后可继续复用已释放端口 port2 创建新容器，并可彻底删除旧容器 c1。
+	c3Resp, err := client2.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		IdempotencyKey: "key-after-restart",
+		Name:           "post-restart",
+		Spec: domain.ContainerSpec{
+			Image:         "svc:v2",
+			Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 512},
+			Ports:         []domain.PortMapping{{ContainerPort: 9090, HostPort: port2, Protocol: "tcp"}},
+			NodeSelector:  map[string]string{"kind": "sim"},
+			RestartPolicy: domain.RestartOnFailure,
+			MaxRestarts:   3,
+		},
+	})
+	if err != nil {
+		t.Fatalf("create c3 after restart: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "c3 running after restart", func() (bool, string) {
+		resp, getErr := client2.GetContainer(context.Background(), &apiv1.GetContainerReq{ID: c3Resp.Container.ID})
+		if getErr != nil {
+			return false, getErr.Error()
+		}
+		return resp.Container.ActualState == domain.ActualRunning, string(resp.Container.ActualState)
+	})
+
+	if _, err := client2.DeleteContainer(context.Background(), &apiv1.DeleteContainerReq{ID: c1ID}); err != nil {
+		t.Fatalf("delete c1 after restart: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "c1 finalized deleted after restart", func() (bool, string) {
+		_, getErr := client2.GetContainer(context.Background(), &apiv1.GetContainerReq{ID: c1ID})
+		if status.Code(getErr) == codes.NotFound {
+			return true, ""
+		}
+		return false, fmt.Sprintf("c1 err=%v", getErr)
+	})
+}
+
+// TestChaosCLIBinariesSmoke 编译并启动真实的 rail-master、rail-agent 与 railctl 三个可执行二进制，
+// 端到端覆盖 create/get/list/logs/stop/start/nodes/drain/uncordon/delete 全链路命令。
+func TestChaosCLIBinariesSmoke(t *testing.T) {
+	binDir := t.TempDir()
+	masterBin := filepath.Join(binDir, "rail-master")
+	agentBin := filepath.Join(binDir, "rail-agent")
+	ctlBin := filepath.Join(binDir, "railctl")
+
+	repoRoot := filepath.Join("..", "..")
+	for _, target := range []struct {
+		out string
+		pkg string
+	}{
+		{masterBin, "./cmd/rail-master"},
+		{agentBin, "./cmd/rail-agent"},
+		{ctlBin, "./cmd/railctl"},
+	} {
+		cmd := exec.Command("go", "build", "-o", target.out, target.pkg)
+		cmd.Dir = repoRoot
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("build %s failed: %v\n%s", target.pkg, err, string(out))
+		}
+	}
+
+	stopCmdGracefully := func(cmd *exec.Cmd, name string) {
+		if cmd.Process == nil {
+			return
+		}
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		waitDone := make(chan error, 1)
+		go func() {
+			waitDone <- cmd.Wait()
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			<-waitDone
+			t.Errorf("%s did not exit within 5s after SIGTERM", name)
+		}
+	}
+
+	masterPort := pickFreeTCPPort(t)
+	masterAddr := fmt.Sprintf("127.0.0.1:%d", masterPort)
+	masterCmd := exec.Command(masterBin,
+		"-listen", masterAddr,
+		"-data-dir", t.TempDir(),
+		"-strategy", "Spread",
+		"-heartbeat-interval", "150ms",
+		"-lease-ttl", "1500ms",
+		"-reconcile-interval", "150ms",
+	)
+	var masterBuf bytes.Buffer
+	masterCmd.Stdout = &masterBuf
+	masterCmd.Stderr = &masterBuf
+	if err := masterCmd.Start(); err != nil {
+		t.Fatalf("start rail-master: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCmdGracefully(masterCmd, "rail-master")
+	})
+
+	startAgentBin := func(nodeID, driver string) {
+		cmd := exec.Command(agentBin,
+			"-node-id", nodeID,
+			"-master", masterAddr,
+			"-listen", "127.0.0.1:0",
+			"-driver", driver,
+			"-state-dir", t.TempDir(),
+			"-cpu", "2000",
+			"-mem", "2048",
+			"-disk", "4096",
+			"-port-start", "25200",
+			"-port-end", "25299",
+			"-labels", "driver="+driver,
+		)
+		var buf bytes.Buffer
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start rail-agent %s: %v", nodeID, err)
+		}
+		t.Cleanup(func() {
+			stopCmdGracefully(cmd, "rail-agent "+nodeID)
+		})
+	}
+	startAgentBin("cli-node-1", "proc")
+	startAgentBin("cli-node-2", "sim")
+
+	runCTL := func(args ...string) (string, error) {
+		full := append([]string{"-master", masterAddr}, args...)
+		cmd := exec.Command(ctlBin, full...)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	waitUntil(t, 8*time.Second, "railctl sees 2 ready nodes", func() (bool, string) {
+		out, err := runCTL("nodes")
+		if err != nil {
+			return false, fmt.Sprintf("err=%v out=%s", err, out)
+		}
+		return strings.Contains(out, "cli-node-1") && strings.Contains(out, "cli-node-2") && strings.Count(out, "Ready") >= 2, out
+	})
+
+	createOut, err := runCTL(
+		"create",
+		"-image", "busybox",
+		"-cmd", "/bin/sh -c 'echo cli-smoke; sleep 30'",
+		"-cpu", "500",
+		"-mem", "256",
+		"-disk", "512",
+		"-port", "8080",
+		"-restart", "Always",
+		"-selector", "driver=proc",
+		"-idempotency-key", "cli-smoke-1",
+		"-name", "smoke-app",
+	)
+	if err != nil {
+		t.Fatalf("railctl create failed: %v\n%s", err, createOut)
+	}
+	var created domain.ContainerRecord
+	if err := json.Unmarshal([]byte(createOut), &created); err != nil {
+		t.Fatalf("parse create output as JSON failed: %v\nraw=%s", err, createOut)
+	}
+
+	waitUntil(t, 6*time.Second, "smoke container running", func() (bool, string) {
+		out, getErr := runCTL("get", created.ID)
+		if getErr != nil {
+			return false, fmt.Sprintf("err=%v out=%s", getErr, out)
+		}
+		var rec domain.ContainerRecord
+		if err := json.Unmarshal([]byte(out), &rec); err != nil {
+			return false, out
+		}
+		return rec.ActualState == domain.ActualRunning, string(rec.ActualState)
+	})
+
+	if out, err := runCTL("list", "-node", "cli-node-1", "-desired", "Running", "-actual", "Running"); err != nil || !strings.Contains(out, created.ID) {
+		t.Fatalf("railctl list mismatch: err=%v out=%s", err, out)
+	}
+	if out, err := runCTL("logs", created.ID, "-tail", "10"); err != nil || !strings.Contains(out, "cli-smoke") {
+		t.Fatalf("railctl logs mismatch: err=%v out=%s", err, out)
+	}
+	if out, err := runCTL("stop", created.ID, "-grace", "2"); err != nil {
+		t.Fatalf("railctl stop failed: %v\n%s", err, out)
+	}
+	waitUntil(t, 6*time.Second, "smoke container stopped", func() (bool, string) {
+		out, getErr := runCTL("get", created.ID)
+		if getErr != nil {
+			return false, out
+		}
+		var rec domain.ContainerRecord
+		if err := json.Unmarshal([]byte(out), &rec); err != nil {
+			return false, out
+		}
+		return rec.ActualState == domain.ActualStopped, string(rec.ActualState)
+	})
+	if out, err := runCTL("start", created.ID); err != nil {
+		t.Fatalf("railctl start failed: %v\n%s", err, out)
+	}
+	if out, err := runCTL("drain", "cli-node-1", "-evict=true"); err != nil {
+		t.Fatalf("railctl drain failed: %v\n%s", err, out)
+	}
+	if out, err := runCTL("uncordon", "cli-node-1"); err != nil {
+		t.Fatalf("railctl uncordon failed: %v\n%s", err, out)
+	}
+	if out, err := runCTL("delete", created.ID); err != nil {
+		t.Fatalf("railctl delete failed: %v\n%s", err, out)
+	}
+	waitUntil(t, 6*time.Second, "smoke container deleted", func() (bool, string) {
+		_, getErr := runCTL("get", created.ID)
+		return getErr != nil, fmt.Sprintf("still exists (err=%v)", getErr)
+	})
+}
