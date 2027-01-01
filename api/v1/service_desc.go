@@ -1,0 +1,702 @@
+package apiv1
+
+import (
+	"context"
+
+	"google.golang.org/grpc"
+)
+
+// 服务全限定名称与方法路径常量，必须与 api/proto/v1/provisioner.proto 中的声明保持 100% 一致。
+const (
+	ControlPlaneService_CreateContainer_FullMethodName     = "/provisioner.v1.ControlPlaneService/CreateContainer"
+	ControlPlaneService_GetContainer_FullMethodName        = "/provisioner.v1.ControlPlaneService/GetContainer"
+	ControlPlaneService_ListContainers_FullMethodName      = "/provisioner.v1.ControlPlaneService/ListContainers"
+	ControlPlaneService_StopContainer_FullMethodName       = "/provisioner.v1.ControlPlaneService/StopContainer"
+	ControlPlaneService_StartContainer_FullMethodName      = "/provisioner.v1.ControlPlaneService/StartContainer"
+	ControlPlaneService_DeleteContainer_FullMethodName     = "/provisioner.v1.ControlPlaneService/DeleteContainer"
+	ControlPlaneService_StreamContainerLogs_FullMethodName = "/provisioner.v1.ControlPlaneService/StreamContainerLogs"
+	ControlPlaneService_ListNodes_FullMethodName           = "/provisioner.v1.ControlPlaneService/ListNodes"
+	ControlPlaneService_DrainNode_FullMethodName           = "/provisioner.v1.ControlPlaneService/DrainNode"
+	ControlPlaneService_UncordonNode_FullMethodName        = "/provisioner.v1.ControlPlaneService/UncordonNode"
+
+	AgentControlService_RegisterNode_FullMethodName   = "/provisioner.v1.AgentControlService/RegisterNode"
+	AgentControlService_Heartbeat_FullMethodName      = "/provisioner.v1.AgentControlService/Heartbeat"
+	AgentControlService_DeregisterNode_FullMethodName = "/provisioner.v1.AgentControlService/DeregisterNode"
+
+	NodeAgentService_DispatchContainer_FullMethodName = "/provisioner.v1.NodeAgentService/DispatchContainer"
+	NodeAgentService_StopContainer_FullMethodName     = "/provisioner.v1.NodeAgentService/StopContainer"
+	NodeAgentService_StreamLogs_FullMethodName        = "/provisioner.v1.NodeAgentService/StreamLogs"
+)
+
+// ControlPlaneServiceClient 定义控制面面向 CLI/外部调用方的 gRPC 客户端接口。
+type ControlPlaneServiceClient interface {
+	CreateContainer(ctx context.Context, in *CreateContainerReq, opts ...grpc.CallOption) (*CreateContainerResp, error)
+	GetContainer(ctx context.Context, in *GetContainerReq, opts ...grpc.CallOption) (*ContainerResp, error)
+	ListContainers(ctx context.Context, in *ListContainersReq, opts ...grpc.CallOption) (*ListContainersResp, error)
+	StopContainer(ctx context.Context, in *StopContainerReq, opts ...grpc.CallOption) (*ContainerResp, error)
+	StartContainer(ctx context.Context, in *StartContainerReq, opts ...grpc.CallOption) (*ContainerResp, error)
+	DeleteContainer(ctx context.Context, in *DeleteContainerReq, opts ...grpc.CallOption) (*ContainerResp, error)
+	StreamContainerLogs(ctx context.Context, in *StreamLogsReq, opts ...grpc.CallOption) (ControlPlaneService_StreamContainerLogsClient, error)
+	ListNodes(ctx context.Context, in *ListNodesReq, opts ...grpc.CallOption) (*ListNodesResp, error)
+	DrainNode(ctx context.Context, in *DrainNodeReq, opts ...grpc.CallOption) (*NodeResp, error)
+	UncordonNode(ctx context.Context, in *UncordonNodeReq, opts ...grpc.CallOption) (*NodeResp, error)
+}
+
+type controlPlaneServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+// NewControlPlaneServiceClient 基于已有 gRPC 连接构造 ControlPlaneService 客户端。
+func NewControlPlaneServiceClient(cc grpc.ClientConnInterface) ControlPlaneServiceClient {
+	return &controlPlaneServiceClient{cc: cc}
+}
+
+func (c *controlPlaneServiceClient) CreateContainer(ctx context.Context, in *CreateContainerReq, opts ...grpc.CallOption) (*CreateContainerResp, error) {
+	out := new(CreateContainerResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_CreateContainer_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) GetContainer(ctx context.Context, in *GetContainerReq, opts ...grpc.CallOption) (*ContainerResp, error) {
+	out := new(ContainerResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetContainer_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ListContainers(ctx context.Context, in *ListContainersReq, opts ...grpc.CallOption) (*ListContainersResp, error) {
+	out := new(ListContainersResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListContainers_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) StopContainer(ctx context.Context, in *StopContainerReq, opts ...grpc.CallOption) (*ContainerResp, error) {
+	out := new(ContainerResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_StopContainer_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) StartContainer(ctx context.Context, in *StartContainerReq, opts ...grpc.CallOption) (*ContainerResp, error) {
+	out := new(ContainerResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_StartContainer_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) DeleteContainer(ctx context.Context, in *DeleteContainerReq, opts ...grpc.CallOption) (*ContainerResp, error) {
+	out := new(ContainerResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_DeleteContainer_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) StreamContainerLogs(ctx context.Context, in *StreamLogsReq, opts ...grpc.CallOption) (ControlPlaneService_StreamContainerLogsClient, error) {
+	stream, err := c.cc.NewStream(ctx, &ControlPlaneService_ServiceDesc.Streams[0], ControlPlaneService_StreamContainerLogs_FullMethodName, opts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &controlPlaneServiceStreamContainerLogsClient{stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	// 服务端流式 RPC 需立即关闭发送方向，向服务端明确不会再有后续请求消息。
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// ControlPlaneService_StreamContainerLogsClient 封装控制面日志流接收端。
+type ControlPlaneService_StreamContainerLogsClient interface {
+	Recv() (*LogEntry, error)
+	grpc.ClientStream
+}
+
+type controlPlaneServiceStreamContainerLogsClient struct {
+	grpc.ClientStream
+}
+
+func (x *controlPlaneServiceStreamContainerLogsClient) Recv() (*LogEntry, error) {
+	m := new(LogEntry)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (c *controlPlaneServiceClient) ListNodes(ctx context.Context, in *ListNodesReq, opts ...grpc.CallOption) (*ListNodesResp, error) {
+	out := new(ListNodesResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListNodes_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) DrainNode(ctx context.Context, in *DrainNodeReq, opts ...grpc.CallOption) (*NodeResp, error) {
+	out := new(NodeResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_DrainNode_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) UncordonNode(ctx context.Context, in *UncordonNodeReq, opts ...grpc.CallOption) (*NodeResp, error) {
+	out := new(NodeResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_UncordonNode_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ControlPlaneServiceServer 定义控制面服务端必须实现的全部 RPC 接口。
+type ControlPlaneServiceServer interface {
+	CreateContainer(context.Context, *CreateContainerReq) (*CreateContainerResp, error)
+	GetContainer(context.Context, *GetContainerReq) (*ContainerResp, error)
+	ListContainers(context.Context, *ListContainersReq) (*ListContainersResp, error)
+	StopContainer(context.Context, *StopContainerReq) (*ContainerResp, error)
+	StartContainer(context.Context, *StartContainerReq) (*ContainerResp, error)
+	DeleteContainer(context.Context, *DeleteContainerReq) (*ContainerResp, error)
+	StreamContainerLogs(*StreamLogsReq, ControlPlaneService_StreamContainerLogsServer) error
+	ListNodes(context.Context, *ListNodesReq) (*ListNodesResp, error)
+	DrainNode(context.Context, *DrainNodeReq) (*NodeResp, error)
+	UncordonNode(context.Context, *UncordonNodeReq) (*NodeResp, error)
+}
+
+// RegisterControlPlaneServiceServer 将 ControlPlaneService 实现注册到 gRPC Server。
+func RegisterControlPlaneServiceServer(s grpc.ServiceRegistrar, srv ControlPlaneServiceServer) {
+	s.RegisterService(&ControlPlaneService_ServiceDesc, srv)
+}
+
+// ControlPlaneService_StreamContainerLogsServer 封装控制面日志流发送端。
+type ControlPlaneService_StreamContainerLogsServer interface {
+	Send(*LogEntry) error
+	grpc.ServerStream
+}
+
+type controlPlaneServiceStreamContainerLogsServer struct {
+	grpc.ServerStream
+}
+
+func (x *controlPlaneServiceStreamContainerLogsServer) Send(m *LogEntry) error {
+	return x.ServerStream.SendMsg(m)
+}
+
+func _ControlPlaneService_CreateContainer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateContainerReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).CreateContainer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_CreateContainer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).CreateContainer(ctx, req.(*CreateContainerReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_GetContainer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetContainerReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).GetContainer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_GetContainer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).GetContainer(ctx, req.(*GetContainerReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_ListContainers_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListContainersReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).ListContainers(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_ListContainers_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).ListContainers(ctx, req.(*ListContainersReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_StopContainer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StopContainerReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).StopContainer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_StopContainer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).StopContainer(ctx, req.(*StopContainerReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_StartContainer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartContainerReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).StartContainer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_StartContainer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).StartContainer(ctx, req.(*StartContainerReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_DeleteContainer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteContainerReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).DeleteContainer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_DeleteContainer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).DeleteContainer(ctx, req.(*DeleteContainerReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_StreamContainerLogs_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(StreamLogsReq)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(ControlPlaneServiceServer).StreamContainerLogs(m, &controlPlaneServiceStreamContainerLogsServer{stream})
+}
+
+func _ControlPlaneService_ListNodes_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListNodesReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).ListNodes(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_ListNodes_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).ListNodes(ctx, req.(*ListNodesReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_DrainNode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DrainNodeReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).DrainNode(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_DrainNode_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).DrainNode(ctx, req.(*DrainNodeReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_UncordonNode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UncordonNodeReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).UncordonNode(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_UncordonNode_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).UncordonNode(ctx, req.(*UncordonNodeReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// ControlPlaneService_ServiceDesc 是 ControlPlaneService 的 gRPC 路由描述表。
+// ServiceName 与方法名同 api/proto/v1/provisioner.proto 保持一致。
+var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "provisioner.v1.ControlPlaneService",
+	HandlerType: (*ControlPlaneServiceServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "CreateContainer",
+			Handler:    _ControlPlaneService_CreateContainer_Handler,
+		},
+		{
+			MethodName: "GetContainer",
+			Handler:    _ControlPlaneService_GetContainer_Handler,
+		},
+		{
+			MethodName: "ListContainers",
+			Handler:    _ControlPlaneService_ListContainers_Handler,
+		},
+		{
+			MethodName: "StopContainer",
+			Handler:    _ControlPlaneService_StopContainer_Handler,
+		},
+		{
+			MethodName: "StartContainer",
+			Handler:    _ControlPlaneService_StartContainer_Handler,
+		},
+		{
+			MethodName: "DeleteContainer",
+			Handler:    _ControlPlaneService_DeleteContainer_Handler,
+		},
+		{
+			MethodName: "ListNodes",
+			Handler:    _ControlPlaneService_ListNodes_Handler,
+		},
+		{
+			MethodName: "DrainNode",
+			Handler:    _ControlPlaneService_DrainNode_Handler,
+		},
+		{
+			MethodName: "UncordonNode",
+			Handler:    _ControlPlaneService_UncordonNode_Handler,
+		},
+	},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "StreamContainerLogs",
+			Handler:       _ControlPlaneService_StreamContainerLogs_Handler,
+			ServerStreams: true,
+		},
+	},
+	Metadata: "api/proto/v1/provisioner.proto",
+}
+
+// AgentControlServiceClient 定义 Node Agent 调用控制面的注册、心跳与下线客户端接口。
+type AgentControlServiceClient interface {
+	RegisterNode(ctx context.Context, in *RegisterNodeReq, opts ...grpc.CallOption) (*RegisterNodeResp, error)
+	Heartbeat(ctx context.Context, in *HeartbeatReq, opts ...grpc.CallOption) (*HeartbeatResp, error)
+	DeregisterNode(ctx context.Context, in *DeregisterNodeReq, opts ...grpc.CallOption) (*DeregisterNodeResp, error)
+}
+
+type agentControlServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+// NewAgentControlServiceClient 基于已有 gRPC 连接构造 AgentControlService 客户端。
+func NewAgentControlServiceClient(cc grpc.ClientConnInterface) AgentControlServiceClient {
+	return &agentControlServiceClient{cc: cc}
+}
+
+func (c *agentControlServiceClient) RegisterNode(ctx context.Context, in *RegisterNodeReq, opts ...grpc.CallOption) (*RegisterNodeResp, error) {
+	out := new(RegisterNodeResp)
+	if err := c.cc.Invoke(ctx, AgentControlService_RegisterNode_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *agentControlServiceClient) Heartbeat(ctx context.Context, in *HeartbeatReq, opts ...grpc.CallOption) (*HeartbeatResp, error) {
+	out := new(HeartbeatResp)
+	if err := c.cc.Invoke(ctx, AgentControlService_Heartbeat_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *agentControlServiceClient) DeregisterNode(ctx context.Context, in *DeregisterNodeReq, opts ...grpc.CallOption) (*DeregisterNodeResp, error) {
+	out := new(DeregisterNodeResp)
+	if err := c.cc.Invoke(ctx, AgentControlService_DeregisterNode_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// AgentControlServiceServer 定义控制面承接节点 Agent 通信的 RPC 接口。
+type AgentControlServiceServer interface {
+	RegisterNode(context.Context, *RegisterNodeReq) (*RegisterNodeResp, error)
+	Heartbeat(context.Context, *HeartbeatReq) (*HeartbeatResp, error)
+	DeregisterNode(context.Context, *DeregisterNodeReq) (*DeregisterNodeResp, error)
+}
+
+// RegisterAgentControlServiceServer 将 AgentControlService 实现注册到 gRPC Server。
+func RegisterAgentControlServiceServer(s grpc.ServiceRegistrar, srv AgentControlServiceServer) {
+	s.RegisterService(&AgentControlService_ServiceDesc, srv)
+}
+
+func _AgentControlService_RegisterNode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RegisterNodeReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentControlServiceServer).RegisterNode(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentControlService_RegisterNode_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentControlServiceServer).RegisterNode(ctx, req.(*RegisterNodeReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AgentControlService_Heartbeat_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(HeartbeatReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentControlServiceServer).Heartbeat(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentControlService_Heartbeat_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentControlServiceServer).Heartbeat(ctx, req.(*HeartbeatReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AgentControlService_DeregisterNode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeregisterNodeReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentControlServiceServer).DeregisterNode(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentControlService_DeregisterNode_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentControlServiceServer).DeregisterNode(ctx, req.(*DeregisterNodeReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// AgentControlService_ServiceDesc 是 AgentControlService 的 gRPC 路由描述表。
+var AgentControlService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "provisioner.v1.AgentControlService",
+	HandlerType: (*AgentControlServiceServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "RegisterNode",
+			Handler:    _AgentControlService_RegisterNode_Handler,
+		},
+		{
+			MethodName: "Heartbeat",
+			Handler:    _AgentControlService_Heartbeat_Handler,
+		},
+		{
+			MethodName: "DeregisterNode",
+			Handler:    _AgentControlService_DeregisterNode_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "api/proto/v1/provisioner.proto",
+}
+
+// NodeAgentServiceClient 定义控制面主动调用节点 Agent 的客户端接口。
+type NodeAgentServiceClient interface {
+	DispatchContainer(ctx context.Context, in *DispatchReq, opts ...grpc.CallOption) (*AckResp, error)
+	StopContainer(ctx context.Context, in *StopReq, opts ...grpc.CallOption) (*AckResp, error)
+	StreamLogs(ctx context.Context, in *StreamLogsReq, opts ...grpc.CallOption) (NodeAgentService_StreamLogsClient, error)
+}
+
+type nodeAgentServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+// NewNodeAgentServiceClient 基于已有 gRPC 连接构造 NodeAgentService 客户端。
+func NewNodeAgentServiceClient(cc grpc.ClientConnInterface) NodeAgentServiceClient {
+	return &nodeAgentServiceClient{cc: cc}
+}
+
+func (c *nodeAgentServiceClient) DispatchContainer(ctx context.Context, in *DispatchReq, opts ...grpc.CallOption) (*AckResp, error) {
+	out := new(AckResp)
+	if err := c.cc.Invoke(ctx, NodeAgentService_DispatchContainer_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *nodeAgentServiceClient) StopContainer(ctx context.Context, in *StopReq, opts ...grpc.CallOption) (*AckResp, error) {
+	out := new(AckResp)
+	if err := c.cc.Invoke(ctx, NodeAgentService_StopContainer_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *nodeAgentServiceClient) StreamLogs(ctx context.Context, in *StreamLogsReq, opts ...grpc.CallOption) (NodeAgentService_StreamLogsClient, error) {
+	stream, err := c.cc.NewStream(ctx, &NodeAgentService_ServiceDesc.Streams[0], NodeAgentService_StreamLogs_FullMethodName, opts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &nodeAgentServiceStreamLogsClient{stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	// 服务端流式 RPC 发送完请求参数后立即半关闭，便于服务端感知输入结束。
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// NodeAgentService_StreamLogsClient 封装节点 Agent 日志流接收端。
+type NodeAgentService_StreamLogsClient interface {
+	Recv() (*LogEntry, error)
+	grpc.ClientStream
+}
+
+type nodeAgentServiceStreamLogsClient struct {
+	grpc.ClientStream
+}
+
+func (x *nodeAgentServiceStreamLogsClient) Recv() (*LogEntry, error) {
+	m := new(LogEntry)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// NodeAgentServiceServer 定义节点 Agent 服务端必须实现的 RPC 接口。
+type NodeAgentServiceServer interface {
+	DispatchContainer(context.Context, *DispatchReq) (*AckResp, error)
+	StopContainer(context.Context, *StopReq) (*AckResp, error)
+	StreamLogs(*StreamLogsReq, NodeAgentService_StreamLogsServer) error
+}
+
+// RegisterNodeAgentServiceServer 将 NodeAgentService 实现注册到 gRPC Server。
+func RegisterNodeAgentServiceServer(s grpc.ServiceRegistrar, srv NodeAgentServiceServer) {
+	s.RegisterService(&NodeAgentService_ServiceDesc, srv)
+}
+
+// NodeAgentService_StreamLogsServer 封装节点 Agent 日志流发送端。
+type NodeAgentService_StreamLogsServer interface {
+	Send(*LogEntry) error
+	grpc.ServerStream
+}
+
+type nodeAgentServiceStreamLogsServer struct {
+	grpc.ServerStream
+}
+
+func (x *nodeAgentServiceStreamLogsServer) Send(m *LogEntry) error {
+	return x.ServerStream.SendMsg(m)
+}
+
+func _NodeAgentService_DispatchContainer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DispatchReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NodeAgentServiceServer).DispatchContainer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NodeAgentService_DispatchContainer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NodeAgentServiceServer).DispatchContainer(ctx, req.(*DispatchReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _NodeAgentService_StopContainer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StopReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NodeAgentServiceServer).StopContainer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NodeAgentService_StopContainer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NodeAgentServiceServer).StopContainer(ctx, req.(*StopReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _NodeAgentService_StreamLogs_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(StreamLogsReq)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(NodeAgentServiceServer).StreamLogs(m, &nodeAgentServiceStreamLogsServer{stream})
+}
+
+// NodeAgentService_ServiceDesc 是 NodeAgentService 的 gRPC 路由描述表。
+var NodeAgentService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "provisioner.v1.NodeAgentService",
+	HandlerType: (*NodeAgentServiceServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "DispatchContainer",
+			Handler:    _NodeAgentService_DispatchContainer_Handler,
+		},
+		{
+			MethodName: "StopContainer",
+			Handler:    _NodeAgentService_StopContainer_Handler,
+		},
+	},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "StreamLogs",
+			Handler:       _NodeAgentService_StreamLogs_Handler,
+			ServerStreams: true,
+		},
+	},
+	Metadata: "api/proto/v1/provisioner.proto",
+}

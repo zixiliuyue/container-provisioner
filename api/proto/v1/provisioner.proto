@@ -1,0 +1,280 @@
+syntax = "proto3";
+
+package provisioner.v1;
+
+option go_package = "container-provisioner/api/v1;apiv1";
+
+import "google/protobuf/timestamp.proto";
+
+// 本文件定义容器供应引擎的规范 gRPC IDL 契约（人类可读与跨语言参考基准）。
+// 由于构建环境不依赖 protoc，Go 运行时（api/v1/{types,codec,service_desc}.go）
+// 通过自定义 JSON encoding.Codec 与手写 grpc.ServiceDesc 直接绑定同一套全限定方法名，
+// 并保留完整 HTTP/2 传输、Server Streaming、Status Code 与 Interceptor 能力。
+
+enum NodeConnectivity {
+  NODE_CONNECTIVITY_UNSPECIFIED = 0;
+  NODE_CONNECTIVITY_READY = 1;
+  NODE_CONNECTIVITY_UNREACHABLE = 2;
+  NODE_CONNECTIVITY_OFFLINE = 3;
+}
+
+enum DesiredState {
+  DESIRED_STATE_UNSPECIFIED = 0;
+  DESIRED_STATE_RUNNING = 1;
+  DESIRED_STATE_STOPPED = 2;
+  DESIRED_STATE_DELETED = 3;
+}
+
+enum ActualState {
+  ACTUAL_STATE_UNSPECIFIED = 0;
+  ACTUAL_STATE_PENDING = 1;
+  ACTUAL_STATE_SCHEDULED = 2;
+  ACTUAL_STATE_STARTING = 3;
+  ACTUAL_STATE_RUNNING = 4;
+  ACTUAL_STATE_STOPPING = 5;
+  ACTUAL_STATE_STOPPED = 6;
+  ACTUAL_STATE_FAILED = 7;
+}
+
+enum RestartPolicy {
+  RESTART_POLICY_UNSPECIFIED = 0;
+  RESTART_POLICY_NEVER = 1;
+  RESTART_POLICY_ON_FAILURE = 2;
+  RESTART_POLICY_ALWAYS = 3;
+}
+
+message ResourceSpec {
+  int64 cpu_millis = 1;
+  int64 memory_mb = 2;
+  int64 disk_mb = 3;
+}
+
+message PortMapping {
+  int32 container_port = 1;
+  int32 host_port = 2;
+  string protocol = 3;
+}
+
+message ContainerSpec {
+  string image = 1;
+  repeated string command = 2;
+  repeated string args = 3;
+  map<string, string> env = 4;
+  ResourceSpec resources = 5;
+  repeated PortMapping ports = 6;
+  map<string, string> node_selector = 7;
+  RestartPolicy restart_policy = 8;
+  int32 max_restarts = 9;
+}
+
+message NodeRecord {
+  string id = 1;
+  string address = 2;
+  NodeConnectivity connectivity = 3;
+  bool draining = 4;
+  ResourceSpec capacity = 5;
+  ResourceSpec allocated = 6;
+  map<int32, string> allocated_ports = 7;
+  int32 port_range_start = 8;
+  int32 port_range_end = 9;
+  map<string, string> labels = 10;
+  int64 lease_ttl = 11;
+  google.protobuf.Timestamp last_heartbeat = 12;
+  google.protobuf.Timestamp lease_expires_at = 13;
+  uint64 version = 14;
+}
+
+message ContainerRecord {
+  string id = 1;
+  string name = 2;
+  ContainerSpec spec = 3;
+  string node_id = 4;
+  DesiredState desired_state = 5;
+  ActualState actual_state = 6;
+  repeated PortMapping assigned_ports = 7;
+  uint64 placement_epoch = 8;
+  int32 restart_count = 9;
+  uint64 version = 10;
+  string status_message = 11;
+  int32 pid = 12;
+  int32 exit_code = 13;
+  google.protobuf.Timestamp created_at = 14;
+  google.protobuf.Timestamp updated_at = 15;
+}
+
+// ContainerAssignment 携带单调递增的 Epoch 围栏编号与完整规格，供 Agent 幂等执行。
+message ContainerAssignment {
+  string container_id = 1;
+  uint64 epoch = 2;
+  ContainerSpec spec = 3;
+}
+
+// FenceStop 指示节点立即停止并清理已过期 Epoch 的僵尸容器实例。
+message FenceStop {
+  string container_id = 1;
+  uint64 epoch = 2;
+  string reason = 3;
+}
+
+message ContainerStatusReport {
+  string container_id = 1;
+  uint64 epoch = 2;
+  ActualState actual_state = 3;
+  int32 pid = 4;
+  int32 exit_code = 5;
+  string message = 6;
+  repeated PortMapping assigned_ports = 7;
+  string ip_address = 8;
+}
+
+message LogEntry {
+  google.protobuf.Timestamp timestamp = 1;
+  string stream = 2;
+  string line = 3;
+}
+
+message AckResp {
+  bool accepted = 1;
+  string message = 2;
+}
+
+message CreateContainerReq {
+  string idempotency_key = 1;
+  string name = 2;
+  ContainerSpec spec = 3;
+  bool fail_fast = 4;
+}
+
+message CreateContainerResp {
+  ContainerRecord container = 1;
+  bool replayed = 2;
+}
+
+message GetContainerReq {
+  string id = 1;
+}
+
+message ContainerResp {
+  ContainerRecord container = 1;
+}
+
+message ListContainersReq {
+  string node_id = 1;
+  DesiredState desired_state = 2;
+  ActualState actual_state = 3;
+}
+
+message ListContainersResp {
+  repeated ContainerRecord containers = 1;
+}
+
+message StopContainerReq {
+  string id = 1;
+  int64 grace_period_sec = 2;
+}
+
+message StartContainerReq {
+  string id = 1;
+}
+
+message DeleteContainerReq {
+  string id = 1;
+}
+
+message StreamLogsReq {
+  string container_id = 1;
+  bool follow = 2;
+  int32 tail = 3;
+}
+
+message ListNodesReq {}
+
+message ListNodesResp {
+  repeated NodeRecord nodes = 1;
+}
+
+message DrainNodeReq {
+  string node_id = 1;
+  bool evict = 2;
+}
+
+message UncordonNodeReq {
+  string node_id = 1;
+}
+
+message NodeResp {
+  NodeRecord node = 1;
+}
+
+message RegisterNodeReq {
+  string node_id = 1;
+  string address = 2;
+  ResourceSpec capacity = 3;
+  int32 port_range_start = 4;
+  int32 port_range_end = 5;
+  map<string, string> labels = 6;
+}
+
+message RegisterNodeResp {
+  NodeRecord node = 1;
+  int64 heartbeat_interval_ms = 2;
+  int64 lease_ttl_ms = 3;
+}
+
+message HeartbeatReq {
+  string node_id = 1;
+  repeated ContainerStatusReport containers = 2;
+}
+
+message HeartbeatResp {
+  repeated ContainerAssignment desired_assignments = 1;
+  repeated FenceStop fence_stops = 2;
+  google.protobuf.Timestamp lease_expires_at = 3;
+}
+
+message DeregisterNodeReq {
+  string node_id = 1;
+}
+
+message DeregisterNodeResp {
+  bool accepted = 1;
+}
+
+message DispatchReq {
+  ContainerAssignment assignment = 1;
+}
+
+message StopReq {
+  string container_id = 1;
+  uint64 epoch = 2;
+  int64 grace_period_sec = 3;
+  bool remove = 4;
+}
+
+// ControlPlaneService 面向 CLI/外部调用方暴露容器生命周期与节点运维接口。
+service ControlPlaneService {
+  rpc CreateContainer(CreateContainerReq) returns (CreateContainerResp);
+  rpc GetContainer(GetContainerReq) returns (ContainerResp);
+  rpc ListContainers(ListContainersReq) returns (ListContainersResp);
+  rpc StopContainer(StopContainerReq) returns (ContainerResp);
+  rpc StartContainer(StartContainerReq) returns (ContainerResp);
+  rpc DeleteContainer(DeleteContainerReq) returns (ContainerResp);
+  rpc StreamContainerLogs(StreamLogsReq) returns (stream LogEntry);
+  rpc ListNodes(ListNodesReq) returns (ListNodesResp);
+  rpc DrainNode(DrainNodeReq) returns (NodeResp);
+  rpc UncordonNode(UncordonNodeReq) returns (NodeResp);
+}
+
+// AgentControlService 由 Control Plane 实现，承接节点注册、心跳对账与优雅下线。
+service AgentControlService {
+  rpc RegisterNode(RegisterNodeReq) returns (RegisterNodeResp);
+  rpc Heartbeat(HeartbeatReq) returns (HeartbeatResp);
+  rpc DeregisterNode(DeregisterNodeReq) returns (DeregisterNodeResp);
+}
+
+// NodeAgentService 由 Node Agent 实现，承接容器主动下发、停止清理与日志流透传。
+service NodeAgentService {
+  rpc DispatchContainer(DispatchReq) returns (AckResp);
+  rpc StopContainer(StopReq) returns (AckResp);
+  rpc StreamLogs(StreamLogsReq) returns (stream LogEntry);
+}
