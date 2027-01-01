@@ -558,3 +558,147 @@ func TestCgroupReadMemoryUsageErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestCgroupReadStatsV1V2AndBoundaryStrings(t *testing.T) {
+	t.Run("v2 reads cpu/memory/pids and treats max limits as 0", func(t *testing.T) {
+		baseRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(baseRoot, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o644); err != nil {
+			t.Fatalf("write cgroup.controllers: %v", err)
+		}
+		const id = "ctr-stats-v2"
+		groupDir := filepath.Join(baseRoot, "rail", id)
+		if err := os.MkdirAll(groupDir, 0o755); err != nil {
+			t.Fatalf("mkdir groupDir: %v", err)
+		}
+		files := map[string]string{
+			"cpu.stat":       "usage_usec 250000\nuser_usec 150000\nsystem_usec 100000\n",
+			"memory.current": "67108864\n",
+			"memory.max":     "max\n",
+			"pids.current":   "3\n",
+			"pids.max":       "max\n",
+			"cgroup.procs":   "",
+		}
+		for name, content := range files {
+			if err := os.WriteFile(filepath.Join(groupDir, name), []byte(content), 0o644); err != nil {
+				t.Fatalf("write %s: %v", name, err)
+			}
+		}
+
+		mgr, err := NewCgroupManager(baseRoot, "rail")
+		if err != nil {
+			t.Fatalf("NewCgroupManager: %v", err)
+		}
+		got, err := mgr.ReadStats(id)
+		if err != nil {
+			t.Fatalf("ReadStats v2: %v", err)
+		}
+		want := CgroupStats{
+			CPUUsageNanos:    250_000_000,
+			MemoryBytes:      67108864,
+			MemoryLimitBytes: 0,
+			PidsCurrent:      3,
+			PidsLimit:        0,
+		}
+		if got != want {
+			t.Fatalf("ReadStats v2 = %+v, want %+v", got, want)
+		}
+
+		if err := mgr.AttachPID(id, 4321); err != nil {
+			t.Fatalf("AttachPID v2: %v", err)
+		}
+		if pidStr := readTrimmedFile(t, filepath.Join(groupDir, "cgroup.procs")); pidStr != "4321" {
+			t.Fatalf("v2 cgroup.procs = %q, want %q", pidStr, "4321")
+		}
+	})
+
+	t.Run("v1 reads merged cpu,cpuacct, handles huge memory sentinel and missing pids", func(t *testing.T) {
+		baseRoot := t.TempDir()
+		const id = "ctr-stats-v1"
+		cpuDir := filepath.Join(baseRoot, "cpu,cpuacct", "rail", id)
+		memDir := filepath.Join(baseRoot, "memory", "rail", id)
+		if err := os.MkdirAll(cpuDir, 0o755); err != nil {
+			t.Fatalf("mkdir cpuDir: %v", err)
+		}
+		if err := os.MkdirAll(memDir, 0o755); err != nil {
+			t.Fatalf("mkdir memDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cpuDir, "cpuacct.usage"), []byte("500000000\n"), 0o644); err != nil {
+			t.Fatalf("write cpuacct.usage: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(memDir, "memory.usage_in_bytes"), []byte("33554432\n"), 0o644); err != nil {
+			t.Fatalf("write memory.usage_in_bytes: %v", err)
+		}
+		// Linux 内核未限制 memory.limit_in_bytes 时常见超大哨兵值（>= 1<<60，甚至 uint64 范围），不应溢出报错。
+		if err := os.WriteFile(filepath.Join(memDir, "memory.limit_in_bytes"), []byte("9223372036854771712\n"), 0o644); err != nil {
+			t.Fatalf("write memory.limit_in_bytes: %v", err)
+		}
+
+		mgr, err := NewCgroupManager(baseRoot, "rail")
+		if err != nil {
+			t.Fatalf("NewCgroupManager: %v", err)
+		}
+		got, err := mgr.ReadStats(id)
+		if err != nil {
+			t.Fatalf("ReadStats v1: %v", err)
+		}
+		want := CgroupStats{
+			CPUUsageNanos:    500_000_000,
+			MemoryBytes:      33554432,
+			MemoryLimitBytes: 0,
+			PidsCurrent:      0,
+			PidsLimit:        0,
+		}
+		if got != want {
+			t.Fatalf("ReadStats v1 = %+v, want %+v", got, want)
+		}
+
+		// 验证高于 MaxInt64 的 uint64 内存上限同样安全归一化为 0 而非 ParseInt 溢出错误。
+		if err := os.WriteFile(filepath.Join(memDir, "memory.limit_in_bytes"), []byte("18446744073709551615\n"), 0o644); err != nil {
+			t.Fatalf("write uint64 max memory.limit_in_bytes: %v", err)
+		}
+		gotUintMax, err := mgr.ReadStats(id)
+		if err != nil {
+			t.Fatalf("ReadStats v1 uint64 max: %v", err)
+		}
+		if gotUintMax.MemoryLimitBytes != 0 {
+			t.Fatalf("expected uint64 max memory limit normalized to 0, got %d", gotUintMax.MemoryLimitBytes)
+		}
+
+		if err := mgr.AttachPID(id, 5678); err != nil {
+			t.Fatalf("AttachPID v1: %v", err)
+		}
+		if pidStr := readTrimmedFile(t, filepath.Join(cpuDir, "cgroup.procs")); pidStr != "5678" {
+			t.Fatalf("v1 cpu cgroup.procs = %q, want %q", pidStr, "5678")
+		}
+		if pidStr := readTrimmedFile(t, filepath.Join(memDir, "cgroup.procs")); pidStr != "5678" {
+			t.Fatalf("v1 memory cgroup.procs = %q, want %q", pidStr, "5678")
+		}
+	})
+
+	t.Run("missing container returns ErrNotExist and AttachPID validates args", func(t *testing.T) {
+		baseRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(baseRoot, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o644); err != nil {
+			t.Fatalf("write cgroup.controllers: %v", err)
+		}
+		mgr, err := NewCgroupManager(baseRoot, "rail")
+		if err != nil {
+			t.Fatalf("NewCgroupManager: %v", err)
+		}
+		if _, err := mgr.ReadStats("does-not-exist"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ReadStats missing err = %v, want os.ErrNotExist", err)
+		}
+		for _, badID := range []string{"", "../escape", "a/b", "foo..bar"} {
+			if err := mgr.AttachPID(badID, 123); err == nil {
+				t.Fatalf("AttachPID should reject containerID %q", badID)
+			}
+			if _, err := mgr.ReadStats(badID); err == nil {
+				t.Fatalf("ReadStats should reject containerID %q", badID)
+			}
+		}
+		for _, badPID := range []int{0, -1, -99} {
+			if err := mgr.AttachPID("valid-ctr", badPID); err == nil {
+				t.Fatalf("AttachPID should reject pid=%d", badPID)
+			}
+		}
+	})
+}

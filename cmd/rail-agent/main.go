@@ -20,12 +20,18 @@ import (
 )
 
 func main() {
-	// 必须在 flag.Parse() 之前检测容器自举哨兵参数：
-	// LinuxDriver 会 re-exec /proc/self/exe __container-init__ 拉起隔离命名空间内的 PID 1，
-	// 若误入正常 flag 解析流程将破坏双管道握手。
-	if len(os.Args) > 1 && os.Args[1] == linux.InitSentinel {
-		linux.RunContainerInit()
-		return
+	// 必须在 flag.Parse() 之前检测容器自举与 Exec 哨兵参数：
+	// LinuxDriver 会 re-exec /proc/self/exe 拉起隔离命名空间内的 PID 1 或执行命令，
+	// 若误入正常 flag 解析流程将破坏管道握手。
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case linux.InitSentinel:
+			linux.RunContainerInit()
+			return
+		case linux.ExecSentinel:
+			linux.RunContainerExec()
+			return
+		}
 	}
 
 	nodeID := flag.String("node-id", "", "节点唯一标识（为空时默认回退到主机名）")

@@ -52,6 +52,8 @@ type Config struct {
 type linuxContainer struct {
 	status       runtime.RuntimeStatus
 	containerDir string
+	workDir      string            // 容器配置的默认工作目录（为空时 Exec 切换至 "/"）
+	env          map[string]string // 容器显式声明的环境变量副本，供 Exec 复用且不泄漏宿主机环境
 	pgid         int
 	sigMu        sync.Mutex // 串行化 cmd.Wait() 回收与向 -pgid 发信号，防止回收后向内核复用的 PGID 误发信号
 	reaped       bool       // 主进程已完成 cmd.Wait() 回收后置为 true（早于耗时的网络/cgroup/IO 清理）
@@ -60,6 +62,9 @@ type linuxContainer struct {
 	removeDone   chan struct{} // 本轮销毁尝试结束（无论成败）后关闭，用于唤醒等待中的并发 Remove
 	done         chan struct{} // 进程回收、网络/cgroup 销毁且状态更新完成后关闭
 	logs         *logBuffer
+	prevCPUNanos uint64
+	prevSampleAt time.Time
+	hasCPUSample bool
 }
 
 // Driver 基于 Linux Namespace（UTS/PID/Mount/IPC/Net）、pivot_root、Cgroup v1/v2 与 Netlink/TCP 代理
@@ -67,19 +72,20 @@ type linuxContainer struct {
 type Driver struct {
 	mu         sync.Mutex
 	stateDir   string
-	cgroup     *FSGroupManager
+	cgroup     CgroupManager
 	network    *NetworkManager
 	pidsMax    int64
 	initExe    string
 	logCap     int
 	containers map[string]*linuxContainer
 
-	// 以下可选钩子仅用于无特权单测注入权限判断、进程属性、网络清理、信号发送与 waitid 行为，生产路径均为 nil。
+	// 以下可选钩子仅用于无特权单测注入权限判断、进程属性、网络清理、信号发送、waitid 与 exec 计划，生产路径均为 nil。
 	hasPrivilegesFn    func() bool
 	buildSysProcAttrFn func() *syscall.SysProcAttr
 	teardownNetworkFn  func(id string) error
 	signalPGIDFn       func(pgid int, sig syscall.Signal) error
 	waitMainProcessFn  func(pid int) error
+	execCmdFn          func(pid int, workDir string, command []string, env map[string]string) (*execPlan, error)
 }
 
 // NewDriver 初始化 LinuxDriver 及其 Cgroup/Network 管理器，并确保 StateDir 存在。
@@ -192,6 +198,8 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 			UpdatedAt: time.Now(),
 		},
 		containerDir: containerDir,
+		workDir:      spec.WorkDir,
+		env:          cloneEnvMap(spec.Env),
 		done:         make(chan struct{}),
 		logs:         newLogBuffer(d.logCap),
 	}
@@ -683,6 +691,445 @@ func (d *Driver) StreamLogs(ctx context.Context, id string, follow bool) (<-chan
 		return nil, fmt.Errorf("%w: %s", runtime.ErrContainerNotFound, id)
 	}
 	return entry.logs.Stream(ctx, follow), nil
+}
+
+// Stats 通过 CgroupManager.ReadStats 采集指定容器的 CPU/内存/PID 指标并基于相邻样本计算 CPUPercent。
+// 锁外执行文件读取以避免阻塞生命周期操作；容器已退出或 cgroup 在采样途中消失时返回零 CPUPercent 快照。
+func (d *Driver) Stats(ctx context.Context, id string) (domain.ContainerStats, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.ContainerStats{}, err
+	}
+
+	d.mu.Lock()
+	entry, exists := d.containers[id]
+	if !exists {
+		d.mu.Unlock()
+		return domain.ContainerStats{}, fmt.Errorf("%w: %s", runtime.ErrContainerNotFound, id)
+	}
+	epoch := entry.status.Epoch
+	running := !entry.exited && entry.status.State == runtime.StateRunning
+	cg := d.cgroup
+	d.mu.Unlock()
+
+	now := time.Now()
+	zeroStats := domain.ContainerStats{
+		ContainerID: id,
+		Epoch:       epoch,
+		CollectedAt: now,
+	}
+	if !running {
+		return zeroStats, nil
+	}
+
+	cgStats, err := cg.ReadStats(id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return zeroStats, nil
+		}
+		return domain.ContainerStats{}, fmt.Errorf("read cgroup stats for %s: %w", id, err)
+	}
+
+	var cpuPercent float64
+	d.mu.Lock()
+	if d.containers[id] != entry || entry.exited {
+		d.mu.Unlock()
+		return zeroStats, nil
+	}
+	// 首样本、时间未推进或计数器回退时将 CPUPercent 置 0，避免除零或异常负值尖峰。
+	if entry.hasCPUSample {
+		dt := now.Sub(entry.prevSampleAt)
+		if dt > 0 && cgStats.CPUUsageNanos >= entry.prevCPUNanos {
+			cpuPercent = float64(cgStats.CPUUsageNanos-entry.prevCPUNanos) / float64(dt.Nanoseconds()) * 100.0
+		}
+	}
+	// 仅在首次采样或采样时间不早于现有基线时推进基线，防止并发 Stats 中晚入锁的旧样本导致基线回退。
+	if !entry.hasCPUSample || !now.Before(entry.prevSampleAt) {
+		entry.prevCPUNanos = cgStats.CPUUsageNanos
+		entry.prevSampleAt = now
+		entry.hasCPUSample = true
+	}
+	d.mu.Unlock()
+
+	return domain.ContainerStats{
+		ContainerID:      id,
+		Epoch:            epoch,
+		CPUUsageNanos:    cgStats.CPUUsageNanos,
+		CPUPercent:       cpuPercent,
+		MemoryBytes:      cgStats.MemoryBytes,
+		MemoryLimitBytes: cgStats.MemoryLimitBytes,
+		PidsCurrent:      cgStats.PidsCurrent,
+		PidsLimit:        cgStats.PidsLimit,
+		CollectedAt:      now,
+	}, nil
+}
+
+// Exec 进入运行中容器的命名空间执行命令，支持非 TTY 管道与 Linux PTY 模式。
+// CGO 构建路径通过 syncPipe 确保 cgroup.AttachPID 先于 setns/fork 生效；
+// !cgo 构建路径回退至 nsenter 并在启动后尽力 AttachPID。
+func (d *Driver) Exec(ctx context.Context, id string, opts runtime.ExecOptions) (int, error) {
+	d.mu.Lock()
+	entry, exists := d.containers[id]
+	if !exists {
+		d.mu.Unlock()
+		return -1, fmt.Errorf("%w: %s", runtime.ErrContainerNotFound, id)
+	}
+	if entry.exited || entry.status.State != runtime.StateRunning {
+		d.mu.Unlock()
+		return -1, fmt.Errorf("%w: %s", runtime.ErrContainerNotRunning, id)
+	}
+	pid := entry.status.Pid
+	baseEnv := cloneEnvMap(entry.env)
+	workDir := entry.workDir
+	cg := d.cgroup
+	d.mu.Unlock()
+
+	if len(opts.Command) == 0 || strings.TrimSpace(opts.Command[0]) == "" {
+		return -1, fmt.Errorf("exec command must not be empty")
+	}
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+	if pid <= 0 {
+		return -1, fmt.Errorf("%w: %s (invalid pid %d)", runtime.ErrContainerNotRunning, id, pid)
+	}
+	if !d.hasContainerPrivileges() {
+		return -1, fmt.Errorf("linux driver exec requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
+	}
+
+	if opts.WorkDir != "" {
+		workDir = opts.WorkDir
+	}
+	mergedEnv := mergeEnvMap(baseEnv, opts.Env)
+
+	var plan *execPlan
+	var err error
+	if d.execCmdFn != nil {
+		plan, err = d.execCmdFn(pid, workDir, opts.Command, mergedEnv)
+	} else {
+		plan, err = buildExecPlan(d.initExe, pid, workDir, opts.Command, mergedEnv)
+	}
+	if err != nil {
+		return -1, err
+	}
+	cmd := plan.cmd
+
+	var (
+		stdinR       *os.File
+		stdinW       *os.File
+		master       *os.File
+		slave        *os.File
+		masterMu     sync.Mutex
+		masterClosed bool
+	)
+	closeMaster := func() {
+		if master == nil {
+			return
+		}
+		masterMu.Lock()
+		if !masterClosed {
+			masterClosed = true
+			_ = master.Close()
+		}
+		masterMu.Unlock()
+	}
+
+	if opts.TTY {
+		master, slave, err = runtime.OpenPTY(opts.Rows, opts.Cols)
+		if err != nil {
+			plan.pipes.closeAll()
+			return -1, err
+		}
+		cmd.Stdin = slave
+		cmd.Stdout = slave
+		cmd.Stderr = slave
+		// Setsid + Setctty + Ctty:0 让辅助进程及后续 fork 出的孙进程共享该控制终端以支持 Ctrl-C/SIGWINCH。
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Setsid:  true,
+			Setctty: true,
+			Ctty:    0,
+		}
+	} else {
+		if opts.Stdin != nil {
+			stdinR, stdinW, err = os.Pipe()
+			if err != nil {
+				plan.pipes.closeAll()
+				return -1, fmt.Errorf("create exec stdin pipe: %w", err)
+			}
+			cmd.Stdin = stdinR
+		}
+		cmd.Stdout = opts.Stdout
+		cmd.Stderr = opts.Stderr
+		// WaitDelay 兜底脱离进程组的孙进程占用 stdout/stderr 写端导致 Wait 永久阻塞。
+		cmd.WaitDelay = 200 * time.Millisecond
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
+
+	if err := cmd.Start(); err != nil {
+		closeIfNotNil(stdinR)
+		closeIfNotNil(stdinW)
+		closeIfNotNil(slave)
+		closeMaster()
+		plan.pipes.closeAll()
+		return -1, fmt.Errorf("start exec helper for %s: %w", id, err)
+	}
+	plan.pipes.closeChildEnds()
+	closeIfNotNil(stdinR)
+	closeIfNotNil(slave)
+
+	execPgid := cmd.Process.Pid
+	stopCtx := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-ctx.Done():
+			_ = signalProcessGroup(execPgid, syscall.SIGKILL)
+			closeMaster()
+		case <-stopCtx:
+		}
+	}()
+
+	var resizeWG sync.WaitGroup
+	if opts.TTY && opts.ResizeCh != nil {
+		resizeWG.Add(1)
+		go func() {
+			defer resizeWG.Done()
+			for {
+				select {
+				case sz, ok := <-opts.ResizeCh:
+					if !ok {
+						return
+					}
+					// 用 masterMu 串行化 SetPTYWinsize 与 closeMaster，防止关闭并发导致 ioctl 误操作被复用的 fd；
+					// 通过 SyscallConn().Control 获取 fd，避免调用 master.Fd() 将非阻塞 /dev/ptmx 退回阻塞模式。
+					masterMu.Lock()
+					if !masterClosed && (sz.Rows > 0 || sz.Cols > 0) {
+						if raw, ctrlErr := master.SyscallConn(); ctrlErr == nil {
+							_ = raw.Control(func(fd uintptr) {
+								_ = runtime.SetPTYWinsize(fd, sz.Rows, sz.Cols)
+							})
+						}
+					}
+					masterMu.Unlock()
+				case <-stopCtx:
+					return
+				}
+			}
+		}()
+	}
+
+	var outDone chan struct{}
+	if opts.TTY {
+		outDone = make(chan struct{})
+		go func() {
+			defer close(outDone)
+			copyPTYOutput(opts.Stdout, master)
+		}()
+		if opts.Stdin != nil {
+			// 按 ExecOptions.Stdin 契约，调用方须在 Exec 结束或 ctx 取消时关闭/打断阻塞 Reader，防止拷贝协程滞留。
+			go func() {
+				_, _ = io.Copy(master, opts.Stdin)
+			}()
+		}
+	} else if stdinW != nil {
+		go func() {
+			defer stdinW.Close()
+			_, _ = io.Copy(stdinW, opts.Stdin)
+		}()
+	}
+
+	var cfgDone chan error
+	if plan.pipes != nil {
+		cfgDone = make(chan error, 1)
+		go func() {
+			_, writeErr := plan.pipes.cfgW.Write(plan.cfgBytes)
+			closeErr := plan.pipes.cfgW.Close()
+			if writeErr != nil {
+				cfgDone <- writeErr
+				return
+			}
+			cfgDone <- closeErr
+		}()
+	}
+
+	syncClosed := false
+	closeSyncW := func() error {
+		if plan.pipes == nil || syncClosed {
+			return nil
+		}
+		syncClosed = true
+		return plan.pipes.syncW.Close()
+	}
+
+	var readyCh chan error
+	abortHelper := func() {
+		_ = signalProcessGroup(execPgid, syscall.SIGKILL)
+		_ = closeSyncW()
+		if plan.pipes != nil {
+			closeIfNotNil(plan.pipes.readyR)
+		}
+		if readyCh != nil {
+			<-readyCh
+		}
+		if cfgDone != nil {
+			<-cfgDone
+		}
+		_ = cmd.Wait()
+		if outDone != nil {
+			timer := time.NewTimer(ioDrainTimeout)
+			select {
+			case <-outDone:
+				timer.Stop()
+			case <-timer.C:
+				closeMaster()
+				<-outDone
+			}
+		}
+		closeMaster()
+		close(stopCtx)
+		<-cancelDone
+		resizeWG.Wait()
+	}
+
+	if err := cg.AttachPID(id, execPgid); err != nil {
+		// AttachPID 失败必须中止辅助进程且绝不放行 syncPipe，避免 Exec 进程逃逸容器资源限额。
+		abortHelper()
+		return -1, fmt.Errorf("attach exec pid %d to cgroup %s: %w", execPgid, id, err)
+	}
+
+	if plan.needsSync && plan.pipes != nil {
+		if err := ctx.Err(); err != nil {
+			abortHelper()
+			return -1, err
+		}
+		if _, err := plan.pipes.syncW.Write([]byte("1")); err != nil {
+			abortHelper()
+			return -1, fmt.Errorf("signal exec helper for %s: %w", id, err)
+		}
+		if err := closeSyncW(); err != nil {
+			abortHelper()
+			return -1, fmt.Errorf("close exec sync pipe for %s: %w", id, err)
+		}
+
+		readyCh = make(chan error, 1)
+		go func() {
+			readyCh <- readReadyError(plan.pipes.readyR)
+		}()
+
+		var cfgErr error
+		for cfgDone != nil || readyCh != nil {
+			select {
+			case readyErr := <-readyCh:
+				readyCh = nil
+				if readyErr != nil {
+					abortHelper()
+					return -1, readyErr
+				}
+			case err := <-cfgDone:
+				cfgDone = nil
+				cfgErr = err
+			case <-ctx.Done():
+				abortHelper()
+				return -1, ctx.Err()
+			}
+		}
+		closeIfNotNil(plan.pipes.readyR)
+		if cfgErr != nil {
+			abortHelper()
+			return -1, fmt.Errorf("write exec config for %s: %w", id, cfgErr)
+		}
+	} else if plan.pipes != nil {
+		_ = closeSyncW()
+		if cfgDone != nil {
+			<-cfgDone
+		}
+		closeIfNotNil(plan.pipes.readyR)
+	}
+
+	if err := waitMainProcessWithoutReaping(execPgid); err == nil {
+		// 趁主进程仍为僵尸态清理同进程组残余孙进程，防止 pgid 复用误杀。
+		_ = signalProcessGroup(execPgid, syscall.SIGKILL)
+	}
+	waitErr := cmd.Wait()
+
+	if outDone != nil {
+		drainTimer := time.NewTimer(ioDrainTimeout)
+		select {
+		case <-outDone:
+			drainTimer.Stop()
+		case <-drainTimer.C:
+			closeMaster()
+			<-outDone
+		}
+	}
+
+	closeMaster()
+	close(stopCtx)
+	<-cancelDone
+	resizeWG.Wait()
+
+	return execResult(ctx, cmd, waitErr)
+}
+
+func execResult(ctx context.Context, cmd *exec.Cmd, waitErr error) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+	if waitErr == nil {
+		if cmd.ProcessState != nil {
+			return cmd.ProcessState.ExitCode(), nil
+		}
+		return 0, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		return exitErr.ExitCode(), nil
+	}
+	return -1, waitErr
+}
+
+// copyPTYOutput 持续排空 PTY master；Linux 在最后一个 slave 关闭时会返回 EIO 而非 io.EOF，需视为正常结束。
+func copyPTYOutput(dst io.Writer, master *os.File) {
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := master.Read(buf)
+		if n > 0 && dst != nil {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, syscall.EIO) {
+				return
+			}
+			return
+		}
+	}
+}
+
+func cloneEnvMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(src))
+	for k, v := range src {
+		cp[k] = v
+	}
+	return cp
+}
+
+func mergeEnvMap(base, overlay map[string]string) map[string]string {
+	if len(base) == 0 && len(overlay) == 0 {
+		return nil
+	}
+	merged := make(map[string]string, len(base)+len(overlay))
+	for k, v := range base {
+		merged[k] = v
+	}
+	for k, v := range overlay {
+		merged[k] = v
+	}
+	return merged
 }
 
 type containerPipes struct {

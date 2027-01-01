@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"net/http"
@@ -81,5 +82,22 @@ func TestAllocateAndTouch(t *testing.T) {
 	}
 	if !strings.HasPrefix(buildInfoLine(1, "h", nil, nil), "PID=1 HOSTNAME=h ROOT= ENV=") {
 		t.Fatalf("empty slices should format cleanly")
+	}
+}
+
+func TestRunEcho(t *testing.T) {
+	t.Setenv("ECHO_TEST_KEY", "echo-value")
+
+	var out bytes.Buffer
+	code, err := runEcho(strings.NewReader("ping-exec\nlast-line"), &out, []string{"ECHO_TEST_KEY", "  "}, 5)
+	if err != nil {
+		t.Fatalf("runEcho failed: %v", err)
+	}
+	if code != 5 {
+		t.Fatalf("runEcho code = %d, want 5", code)
+	}
+	want := "ECHO:ping-exec\nECHO:last-line\nENV:ECHO_TEST_KEY=echo-value\n"
+	if out.String() != want {
+		t.Fatalf("runEcho output:\n got: %q\nwant: %q", out.String(), want)
 	}
 }

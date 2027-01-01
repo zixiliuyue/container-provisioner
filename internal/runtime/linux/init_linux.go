@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -20,11 +21,20 @@ const (
 	// InitSentinel 是 rail-agent re-exec 自举时约定的首参数哨兵值，
 	// main() 与测试 TestMain 必须在 flag 解析前检测并转入 RunContainerInit。
 	InitSentinel = "__container-init__"
+	// ExecSentinel 是 rail-agent CGO nsexec 进入目标容器命名空间后约定的首参数哨兵值，
+	// main() 与测试 TestMain 必须在 flag 解析前检测并转入 RunContainerExec。
+	ExecSentinel = "__container-exec__"
 
 	// exec.Cmd.ExtraFiles 按索引依次映射到子进程 fd 3、4、5。
 	initSyncFD   = 3
 	initConfigFD = 4
 	initReadyFD  = 5
+
+	// exec 辅助子进程复用相同的 ExtraFiles 布局：fd 3 为 C 构造函数等待的同步放行端，
+	// fd 4 为 JSON execConfig 读端，fd 5 为 CLOEXEC 就绪/错误回传端。
+	execSyncFD   = 3
+	execConfigFD = 4
+	execReadyFD  = 5
 
 	// Linux capability 位偏移（定义于 linux/capability.h）。
 	capNetAdminBit   = 12
@@ -45,6 +55,69 @@ type initConfig struct {
 	Args      []string          `json:"args"`
 	Env       map[string]string `json:"env"`
 	WorkDir   string            `json:"work_dir"`
+}
+
+// execConfig 通过独立匿名管道（fd 4）传递进入命名空间后的 Exec 参数，避免环境变量长度或 ARG_MAX 限制。
+type execConfig struct {
+	Command []string          `json:"command"`
+	Env     map[string]string `json:"env"`
+	WorkDir string            `json:"work_dir"`
+}
+
+// execPipes 管理 Exec CGO 辅助握手所需的 3 组匿名管道。
+type execPipes struct {
+	syncR  *os.File
+	syncW  *os.File
+	cfgR   *os.File
+	cfgW   *os.File
+	readyR *os.File
+	readyW *os.File
+}
+
+// execPlan 封装 CGO（nsexec）与非 CGO（nsenter）两种构建路径共用的启动计划。
+type execPlan struct {
+	cmd       *exec.Cmd
+	pipes     *execPipes
+	cfgBytes  []byte
+	needsSync bool
+}
+
+func openExecPipes() (*execPipes, error) {
+	p := &execPipes{}
+	var err error
+	if p.syncR, p.syncW, err = os.Pipe(); err != nil {
+		return nil, fmt.Errorf("create exec sync pipe: %w", err)
+	}
+	if p.cfgR, p.cfgW, err = os.Pipe(); err != nil {
+		p.closeAll()
+		return nil, fmt.Errorf("create exec config pipe: %w", err)
+	}
+	if p.readyR, p.readyW, err = os.Pipe(); err != nil {
+		p.closeAll()
+		return nil, fmt.Errorf("create exec ready pipe: %w", err)
+	}
+	return p, nil
+}
+
+func (p *execPipes) closeChildEnds() {
+	if p == nil {
+		return
+	}
+	closeIfNotNil(p.syncR)
+	closeIfNotNil(p.cfgR)
+	closeIfNotNil(p.readyW)
+}
+
+func (p *execPipes) closeAll() {
+	if p == nil {
+		return
+	}
+	closeIfNotNil(p.syncR)
+	closeIfNotNil(p.syncW)
+	closeIfNotNil(p.cfgR)
+	closeIfNotNil(p.cfgW)
+	closeIfNotNil(p.readyR)
+	closeIfNotNil(p.readyW)
 }
 
 // HasContainerPrivileges 实时解析 /proc/self/status 的 CapEff 位掩码，
@@ -151,6 +224,52 @@ func RunContainerInit() {
 	argv = append(argv, cfg.Args...)
 
 	if err := syscall.Exec(execPath, argv, envSlice); err != nil {
+		failInit(readyFile, fmt.Sprintf("exec %s: %v", execPath, err))
+	}
+}
+
+// RunContainerExec 在 CGO C 构造函数完成 setns(ipc/uts/net/pid/mnt) 与 fork 后接管孙进程，永不返回：
+//  1. 恢复 configFD（fd 4）与 readyFD（fd 5）的 CLOEXEC（fd 3 已由 C 构造函数关闭），
+//     确保 syscall.Exec 成功时内核原子关闭 readyFD 并向父进程传递 0 字节 EOF；
+//  2. 读取 JSON execConfig，切换容器内 WorkDir（默认 "/"），构造隔离环境变量；
+//  3. 在容器 rootfs 视角下解析目标命令并执行 syscall.Exec；任一步失败均经 readyFD 回传根因文本。
+func RunContainerExec() {
+	runtime.LockOSThread()
+
+	syscall.CloseOnExec(execConfigFD)
+	syscall.CloseOnExec(execReadyFD)
+
+	cfgFile := os.NewFile(uintptr(execConfigFD), "exec-config")
+	readyFile := os.NewFile(uintptr(execReadyFD), "exec-ready")
+
+	rawCfg, err := io.ReadAll(cfgFile)
+	_ = cfgFile.Close()
+	if err != nil {
+		failInit(readyFile, fmt.Sprintf("read exec config: %v", err))
+	}
+	var cfg execConfig
+	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+		failInit(readyFile, fmt.Sprintf("decode exec config: %v", err))
+	}
+	if len(cfg.Command) == 0 || strings.TrimSpace(cfg.Command[0]) == "" {
+		failInit(readyFile, "exec config missing command")
+	}
+
+	targetDir := cfg.WorkDir
+	if targetDir == "" {
+		targetDir = "/"
+	}
+	if err := os.Chdir(targetDir); err != nil {
+		failInit(readyFile, fmt.Sprintf("chdir %q: %v", targetDir, err))
+	}
+
+	envSlice, pathVal := buildInitEnv(cfg.Env)
+	execPath, err := resolveExecutable(cfg.Command[0], pathVal)
+	if err != nil {
+		failInit(readyFile, err.Error())
+	}
+
+	if err := syscall.Exec(execPath, cfg.Command, envSlice); err != nil {
 		failInit(readyFile, fmt.Sprintf("exec %s: %v", execPath, err))
 	}
 }

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -22,11 +24,24 @@ const (
 )
 
 func main() {
-	mode := flag.String("mode", "info", "运行模式：info | serve | exit | alloc")
+	mode := flag.String("mode", "info", "运行模式：info | serve | exit | alloc | echo")
 	addr := flag.String("addr", ":8080", "serve 模式监听地址")
-	code := flag.Int("code", 0, "exit 模式退出码")
+	code := flag.Int("code", 0, "exit / echo 模式退出码")
 	mb := flag.Int64("mb", 0, "alloc 模式申请并触碰的内存大小（MiB）")
+	envKeys := flag.String("env", "", "echo 模式输出的环境变量键列表（逗号分隔）")
 	flag.Parse()
+
+	if *mode == "echo" {
+		exitCode, err := runEcho(os.Stdin, os.Stdout, parseEnvKeys(*envKeys), *code)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "testworkload error: %v\n", err)
+			os.Exit(1)
+		}
+		if exitCode != 0 {
+			os.Exit(exitCode)
+		}
+		return
+	}
 
 	if err := run(*mode, *addr, *code, *mb); err != nil {
 		fmt.Fprintf(os.Stderr, "testworkload error: %v\n", err)
@@ -46,8 +61,48 @@ func run(mode, addr string, code int, mb int64) error {
 	case "alloc":
 		return runAlloc(mb)
 	default:
-		return fmt.Errorf("unsupported mode %q (expected info, serve, exit, alloc)", mode)
+		return fmt.Errorf("unsupported mode %q (expected info, serve, exit, alloc, echo)", mode)
 	}
+}
+
+func parseEnvKeys(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		k := strings.TrimSpace(p)
+		if k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// runEcho 逐行读取 r 并输出 ECHO:<line>（EOF 前无换行同样输出），
+// 再按传入键列表输出 ENV:<KEY>=<VALUE>，最后返回指定退出码供 Exec 测试校验。
+func runEcho(r io.Reader, w io.Writer, envKeys []string, code int) (int, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		if _, err := fmt.Fprintf(w, "ECHO:%s\n", scanner.Text()); err != nil {
+			return 1, fmt.Errorf("write echo line: %w", err)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return 1, fmt.Errorf("read echo stdin: %w", err)
+	}
+	for _, rawKey := range envKeys {
+		key := strings.TrimSpace(rawKey)
+		if key == "" {
+			continue
+		}
+		if _, err := fmt.Fprintf(w, "ENV:%s=%s\n", key, os.Getenv(key)); err != nil {
+			return 1, fmt.Errorf("write echo env: %w", err)
+		}
+	}
+	return code, nil
 }
 
 // buildInfoLine 生成确定性排序的运行时自检摘要，便于端到端测试断言 PID/hostname/rootfs/env 隔离结果。

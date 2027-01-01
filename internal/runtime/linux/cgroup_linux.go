@@ -35,7 +35,10 @@ var (
 	// 仅在非真实 cgroupfs 的普通目录（如 t.TempDir() 模拟环境）遇到 ENOTEMPTY 时按白名单清理这些常规控制文件。
 	knownControlFiles = map[string]struct{}{
 		"cpu.max":               {},
+		"cpu.stat":              {},
+		"cpuacct.usage":         {},
 		"memory.max":            {},
+		"pids.current":          {},
 		"pids.max":              {},
 		"cgroup.procs":          {},
 		"memory.current":        {},
@@ -45,7 +48,19 @@ var (
 		"memory.usage_in_bytes": {},
 		"tasks":                 {},
 	}
+	// Linux cgroup v1 未设内存上限时内核写入 PAGE_COUNTER_MAX 对齐后的超大哨兵值（通常 >= 1<<60）。
+	unlimitedV1MemoryThreshold = uint64(1) << 60
 )
+
+// CgroupStats 表示从 cgroup v1/v2 控制文件读取的瞬时资源用量与限额快照。
+// 限额字段为 0 表示未限制（如 v2 "max" 或 v1 内核超大哨兵值）或当前宿主机未启用对应控制器。
+type CgroupStats struct {
+	CPUUsageNanos    uint64
+	MemoryBytes      int64
+	MemoryLimitBytes int64
+	PidsCurrent      int64
+	PidsLimit        int64
+}
 
 // CgroupVersion 标识宿主机 cgroup 挂载层级版本（v1 多子系统层级或 v2 统一层级）。
 type CgroupVersion string
@@ -67,6 +82,10 @@ type CgroupManager interface {
 	Destroy(containerID string) error
 	// ReadMemoryUsage 读取容器当前内存占用字节数。
 	ReadMemoryUsage(containerID string) (int64, error)
+	// ReadStats 读取容器 CPU 累计纳秒、内存用量/上限及 PID 用量/上限快照。
+	ReadStats(containerID string) (CgroupStats, error)
+	// AttachPID 将运行中的辅助/Exec 进程迁入目标容器已存在的 cgroup，确保共享 CPU/内存/PID 限额。
+	AttachPID(containerID string, pid int) error
 }
 
 // FSGroupManager 基于 sysfs 目录读写实现自适应 Cgroup v1/v2 资源限额管理。
@@ -217,6 +236,295 @@ func (m *FSGroupManager) ReadMemoryUsage(containerID string) (int64, error) {
 	return val, nil
 }
 
+// ReadStats 按探测到的 cgroup 版本采集 CPU 累计纳秒、内存当前值/上限与 PID 当前值/上限：
+//   - v2 读取统一目录下的 cpu.stat（usage_usec * 1000）、memory.current/max 与 pids.current/max；
+//   - v1 兼容 cpu,cpuacct 合并挂载目录，memory.limit_in_bytes 超大哨兵值与 "max" 归一化为 0，
+//     pids 控制器或对应目录缺失时优雅返回 0 而不报错。
+func (m *FSGroupManager) ReadStats(containerID string) (CgroupStats, error) {
+	if err := validateContainerID(containerID); err != nil {
+		return CgroupStats{}, err
+	}
+	if m.DetectVersion() == CgroupV2 {
+		return m.readStatsV2(containerID)
+	}
+	return m.readStatsV1(containerID)
+}
+
+func (m *FSGroupManager) readStatsV2(containerID string) (CgroupStats, error) {
+	parentDir := filepath.Join(m.baseRoot, m.groupPrefix)
+	groupDir := filepath.Join(parentDir, containerID)
+	if err := ensureDirectChild(parentDir, groupDir); err != nil {
+		return CgroupStats{}, err
+	}
+	// 先校验容器 cgroup 目录本身存在，保证容器已销毁时明确返回 os.ErrNotExist 供上层按零值收敛。
+	if _, err := os.Stat(groupDir); err != nil {
+		return CgroupStats{}, fmt.Errorf("stat v2 cgroup dir %s: %w", groupDir, err)
+	}
+
+	var stats CgroupStats
+	cpuNanos, err := readCPUStatUsageNanos(filepath.Join(groupDir, "cpu.stat"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return CgroupStats{}, err
+	}
+	stats.CPUUsageNanos = cpuNanos
+
+	memCur, err := readOptionalCgroupInt64(filepath.Join(groupDir, "memory.current"))
+	if err != nil {
+		return CgroupStats{}, err
+	}
+	stats.MemoryBytes = memCur
+
+	memMax, err := readOptionalCgroupLimit(filepath.Join(groupDir, "memory.max"), false)
+	if err != nil {
+		return CgroupStats{}, err
+	}
+	stats.MemoryLimitBytes = memMax
+
+	pidsCur, err := readOptionalCgroupInt64(filepath.Join(groupDir, "pids.current"))
+	if err != nil {
+		return CgroupStats{}, err
+	}
+	stats.PidsCurrent = pidsCur
+
+	pidsMax, err := readOptionalCgroupLimit(filepath.Join(groupDir, "pids.max"), false)
+	if err != nil {
+		return CgroupStats{}, err
+	}
+	stats.PidsLimit = pidsMax
+
+	return stats, nil
+}
+
+func (m *FSGroupManager) readStatsV1(containerID string) (CgroupStats, error) {
+	var stats CgroupStats
+	foundAny := false
+
+	// v1 的 cpuacct 常与 cpu 合并挂载（如 cpu,cpuacct），findV1ControllerDir 已支持按逗号 token 匹配。
+	cpuacctCtrl, err := m.findV1ControllerDir("cpuacct")
+	if err != nil {
+		return CgroupStats{}, fmt.Errorf("lookup v1 cpuacct controller: %w", err)
+	}
+	if cpuacctCtrl != "" {
+		parentDir := filepath.Join(cpuacctCtrl, m.groupPrefix)
+		groupDir := filepath.Join(parentDir, containerID)
+		if err := ensureDirectChild(parentDir, groupDir); err != nil {
+			return CgroupStats{}, err
+		}
+		if info, statErr := os.Stat(groupDir); statErr == nil && info.IsDir() {
+			foundAny = true
+			cpuUsage, readErr := readOptionalCgroupUint64(filepath.Join(groupDir, "cpuacct.usage"))
+			if readErr != nil {
+				return CgroupStats{}, readErr
+			}
+			stats.CPUUsageNanos = cpuUsage
+		} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return CgroupStats{}, fmt.Errorf("stat v1 cpuacct dir %s: %w", groupDir, statErr)
+		}
+	}
+
+	memCtrl, err := m.findV1ControllerDir("memory")
+	if err != nil {
+		return CgroupStats{}, fmt.Errorf("lookup v1 memory controller: %w", err)
+	}
+	if memCtrl != "" {
+		parentDir := filepath.Join(memCtrl, m.groupPrefix)
+		groupDir := filepath.Join(parentDir, containerID)
+		if err := ensureDirectChild(parentDir, groupDir); err != nil {
+			return CgroupStats{}, err
+		}
+		if info, statErr := os.Stat(groupDir); statErr == nil && info.IsDir() {
+			foundAny = true
+			memCur, readErr := readOptionalCgroupInt64(filepath.Join(groupDir, "memory.usage_in_bytes"))
+			if readErr != nil {
+				return CgroupStats{}, readErr
+			}
+			memLim, readErr := readOptionalCgroupLimit(filepath.Join(groupDir, "memory.limit_in_bytes"), true)
+			if readErr != nil {
+				return CgroupStats{}, readErr
+			}
+			stats.MemoryBytes = memCur
+			stats.MemoryLimitBytes = memLim
+		} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return CgroupStats{}, fmt.Errorf("stat v1 memory dir %s: %w", groupDir, statErr)
+		}
+	}
+
+	pidsCtrl, err := m.findV1ControllerDir("pids")
+	if err != nil {
+		return CgroupStats{}, fmt.Errorf("lookup v1 pids controller: %w", err)
+	}
+	// CentOS 7 等旧内核可能未启用 pids 控制器；缺失时优雅保留 PidsCurrent/PidsLimit 为 0。
+	if pidsCtrl != "" {
+		parentDir := filepath.Join(pidsCtrl, m.groupPrefix)
+		groupDir := filepath.Join(parentDir, containerID)
+		if err := ensureDirectChild(parentDir, groupDir); err != nil {
+			return CgroupStats{}, err
+		}
+		if info, statErr := os.Stat(groupDir); statErr == nil && info.IsDir() {
+			foundAny = true
+			pidsCur, readErr := readOptionalCgroupInt64(filepath.Join(groupDir, "pids.current"))
+			if readErr != nil {
+				return CgroupStats{}, readErr
+			}
+			pidsLim, readErr := readOptionalCgroupLimit(filepath.Join(groupDir, "pids.max"), false)
+			if readErr != nil {
+				return CgroupStats{}, readErr
+			}
+			stats.PidsCurrent = pidsCur
+			stats.PidsLimit = pidsLim
+		} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return CgroupStats{}, fmt.Errorf("stat v1 pids dir %s: %w", groupDir, statErr)
+		}
+	}
+
+	if !foundAny {
+		return CgroupStats{}, fmt.Errorf("cgroup v1 stats dirs for %s not found under %s: %w", containerID, m.baseRoot, os.ErrNotExist)
+	}
+	return stats, nil
+}
+
+// AttachPID 将指定存活 PID（必须 > 0）写入目标容器已有的 cgroup 进程列表；
+// v1 按已存在的 cpu/memory/pids 控制器逐个迁移（复写 cgroup.procs，必要时回退 tasks）。
+func (m *FSGroupManager) AttachPID(containerID string, pid int) error {
+	if err := validateContainerID(containerID); err != nil {
+		return err
+	}
+	if pid <= 0 {
+		return fmt.Errorf("pid must be positive, got %d", pid)
+	}
+
+	if m.DetectVersion() == CgroupV2 {
+		parentDir := filepath.Join(m.baseRoot, m.groupPrefix)
+		groupDir := filepath.Join(parentDir, containerID)
+		if err := ensureDirectChild(parentDir, groupDir); err != nil {
+			return err
+		}
+		if err := writePIDFile(groupDir, pid, false); err != nil {
+			return fmt.Errorf("attach pid %d to v2 cgroup %s: %w", pid, groupDir, err)
+		}
+		return nil
+	}
+
+	attached := 0
+	for _, controller := range []string{"cpu", "memory", "pids"} {
+		ctrlDir, err := m.findV1ControllerDir(controller)
+		if err != nil {
+			return fmt.Errorf("lookup v1 %s controller: %w", controller, err)
+		}
+		if ctrlDir == "" {
+			continue
+		}
+		parentDir := filepath.Join(ctrlDir, m.groupPrefix)
+		groupDir := filepath.Join(parentDir, containerID)
+		if err := ensureDirectChild(parentDir, groupDir); err != nil {
+			return err
+		}
+		info, statErr := os.Stat(groupDir)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("stat v1 %s group %s: %w", controller, groupDir, statErr)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("v1 %s group path %s is not a directory", controller, groupDir)
+		}
+		if err := writePIDFile(groupDir, pid, true); err != nil {
+			return fmt.Errorf("attach pid %d to v1 %s group %s: %w", pid, controller, groupDir, err)
+		}
+		attached++
+	}
+	if attached == 0 {
+		return fmt.Errorf("no cgroup v1 directories found for container %s under %s: %w", containerID, m.baseRoot, os.ErrNotExist)
+	}
+	return nil
+}
+
+func readCPUStatUsageNanos(path string) (uint64, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", path, err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "usage_usec" {
+			usec, parseErr := strconv.ParseUint(fields[1], 10, 64)
+			if parseErr != nil {
+				return 0, fmt.Errorf("parse usage_usec from %s (%q): %w", path, fields[1], parseErr)
+			}
+			if usec > math.MaxUint64/1000 {
+				return 0, fmt.Errorf("usage_usec %d overflows uint64 nanoseconds in %s", usec, path)
+			}
+			return usec * 1000, nil
+		}
+	}
+	return 0, fmt.Errorf("usage_usec not found in %s", path)
+}
+
+func readOptionalCgroupUint64(path string) (uint64, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read %s: %w", path, err)
+	}
+	s := strings.TrimSpace(string(raw))
+	val, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse uint64 from %s (%q): %w", path, s, err)
+	}
+	return val, nil
+}
+
+func readOptionalCgroupInt64(path string) (int64, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read %s: %w", path, err)
+	}
+	s := strings.TrimSpace(string(raw))
+	val, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse int64 from %s (%q): %w", path, s, err)
+	}
+	if val < 0 {
+		return 0, fmt.Errorf("invalid negative value %d in %s", val, path)
+	}
+	return val, nil
+}
+
+// readOptionalCgroupLimit 解析限额文件：
+// - "max" 直接返回 0（表示未限制）；
+// - 使用 ParseUint 避免 v1 内核无限制哨兵值（可能超过 MaxInt64，如 uint64 max）触发 ParseInt 溢出报错；
+// - v1 内存上限 >= 1<<60 或任意超过 MaxInt64 的值统一归一化为 0。
+func readOptionalCgroupLimit(path string, isV1Memory bool) (int64, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read %s: %w", path, err)
+	}
+	s := strings.TrimSpace(string(raw))
+	if s == "max" {
+		return 0, nil
+	}
+	val, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse limit from %s (%q): %w", path, s, err)
+	}
+	if isV1Memory && val >= unlimitedV1MemoryThreshold {
+		return 0, nil
+	}
+	if val > math.MaxInt64 {
+		return 0, nil
+	}
+	return int64(val), nil
+}
+
 type v1FileWrite struct {
 	name    string
 	content string
@@ -278,7 +586,7 @@ func (m *FSGroupManager) applyV2(containerID string, pid int, limits domain.Reso
 		}
 	}
 	if pid > 0 {
-		if err := os.WriteFile(filepath.Join(groupDir, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0o644); err != nil {
+		if err := writePIDFile(groupDir, pid, false); err != nil {
 			return fmt.Errorf("write v2 cgroup.procs: %w", err)
 		}
 	}
@@ -377,7 +685,7 @@ func (m *FSGroupManager) applyV1(containerID string, pid int, limits domain.Reso
 	// 防止前序控制器已绑定进程导致后续写入失败时真实 cgroup v1 的 os.Remove 返回 EBUSY 泄露。
 	if pid > 0 {
 		for i, groupDir := range groupDirs {
-			if err := writeV1Procs(groupDir, pid); err != nil {
+			if err := writePIDFile(groupDir, pid, true); err != nil {
 				return fmt.Errorf("attach pid %d to v1 %s group %s: %w", pid, plans[i].controller, groupDir, err)
 			}
 		}
@@ -494,14 +802,14 @@ func enableSubtreeControl(path string) {
 	}
 }
 
-// writeV1Procs 优先写入 cgroup.procs（按进程组 TGID 迁移整个进程）；
-// 若遇到极老内核缺失 cgroup.procs 等失败且目录内存在 tasks 文件，则回退写入 tasks。
-func writeV1Procs(groupDir string, pid int) error {
+// writePIDFile 优先写入 cgroup.procs（按进程组 TGID 迁移整个进程）；
+// 当 allowTasksFallback=true（cgroup v1）且遇到极老内核缺失 cgroup.procs 等失败并存在 tasks 文件时，回退写入 tasks。
+func writePIDFile(groupDir string, pid int, allowTasksFallback bool) error {
 	pidBytes := []byte(strconv.Itoa(pid))
 	procsPath := filepath.Join(groupDir, "cgroup.procs")
 	procsErr := os.WriteFile(procsPath, pidBytes, 0o644)
-	if procsErr == nil {
-		return nil
+	if procsErr == nil || !allowTasksFallback {
+		return procsErr
 	}
 
 	tasksPath := filepath.Join(groupDir, "tasks")

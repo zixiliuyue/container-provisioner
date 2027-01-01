@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -31,9 +32,15 @@ import (
 // TestMain 在特权测试触发 re-exec 自举时优先接管 __container-init__，
 // 避免子进程进入 go test 框架参数解析流程而破坏双管道握手。
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == InitSentinel {
-		RunContainerInit()
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case InitSentinel:
+			RunContainerInit()
+			return
+		case ExecSentinel:
+			RunContainerExec()
+			return
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -487,6 +494,33 @@ func TestLinuxDriverPrivilegedIsolation(t *testing.T) {
 	}
 	if !strings.Contains(body, "hostname="+serveID) || !strings.Contains(body, "pid=1") {
 		t.Fatalf("expected 200 OK body with hostname=%s pid=1, got %q", serveID, body)
+	}
+
+	// 2b. 在容器运行态验证 cgroup Stats 采样与命名空间 Exec（stdin/stdout/env/退出码 5）。
+	stats1, err := drv.Stats(ctx, serveID)
+	if err != nil {
+		t.Fatalf("Stats serve container failed: %v", err)
+	}
+	if stats1.ContainerID != serveID || stats1.CPUPercent < 0 || stats1.MemoryBytes <= 0 {
+		t.Fatalf("unexpected serve container stats: %+v", stats1)
+	}
+
+	var execOut, execErr bytes.Buffer
+	exitCode, err := drv.Exec(ctx, serveID, runtime.ExecOptions{
+		Command: []string{"/bin/app", "-mode=echo", "-code=5", "-env=EXEC_VAR"},
+		Env:     map[string]string{"EXEC_VAR": "inside-ns"},
+		Stdin:   strings.NewReader("ping-exec\n"),
+		Stdout:  &execOut,
+		Stderr:  &execErr,
+	})
+	if err != nil {
+		t.Fatalf("Exec in isolated namespace failed: %v (stderr=%q)", err, execErr.String())
+	}
+	if exitCode != 5 {
+		t.Fatalf("Exec exitCode = %d, want 5 (stdout=%q stderr=%q)", exitCode, execOut.String(), execErr.String())
+	}
+	if !strings.Contains(execOut.String(), "ECHO:ping-exec") || !strings.Contains(execOut.String(), "ENV:EXEC_VAR=inside-ns") {
+		t.Fatalf("unexpected Exec stdout: %q (stderr=%q)", execOut.String(), execErr.String())
 	}
 
 	if err := drv.Stop(ctx, serveID, 3*time.Second); err != nil {
@@ -1333,4 +1367,201 @@ func TestSignalIfAliveAndStopEntryGuards(t *testing.T) {
 			t.Fatal("expected entry.reaped to be true after ECHILD reap")
 		}
 	})
+}
+
+type stubCgroupManager struct {
+	mu          sync.Mutex
+	statsSeq    []CgroupStats
+	statsIdx    int
+	statsErr    error
+	attachErr   error
+	attachCalls []int
+	attachIDs   []string
+}
+
+func (s *stubCgroupManager) DetectVersion() CgroupVersion { return CgroupV2 }
+func (s *stubCgroupManager) Apply(string, int, domain.ResourceSpec, int64) error {
+	return nil
+}
+func (s *stubCgroupManager) Destroy(string) error { return nil }
+func (s *stubCgroupManager) ReadMemoryUsage(string) (int64, error) {
+	return 0, nil
+}
+func (s *stubCgroupManager) ReadStats(string) (CgroupStats, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.statsErr != nil {
+		return CgroupStats{}, s.statsErr
+	}
+	if len(s.statsSeq) == 0 {
+		return CgroupStats{}, nil
+	}
+	idx := s.statsIdx
+	if idx >= len(s.statsSeq) {
+		idx = len(s.statsSeq) - 1
+	}
+	s.statsIdx++
+	return s.statsSeq[idx], nil
+}
+func (s *stubCgroupManager) AttachPID(id string, pid int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.attachIDs = append(s.attachIDs, id)
+	s.attachCalls = append(s.attachCalls, pid)
+	return s.attachErr
+}
+
+func TestLinuxDriverStatsCalculationAndExitedZero(t *testing.T) {
+	ctx := context.Background()
+	drv, stateDir := newTestDriverForLifecycle(t)
+
+	if _, err := drv.Stats(ctx, "missing"); !errors.Is(err, runtime.ErrContainerNotFound) {
+		t.Fatalf("Stats(missing) err = %v, want ErrContainerNotFound", err)
+	}
+
+	stub := &stubCgroupManager{
+		statsSeq: []CgroupStats{
+			{CPUUsageNanos: 100_000_000, MemoryBytes: 1024, MemoryLimitBytes: 4096, PidsCurrent: 2, PidsLimit: 64},
+			{CPUUsageNanos: 120_000_000, MemoryBytes: 2048, MemoryLimitBytes: 4096, PidsCurrent: 3, PidsLimit: 64},
+		},
+	}
+	drv.cgroup = stub
+
+	const runID = "stats-running"
+	drv.mu.Lock()
+	drv.containers[runID] = &linuxContainer{
+		status: runtime.RuntimeStatus{
+			ID:        runID,
+			Epoch:     7,
+			State:     runtime.StateRunning,
+			Pid:       4242,
+			UpdatedAt: time.Now(),
+		},
+		containerDir: filepath.Join(stateDir, runID),
+		done:         make(chan struct{}),
+		logs:         newLogBuffer(8),
+	}
+	drv.mu.Unlock()
+
+	s1, err := drv.Stats(ctx, runID)
+	if err != nil {
+		t.Fatalf("first Stats failed: %v", err)
+	}
+	if s1.CPUPercent != 0 || s1.Epoch != 7 || s1.MemoryBytes != 1024 || s1.PidsCurrent != 2 {
+		t.Fatalf("unexpected first stats: %+v", s1)
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	s2, err := drv.Stats(ctx, runID)
+	if err != nil {
+		t.Fatalf("second Stats failed: %v", err)
+	}
+	if s2.CPUPercent <= 0 || s2.MemoryBytes != 2048 || s2.PidsCurrent != 3 || s2.CPUUsageNanos != 120_000_000 {
+		t.Fatalf("expected positive CPUPercent and updated metrics on second sample, got %+v", s2)
+	}
+
+	// 容器退出后必须返回零 CPUPercent，不因 cgroup 消失报错。
+	const exitID = "stats-exited"
+	seedExitedContainer(t, drv, stateDir, exitID)
+	stub.mu.Lock()
+	stub.statsErr = os.ErrNotExist
+	stub.mu.Unlock()
+
+	sExit, err := drv.Stats(ctx, exitID)
+	if err != nil {
+		t.Fatalf("Stats(exited) failed: %v", err)
+	}
+	if sExit.CPUPercent != 0 || sExit.CPUUsageNanos != 0 || sExit.MemoryBytes != 0 {
+		t.Fatalf("expected zero stats for exited container, got %+v", sExit)
+	}
+}
+
+func TestLinuxDriverExecValidationAndPrivileged(t *testing.T) {
+	ctx := context.Background()
+	drv, stateDir := newTestDriverForLifecycle(t)
+
+	if _, err := drv.Exec(ctx, "missing", runtime.ExecOptions{Command: []string{"/bin/echo"}}); !errors.Is(err, runtime.ErrContainerNotFound) {
+		t.Fatalf("Exec(missing) err = %v, want ErrContainerNotFound", err)
+	}
+
+	const exitedID = "exec-exited"
+	seedExitedContainer(t, drv, stateDir, exitedID)
+	if _, err := drv.Exec(ctx, exitedID, runtime.ExecOptions{Command: []string{"/bin/echo"}}); !errors.Is(err, runtime.ErrContainerNotRunning) {
+		t.Fatalf("Exec(exited) err = %v, want ErrContainerNotRunning", err)
+	}
+
+	const runID = "exec-running"
+	drv.mu.Lock()
+	drv.containers[runID] = &linuxContainer{
+		status: runtime.RuntimeStatus{
+			ID:        runID,
+			Epoch:     1,
+			State:     runtime.StateRunning,
+			Pid:       12345,
+			UpdatedAt: time.Now(),
+		},
+		containerDir: filepath.Join(stateDir, runID),
+		env:          map[string]string{"CTR_ENV": "kept"},
+		done:         make(chan struct{}),
+		logs:         newLogBuffer(8),
+	}
+	drv.mu.Unlock()
+
+	if _, err := drv.Exec(ctx, runID, runtime.ExecOptions{Command: nil}); err == nil {
+		t.Fatalf("expected error for empty exec command")
+	}
+	if _, err := drv.Exec(ctx, runID, runtime.ExecOptions{Command: []string{"   "}}); err == nil {
+		t.Fatalf("expected error for blank exec command")
+	}
+
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := drv.Exec(cancelledCtx, runID, runtime.ExecOptions{Command: []string{"/bin/echo"}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Exec(cancelled) err = %v, want context.Canceled", err)
+	}
+
+	// 验证 cgroup AttachPID 失败时会中止辅助进程并绝不放行 syncPipe。
+	stub := &stubCgroupManager{attachErr: errors.New("cgroup attach boom")}
+	drv.cgroup = stub
+	drv.hasPrivilegesFn = func() bool { return true }
+	var capturedEnv map[string]string
+	drv.execCmdFn = func(pid int, workDir string, command []string, env map[string]string) (*execPlan, error) {
+		capturedEnv = env
+		pipes, err := openExecPipes()
+		if err != nil {
+			return nil, err
+		}
+		cmd := exec.Command("sh", "-c", "sleep 30")
+		cmd.ExtraFiles = []*os.File{pipes.syncR, pipes.cfgR, pipes.readyW}
+		return &execPlan{
+			cmd:       cmd,
+			pipes:     pipes,
+			cfgBytes:  []byte("{}"),
+			needsSync: true,
+		}, nil
+	}
+	t.Setenv("HOST_EXEC_SECRET", "must-not-leak")
+	_, err := drv.Exec(ctx, runID, runtime.ExecOptions{
+		Command: []string{"/bin/echo", "hi"},
+		Env:     map[string]string{"EXTRA": "yes"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "cgroup attach boom") {
+		t.Fatalf("expected cgroup attach error, got %v", err)
+	}
+	if capturedEnv["CTR_ENV"] != "kept" || capturedEnv["EXTRA"] != "yes" {
+		t.Fatalf("unexpected merged exec env: %+v", capturedEnv)
+	}
+	if _, leaked := capturedEnv["HOST_EXEC_SECRET"]; leaked {
+		t.Fatalf("host env leaked into exec env: %+v", capturedEnv)
+	}
+	stub.mu.Lock()
+	attachCount := len(stub.attachCalls)
+	stub.mu.Unlock()
+	if attachCount != 1 {
+		t.Fatalf("expected 1 AttachPID call, got %d", attachCount)
+	}
+
+	if !HasContainerPrivileges() {
+		t.Skip("requires CAP_SYS_ADMIN")
+	}
 }
