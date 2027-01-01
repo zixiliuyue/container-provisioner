@@ -690,7 +690,7 @@ func parseExecArgsWithOutput(args []string, stderr io.Writer) (execArgs, error) 
 
 // runExecSession 驱动 ControlPlaneService.ExecContainer 双向流：
 // 1) 所有 stream.Send / CloseSend 调用统一受 sendMu 与 sendClosed 守卫，杜绝 stdin 与 SIGWINCH 并发写 gRPC 流；
-// 2) 仅当 -t 且 stdin 为真实终端时切换 raw termios 并在 defer 中恢复，管道/测试场景忽略 ENOTTY；
+// 2) 仅当 -t 且 stdin 为真实终端时切换 raw termios，清理时先 cancelExec() 并等待 SIGWINCH 协程退出再恢复 termios，管道/测试场景忽略 ENOTTY；
 // 3) 远端非零退出码通过 exitError{code} 返回给 main() 映射进程退出状态。
 func runExecSession(
 	ctx context.Context,
@@ -760,8 +760,10 @@ func runExecSession(
 		_ = closeSend()
 	}
 
-	// 仅在真实终端上监听 SIGWINCH 并推送窗口尺寸变更帧；退出前先取消监听并等待协程收敛，
-	// 防止函数返回并恢复 termios 后仍向已关闭流写入 resize 帧。
+	// 仅在真实终端上监听 SIGWINCH 并推送窗口尺寸变更帧；
+	// 退出清理按 LIFO 执行：先停止监听、关闭 stopWinch 并立即 cancelExec() 打断可能阻塞在
+	// stream.Send（或被 stdin 发送持有 sendMu）的 resize 发送，再 winchWG.Wait() 确保所有
+	// readTTYSize ioctl 结束后，才执行外层更早注册的 defer restore() 恢复 termios。
 	stopWinch := make(chan struct{})
 	var winchWG sync.WaitGroup
 	if isRealTTY && ttyFile != nil {
@@ -786,6 +788,7 @@ func runExecSession(
 		defer func() {
 			signal.Stop(winchCh)
 			close(stopWinch)
+			cancelExec()
 			winchWG.Wait()
 		}()
 	}

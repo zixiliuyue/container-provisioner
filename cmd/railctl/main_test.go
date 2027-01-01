@@ -5,15 +5,20 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -581,4 +586,227 @@ func TestRunExecSessionPropagatesExitCodeAndCloseStdin(t *testing.T) {
 		t.Fatalf("expected stdin=%q close=true, got stdin=%q close=%v", "hello-pipe\n", string(fake.lastStdin), fake.closeStdinAt)
 	}
 	fake.mu.Unlock()
+}
+
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+type blockingWinchClient struct {
+	apiv1.ControlPlaneServiceClient
+	stream *blockingWinchStream
+}
+
+func (c *blockingWinchClient) ExecContainer(ctx context.Context, _ ...grpc.CallOption) (apiv1.ControlPlaneService_ExecContainerClient, error) {
+	c.stream.ctx = ctx
+	return c.stream, nil
+}
+
+// blockingWinchStream 模拟 HTTP/2 流控窗口满或对端停读导致 Resize 帧 Send/SendMsg 阻塞的场景，
+// 仅在 execCtx 取消（或测试安全兜底 unblock 关闭）时解除阻塞。
+type blockingWinchStream struct {
+	grpc.ClientStream
+	ctx                     context.Context
+	slave                   *os.File
+	resizeEntered           chan struct{}
+	resizeOnce              sync.Once
+	recvOnce                sync.Once
+	unblock                 chan struct{}
+	resizeCanceled          atomic.Bool
+	rawWhileResizeUnblocked atomic.Bool
+}
+
+func (s *blockingWinchStream) Context() context.Context {
+	return s.ctx
+}
+
+func (s *blockingWinchStream) CloseSend() error {
+	return nil
+}
+
+func (s *blockingWinchStream) Send(frame *apiv1.ExecFrame) error {
+	return s.SendMsg(frame)
+}
+
+func (s *blockingWinchStream) SendMsg(m any) error {
+	frame, ok := m.(*apiv1.ExecFrame)
+	if !ok {
+		return fmt.Errorf("unexpected frame type %T", m)
+	}
+	if frame.Resize == nil {
+		return nil
+	}
+	s.resizeOnce.Do(func() {
+		close(s.resizeEntered)
+	})
+	select {
+	case <-s.ctx.Done():
+		s.resizeCanceled.Store(true)
+		// 在 resize send 刚被取消且协程尚未退出时读取 termios，
+		// 验证 restore() 严格等待 winchWG.Wait() 之后才执行。
+		if term, err := getTermios(s.slave); err == nil && term.Lflag&unix.ECHO == 0 {
+			s.rawWhileResizeUnblocked.Store(true)
+		}
+		return s.ctx.Err()
+	case <-s.unblock:
+		return errors.New("test safety unblock")
+	}
+}
+
+func (s *blockingWinchStream) Recv() (*apiv1.ExecFrame, error) {
+	var sendErr error
+	s.recvOnce.Do(func() {
+		// 首次 Recv 执行时 runExecSession 已完成 signal.Notify(winchCh, SIGWINCH)，
+		// 此时向当前进程发送 SIGWINCH 可确定性触发 resize send 阻塞。
+		if err := syscall.Kill(syscall.Getpid(), syscall.SIGWINCH); err != nil {
+			sendErr = err
+			return
+		}
+		select {
+		case <-s.resizeEntered:
+		case <-s.unblock:
+			sendErr = errors.New("unblocked before resize send entered")
+		case <-time.After(2 * time.Second):
+			sendErr = errors.New("timed out waiting for SIGWINCH resize send")
+		}
+	})
+	if sendErr != nil {
+		return nil, sendErr
+	}
+	return &apiv1.ExecFrame{Stream: "stdout", Data: []byte("boom")}, nil
+}
+
+func openTestPTY(t *testing.T) (master, slave *os.File) {
+	t.Helper()
+	mfd, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open /dev/ptmx: %v", err)
+	}
+	master = os.NewFile(uintptr(mfd), "/dev/ptmx")
+	t.Cleanup(func() { _ = master.Close() })
+
+	if err := unix.IoctlSetPointerInt(mfd, unix.TIOCSPTLCK, 0); err != nil {
+		t.Fatalf("unlock ptmx: %v", err)
+	}
+	ptyNum, err := unix.IoctlGetInt(mfd, unix.TIOCGPTN)
+	if err != nil {
+		t.Fatalf("get pty number: %v", err)
+	}
+	ptsPath := fmt.Sprintf("/dev/pts/%d", ptyNum)
+	// 为 slave 启用 O_NONBLOCK，确保测试结束关闭 slave 时后台 stdin 读取协程可立即退出而不泄漏。
+	sfd, err := unix.Open(ptsPath, unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatalf("open %s: %v", ptsPath, err)
+	}
+	slave = os.NewFile(uintptr(sfd), ptsPath)
+	t.Cleanup(func() { _ = slave.Close() })
+
+	ws := &unix.Winsize{Row: 24, Col: 80}
+	if err := unix.IoctlSetWinsize(sfd, unix.TIOCSWINSZ, ws); err != nil {
+		t.Fatalf("set winsize on %s: %v", ptsPath, err)
+	}
+	return master, slave
+}
+
+func getTermios(f *os.File) (*unix.Termios, error) {
+	rawConn, err := f.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	var (
+		term    *unix.Termios
+		termErr error
+	)
+	if ctrlErr := rawConn.Control(func(fd uintptr) {
+		term, termErr = unix.IoctlGetTermios(int(fd), unix.TCGETS)
+	}); ctrlErr != nil {
+		return nil, ctrlErr
+	}
+	return term, termErr
+}
+
+// TestRunExecSessionCancelsBlockedWinchSendBeforeWait 回归验证：
+// 当 SIGWINCH 协程阻塞在 resize send 且 stdout.Write 失败导致 runExecSession 提前退出时，
+// 清理流程必须先 cancelExec() 打断阻塞 send 再 winchWG.Wait()，并在协程全部退出后再 restore() termios。
+func TestRunExecSessionCancelsBlockedWinchSendBeforeWait(t *testing.T) {
+	_, slave := openTestPTY(t)
+	origTerm, err := getTermios(slave)
+	if err != nil {
+		t.Fatalf("get initial termios: %v", err)
+	}
+	if origTerm.Lflag&unix.ECHO == 0 || origTerm.Lflag&unix.ICANON == 0 {
+		t.Fatalf("expected default PTY slave with ECHO and ICANON enabled, got Lflag=%#x", origTerm.Lflag)
+	}
+
+	unblock := make(chan struct{})
+	var unblockOnce sync.Once
+	release := func() {
+		unblockOnce.Do(func() {
+			close(unblock)
+		})
+	}
+
+	stream := &blockingWinchStream{
+		slave:         slave,
+		resizeEntered: make(chan struct{}),
+		unblock:       unblock,
+	}
+	client := &blockingWinchClient{stream: stream}
+
+	wantWriteErr := errors.New("stdout broken pipe")
+	done := make(chan error, 1)
+	// 使用独立 finished 通道配合 t.Cleanup 等待，避免主流程消费 done 后 cleanup 二次读取白等 1s。
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		release()
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+		}
+	})
+
+	go func() {
+		defer close(finished)
+		done <- runExecSession(
+			context.Background(),
+			client,
+			execArgs{containerID: "ctr-winch", command: []string{"/bin/sh"}, tty: true},
+			slave,
+			failingWriter{err: wantWriteErr},
+			&bytes.Buffer{},
+		)
+	}()
+
+	start := time.Now()
+	select {
+	case err = <-done:
+	case <-time.After(500 * time.Millisecond):
+		release()
+		t.Fatalf("runExecSession blocked > 500ms after stdout write failure; winchWG.Wait() likely ran before cancelExec()")
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("expected runExecSession to exit < 500ms, took %v", elapsed)
+	}
+	if !errors.Is(err, wantWriteErr) {
+		t.Fatalf("expected write error %v, got %v", wantWriteErr, err)
+	}
+	if !stream.resizeCanceled.Load() {
+		t.Fatal("expected blocked resize send to be interrupted by execCtx cancellation")
+	}
+	if !stream.rawWhileResizeUnblocked.Load() {
+		t.Fatal("expected TTY to remain in raw mode until winchWG.Wait() completed")
+	}
+
+	restoredTerm, err := getTermios(slave)
+	if err != nil {
+		t.Fatalf("get restored termios: %v", err)
+	}
+	if restoredTerm.Lflag&unix.ECHO == 0 || restoredTerm.Lflag&unix.ICANON == 0 {
+		t.Fatalf("expected termios ECHO|ICANON restored after exit, got Lflag=%#x", restoredTerm.Lflag)
+	}
 }
