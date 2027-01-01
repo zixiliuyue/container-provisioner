@@ -77,12 +77,47 @@ func runInfo() error {
 	return nil
 }
 
-// newServeHandler 返回最小 HTTP 探测处理器，将当前容器 hostname 与 PID 回传给调用方验证网络转发与隔离。
-func newServeHandler(hostname string, pid int) http.Handler {
+// selectPrimaryIP 从网卡地址列表中挑选首个非回环 IP（优先 IPv4），无可用地址时回退到 127.0.0.1。
+func selectPrimaryIP(addrs []net.Addr) string {
+	var ipv6Fallback string
+	for _, addr := range addrs {
+		var ip net.IP
+		switch v := addr.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+			continue
+		}
+		if v4 := ip.To4(); v4 != nil {
+			return v4.String()
+		}
+		if ipv6Fallback == "" {
+			ipv6Fallback = ip.String()
+		}
+	}
+	if ipv6Fallback != "" {
+		return ipv6Fallback
+	}
+	return "127.0.0.1"
+}
+
+func detectLocalIP() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	return selectPrimaryIP(addrs)
+}
+
+// newServeHandler 返回最小 HTTP 探测处理器，将当前容器 hostname、PID 与 IP 回传给调用方验证网络转发与隔离。
+func newServeHandler(hostname string, pid int, ip string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, "hostname=%s pid=%d\n", hostname, pid)
+		_, _ = fmt.Fprintf(w, "hostname=%s pid=%d ip=%s\n", hostname, pid, ip)
 	})
 }
 
@@ -92,13 +127,14 @@ func runServe(addr string) error {
 		return fmt.Errorf("get hostname: %w", err)
 	}
 	pid := os.Getpid()
+	ip := detectLocalIP()
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 	srv := &http.Server{
-		Handler: newServeHandler(hostname, pid),
+		Handler: newServeHandler(hostname, pid, ip),
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
@@ -115,7 +151,7 @@ func runServe(addr string) error {
 	}()
 
 	// 打印真实监听地址，方便使用 :0 动态端口时由测试直接感知就绪状态。
-	fmt.Printf("listening addr=%s hostname=%s pid=%d\n", ln.Addr().String(), hostname, pid)
+	fmt.Printf("listening addr=%s hostname=%s pid=%d ip=%s\n", ln.Addr().String(), hostname, pid, ip)
 
 	select {
 	case err := <-errCh:

@@ -205,6 +205,63 @@ func TestPrepareContainerRootfsFromDirAndTar(t *testing.T) {
 		}
 	})
 
+	t.Run("from directory rejects multi-hop symlink chain and loop", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			links []struct{ rel, target string }
+		}{
+			{
+				name: "chained symlink escape",
+				links: []struct{ rel, target string }{
+					{rel: "a/sub", target: ".."},
+					{rel: "esc", target: "a/sub/.."},
+				},
+			},
+			{
+				name: "nested chained symlink escape",
+				links: []struct{ rel, target string }{
+					{rel: "a/sub", target: ".."},
+					{rel: "b/c", target: "../a/sub"},
+					{rel: "esc", target: "b/c/.."},
+				},
+			},
+			{
+				name: "symlink loop",
+				links: []struct{ rel, target string }{
+					{rel: "loop1", target: "loop2"},
+					{rel: "loop2", target: "loop1"},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tmpRoot := t.TempDir()
+				srcDir := filepath.Join(tmpRoot, "src-chain")
+				if err := os.MkdirAll(srcDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				for _, l := range tc.links {
+					full := filepath.Join(srcDir, l.rel)
+					if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(l.target, full); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				containerDir := filepath.Join(tmpRoot, "c-chain-dir")
+				if _, err := PrepareContainerRootfs(containerDir, srcDir); err == nil {
+					t.Fatalf("expected error for directory symlink case %q", tc.name)
+				}
+				if _, err := os.Stat(filepath.Join(containerDir, "rootfs")); !os.IsNotExist(err) {
+					t.Fatalf("expected failed rootfs to be cleaned up, stat err=%v", err)
+				}
+			})
+		}
+	})
+
 	t.Run("from tar and tar.gz archives", func(t *testing.T) {
 		entries := []tarTestEntry{
 			{name: "./", typeflag: tar.TypeDir, mode: 0o755},
@@ -311,6 +368,40 @@ func TestPrepareContainerRootfsFromDirAndTar(t *testing.T) {
 				entries: []tarTestEntry{
 					{name: "sub", typeflag: tar.TypeSymlink, mode: 0o777, linkname: "other"},
 					{name: "sub/pwn.txt", typeflag: tar.TypeReg, mode: 0o644, body: "pwn"},
+				},
+			},
+			{
+				name: "multi-hop symlink chain escape in order",
+				entries: []tarTestEntry{
+					{name: "a/sub", typeflag: tar.TypeSymlink, mode: 0o777, linkname: ".."},
+					{name: "esc", typeflag: tar.TypeSymlink, mode: 0o777, linkname: "a/sub/.."},
+				},
+			},
+			{
+				name: "multi-hop symlink chain escape out of order",
+				entries: []tarTestEntry{
+					{name: "esc", typeflag: tar.TypeSymlink, mode: 0o777, linkname: "a/sub/.."},
+					{name: "a/sub", typeflag: tar.TypeSymlink, mode: 0o777, linkname: ".."},
+				},
+			},
+			{
+				name: "multi-hop symlink chain escape with dangling suffix",
+				entries: []tarTestEntry{
+					{name: "a/sub", typeflag: tar.TypeSymlink, mode: 0o777, linkname: ".."},
+					{name: "esc", typeflag: tar.TypeSymlink, mode: 0o777, linkname: "a/sub/../missing"},
+				},
+			},
+			{
+				name: "symlink cycle",
+				entries: []tarTestEntry{
+					{name: "loop1", typeflag: tar.TypeSymlink, mode: 0o777, linkname: "loop2"},
+					{name: "loop2", typeflag: tar.TypeSymlink, mode: 0o777, linkname: "loop1"},
+				},
+			},
+			{
+				name: "self symlink loop",
+				entries: []tarTestEntry{
+					{name: "self", typeflag: tar.TypeSymlink, mode: 0o777, linkname: "self"},
 				},
 			},
 		}

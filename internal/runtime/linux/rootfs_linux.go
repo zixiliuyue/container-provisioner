@@ -20,6 +20,8 @@ type devNodeSpec struct {
 	minor uint64
 }
 
+const maxSymlinkHops = 40
+
 type dirModeEntry struct {
 	path string
 	mode os.FileMode
@@ -287,6 +289,7 @@ func makeLinuxDev(major, minor uint64) uint64 {
 
 func copyDirTree(srcDir, dstDir string) error {
 	var dirModes []dirModeEntry
+	var createdSymlinks []string
 	err := filepath.Walk(srcDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -327,6 +330,7 @@ func copyDirTree(srcDir, dstDir string) error {
 			if err := os.Symlink(target, dstPath); err != nil {
 				return fmt.Errorf("create symlink %s -> %s: %w", dstPath, target, err)
 			}
+			createdSymlinks = append(createdSymlinks, cleanRel)
 		case 0:
 			if err := ensureSafeDir(dstDir, filepath.Dir(cleanRel)); err != nil {
 				return err
@@ -340,6 +344,10 @@ func copyDirTree(srcDir, dstDir string) error {
 		return nil
 	})
 	if err != nil {
+		return err
+	}
+	// 在恢复只读目录权限之前执行全量真实符号链接链校验，防止乱序或多级跳转绕过词法检查。
+	if err := verifySymlinksWithinRoot(dstDir, createdSymlinks); err != nil {
 		return err
 	}
 	return applyDirModesReverse(dirModes)
@@ -365,6 +373,7 @@ func extractTarArchive(archivePath, dstDir string) error {
 
 	tr := tar.NewReader(reader)
 	var dirModes []dirModeEntry
+	var createdSymlinks []string
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -414,6 +423,7 @@ func extractTarArchive(archivePath, dstDir string) error {
 			if err := os.Symlink(hdr.Linkname, dstPath); err != nil {
 				return fmt.Errorf("create symlink %s -> %s: %w", dstPath, hdr.Linkname, err)
 			}
+			createdSymlinks = append(createdSymlinks, cleanRel)
 		case tar.TypeLink:
 			linkRel, linkSkip, err := validateArchivePath(hdr.Linkname)
 			if err != nil || linkSkip {
@@ -439,6 +449,10 @@ func extractTarArchive(archivePath, dstDir string) error {
 		default:
 			return fmt.Errorf("unsupported tar entry type %q for %s", hdr.Typeflag, hdr.Name)
 		}
+	}
+	// 所有条目落地后再沿虚拟根展开校验多级符号链接链（覆盖乱序条目，例如先 esc 后 a/sub）。
+	if err := verifySymlinksWithinRoot(dstDir, createdSymlinks); err != nil {
+		return err
 	}
 	return applyDirModesReverse(dirModes)
 }
@@ -478,6 +492,78 @@ func validateSymlinkTarget(linkRelPath, target string) error {
 	resolved := filepath.Clean(filepath.Join(filepath.Dir(linkRelPath), target))
 	if filepath.IsAbs(resolved) || resolved == ".." || strings.HasPrefix(resolved, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("symlink escapes rootfs: %q -> %q", linkRelPath, target)
+	}
+	return nil
+}
+
+// verifySymlinksWithinRoot 在 rootfs 全部目录与软链接落地后，模拟内核逐路径组件展开每个软链接链：
+// 单条词法检查无法识别多级跳转（例如 a/sub -> .. 与 esc -> a/sub/.. 各自看似合法，实际组合后走出 rootfs）。
+// 展开全程仅以 os.Lstat/os.Readlink 操作无软链接的 curParts 路径，并限制最大跳转数防环状死循环或软链接炸弹。
+func verifySymlinksWithinRoot(rootfsDir string, links []string) error {
+	for _, linkRel := range links {
+		if err := resolveSymlinkChainWithinRoot(rootfsDir, linkRel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveSymlinkChainWithinRoot(rootfsDir, linkRel string) error {
+	var curParts []string
+	pending := strings.Split(filepath.ToSlash(linkRel), "/")
+	hops := 0
+
+	for len(pending) > 0 {
+		seg := pending[0]
+		pending = pending[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			// 在虚拟根目录再次遇到 ".." 表示任意中间步骤已越出 rootfs 边界，必须立即拦截。
+			if len(curParts) == 0 {
+				return fmt.Errorf("symlink chain escapes rootfs: %q", linkRel)
+			}
+			curParts = curParts[:len(curParts)-1]
+			continue
+		}
+
+		nextParts := make([]string, len(curParts)+1)
+		copy(nextParts, curParts)
+		nextParts[len(curParts)] = seg
+		diskPath := filepath.Join(append([]string{rootfsDir}, nextParts...)...)
+
+		info, err := os.Lstat(diskPath)
+		if errors.Is(err, os.ErrNotExist) {
+			// 目标暂不存在时继续检查后续路径段，避免 "a/sub/../missing" 这类悬空越界链漏检。
+			curParts = nextParts
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("lstat symlink chain %q at %s: %w", linkRel, diskPath, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			curParts = nextParts
+			continue
+		}
+
+		hops++
+		if hops > maxSymlinkHops {
+			return fmt.Errorf("symlink loop or too many hops (%d) resolving %q", maxSymlinkHops, linkRel)
+		}
+		target, err := os.Readlink(diskPath)
+		if err != nil {
+			return fmt.Errorf("readlink %s while verifying %q: %w", diskPath, linkRel, err)
+		}
+		if target == "" {
+			return fmt.Errorf("empty symlink target at %s while verifying %q", diskPath, linkRel)
+		}
+		if strings.HasPrefix(target, "/") {
+			return fmt.Errorf("absolute symlink target rejected in chain %q: %q", linkRel, target)
+		}
+		// 保持 curParts 指向软链接所在父目录，将展开后的目标段插到待解析队首，与 POSIX 逐段解析语义一致。
+		expanded := strings.Split(filepath.ToSlash(target), "/")
+		pending = append(expanded, pending...)
 	}
 	return nil
 }
