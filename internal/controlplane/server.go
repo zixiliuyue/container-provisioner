@@ -11,6 +11,8 @@ import (
 	"io"
 	"log"
 	"net"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +35,9 @@ const (
 	defaultAgentPushTimeout  = 2 * time.Second
 	defaultStopGracePeriod   = 2 * time.Second
 	maxCASRetries            = 8
+	maxSeenAgentEvents       = 2048
+	eventStreamBufSize       = 128
+	eventReplayPageSize      = 1000
 )
 
 var (
@@ -83,6 +88,20 @@ type Server struct {
 	reconcileDone     chan struct{}
 	bgWG              sync.WaitGroup // 等待对账循环与所有异步 best-effort 推送结束后再关闭 Store
 	stopped           bool
+
+	// statsMu 保护纯内存态容器指标缓存（绝不落 WAL/快照，避免高频指标造成写放大）。
+	statsMu     sync.RWMutex
+	latestStats map[string]domain.ContainerStats
+
+	// seenEventsMu 保护有界 FIFO 去重环，拦截 Agent 心跳超时重试携带的重复 AgentEvent.ID。
+	seenEventsMu   sync.Mutex
+	seenEventSet   map[string]struct{}
+	seenEventOrder []string
+	seenEventHead  int
+
+	// schedFailMu 保护每个 Pending 周期内的 ScheduleFailed 节流标记，避免对账 tick 刷屏事件账本。
+	schedFailMu         sync.Mutex
+	schedFailedNotified map[string]struct{}
 }
 
 // New 初始化控制面配置默认值、打开持久化 Store 并构造调度器。
@@ -99,11 +118,15 @@ func New(cfg Config) (*Server, error) {
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Server{
-		cfg:        cfg,
-		store:      st,
-		scheduler:  scheduler.New(st, cfg.Strategy),
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
+		cfg:                 cfg,
+		store:               st,
+		scheduler:           scheduler.New(st, cfg.Strategy),
+		baseCtx:             baseCtx,
+		baseCancel:          baseCancel,
+		latestStats:         make(map[string]domain.ContainerStats),
+		seenEventSet:        make(map[string]struct{}, maxSeenAgentEvents),
+		seenEventOrder:      make([]string, maxSeenAgentEvents),
+		schedFailedNotified: make(map[string]struct{}),
 	}, nil
 }
 
@@ -274,6 +297,13 @@ func (s *Server) CreateContainer(_ context.Context, req *apiv1.CreateContainerRe
 	if replayed {
 		return &apiv1.CreateContainerResp{Container: created, Replayed: true}, nil
 	}
+	s.emitEvent(domain.EventRecord{
+		Type:         domain.EventNormal,
+		Reason:       "Created",
+		ResourceKind: "Container",
+		ResourceID:   created.ID,
+		Message:      fmt.Sprintf("container %s created (image=%s)", created.ID, spec.Image),
+	})
 
 	scheduledRec, scheduled, schedErr := s.scheduler.ScheduleOne(created.ID)
 	if schedErr != nil {
@@ -303,11 +333,25 @@ func (s *Server) CreateContainer(_ context.Context, req *apiv1.CreateContainerRe
 			}
 			return &apiv1.CreateContainerResp{Container: latest, Replayed: false}, nil
 		}
+		s.emitScheduleFailedThrottled(created.ID, "insufficient capacity (fail-fast rolled back)")
+		s.clearScheduleFailed(created.ID)
 		return nil, status.Errorf(codes.ResourceExhausted, "insufficient capacity for container %s", created.ID)
 	}
 
 	if scheduled {
+		s.clearScheduleFailed(scheduledRec.ID)
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventNormal,
+			Reason:       "Scheduled",
+			ResourceKind: "Container",
+			ResourceID:   scheduledRec.ID,
+			NodeID:       scheduledRec.NodeID,
+			Epoch:        scheduledRec.PlacementEpoch,
+			Message:      fmt.Sprintf("scheduled onto node %s (epoch=%d)", scheduledRec.NodeID, scheduledRec.PlacementEpoch),
+		})
 		s.dispatchAsync(scheduledRec)
+	} else {
+		s.emitScheduleFailedThrottled(created.ID, scheduledRec.StatusMessage)
 	}
 	return &apiv1.CreateContainerResp{Container: scheduledRec, Replayed: false}, nil
 }
@@ -348,34 +392,57 @@ func (s *Server) StopContainer(_ context.Context, req *apiv1.StopContainerReq) (
 		return nil, status.Error(codes.InvalidArgument, "container id must not be empty")
 	}
 	var shouldPushStop bool
+	var stopMsg string
 	updated, changed, err := s.updateContainerCAS(req.ID, func(c *domain.ContainerRecord) error {
+		shouldPushStop = false
+		stopMsg = ""
 		if c.DesiredState == domain.DesiredDeleted {
 			return fmt.Errorf("%w: container %s is deleted", errPrecondition, c.ID)
 		}
 		if c.ActualState == domain.ActualPending && c.NodeID == "" {
-			if c.DesiredState == domain.DesiredStopped && c.StatusMessage == "" {
+			if c.DesiredState == domain.DesiredStopped && c.StatusMessage == "" && !c.Ready && c.ProbeMessage == "" {
 				return errNoOp
 			}
 			c.DesiredState = domain.DesiredStopped
 			c.StatusMessage = ""
+			c.Ready = false
+			c.ProbeMessage = ""
+			stopMsg = "pending container stopped"
 			return nil
 		}
 		if c.ActualState == domain.ActualStopped || c.ActualState == domain.ActualFailed {
-			if c.DesiredState == domain.DesiredStopped {
+			if c.DesiredState == domain.DesiredStopped && !c.Ready {
 				return errNoOp
 			}
 			c.DesiredState = domain.DesiredStopped
+			c.Ready = false
+			stopMsg = "container marked stopped"
 			return nil
 		}
 		c.DesiredState = domain.DesiredStopped
+		c.Ready = false
 		if domain.CanTransitionActual(c.ActualState, domain.ActualStopping) {
 			c.ActualState = domain.ActualStopping
 		}
 		shouldPushStop = true
+		stopMsg = "container stop requested"
 		return nil
 	})
 	if err != nil {
 		return nil, mapMutationErr(err, "stop container", req.ID)
+	}
+	if changed {
+		s.clearScheduleFailed(updated.ID)
+		s.evictContainerStats(updated.ID)
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventNormal,
+			Reason:       "Stopped",
+			ResourceKind: "Container",
+			ResourceID:   updated.ID,
+			NodeID:       updated.NodeID,
+			Epoch:        updated.PlacementEpoch,
+			Message:      stopMsg,
+		})
 	}
 	if (changed && shouldPushStop) || (!changed && updated.ActualState == domain.ActualStopping && updated.NodeID != "") {
 		s.stopAsync(updated, req.GracePeriodSec, false)
@@ -401,12 +468,16 @@ func (s *Server) StartContainer(_ context.Context, req *apiv1.StartContainerReq)
 		if c.DesiredState == domain.DesiredRunning &&
 			c.RestartCount == 0 &&
 			c.StatusMessage == "" &&
+			!c.Ready &&
+			c.ProbeMessage == "" &&
 			isDesiredActiveState(c.ActualState) {
 			return errNoOp
 		}
 		c.DesiredState = domain.DesiredRunning
 		c.RestartCount = 0
 		c.StatusMessage = ""
+		c.Ready = false
+		c.ProbeMessage = ""
 		return nil
 	})
 	if err != nil {
@@ -451,6 +522,16 @@ func (s *Server) StartContainer(_ context.Context, req *apiv1.StartContainerReq)
 		return nil, status.Errorf(codes.Aborted, "schedule container %s conflict: %v", req.ID, schedErr)
 	}
 	if scheduled {
+		s.clearScheduleFailed(scheduledRec.ID)
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventNormal,
+			Reason:       "Scheduled",
+			ResourceKind: "Container",
+			ResourceID:   scheduledRec.ID,
+			NodeID:       scheduledRec.NodeID,
+			Epoch:        scheduledRec.PlacementEpoch,
+			Message:      fmt.Sprintf("scheduled onto node %s (epoch=%d)", scheduledRec.NodeID, scheduledRec.PlacementEpoch),
+		})
 		s.dispatchAsync(scheduledRec)
 		return &apiv1.ContainerResp{Container: scheduledRec}, nil
 	}
@@ -458,7 +539,7 @@ func (s *Server) StartContainer(_ context.Context, req *apiv1.StartContainerReq)
 	// 集群临时满载（schedErr==nil 或仅 ErrCompactFailed 已提交）时，将仍处 Stopped/Failed 的 DesiredRunning
 	// 容器推进为 ActualPending 并清空 NodeID 以释放原节点保留的 DiskMB，使 Reconciler.SchedulePending
 	// 在资源恢复后能够自动延迟调度唤醒，避免容器永久滞留在 {DesiredRunning, ActualStopped/Failed}。
-	parked, _, parkErr := s.updateContainerCAS(req.ID, func(c *domain.ContainerRecord) error {
+	parked, parkedChanged, parkErr := s.updateContainerCAS(req.ID, func(c *domain.ContainerRecord) error {
 		if c.DesiredState != domain.DesiredRunning ||
 			(c.ActualState != domain.ActualStopped && c.ActualState != domain.ActualFailed) {
 			return errNoOp
@@ -468,11 +549,17 @@ func (s *Server) StartContainer(_ context.Context, req *apiv1.StartContainerReq)
 		c.AssignedPorts = nil
 		c.Pid = 0
 		c.ExitCode = 0
+		c.Ready = false
+		c.ProbeMessage = ""
 		c.StatusMessage = "insufficient capacity"
 		return nil
 	})
 	if parkErr != nil {
 		return nil, mapMutationErr(parkErr, "park container pending", req.ID)
+	}
+	if parkedChanged {
+		s.evictContainerStats(req.ID)
+		s.emitScheduleFailedThrottled(req.ID, parked.StatusMessage)
 	}
 	if parked.ID != "" {
 		return &apiv1.ContainerResp{Container: parked}, nil
@@ -501,11 +588,14 @@ func (s *Server) DeleteContainer(_ context.Context, req *apiv1.DeleteContainerRe
 		}
 		c.DesiredState = domain.DesiredDeleted
 		c.ActualState = nextActual
+		c.Ready = false
 		return nil
 	})
 	if err != nil {
 		return nil, mapMutationErr(err, "delete container", req.ID)
 	}
+	s.evictContainerStats(updated.ID)
+	s.clearScheduleFailed(updated.ID)
 
 	if s.canFinalizeImmediately(updated.NodeID) {
 		if err := s.finalizeDeleteCAS(updated.ID); err != nil {
@@ -583,7 +673,7 @@ func (s *Server) DrainNode(_ context.Context, req *apiv1.DrainNodeReq) (*apiv1.N
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
 	}
-	node, _, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
+	node, changed, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
 		if n.Draining {
 			return errNoOp
 		}
@@ -592,6 +682,16 @@ func (s *Server) DrainNode(_ context.Context, req *apiv1.DrainNodeReq) (*apiv1.N
 	})
 	if err != nil {
 		return nil, mapMutationErr(err, "drain node", req.NodeID)
+	}
+	if changed {
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventNormal,
+			Reason:       "NodeDrained",
+			ResourceKind: "Node",
+			ResourceID:   req.NodeID,
+			NodeID:       req.NodeID,
+			Message:      fmt.Sprintf("node %s drained (evict=%v)", req.NodeID, req.Evict),
+		})
 	}
 	if req.Evict {
 		// 节点仍处于 Ready，仅驱逐 DesiredRunning 容器；DesiredDeleted 容器继续等待 Agent 清理确认。
@@ -609,7 +709,7 @@ func (s *Server) UncordonNode(_ context.Context, req *apiv1.UncordonNodeReq) (*a
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
 	}
-	node, _, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
+	node, changed, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
 		if !n.Draining {
 			return errNoOp
 		}
@@ -619,8 +719,302 @@ func (s *Server) UncordonNode(_ context.Context, req *apiv1.UncordonNodeReq) (*a
 	if err != nil {
 		return nil, mapMutationErr(err, "uncordon node", req.NodeID)
 	}
+	if changed {
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventNormal,
+			Reason:       "NodeUncordoned",
+			ResourceKind: "Node",
+			ResourceID:   req.NodeID,
+			NodeID:       req.NodeID,
+			Message:      fmt.Sprintf("node %s uncordoned", req.NodeID),
+		})
+	}
 	s.schedulePendingBestEffort()
 	return &apiv1.NodeResp{Node: node}, nil
+}
+
+// SnapshotEvents 按过滤条件与游标窗口返回集群事件快照副本（默认尾部最新窗口，SinceSeq>0 时为前向游标）。
+// 因 *Server 直接实现 gRPC ControlPlaneServiceServer.ListEvents，进程内只读辅助方法命名为 SnapshotEvents，
+// 与 SnapshotStats 保持对称命名避免 Go 方法名冲突。
+func (s *Server) SnapshotEvents(filter store.EventFilter) []domain.EventRecord {
+	return s.store.ListEvents(filter)
+}
+
+// SubscribeEvents 注册实时事件订阅通道，供 Web UI SSE 等进程内只读视图无轮询消费。
+func (s *Server) SubscribeEvents(bufSize int) (<-chan domain.EventRecord, func()) {
+	return s.store.SubscribeEvents(bufSize)
+}
+
+// SnapshotStats 返回当前内存态容器资源指标缓存的只读深拷贝快照。
+func (s *Server) SnapshotStats() map[string]domain.ContainerStats {
+	s.statsMu.RLock()
+	defer s.statsMu.RUnlock()
+	out := make(map[string]domain.ContainerStats, len(s.latestStats))
+	for id, st := range s.latestStats {
+		out[id] = st
+	}
+	return out
+}
+
+// ListEvents 处理 ControlPlaneService.ListEvents 集群事件查询请求。
+func (s *Server) ListEvents(_ context.Context, req *apiv1.ListEventsReq) (*apiv1.ListEventsResp, error) {
+	var filter store.EventFilter
+	if req != nil {
+		filter = store.EventFilter{
+			ResourceKind: req.ResourceKind,
+			ResourceID:   req.ResourceID,
+			NodeID:       req.NodeID,
+			Reason:       req.Reason,
+			SinceSeq:     req.SinceSeq,
+			Limit:        req.Limit,
+		}
+	}
+	return &apiv1.ListEventsResp{Events: s.store.ListEvents(filter)}, nil
+}
+
+// StreamEvents 实现 ControlPlaneService.StreamEvents 服务端流式事件推送。
+// 必须先调用 SubscribeEvents(128) 再读取历史事件，配合 lastSentSeq 单调去重闭合回放与实时窗口之间的竞态缝隙：
+//   - SinceSeq > 0：回放 Seq > SinceSeq 的历史事件后再推送实时增量；
+//   - SinceSeq == 0 && Limit > 0：回放最新 Limit 条匹配事件后再推送实时增量；
+//   - SinceSeq == 0 && Limit == 0：仅推送订阅建立后的实时事件。
+func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error {
+	var filter store.EventFilter
+	if req != nil {
+		filter = store.EventFilter{
+			ResourceKind: req.ResourceKind,
+			ResourceID:   req.ResourceID,
+			NodeID:       req.NodeID,
+			Reason:       req.Reason,
+			SinceSeq:     req.SinceSeq,
+			Limit:        req.Limit,
+		}
+	}
+
+	ctx := stream.Context()
+	// 先订阅再读历史，确保在历史查询期间提交的事件也能通过 live channel 补齐而不丢事件。
+	subCh, unsubscribe := s.store.SubscribeEvents(eventStreamBufSize)
+	defer unsubscribe()
+
+	var lastSentSeq uint64
+	if filter.SinceSeq > 0 {
+		lastSentSeq = filter.SinceSeq
+		if filter.Limit > 0 {
+			history := s.store.ListEvents(filter)
+			for i := range history {
+				if ctx.Err() != nil {
+					return status.FromContextError(ctx.Err()).Err()
+				}
+				ev := history[i]
+				if err := stream.Send(&ev); err != nil {
+					return err
+				}
+				lastSentSeq = ev.Seq
+			}
+		} else {
+			// 未显式指定 Limit 时按最大页大小循环前向回放，避免超过默认 200 条的历史事件在切换实时流时出现断档。
+			cursor := filter.SinceSeq
+			for {
+				pageFilter := filter
+				pageFilter.SinceSeq = cursor
+				pageFilter.Limit = eventReplayPageSize
+				history := s.store.ListEvents(pageFilter)
+				if len(history) == 0 {
+					break
+				}
+				for i := range history {
+					if ctx.Err() != nil {
+						return status.FromContextError(ctx.Err()).Err()
+					}
+					ev := history[i]
+					if err := stream.Send(&ev); err != nil {
+						return err
+					}
+					lastSentSeq = ev.Seq
+					cursor = ev.Seq
+				}
+				if len(history) < eventReplayPageSize {
+					break
+				}
+			}
+		}
+	} else if filter.Limit > 0 {
+		history := s.store.ListEvents(filter)
+		for i := range history {
+			if ctx.Err() != nil {
+				return status.FromContextError(ctx.Err()).Err()
+			}
+			ev := history[i]
+			if err := stream.Send(&ev); err != nil {
+				return err
+			}
+			lastSentSeq = ev.Seq
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
+		case ev, ok := <-subCh:
+			if !ok {
+				return nil
+			}
+			if ev.Seq <= lastSentSeq || !matchEventFilter(ev, filter) {
+				continue
+			}
+			if err := stream.Send(&ev); err != nil {
+				return err
+			}
+			lastSentSeq = ev.Seq
+		}
+	}
+}
+
+// GetContainerStats 从内存态指标缓存中过滤并返回容器实时资源占用（按 ContainerID 升序排列）。
+func (s *Server) GetContainerStats(_ context.Context, req *apiv1.GetContainerStatsReq) (*apiv1.GetContainerStatsResp, error) {
+	snapshot := s.SnapshotStats()
+	out := make([]domain.ContainerStats, 0, len(snapshot))
+	for _, st := range snapshot {
+		if req != nil {
+			if req.ContainerID != "" && st.ContainerID != req.ContainerID {
+				continue
+			}
+			if req.NodeID != "" && st.NodeID != req.NodeID {
+				continue
+			}
+		}
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ContainerID < out[j].ContainerID
+	})
+	return &apiv1.GetContainerStatsResp{Stats: out}, nil
+}
+
+// ExecContainer 透明双向代理 ControlPlane -> NodeAgent 的流式 Exec 会话。
+// 握手首帧必须包含非空 Init(ContainerID, Command)；仅允许接入处于 ActualRunning 且所在节点 NodeReady 的容器。
+// 退出时始终取消 proxyCtx 并关闭上游连接，防止客户端早退导致节点侧子进程或代理协程悬挂。
+func (s *Server) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
+	first, err := stream.Recv()
+	if err != nil {
+		if ctxErr := stream.Context().Err(); ctxErr != nil {
+			return status.FromContextError(ctxErr).Err()
+		}
+		return status.Errorf(codes.InvalidArgument, "read exec init frame: %v", err)
+	}
+	if first == nil || first.Init == nil ||
+		strings.TrimSpace(first.Init.ContainerID) == "" ||
+		len(first.Init.Command) == 0 ||
+		strings.TrimSpace(first.Init.Command[0]) == "" {
+		return status.Error(codes.InvalidArgument, "first exec frame must contain non-empty init container_id and command")
+	}
+
+	ctrID := first.Init.ContainerID
+	c, err := s.store.GetContainer(ctrID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return status.Errorf(codes.NotFound, "container %s not found", ctrID)
+		}
+		return status.Errorf(codes.Internal, "get container %s: %v", ctrID, err)
+	}
+	if c.NodeID == "" {
+		return status.Errorf(codes.FailedPrecondition, "container %s is not assigned to any node", ctrID)
+	}
+	if c.ActualState != domain.ActualRunning {
+		return status.Errorf(codes.FailedPrecondition, "container %s is not running (state=%s)", ctrID, c.ActualState)
+	}
+	node, err := s.store.GetNode(c.NodeID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return status.Errorf(codes.FailedPrecondition, "node %s for container %s not found", c.NodeID, ctrID)
+		}
+		return status.Errorf(codes.Internal, "get node %s: %v", c.NodeID, err)
+	}
+	if node.Connectivity != domain.NodeReady {
+		return status.Errorf(codes.Unavailable, "node %s is not ready (connectivity=%s)", node.ID, node.Connectivity)
+	}
+	if node.Address == "" {
+		return status.Errorf(codes.FailedPrecondition, "node %s has empty address", node.ID)
+	}
+
+	proxyCtx, cancelProxy := context.WithCancel(stream.Context())
+	defer cancelProxy()
+
+	conn, err := apiv1.Dial(proxyCtx, node.Address, s.agentDialOpts()...)
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "dial node %s (%s): %v", node.ID, node.Address, err)
+	}
+	defer conn.Close()
+
+	agentClient := apiv1.NewNodeAgentServiceClient(conn)
+	agentStream, err := agentClient.Exec(proxyCtx)
+	if err != nil {
+		if ctxErr := stream.Context().Err(); ctxErr != nil {
+			return status.FromContextError(ctxErr).Err()
+		}
+		return err
+	}
+
+	// 先在当前协程完成首帧转发与可选半关闭，再启动单写者转发协程，确保 agentStream.Send/CloseSend 无并发调用。
+	if err := agentStream.Send(first); err != nil {
+		if ctxErr := stream.Context().Err(); ctxErr != nil {
+			return status.FromContextError(ctxErr).Err()
+		}
+		return err
+	}
+
+	clientErrCh := make(chan error, 1)
+	if first.CloseStdin {
+		_ = agentStream.CloseSend()
+	} else {
+		// 不在 handler 返回前阻塞等待该协程：远端命令结束时客户端可能仍挂在 Send 侧，
+		// gRPC 在 handler 返回后会自动中止挂起的 stream.Recv()，避免代理双向死锁。
+		go func() {
+			for {
+				frame, recvErr := stream.Recv()
+				if errors.Is(recvErr, io.EOF) {
+					_ = agentStream.CloseSend()
+					return
+				}
+				if recvErr != nil {
+					clientErrCh <- recvErr
+					cancelProxy()
+					return
+				}
+				if sendErr := agentStream.Send(frame); sendErr != nil {
+					return
+				}
+			}
+		}()
+	}
+
+	for {
+		frame, recvErr := agentStream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			return nil
+		}
+		if recvErr != nil {
+			if ctxErr := stream.Context().Err(); ctxErr != nil {
+				return status.FromContextError(ctxErr).Err()
+			}
+			select {
+			case clientErr := <-clientErrCh:
+				return clientErr
+			default:
+			}
+			if proxyCtx.Err() != nil {
+				return status.FromContextError(proxyCtx.Err()).Err()
+			}
+			return recvErr
+		}
+		if sendErr := stream.Send(frame); sendErr != nil {
+			cancelProxy()
+			if ctxErr := stream.Context().Err(); ctxErr != nil {
+				return status.FromContextError(ctxErr).Err()
+			}
+			return sendErr
+		}
+	}
 }
 
 // RegisterNode 注册新节点或更新既有节点元信息与租约。
@@ -638,7 +1032,9 @@ func (s *Server) RegisterNode(_ context.Context, req *apiv1.RegisterNodeReq) (*a
 	now := time.Now().UTC()
 	leaseExp := now.Add(s.cfg.LeaseTTL)
 
+	var prevConnectivity domain.NodeConnectivity
 	node, _, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
+		prevConnectivity = n.Connectivity
 		n.Address = req.Address
 		n.Capacity = req.Capacity
 		n.PortRangeStart = req.PortRangeStart
@@ -672,8 +1068,34 @@ func (s *Server) RegisterNode(_ context.Context, req *apiv1.RegisterNodeReq) (*a
 				return nil, status.Errorf(codes.Internal, "register node %s: %v", req.NodeID, upsertErr)
 			}
 		}
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventNormal,
+			Reason:       "NodeRegistered",
+			ResourceKind: "Node",
+			ResourceID:   req.NodeID,
+			NodeID:       req.NodeID,
+			Message:      fmt.Sprintf("node %s registered (addr=%s)", req.NodeID, req.Address),
+		})
 	} else if err != nil {
 		return nil, mapMutationErr(err, "register node", req.NodeID)
+	} else if prevConnectivity == domain.NodeUnreachable {
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventNormal,
+			Reason:       "NodeRecovered",
+			ResourceKind: "Node",
+			ResourceID:   req.NodeID,
+			NodeID:       req.NodeID,
+			Message:      fmt.Sprintf("node %s recovered via register", req.NodeID),
+		})
+	} else if prevConnectivity == domain.NodeOffline {
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventNormal,
+			Reason:       "NodeRegistered",
+			ResourceKind: "Node",
+			ResourceID:   req.NodeID,
+			NodeID:       req.NodeID,
+			Message:      fmt.Sprintf("node %s re-registered from offline", req.NodeID),
+		})
 	}
 
 	return &apiv1.RegisterNodeResp{
@@ -692,7 +1114,9 @@ func (s *Server) Heartbeat(_ context.Context, req *apiv1.HeartbeatReq) (*apiv1.H
 	now := time.Now().UTC()
 	leaseExp := now.Add(s.cfg.LeaseTTL)
 
+	var recovered bool
 	node, _, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
+		recovered = false
 		// 拒绝被在途延迟心跳把已优雅下线的节点复活为 NodeReady；若进程实际仍存活重启，
 		// Agent 收到 NotFound 后会自动重走幂等 RegisterNode 重新上线。
 		if n.Connectivity == domain.NodeOffline {
@@ -703,6 +1127,7 @@ func (s *Server) Heartbeat(_ context.Context, req *apiv1.HeartbeatReq) (*apiv1.H
 		// 仅恢复连通性为 Ready，绝不能在重连时清除运维人工设置的 Draining 标记。
 		if n.Connectivity == domain.NodeUnreachable {
 			n.Connectivity = domain.NodeReady
+			recovered = true
 		}
 		return nil
 	})
@@ -712,19 +1137,36 @@ func (s *Server) Heartbeat(_ context.Context, req *apiv1.HeartbeatReq) (*apiv1.H
 		}
 		return nil, mapMutationErr(err, "heartbeat node", req.NodeID)
 	}
+	if recovered {
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventNormal,
+			Reason:       "NodeRecovered",
+			ResourceKind: "Node",
+			ResourceID:   req.NodeID,
+			NodeID:       req.NodeID,
+			Message:      fmt.Sprintf("node %s recovered via heartbeat", req.NodeID),
+		})
+	}
+
+	// 预先收集同心跳批次内合法（非围栏）的 AgentEvent 原因，避免与状态跃迁合成的 Started/Failed 重复落盘。
+	agentEventReasons := s.collectValidAgentEventReasons(req.NodeID, req.Events)
 
 	reported := make(map[string]apiv1.ContainerStatusReport, len(req.Containers))
 	var fenceStops []apiv1.FenceStop
 
 	for _, rep := range req.Containers {
 		reported[rep.ContainerID] = rep
-		fs, procErr := s.processContainerReport(req.NodeID, rep)
+		fs, procErr := s.processContainerReport(req.NodeID, rep, agentEventReasons)
 		if procErr != nil {
 			return nil, status.Errorf(codes.Internal, "process report for container %s: %v", rep.ContainerID, procErr)
 		}
 		if fs != nil {
 			fenceStops = append(fenceStops, *fs)
 		}
+	}
+
+	for _, ev := range req.Events {
+		s.appendAgentEvent(req.NodeID, ev)
 	}
 
 	assigned := s.store.ListContainers(store.ContainerFilter{NodeID: req.NodeID})
@@ -754,9 +1196,15 @@ func (s *Server) Heartbeat(_ context.Context, req *apiv1.HeartbeatReq) (*apiv1.H
 	}, nil
 }
 
+type agentEventKey struct {
+	containerID string
+	epoch       uint64
+	reason      string
+}
+
 // processContainerReport 处理单个容器的心跳上报，严格在 CAS 回调内复核 Epoch 围栏与删除状态，
-// 防止并发故障转移/删除期间旧心跳覆盖新节点状态。
-func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatusReport) (*apiv1.FenceStop, error) {
+// 防止并发故障转移/删除期间旧心跳覆盖新节点状态；同时驱动内存态 Stats 更新/驱逐及标准生命周期事件记录。
+func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatusReport, agentEventReasons map[agentEventKey]struct{}) (*apiv1.FenceStop, error) {
 	c, err := s.store.GetContainer(rep.ContainerID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -766,6 +1214,15 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 	}
 
 	if domain.IsFenced(c.NodeID, c.PlacementEpoch, nodeID, rep.Epoch) {
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventWarning,
+			Reason:       "Fenced",
+			ResourceKind: "Container",
+			ResourceID:   rep.ContainerID,
+			NodeID:       nodeID,
+			Epoch:        rep.Epoch,
+			Message:      fmt.Sprintf("fenced report from node %s epoch=%d (active node=%s epoch=%d)", nodeID, rep.Epoch, c.NodeID, c.PlacementEpoch),
+		})
 		return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "fenced"}, nil
 	}
 
@@ -780,25 +1237,60 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 		if syncErr != nil && !errors.Is(syncErr, store.ErrNotFound) && !errors.Is(syncErr, store.ErrPortConflict) {
 			log.Printf("controlplane: sync deleted container %s state failed: %v", rep.ContainerID, syncErr)
 		}
+		s.evictContainerStats(rep.ContainerID)
 		return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "deleted"}, nil
 	}
 
-	_, _, err = s.updateContainerCAS(rep.ContainerID, func(cur *domain.ContainerRecord) error {
+	var (
+		prevState       domain.ActualState
+		nextState       domain.ActualState
+		nextDesired     domain.DesiredState
+		acceptedRunning bool
+		changed         bool
+	)
+	_, changed, err = s.updateContainerCAS(rep.ContainerID, func(cur *domain.ContainerRecord) error {
+		prevState = ""
+		nextState = ""
+		nextDesired = ""
+		acceptedRunning = false
 		if domain.IsFenced(cur.NodeID, cur.PlacementEpoch, nodeID, rep.Epoch) {
 			return errFenced
 		}
 		if cur.DesiredState == domain.DesiredDeleted {
 			return errDeleted
 		}
-		return applyReportFields(cur, rep)
+		prevState = cur.ActualState
+		if applyErr := applyReportFields(cur, rep); applyErr != nil {
+			// 稳态 Running 心跳即使被 errNoOp 短路跳过 WAL 写入，仍须刷新内存态 Stats。
+			if errors.Is(applyErr, errNoOp) &&
+				cur.ActualState == domain.ActualRunning &&
+				rep.ActualState == domain.ActualRunning {
+				acceptedRunning = true
+			}
+			return applyErr
+		}
+		nextState = cur.ActualState
+		nextDesired = cur.DesiredState
+		acceptedRunning = cur.ActualState == domain.ActualRunning
+		return nil
 	})
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
 			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "unknown container"}, nil
 		case errors.Is(err, errFenced):
+			s.emitEvent(domain.EventRecord{
+				Type:         domain.EventWarning,
+				Reason:       "Fenced",
+				ResourceKind: "Container",
+				ResourceID:   rep.ContainerID,
+				NodeID:       nodeID,
+				Epoch:        rep.Epoch,
+				Message:      fmt.Sprintf("fenced report from node %s epoch=%d during CAS", nodeID, rep.Epoch),
+			})
 			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "fenced"}, nil
 		case errors.Is(err, errDeleted):
+			s.evictContainerStats(rep.ContainerID)
 			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "deleted"}, nil
 		case errors.Is(err, store.ErrPortConflict):
 			// 上报的动态端口与节点已有占用冲突时，显式将容器置 Failed 记录原因并下发 FenceStop，避免静默吞错。
@@ -806,6 +1298,61 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "port conflict"}, nil
 		default:
 			return nil, err
+		}
+	}
+
+	if acceptedRunning {
+		if rep.Stats != nil {
+			s.updateContainerStats(nodeID, rep.ContainerID, rep.Epoch, rep.Stats)
+		}
+	} else if rep.ActualState != "" && rep.ActualState != domain.ActualPending && rep.ActualState != domain.ActualRunning {
+		s.evictContainerStats(rep.ContainerID)
+	}
+
+	if changed {
+		if prevState != domain.ActualRunning && nextState == domain.ActualRunning {
+			if _, hasAgentEv := agentEventReasons[agentEventKey{containerID: rep.ContainerID, epoch: rep.Epoch, reason: "Started"}]; !hasAgentEv {
+				s.emitEvent(domain.EventRecord{
+					Type:         domain.EventNormal,
+					Reason:       "Started",
+					ResourceKind: "Container",
+					ResourceID:   rep.ContainerID,
+					NodeID:       nodeID,
+					Epoch:        rep.Epoch,
+					Message:      fmt.Sprintf("container started on node %s (pid=%d)", nodeID, rep.Pid),
+				})
+			}
+		} else if prevState != domain.ActualFailed && nextState == domain.ActualFailed {
+			if _, hasAgentEv := agentEventReasons[agentEventKey{containerID: rep.ContainerID, epoch: rep.Epoch, reason: "Failed"}]; !hasAgentEv {
+				msg := rep.Message
+				if msg == "" {
+					msg = fmt.Sprintf("container failed (exit_code=%d)", rep.ExitCode)
+				}
+				s.emitEvent(domain.EventRecord{
+					Type:         domain.EventWarning,
+					Reason:       "Failed",
+					ResourceKind: "Container",
+					ResourceID:   rep.ContainerID,
+					NodeID:       nodeID,
+					Epoch:        rep.Epoch,
+					Message:      msg,
+				})
+			}
+		} else if prevState != domain.ActualStopped && nextState == domain.ActualStopped &&
+			prevState != domain.ActualStopping && nextDesired != domain.DesiredDeleted {
+			msg := rep.Message
+			if msg == "" {
+				msg = fmt.Sprintf("container stopped (exit_code=%d)", rep.ExitCode)
+			}
+			s.emitEvent(domain.EventRecord{
+				Type:         domain.EventNormal,
+				Reason:       "Stopped",
+				ResourceKind: "Container",
+				ResourceID:   rep.ContainerID,
+				NodeID:       nodeID,
+				Epoch:        rep.Epoch,
+				Message:      msg,
+			})
 		}
 	}
 	return nil, nil
@@ -835,24 +1382,40 @@ func applyReportFields(cur *domain.ContainerRecord, rep apiv1.ContainerStatusRep
 		rep.ActualState != domain.ActualPending {
 		nextPorts = clonePorts(rep.AssignedPorts)
 	}
+	nextReady := rep.Ready
+	if rep.ActualState != domain.ActualRunning {
+		// 只要离开运行态就强制清零 Ready，避免旧就绪状态残留在 Starting/Stopping/Stopped/Failed 中。
+		nextReady = false
+	}
+	nextRestartCount := rep.RestartCount
+	if nextRestartCount < 0 {
+		// 防御异常负值上报破坏重启计数单调口径。
+		nextRestartCount = cur.RestartCount
+	}
 	if cur.ActualState == rep.ActualState &&
 		cur.Pid == rep.Pid &&
 		cur.ExitCode == rep.ExitCode &&
 		cur.StatusMessage == rep.Message &&
+		cur.Ready == nextReady &&
+		cur.ProbeMessage == rep.ProbeMessage &&
+		cur.RestartCount == nextRestartCount &&
 		portsEqual(cur.AssignedPorts, nextPorts) {
-		// 稳态心跳无变化时跳过 WAL 写入，避免频繁无效落盘与压缩抖动。
+		// 稳态心跳无变化（含探针与重启计数均未变）时跳过 WAL 写入，避免频繁无效落盘与压缩抖动。
 		return errNoOp
 	}
 	cur.ActualState = rep.ActualState
 	cur.Pid = rep.Pid
 	cur.ExitCode = rep.ExitCode
 	cur.StatusMessage = rep.Message
+	cur.Ready = nextReady
+	cur.ProbeMessage = rep.ProbeMessage
+	cur.RestartCount = nextRestartCount
 	cur.AssignedPorts = nextPorts
 	return nil
 }
 
 func (s *Server) markReportPortConflict(nodeID string, rep apiv1.ContainerStatusReport, conflictErr error) {
-	_, _, err := s.updateContainerCAS(rep.ContainerID, func(cur *domain.ContainerRecord) error {
+	_, changed, err := s.updateContainerCAS(rep.ContainerID, func(cur *domain.ContainerRecord) error {
 		if domain.IsFenced(cur.NodeID, cur.PlacementEpoch, nodeID, rep.Epoch) ||
 			cur.DesiredState == domain.DesiredDeleted {
 			return errNoOp
@@ -862,11 +1425,25 @@ func (s *Server) markReportPortConflict(nodeID string, rep apiv1.ContainerStatus
 		}
 		cur.AssignedPorts = nil
 		cur.Pid = 0
+		cur.Ready = false
 		cur.StatusMessage = conflictErr.Error()
 		return nil
 	})
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		log.Printf("controlplane: mark port conflict for container %s failed: %v", rep.ContainerID, err)
+		return
+	}
+	s.evictContainerStats(rep.ContainerID)
+	if changed {
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventWarning,
+			Reason:       "Failed",
+			ResourceKind: "Container",
+			ResourceID:   rep.ContainerID,
+			NodeID:       nodeID,
+			Epoch:        rep.Epoch,
+			Message:      conflictErr.Error(),
+		})
 	}
 }
 
@@ -875,7 +1452,7 @@ func (s *Server) DeregisterNode(_ context.Context, req *apiv1.DeregisterNodeReq)
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
 	}
-	_, _, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
+	_, changed, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
 		if n.Connectivity == domain.NodeOffline {
 			return errNoOp
 		}
@@ -884,6 +1461,17 @@ func (s *Server) DeregisterNode(_ context.Context, req *apiv1.DeregisterNodeReq)
 	})
 	if err != nil {
 		return nil, mapMutationErr(err, "deregister node", req.NodeID)
+	}
+	s.evictNodeStats(req.NodeID)
+	if changed {
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventNormal,
+			Reason:       "NodeDeregistered",
+			ResourceKind: "Node",
+			ResourceID:   req.NodeID,
+			NodeID:       req.NodeID,
+			Message:      fmt.Sprintf("node %s deregistered", req.NodeID),
+		})
 	}
 	s.releaseNodeContainers(req.NodeID, "node offline", true)
 	s.schedulePendingBestEffort()
@@ -1078,11 +1666,21 @@ func (s *Server) finalizeDeleteCAS(containerID string) error {
 			return err
 		}
 		err = s.store.FinalizeDeleteContainer(containerID, cur.Version)
-		if err == nil {
-			return nil
-		}
-		if errors.Is(err, store.ErrCompactFailed) {
-			log.Printf("controlplane: auto compact failed after finalizing container %s: %v", containerID, err)
+		if err == nil || errors.Is(err, store.ErrCompactFailed) {
+			if errors.Is(err, store.ErrCompactFailed) {
+				log.Printf("controlplane: auto compact failed after finalizing container %s: %v", containerID, err)
+			}
+			s.evictContainerStats(containerID)
+			s.clearScheduleFailed(containerID)
+			s.emitEvent(domain.EventRecord{
+				Type:         domain.EventNormal,
+				Reason:       "Deleted",
+				ResourceKind: "Container",
+				ResourceID:   containerID,
+				NodeID:       cur.NodeID,
+				Epoch:        cur.PlacementEpoch,
+				Message:      fmt.Sprintf("container %s deleted", containerID),
+			})
 			return nil
 		}
 		if errors.Is(err, store.ErrNotFound) {
@@ -1110,11 +1708,21 @@ func (s *Server) finalizeDeleteOnNodeAbsence(containerID, nodeID string) {
 			return
 		}
 		err = s.store.FinalizeDeleteContainer(containerID, cur.Version)
-		if err == nil {
-			return
-		}
-		if errors.Is(err, store.ErrCompactFailed) {
-			log.Printf("controlplane: auto compact failed after finalizing deleted container %s: %v", containerID, err)
+		if err == nil || errors.Is(err, store.ErrCompactFailed) {
+			if errors.Is(err, store.ErrCompactFailed) {
+				log.Printf("controlplane: auto compact failed after finalizing deleted container %s: %v", containerID, err)
+			}
+			s.evictContainerStats(containerID)
+			s.clearScheduleFailed(containerID)
+			s.emitEvent(domain.EventRecord{
+				Type:         domain.EventNormal,
+				Reason:       "Deleted",
+				ResourceKind: "Container",
+				ResourceID:   containerID,
+				NodeID:       nodeID,
+				Epoch:        cur.PlacementEpoch,
+				Message:      fmt.Sprintf("container %s deleted after node %s confirmation/absence", containerID, nodeID),
+			})
 			return
 		}
 		if errors.Is(err, store.ErrNotFound) {
@@ -1126,6 +1734,193 @@ func (s *Server) finalizeDeleteOnNodeAbsence(containerID, nodeID string) {
 		log.Printf("controlplane: finalize deleted container %s failed: %v", containerID, err)
 		return
 	}
+}
+
+func (s *Server) emitEvent(ev domain.EventRecord) {
+	if _, err := s.store.AppendEvent(ev); err != nil {
+		if errors.Is(err, store.ErrCompactFailed) {
+			// 事件已提交 WAL 并广播订阅者，仅自动快照压缩失败，严禁影响主状态机流程。
+			log.Printf("controlplane: auto compact failed after appending event %s (%s/%s): %v",
+				ev.Reason, ev.ResourceKind, ev.ResourceID, err)
+			return
+		}
+		log.Printf("controlplane: append event %s (%s/%s) failed: %v",
+			ev.Reason, ev.ResourceKind, ev.ResourceID, err)
+	}
+}
+
+func (s *Server) collectValidAgentEventReasons(nodeID string, events []apiv1.AgentEvent) map[agentEventKey]struct{} {
+	if len(events) == 0 {
+		return nil
+	}
+	reasons := make(map[agentEventKey]struct{}, len(events))
+	for _, ev := range events {
+		if ev.ContainerID == "" || ev.Reason == "" {
+			continue
+		}
+		c, err := s.store.GetContainer(ev.ContainerID)
+		if err != nil || domain.IsFenced(c.NodeID, c.PlacementEpoch, nodeID, ev.Epoch) {
+			continue
+		}
+		reasons[agentEventKey{containerID: ev.ContainerID, epoch: ev.Epoch, reason: ev.Reason}] = struct{}{}
+	}
+	return reasons
+}
+
+func (s *Server) appendAgentEvent(nodeID string, ev apiv1.AgentEvent) {
+	if ev.ContainerID == "" || ev.Reason == "" {
+		return
+	}
+	c, err := s.store.GetContainer(ev.ContainerID)
+	if err != nil || domain.IsFenced(c.NodeID, c.PlacementEpoch, nodeID, ev.Epoch) {
+		return
+	}
+
+	dedupKey := ""
+	if ev.ID != "" {
+		// 使用 nodeID 作为命名空间前缀，避免不同节点测试桩或异常实现碰撞相同事件 ID。
+		dedupKey = nodeID + "\x00" + ev.ID
+	}
+
+	// 持 seenEventsMu 覆盖查重与落盘，避免并发重试心跳双写同一 AgentEvent.ID；
+	// 仅依赖 seenEventsMu -> store.mu 单向锁序，不会与其他控制面互斥锁形成环路。
+	s.seenEventsMu.Lock()
+	defer s.seenEventsMu.Unlock()
+	if dedupKey != "" {
+		if _, dup := s.seenEventSet[dedupKey]; dup {
+			return
+		}
+	}
+
+	rec := domain.EventRecord{
+		ID:           ev.ID,
+		Timestamp:    ev.Timestamp,
+		Type:         ev.Type,
+		Reason:       ev.Reason,
+		ResourceKind: "Container",
+		ResourceID:   ev.ContainerID,
+		NodeID:       nodeID,
+		Epoch:        ev.Epoch,
+		Message:      ev.Message,
+	}
+	if _, err := s.store.AppendEvent(rec); err != nil {
+		if errors.Is(err, store.ErrCompactFailed) {
+			log.Printf("controlplane: auto compact failed after appending agent event %s (%s): %v",
+				ev.Reason, ev.ContainerID, err)
+		} else {
+			// WAL 未提交成功时不记录去重键，使 Agent 下次心跳重试仍可补报该事件。
+			log.Printf("controlplane: append agent event %s (%s) failed: %v",
+				ev.Reason, ev.ContainerID, err)
+			return
+		}
+	}
+	if dedupKey != "" {
+		s.recordSeenAgentEventLocked(dedupKey)
+	}
+}
+
+func (s *Server) recordSeenAgentEventLocked(key string) {
+	if len(s.seenEventOrder) == 0 {
+		return
+	}
+	if old := s.seenEventOrder[s.seenEventHead]; old != "" {
+		delete(s.seenEventSet, old)
+	}
+	s.seenEventOrder[s.seenEventHead] = key
+	s.seenEventSet[key] = struct{}{}
+	s.seenEventHead = (s.seenEventHead + 1) % len(s.seenEventOrder)
+}
+
+func (s *Server) updateContainerStats(nodeID, containerID string, epoch uint64, stats *domain.ContainerStats) {
+	if stats == nil {
+		return
+	}
+	// 先持 statsMu 再查 store（严格遵循 statsMu -> store.mu 单向锁序；store 不反向依赖 statsMu），
+	// 使状态复核与写缓存原子衔接，彻底消除释放/停止驱逐完成后在途心跳回写过期样本的竞态窗口。
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	cur, err := s.store.GetContainer(containerID)
+	if err != nil ||
+		cur.DesiredState == domain.DesiredDeleted ||
+		cur.ActualState != domain.ActualRunning ||
+		domain.IsFenced(cur.NodeID, cur.PlacementEpoch, nodeID, epoch) {
+		return
+	}
+
+	cp := *stats
+	cp.ContainerID = containerID
+	cp.NodeID = nodeID
+	cp.Epoch = epoch
+	if cp.CollectedAt.IsZero() {
+		cp.CollectedAt = time.Now().UTC()
+	}
+
+	if existing, ok := s.latestStats[containerID]; ok && existing.Epoch > cp.Epoch {
+		return
+	}
+	s.latestStats[containerID] = cp
+}
+
+func (s *Server) evictContainerStats(containerID string) {
+	s.statsMu.Lock()
+	delete(s.latestStats, containerID)
+	s.statsMu.Unlock()
+}
+
+func (s *Server) evictNodeStats(nodeID string) {
+	s.statsMu.Lock()
+	for id, st := range s.latestStats {
+		if st.NodeID == nodeID {
+			delete(s.latestStats, id)
+		}
+	}
+	s.statsMu.Unlock()
+}
+
+func (s *Server) emitScheduleFailedThrottled(containerID, msg string) {
+	if containerID == "" {
+		return
+	}
+	s.schedFailMu.Lock()
+	if _, notified := s.schedFailedNotified[containerID]; notified {
+		s.schedFailMu.Unlock()
+		return
+	}
+	s.schedFailedNotified[containerID] = struct{}{}
+	s.schedFailMu.Unlock()
+
+	if msg == "" {
+		msg = "insufficient capacity"
+	}
+	s.emitEvent(domain.EventRecord{
+		Type:         domain.EventWarning,
+		Reason:       "ScheduleFailed",
+		ResourceKind: "Container",
+		ResourceID:   containerID,
+		Message:      msg,
+	})
+}
+
+func (s *Server) clearScheduleFailed(containerID string) {
+	s.schedFailMu.Lock()
+	delete(s.schedFailedNotified, containerID)
+	s.schedFailMu.Unlock()
+}
+
+func matchEventFilter(ev domain.EventRecord, filter store.EventFilter) bool {
+	if filter.ResourceKind != "" && ev.ResourceKind != filter.ResourceKind {
+		return false
+	}
+	if filter.ResourceID != "" && ev.ResourceID != filter.ResourceID {
+		return false
+	}
+	if filter.NodeID != "" && ev.NodeID != filter.NodeID {
+		return false
+	}
+	if filter.Reason != "" && ev.Reason != filter.Reason {
+		return false
+	}
+	return true
 }
 
 func (s *Server) canFinalizeImmediately(nodeID string) bool {

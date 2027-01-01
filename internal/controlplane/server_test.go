@@ -1,16 +1,24 @@
 package controlplane_test
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
+	"github.com/zixiliuyue/container-provisioner/internal/agent"
 	"github.com/zixiliuyue/container-provisioner/internal/controlplane"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime/proc"
+	"github.com/zixiliuyue/container-provisioner/internal/store"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -648,6 +656,14 @@ func (s *stubAgentService) StreamLogs(_ *apiv1.StreamLogsReq, stream apiv1.NodeA
 	return nil
 }
 
+func (s *stubAgentService) Exec(apiv1.NodeAgentService_ExecServer) error {
+	return status.Error(codes.Unimplemented, "stub exec not configured")
+}
+
+func (s *stubAgentService) GetStats(context.Context, *apiv1.GetStatsReq) (*apiv1.GetStatsResp, error) {
+	return &apiv1.GetStatsResp{}, nil
+}
+
 func TestControlPlaneDeregisterAndStreamLogs(t *testing.T) {
 	// 启动真实 TCP NodeAgentService 用于验证日志代理转发。
 	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1171,6 +1187,14 @@ func (s *blockingLogAgentService) StreamLogs(_ *apiv1.StreamLogsReq, stream apiv
 	}
 }
 
+func (s *blockingLogAgentService) Exec(apiv1.NodeAgentService_ExecServer) error {
+	return status.Error(codes.Unimplemented, "stub exec not configured")
+}
+
+func (s *blockingLogAgentService) GetStats(context.Context, *apiv1.GetStatsReq) (*apiv1.GetStatsResp, error) {
+	return &apiv1.GetStatsResp{}, nil
+}
+
 type trackingCPServer struct {
 	apiv1.ControlPlaneServiceServer
 	handlerExited chan struct{}
@@ -1531,6 +1555,14 @@ func (s *slowStopAgentService) StreamLogs(*apiv1.StreamLogsReq, apiv1.NodeAgentS
 	return nil
 }
 
+func (s *slowStopAgentService) Exec(apiv1.NodeAgentService_ExecServer) error {
+	return status.Error(codes.Unimplemented, "stub exec not configured")
+}
+
+func (s *slowStopAgentService) GetStats(context.Context, *apiv1.GetStatsReq) (*apiv1.GetStatsResp, error) {
+	return &apiv1.GetStatsResp{}, nil
+}
+
 // TestControlPlaneStopAsyncTimeoutExceedsDefaultGrace 验证默认 GracePeriodSec=0 下 stopAsync 不会在 2s
 // 宽限期满之前取消 RPC 上下文，给 Agent 留出 SIGTERM->SIGKILL 升级与收尾时间。
 func TestControlPlaneStopAsyncTimeoutExceedsDefaultGrace(t *testing.T) {
@@ -1581,5 +1613,927 @@ func TestControlPlaneStopAsyncTimeoutExceedsDefaultGrace(t *testing.T) {
 	stub.mu.Unlock()
 	if ctxErr != nil {
 		t.Fatalf("expected stopAsync ctx alive after 2.3s (default grace 2s + 2s margin), got %v", ctxErr)
+	}
+}
+
+func countEventReason(events []domain.EventRecord, resourceID, reason string) int {
+	n := 0
+	for _, ev := range events {
+		if resourceID != "" && ev.ResourceID != resourceID {
+			continue
+		}
+		if ev.Reason == reason {
+			n++
+		}
+	}
+	return n
+}
+
+func assertStrictIncreasingSeq(t *testing.T, events []domain.EventRecord) {
+	t.Helper()
+	for i := 1; i < len(events); i++ {
+		if events[i].Seq <= events[i-1].Seq {
+			t.Fatalf("expected strictly increasing seqs, got [%d]=%d >= [%d]=%d",
+				i-1, events[i-1].Seq, i, events[i].Seq)
+		}
+	}
+}
+
+// TestControlPlaneHeartbeatSyncsRestartCountAndDedupsEvents 验证心跳完整同步
+// RestartCount/Ready/ProbeMessage（含无状态跃迁时的持久化更新）、对重试 AgentEvent 按 ID 去重，
+// 以及严格丢弃来自被围栏旧 (NodeID, Epoch) 的 AgentEvent 与 Stats。
+func TestControlPlaneHeartbeatSyncsRestartCountAndDedupsEvents(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{Strategy: domain.StrategyBinPack})
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
+	registerNode(t, env, "node-b", "127.0.0.1:19992", 1000, 1024, 1000, nil)
+
+	ctx := context.Background()
+	cResp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "obs-ctr",
+		Spec: domain.ContainerSpec{
+			Image:     "app:obs",
+			Resources: domain.ResourceSpec{CPUMillis: 400, MemoryMB: 256, DiskMB: 100},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+	c := cResp.Container
+
+	// 先上报运行态且尚未就绪。
+	heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+		ContainerID:  c.ID,
+		Epoch:        1,
+		ActualState:  domain.ActualRunning,
+		Pid:          101,
+		Ready:        false,
+		ProbeMessage: "readiness warming",
+		RestartCount: 1,
+	})
+	got, err := env.cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: c.ID})
+	if err != nil {
+		t.Fatalf("GetContainer failed: %v", err)
+	}
+	if got.Container.Ready || got.Container.ProbeMessage != "readiness warming" || got.Container.RestartCount != 1 {
+		t.Fatalf("expected Ready=false ProbeMessage=warming RestartCount=1, got %+v", got.Container)
+	}
+
+	// 保持 ActualState/Pid 不变，仅更新 Ready/ProbeMessage/RestartCount，确认不会被 errNoOp 短路吞掉。
+	heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+		ContainerID:  c.ID,
+		Epoch:        1,
+		ActualState:  domain.ActualRunning,
+		Pid:          101,
+		Ready:        true,
+		ProbeMessage: "ok",
+		RestartCount: 2,
+	})
+	got, err = env.cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: c.ID})
+	if err != nil {
+		t.Fatalf("GetContainer failed: %v", err)
+	}
+	if !got.Container.Ready || got.Container.ProbeMessage != "ok" || got.Container.RestartCount != 2 {
+		t.Fatalf("expected Ready=true ProbeMessage=ok RestartCount=2, got %+v", got.Container)
+	}
+
+	// 离开运行态（进入 ActualStarting 退避重启）时即使上报 Ready=true 也必须强制清零 Ready。
+	heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+		ContainerID:  c.ID,
+		Epoch:        1,
+		ActualState:  domain.ActualStarting,
+		Pid:          0,
+		Ready:        true,
+		ProbeMessage: "liveness failed",
+		RestartCount: 3,
+	})
+	got, err = env.cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: c.ID})
+	if err != nil {
+		t.Fatalf("GetContainer failed: %v", err)
+	}
+	if got.Container.Ready || got.Container.RestartCount != 3 || got.Container.ProbeMessage != "liveness failed" {
+		t.Fatalf("expected Ready forced false on leaving Running, got %+v", got.Container)
+	}
+
+	// 发送两次相同 ID 的 AgentEvent（模拟心跳超时重试），必须仅落盘一条。
+	dupEvent := apiv1.AgentEvent{
+		ID:          "node-a-ev-dup-1",
+		Timestamp:   time.Now().UTC(),
+		Type:        domain.EventWarning,
+		Reason:      "LivenessFailed",
+		ContainerID: c.ID,
+		Epoch:       1,
+		Message:     "http probe 503",
+	}
+	// 同一心跳中携带重复 ID 与跨心跳重试都必须被去重。
+	_, err = env.agentClient.Heartbeat(ctx, &apiv1.HeartbeatReq{
+		NodeID: "node-a",
+		Events: []apiv1.AgentEvent{dupEvent, dupEvent},
+	})
+	if err != nil {
+		t.Fatalf("first event Heartbeat failed: %v", err)
+	}
+	_, err = env.agentClient.Heartbeat(ctx, &apiv1.HeartbeatReq{
+		NodeID: "node-a",
+		Events: []apiv1.AgentEvent{dupEvent},
+	})
+	if err != nil {
+		t.Fatalf("retried event Heartbeat failed: %v", err)
+	}
+	// 同节点错误 Epoch 的 AgentEvent 必须被围栏丢弃。
+	_, err = env.agentClient.Heartbeat(ctx, &apiv1.HeartbeatReq{
+		NodeID: "node-a",
+		Events: []apiv1.AgentEvent{{
+			ID:          "node-a-ev-wrong-epoch",
+			Timestamp:   time.Now().UTC(),
+			Type:        domain.EventWarning,
+			Reason:      "ReadinessFailed",
+			ContainerID: c.ID,
+			Epoch:       99,
+			Message:     "stale epoch event",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("wrong epoch event Heartbeat failed: %v", err)
+	}
+	// 另一节点携带错误 NodeID 的 AgentEvent 与 Stats 也必须被围栏丢弃。
+	_, err = env.agentClient.Heartbeat(ctx, &apiv1.HeartbeatReq{
+		NodeID: "node-b",
+		Containers: []apiv1.ContainerStatusReport{{
+			ContainerID: c.ID,
+			Epoch:       1,
+			ActualState: domain.ActualRunning,
+			Stats: &domain.ContainerStats{
+				CPUUsageNanos: 123456,
+				CPUPercent:    88.0,
+				MemoryBytes:   4096,
+			},
+		}},
+		Events: []apiv1.AgentEvent{{
+			ID:          "node-b-ev-fenced",
+			Timestamp:   time.Now().UTC(),
+			Type:        domain.EventWarning,
+			Reason:      "Restarting",
+			ContainerID: c.ID,
+			Epoch:       1,
+			Message:     "fenced node event",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("fenced node Heartbeat failed: %v", err)
+	}
+
+	evResp, err := env.cpClient.ListEvents(ctx, &apiv1.ListEventsReq{ResourceID: c.ID, Limit: 100})
+	if err != nil {
+		t.Fatalf("ListEvents failed: %v", err)
+	}
+	if gotCount := countEventReason(evResp.Events, c.ID, "LivenessFailed"); gotCount != 1 {
+		t.Fatalf("expected exactly 1 LivenessFailed event after retries, got %d (%+v)", gotCount, evResp.Events)
+	}
+	if gotCount := countEventReason(evResp.Events, c.ID, "ReadinessFailed"); gotCount != 0 {
+		t.Fatalf("expected wrong-epoch ReadinessFailed dropped, got %d", gotCount)
+	}
+	if gotCount := countEventReason(evResp.Events, c.ID, "Restarting"); gotCount != 0 {
+		t.Fatalf("expected fenced-node Restarting dropped, got %d", gotCount)
+	}
+	if gotCount := countEventReason(evResp.Events, c.ID, "Fenced"); gotCount < 1 {
+		t.Fatalf("expected Fenced warning event recorded for node-b stale report, got %+v", evResp.Events)
+	}
+	if stats := env.srv.SnapshotStats(); len(stats) != 0 {
+		t.Fatalf("expected fenced stats ignored and cache empty, got %+v", stats)
+	}
+}
+
+// TestControlPlaneListAndStreamEvents 覆盖容器与节点全生命周期标准事件、ScheduleFailed 节流、
+// 内存态 Stats 汇总与驱逐（且不落 WAL/快照）、以及 StreamEvents 的多种回放+实时无缝衔接模式。
+func TestControlPlaneListAndStreamEvents(t *testing.T) {
+	dataDir := t.TempDir()
+	env := newTestEnv(t, controlplane.Config{
+		DataDir:           dataDir,
+		Strategy:          domain.StrategyBinPack,
+		HeartbeatInterval: 40 * time.Millisecond,
+		LeaseTTL:          400 * time.Millisecond,
+		ReconcileInterval: 40 * time.Millisecond,
+	})
+	ctx := context.Background()
+
+	// 启动 live-only 事件流（SinceSeq=0 && Limit=0）：订阅前无事件，后续实时接收。
+	liveCtx, liveCancel := context.WithCancel(ctx)
+	defer liveCancel()
+	liveStream, err := env.cpClient.StreamEvents(liveCtx, &apiv1.ListEventsReq{})
+	if err != nil {
+		t.Fatalf("StreamEvents live-only failed: %v", err)
+	}
+	liveCh := make(chan domain.EventRecord, 128)
+	go func() {
+		for {
+			ev, recvErr := liveStream.Recv()
+			if recvErr != nil {
+				return
+			}
+			liveCh <- *ev
+		}
+	}()
+	// 给予服务端 goroutine 短暂调度窗口以完成 SubscribeEvents 注册（live-only 流无初始回放帧可供同步）。
+	time.Sleep(80 * time.Millisecond)
+
+	// 注册 node-a，并等待 live-only 收到 NodeRegistered（确认订阅已就绪再继续）。
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
+	var firstLive domain.EventRecord
+	select {
+	case firstLive = <-liveCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for live NodeRegistered event")
+	}
+	if firstLive.Reason != "NodeRegistered" || firstLive.ResourceID != "node-a" {
+		t.Fatalf("expected first live event NodeRegistered(node-a), got %+v", firstLive)
+	}
+
+	stopKA := startKeepAlive(t, env, "node-a", 40*time.Millisecond)
+	registerNode(t, env, "node-b", "127.0.0.1:19992", 1000, 1024, 1000, nil)
+	stopKB := startKeepAlive(t, env, "node-b", 40*time.Millisecond)
+
+	// 创建一个无法调度的超大容器，验证多次对账 tick 后 ScheduleFailed 被节流为 1 条。
+	unschedResp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "huge-pending",
+		Spec: domain.ContainerSpec{
+			Image:     "app:huge",
+			Resources: domain.ResourceSpec{CPUMillis: 5000, MemoryMB: 128, DiskMB: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer huge failed: %v", err)
+	}
+	time.Sleep(180 * time.Millisecond)
+	unschedEvents := env.srv.SnapshotEvents(store.EventFilter{ResourceID: unschedResp.Container.ID, Limit: 50})
+	if sf := countEventReason(unschedEvents, unschedResp.Container.ID, "ScheduleFailed"); sf != 1 {
+		t.Fatalf("expected ScheduleFailed throttled to 1 event across reconciler ticks, got %d (%+v)", sf, unschedEvents)
+	}
+
+	// 创建可调度容器并上报含特征值的 Stats，验证缓存可读且 WAL/快照零污染。
+	cResp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "stats-ctr",
+		Spec: domain.ContainerSpec{
+			Image:     "app:stats",
+			Resources: domain.ResourceSpec{CPUMillis: 400, MemoryMB: 256, DiskMB: 100},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer stats-ctr failed: %v", err)
+	}
+	c := cResp.Container
+	const sentinelNanos uint64 = 987654321
+	heartbeat(t, env, c.NodeID, apiv1.ContainerStatusReport{
+		ContainerID: c.ID,
+		Epoch:       c.PlacementEpoch,
+		ActualState: domain.ActualRunning,
+		Pid:         555,
+		Ready:       true,
+		Stats: &domain.ContainerStats{
+			CPUUsageNanos:    sentinelNanos,
+			CPUPercent:       42.5,
+			MemoryBytes:      64 * 1024 * 1024,
+			MemoryLimitBytes: 256 * 1024 * 1024,
+			PidsCurrent:      7,
+		},
+	})
+	statsResp, err := env.cpClient.GetContainerStats(ctx, &apiv1.GetContainerStatsReq{ContainerID: c.ID})
+	if err != nil {
+		t.Fatalf("GetContainerStats failed: %v", err)
+	}
+	if len(statsResp.Stats) != 1 ||
+		statsResp.Stats[0].ContainerID != c.ID ||
+		statsResp.Stats[0].NodeID != c.NodeID ||
+		statsResp.Stats[0].Epoch != c.PlacementEpoch ||
+		statsResp.Stats[0].CPUUsageNanos != sentinelNanos {
+		t.Fatalf("unexpected GetContainerStats response: %+v", statsResp.Stats)
+	}
+	if snap := env.srv.SnapshotStats(); snap[c.ID].CPUPercent != 42.5 {
+		t.Fatalf("unexpected SnapshotStats: %+v", snap)
+	}
+
+	// 启动 SinceSeq > 0 的回放+实时流：先精确回放 firstLive 之后的全部事件，再接收后续停机/删改/迁移事件。
+	sinceCtx, sinceCancel := context.WithCancel(ctx)
+	defer sinceCancel()
+	sinceStream, err := env.cpClient.StreamEvents(sinceCtx, &apiv1.ListEventsReq{SinceSeq: firstLive.Seq})
+	if err != nil {
+		t.Fatalf("StreamEvents SinceSeq failed: %v", err)
+	}
+	sinceCh := make(chan domain.EventRecord, 128)
+	go func() {
+		for {
+			ev, recvErr := sinceStream.Recv()
+			if recvErr != nil {
+				return
+			}
+			sinceCh <- *ev
+		}
+	}()
+
+	// 启动 SinceSeq==0 && Limit=2 的尾部回放+实时流：先回放最新 2 条，再无缝衔接实时事件。
+	tailCtx, tailCancel := context.WithCancel(ctx)
+	defer tailCancel()
+	tailStream, err := env.cpClient.StreamEvents(tailCtx, &apiv1.ListEventsReq{Limit: 2})
+	if err != nil {
+		t.Fatalf("StreamEvents Limit=2 failed: %v", err)
+	}
+	tailCh := make(chan domain.EventRecord, 128)
+	go func() {
+		for {
+			ev, recvErr := tailStream.Recv()
+			if recvErr != nil {
+				return
+			}
+			tailCh <- *ev
+		}
+	}()
+	// 确认尾部流已完成至少 2 条历史事件读取后再触发后续变更。
+	var tailReceived []domain.EventRecord
+	for len(tailReceived) < 2 {
+		select {
+		case ev := <-tailCh:
+			tailReceived = append(tailReceived, ev)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for tail replay events, got %d", len(tailReceived))
+		}
+	}
+
+	// 停止并验证 Stats 立即被驱逐；再重新 Start + 上报运行态供后续 Drain 迁移与 Unreachable 驱逐测试。
+	if _, err := env.cpClient.StopContainer(ctx, &apiv1.StopContainerReq{ID: c.ID}); err != nil {
+		t.Fatalf("StopContainer failed: %v", err)
+	}
+	if snap := env.srv.SnapshotStats(); len(snap) != 0 {
+		t.Fatalf("expected stats evicted on stop, got %+v", snap)
+	}
+	heartbeat(t, env, c.NodeID, apiv1.ContainerStatusReport{
+		ContainerID: c.ID,
+		Epoch:       c.PlacementEpoch,
+		ActualState: domain.ActualStopped,
+	})
+	startedResp, err := env.cpClient.StartContainer(ctx, &apiv1.StartContainerReq{ID: c.ID})
+	if err != nil {
+		t.Fatalf("StartContainer failed: %v", err)
+	}
+	c = startedResp.Container
+	heartbeat(t, env, c.NodeID, apiv1.ContainerStatusReport{
+		ContainerID: c.ID,
+		Epoch:       c.PlacementEpoch,
+		ActualState: domain.ActualRunning,
+		Stats:       &domain.ContainerStats{CPUUsageNanos: sentinelNanos + 1, CPUPercent: 15.0},
+	})
+
+	// Drain 当前节点触发 MigrationTriggered，随后 Uncordon。
+	oldNode := c.NodeID
+	if _, err := env.cpClient.DrainNode(ctx, &apiv1.DrainNodeReq{NodeID: oldNode, Evict: true}); err != nil {
+		t.Fatalf("DrainNode failed: %v", err)
+	}
+	if _, err := env.cpClient.UncordonNode(ctx, &apiv1.UncordonNodeReq{NodeID: oldNode}); err != nil {
+		t.Fatalf("UncordonNode failed: %v", err)
+	}
+	moved, err := env.cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: c.ID})
+	if err != nil {
+		t.Fatalf("GetContainer moved failed: %v", err)
+	}
+	c = moved.Container
+	heartbeat(t, env, c.NodeID, apiv1.ContainerStatusReport{
+		ContainerID: c.ID,
+		Epoch:       c.PlacementEpoch,
+		ActualState: domain.ActualRunning,
+		Stats:       &domain.ContainerStats{CPUUsageNanos: sentinelNanos + 2, CPUPercent: 20.0},
+	})
+
+	// 暂停 c 所在节点心跳等待 NodeUnreachable（验证 stats 驱逐），再发心跳验证 NodeRecovered。
+	if c.NodeID == "node-a" {
+		stopKA()
+	} else {
+		stopKB()
+	}
+	deadNode := c.NodeID
+	waitFor(t, 4*time.Second, "node unreachable event and stats eviction", func() bool {
+		return findNode(t, env, deadNode).Connectivity == domain.NodeUnreachable
+	})
+	if snap := env.srv.SnapshotStats(); len(snap) != 0 {
+		t.Fatalf("expected stats evicted on node unreachable, got %+v", snap)
+	}
+	heartbeat(t, env, deadNode)
+	if findNode(t, env, deadNode).Connectivity != domain.NodeReady {
+		t.Fatalf("expected %s recovered to Ready", deadNode)
+	}
+
+	// 删除超大 Pending 容器并注销 node-a / node-b（触发 Deleted 与 NodeDeregistered）。
+	if _, err := env.cpClient.DeleteContainer(ctx, &apiv1.DeleteContainerReq{ID: unschedResp.Container.ID}); err != nil {
+		t.Fatalf("DeleteContainer unsched failed: %v", err)
+	}
+	stopKA()
+	stopKB()
+	if _, err := env.agentClient.DeregisterNode(ctx, &apiv1.DeregisterNodeReq{NodeID: "node-a"}); err != nil {
+		t.Fatalf("DeregisterNode(node-a) failed: %v", err)
+	}
+
+	// 核验全部标准事件均已落盘且 Seq 严格递增。
+	allResp, err := env.cpClient.ListEvents(ctx, &apiv1.ListEventsReq{Limit: 200})
+	if err != nil {
+		t.Fatalf("ListEvents all failed: %v", err)
+	}
+	assertStrictIncreasingSeq(t, allResp.Events)
+	wantReasons := []string{
+		"NodeRegistered",
+		"Created",
+		"Scheduled",
+		"ScheduleFailed",
+		"Started",
+		"Stopped",
+		"NodeDrained",
+		"MigrationTriggered",
+		"NodeUncordoned",
+		"NodeUnreachable",
+		"NodeRecovered",
+		"Deleted",
+		"NodeDeregistered",
+	}
+	for _, r := range wantReasons {
+		if countEventReason(allResp.Events, "", r) == 0 {
+			t.Fatalf("expected event reason %q in history, got %+v", r, allResp.Events)
+		}
+	}
+
+	// 核验 SinceSeq > 0 流完整无重无漏地覆盖 firstLive 之后的所有事件。
+	var sinceReceived []domain.EventRecord
+	expectedAfterFirst := 0
+	for _, ev := range allResp.Events {
+		if ev.Seq > firstLive.Seq {
+			expectedAfterFirst++
+		}
+	}
+	waitFor(t, 2*time.Second, "since stream receives all events after firstLive", func() bool {
+		for {
+			select {
+			case ev := <-sinceCh:
+				sinceReceived = append(sinceReceived, ev)
+			default:
+				return len(sinceReceived) >= expectedAfterFirst
+			}
+		}
+	})
+	assertStrictIncreasingSeq(t, sinceReceived)
+	if len(sinceReceived) != expectedAfterFirst || sinceReceived[0].Seq != firstLive.Seq+1 {
+		t.Fatalf("since stream mismatch: got len=%d first=%d want len=%d first=%d",
+			len(sinceReceived), sinceReceived[0].Seq, expectedAfterFirst, firstLive.Seq+1)
+	}
+
+	// 核验 Limit=2 尾部流在实时衔接期间同样无重复 Seq。
+	waitFor(t, 2*time.Second, "tail stream catches up to latest event", func() bool {
+		for {
+			select {
+			case ev := <-tailCh:
+				tailReceived = append(tailReceived, ev)
+			default:
+				return len(tailReceived) > 0 && tailReceived[len(tailReceived)-1].Seq == allResp.Events[len(allResp.Events)-1].Seq
+			}
+		}
+	})
+	assertStrictIncreasingSeq(t, tailReceived)
+
+	// 核验 WebUI 订阅辅助方法 SubscribeEvents 同样可用。
+	subCh, unsub := env.srv.SubscribeEvents(8)
+	defer unsub()
+	if _, err := env.cpClient.UncordonNode(ctx, &apiv1.UncordonNodeReq{NodeID: "node-b"}); err != nil {
+		t.Fatalf("UncordonNode(node-b) failed: %v", err)
+	}
+	if _, err := env.cpClient.DrainNode(ctx, &apiv1.DrainNodeReq{NodeID: "node-b"}); err != nil {
+		t.Fatalf("DrainNode(node-b) failed: %v", err)
+	}
+	select {
+	case ev := <-subCh:
+		if ev.Reason != "NodeDrained" || ev.ResourceID != "node-b" {
+			t.Fatalf("unexpected SubscribeEvents record: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SubscribeEvents notification")
+	}
+
+	// 核验 state.wal 与 state.snap 中绝不包含任何 Stats 指标字段或特征值。
+	for _, name := range []string{"state.wal", "state.snap"} {
+		raw, readErr := os.ReadFile(filepath.Join(dataDir, name))
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
+				continue
+			}
+			t.Fatalf("read %s failed: %v", name, readErr)
+		}
+		if bytes.Contains(raw, []byte("cpu_usage_nanos")) || bytes.Contains(raw, []byte("987654321")) {
+			t.Fatalf("expected %s to stay clean of stats records", name)
+		}
+	}
+}
+
+type trackingExecProxy struct {
+	targetAddr  string
+	execStarted chan struct{}
+	execExited  chan struct{}
+	mu          sync.Mutex
+	calls       int
+}
+
+func (p *trackingExecProxy) dial(ctx context.Context) (*grpc.ClientConn, apiv1.NodeAgentServiceClient, error) {
+	conn, err := apiv1.Dial(ctx, p.targetAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, apiv1.NewNodeAgentServiceClient(conn), nil
+}
+
+func (p *trackingExecProxy) DispatchContainer(ctx context.Context, req *apiv1.DispatchReq) (*apiv1.AckResp, error) {
+	conn, c, err := p.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return c.DispatchContainer(ctx, req)
+}
+
+func (p *trackingExecProxy) StopContainer(ctx context.Context, req *apiv1.StopReq) (*apiv1.AckResp, error) {
+	conn, c, err := p.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return c.StopContainer(ctx, req)
+}
+
+func (p *trackingExecProxy) StreamLogs(req *apiv1.StreamLogsReq, stream apiv1.NodeAgentService_StreamLogsServer) error {
+	conn, c, err := p.dial(stream.Context())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	up, err := c.StreamLogs(stream.Context(), req)
+	if err != nil {
+		return err
+	}
+	for {
+		entry, recvErr := up.Recv()
+		if recvErr == io.EOF {
+			return nil
+		}
+		if recvErr != nil {
+			return recvErr
+		}
+		if sendErr := stream.Send(entry); sendErr != nil {
+			return sendErr
+		}
+	}
+}
+
+func (p *trackingExecProxy) GetStats(ctx context.Context, req *apiv1.GetStatsReq) (*apiv1.GetStatsResp, error) {
+	conn, c, err := p.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return c.GetStats(ctx, req)
+}
+
+func (p *trackingExecProxy) Exec(stream apiv1.NodeAgentService_ExecServer) error {
+	p.mu.Lock()
+	p.calls++
+	idx := p.calls
+	p.mu.Unlock()
+	if idx == 3 {
+		// 第 3 次 Exec 为客户端提前断连用例，用于确定性观测 Agent 侧流是否迅速回收退出。
+		close(p.execStarted)
+		defer close(p.execExited)
+	}
+	proxyCtx, cancel := context.WithCancel(stream.Context())
+	defer cancel()
+	conn, c, err := p.dial(proxyCtx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	up, err := c.Exec(proxyCtx)
+	if err != nil {
+		return err
+	}
+	first, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if err := up.Send(first); err != nil {
+		return err
+	}
+	if first.CloseStdin {
+		_ = up.CloseSend()
+	} else {
+		go func() {
+			for {
+				fr, rerr := stream.Recv()
+				if rerr == io.EOF {
+					_ = up.CloseSend()
+					return
+				}
+				if rerr != nil {
+					cancel()
+					return
+				}
+				if serr := up.Send(fr); serr != nil {
+					return
+				}
+			}
+		}()
+	}
+	for {
+		fr, rerr := up.Recv()
+		if rerr == io.EOF {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+		if serr := stream.Send(fr); serr != nil {
+			cancel()
+			return serr
+		}
+	}
+}
+
+// TestControlPlaneExecProxyAndDisconnect 端到端串联 ControlPlane -> NodeAgent(ProcDriver)，
+// 验证双向 ExecContainer 的 stdin/stdout 往返、stderr 与退出码透传、未调度/非运行前置校验，
+// 以及客户端提前断开时控制面与节点侧 Exec 均能立即干净退出。
+func TestControlPlaneExecProxyAndDisconnect(t *testing.T) {
+	cpLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen cp tcp failed: %v", err)
+	}
+	srv, err := controlplane.New(controlplane.Config{
+		DataDir:           t.TempDir(),
+		Strategy:          domain.StrategyBinPack,
+		HeartbeatInterval: 50 * time.Millisecond,
+		LeaseTTL:          5 * time.Second,
+		ReconcileInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("controlplane.New failed: %v", err)
+	}
+	defer srv.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cpDone := make(chan error, 1)
+	go func() {
+		cpDone <- srv.ServeListener(ctx, cpLis)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-cpDone:
+		case <-time.After(3 * time.Second):
+			t.Errorf("controlplane ServeListener did not exit in time")
+		}
+	}()
+
+	drv, err := proc.NewDriver(t.TempDir(), runtime.NewPortAllocator(21000, 21050, true))
+	if err != nil {
+		t.Fatalf("proc.NewDriver failed: %v", err)
+	}
+	// 通过前置代理监听 agentLis 转发至真实 Agent 的 internalAgentLis，
+	// 在不侵入 internal/agent 的前提下精确观测提前断连时上游 Exec 回收时机。
+	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen agent proxy tcp failed: %v", err)
+	}
+	internalAgentLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen internal agent tcp failed: %v", err)
+	}
+	agWithAddr, err := agent.New(agent.Config{
+		NodeID:         "node-proc",
+		MasterAddr:     cpLis.Addr().String(),
+		AdvertiseAddr:  agentLis.Addr().String(),
+		Capacity:       domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 1000},
+		PortRangeStart: 21000,
+		PortRangeEnd:   21050,
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New with advertise failed: %v", err)
+	}
+	internalAgentGS := apiv1.NewServer()
+	agWithAddr.RegisterOnGRPC(internalAgentGS)
+	go func() { _ = internalAgentGS.Serve(internalAgentLis) }()
+	defer internalAgentGS.Stop()
+
+	tracker := &trackingExecProxy{
+		targetAddr:  internalAgentLis.Addr().String(),
+		execStarted: make(chan struct{}),
+		execExited:  make(chan struct{}),
+	}
+	agentGS := apiv1.NewServer()
+	apiv1.RegisterNodeAgentServiceServer(agentGS, tracker)
+	go func() { _ = agentGS.Serve(agentLis) }()
+	defer agentGS.Stop()
+
+	agCtx, agCancel := context.WithCancel(ctx)
+	agDone := make(chan error, 1)
+	go func() {
+		agDone <- agWithAddr.Run(agCtx)
+	}()
+	defer func() {
+		agCancel()
+		select {
+		case <-agDone:
+		case <-time.After(3 * time.Second):
+			t.Errorf("agent.Run did not exit in time")
+		}
+	}()
+
+	cpConn, err := apiv1.Dial(ctx, cpLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial controlplane failed: %v", err)
+	}
+	defer cpConn.Close()
+	cpClient := apiv1.NewControlPlaneServiceClient(cpConn)
+
+	waitFor(t, 3*time.Second, "node-proc registered", func() bool {
+		resp, listErr := cpClient.ListNodes(ctx, &apiv1.ListNodesReq{})
+		if listErr != nil {
+			return false
+		}
+		for _, n := range resp.Nodes {
+			if n.ID == "node-proc" && n.Connectivity == domain.NodeReady {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 1. 首帧缺失 Init 必须返回 InvalidArgument。
+	badStream, err := cpClient.ExecContainer(ctx)
+	if err != nil {
+		t.Fatalf("ExecContainer open failed: %v", err)
+	}
+	if sendErr := badStream.Send(&apiv1.ExecFrame{Stream: "stdin", Data: []byte("no init")}); sendErr != nil {
+		t.Fatalf("send bad frame failed: %v", sendErr)
+	}
+	_, err = badStream.Recv()
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument on missing Init, got %v", err)
+	}
+
+	// 2. 不存在容器 -> NotFound；未调度 Pending 容器 -> FailedPrecondition。
+	missingStream, err := cpClient.ExecContainer(ctx)
+	if err != nil {
+		t.Fatalf("ExecContainer missing open failed: %v", err)
+	}
+	_ = missingStream.Send(&apiv1.ExecFrame{Init: &apiv1.ExecInit{ContainerID: "ctr-missing", Command: []string{"/bin/sh"}}})
+	_, err = missingStream.Recv()
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound on missing container, got %v", err)
+	}
+
+	pendingResp, err := cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "exec-pending",
+		Spec: domain.ContainerSpec{
+			Image:     "proc:sh",
+			Command:   []string{"/bin/sh", "-c", "sleep 30"},
+			Resources: domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 128, DiskMB: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer pending failed: %v", err)
+	}
+	pendExec, err := cpClient.ExecContainer(ctx)
+	if err != nil {
+		t.Fatalf("ExecContainer pending open failed: %v", err)
+	}
+	_ = pendExec.Send(&apiv1.ExecFrame{Init: &apiv1.ExecInit{ContainerID: pendingResp.Container.ID, Command: []string{"/bin/sh"}}})
+	_, err = pendExec.Recv()
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition on pending container, got %v", err)
+	}
+
+	// 3. 启动真实 ProcDriver 容器，先验证非 Running（Stopped）不可 Exec，再验证运行态 Exec 往返。
+	cResp, err := cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "exec-live",
+		Spec: domain.ContainerSpec{
+			Image:     "proc:sh",
+			Command:   []string{"/bin/sh", "-c", "sleep 30"},
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer live failed: %v", err)
+	}
+	ctrID := cResp.Container.ID
+	waitFor(t, 4*time.Second, "exec-live running on controlplane", func() bool {
+		resp, getErr := cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: ctrID})
+		return getErr == nil && resp.Container.ActualState == domain.ActualRunning
+	})
+
+	// Exec #1: cat 双向 stdin/stdout 往返 + 退出码 0。
+	ex1, err := cpClient.ExecContainer(ctx)
+	if err != nil {
+		t.Fatalf("ExecContainer #1 failed: %v", err)
+	}
+	if err := ex1.Send(&apiv1.ExecFrame{Init: &apiv1.ExecInit{
+		ContainerID: ctrID,
+		Command:     []string{"/bin/sh", "-c", "cat"},
+	}}); err != nil {
+		t.Fatalf("send init #1 failed: %v", err)
+	}
+	if err := ex1.Send(&apiv1.ExecFrame{Stream: "stdin", Data: []byte("hello-proxy\n")}); err != nil {
+		t.Fatalf("send stdin #1 failed: %v", err)
+	}
+	if err := ex1.CloseSend(); err != nil {
+		t.Fatalf("CloseSend #1 failed: %v", err)
+	}
+	var stdoutBuf bytes.Buffer
+	var gotExit bool
+	var exitCode int32 = -1
+	for {
+		fr, recvErr := ex1.Recv()
+		if recvErr == io.EOF {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("ExecContainer #1 Recv failed: %v", recvErr)
+		}
+		if fr.Stream == "stdout" {
+			stdoutBuf.Write(fr.Data)
+		}
+		if fr.Exited {
+			gotExit = true
+			exitCode = fr.ExitCode
+		}
+	}
+	if !gotExit || exitCode != 0 || stdoutBuf.String() != "hello-proxy\n" {
+		t.Fatalf("unexpected Exec #1 result: exited=%v code=%d stdout=%q", gotExit, exitCode, stdoutBuf.String())
+	}
+
+	// Exec #2: 验证 stderr 与非零退出码 42 透传。
+	ex2, err := cpClient.ExecContainer(ctx)
+	if err != nil {
+		t.Fatalf("ExecContainer #2 failed: %v", err)
+	}
+	if err := ex2.Send(&apiv1.ExecFrame{
+		Init: &apiv1.ExecInit{
+			ContainerID: ctrID,
+			Command:     []string{"/bin/sh", "-c", "echo boom >&2; exit 42"},
+		},
+		CloseStdin: true,
+	}); err != nil {
+		t.Fatalf("send init #2 failed: %v", err)
+	}
+	var stderrBuf bytes.Buffer
+	gotExit = false
+	exitCode = -1
+	for {
+		fr, recvErr := ex2.Recv()
+		if recvErr == io.EOF {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("ExecContainer #2 Recv failed: %v", recvErr)
+		}
+		if fr.Stream == "stderr" {
+			stderrBuf.Write(fr.Data)
+		}
+		if fr.Exited {
+			gotExit = true
+			exitCode = fr.ExitCode
+		}
+	}
+	if !gotExit || exitCode != 42 || !strings.Contains(stderrBuf.String(), "boom") {
+		t.Fatalf("unexpected Exec #2 result: exited=%v code=%d stderr=%q", gotExit, exitCode, stderrBuf.String())
+	}
+
+	// Exec #3: 客户端提前断连取消，验证节点侧 Exec 立即被取消退出不悬挂。
+	discCtx, discCancel := context.WithCancel(ctx)
+	ex3, err := cpClient.ExecContainer(discCtx)
+	if err != nil {
+		discCancel()
+		t.Fatalf("ExecContainer #3 failed: %v", err)
+	}
+	if err := ex3.Send(&apiv1.ExecFrame{Init: &apiv1.ExecInit{
+		ContainerID: ctrID,
+		Command:     []string{"/bin/sh", "-c", "echo ready; sleep 30"},
+	}}); err != nil {
+		discCancel()
+		t.Fatalf("send init #3 failed: %v", err)
+	}
+	select {
+	case <-tracker.execStarted:
+	case <-time.After(2 * time.Second):
+		discCancel()
+		t.Fatal("timed out waiting for Exec #3 to reach agent")
+	}
+	firstFrame, err := ex3.Recv()
+	if err != nil || !strings.Contains(string(firstFrame.Data), "ready") {
+		discCancel()
+		t.Fatalf("expected ready stdout frame from Exec #3, got frame=%+v err=%v", firstFrame, err)
+	}
+	discCancel()
+	select {
+	case <-tracker.execExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("agent Exec #3 did not terminate promptly after client disconnect")
 	}
 }

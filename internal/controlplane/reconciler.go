@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -99,6 +100,15 @@ func (s *Server) reconcileOnce() {
 			if transitioned {
 				log.Printf("controlplane: node %s lease expired (expired_at=%s), marked Unreachable",
 					n.ID, n.LeaseExpiresAt.Format(time.RFC3339Nano))
+				s.evictNodeStats(n.ID)
+				s.emitEvent(domain.EventRecord{
+					Type:         domain.EventWarning,
+					Reason:       "NodeUnreachable",
+					ResourceKind: "Node",
+					ResourceID:   n.ID,
+					NodeID:       n.ID,
+					Message:      fmt.Sprintf("node %s lease expired at %s", n.ID, n.LeaseExpiresAt.Format(time.RFC3339)),
+				})
 				s.releaseNodeContainers(n.ID, "node unreachable", true)
 			}
 			continue
@@ -110,6 +120,7 @@ func (s *Server) reconcileOnce() {
 			if n.Connectivity == domain.NodeOffline {
 				reason = "node offline"
 			}
+			s.evictNodeStats(n.ID)
 			s.releaseNodeContainers(n.ID, reason, true)
 		}
 	}
@@ -144,6 +155,8 @@ func (s *Server) releaseNodeContainers(nodeID, reason string, finalizeDeleted bo
 			cur.NodeID = ""
 			cur.AssignedPorts = nil
 			cur.Pid = 0
+			cur.Ready = false
+			cur.ProbeMessage = ""
 			cur.StatusMessage = reason
 			return nil
 		})
@@ -154,6 +167,17 @@ func (s *Server) releaseNodeContainers(nodeID, reason string, finalizeDeleted bo
 			continue
 		}
 		if released {
+			s.evictContainerStats(c.ID)
+			s.clearScheduleFailed(c.ID)
+			s.emitEvent(domain.EventRecord{
+				Type:         domain.EventWarning,
+				Reason:       "MigrationTriggered",
+				ResourceKind: "Container",
+				ResourceID:   c.ID,
+				NodeID:       nodeID,
+				Epoch:        c.PlacementEpoch,
+				Message:      fmt.Sprintf("released container %s from node %s for rescheduling (%s)", c.ID, nodeID, reason),
+			})
 			log.Printf("controlplane: released container %s from node %s to Pending (%s)", c.ID, nodeID, reason)
 		}
 	}
@@ -172,11 +196,21 @@ func (s *Server) finalizeDeleteIfUnreachable(containerID string) {
 			return
 		}
 		err = s.store.FinalizeDeleteContainer(containerID, cur.Version)
-		if err == nil {
-			return
-		}
-		if errors.Is(err, store.ErrCompactFailed) {
-			log.Printf("controlplane: auto compact failed after finalizing unreachable deleted container %s: %v", containerID, err)
+		if err == nil || errors.Is(err, store.ErrCompactFailed) {
+			if errors.Is(err, store.ErrCompactFailed) {
+				log.Printf("controlplane: auto compact failed after finalizing unreachable deleted container %s: %v", containerID, err)
+			}
+			s.evictContainerStats(containerID)
+			s.clearScheduleFailed(containerID)
+			s.emitEvent(domain.EventRecord{
+				Type:         domain.EventNormal,
+				Reason:       "Deleted",
+				ResourceKind: "Container",
+				ResourceID:   containerID,
+				NodeID:       cur.NodeID,
+				Epoch:        cur.PlacementEpoch,
+				Message:      fmt.Sprintf("container %s deleted (node unreachable/offline)", containerID),
+			})
 			return
 		}
 		if errors.Is(err, store.ErrNotFound) {
@@ -191,12 +225,40 @@ func (s *Server) finalizeDeleteIfUnreachable(containerID string) {
 }
 
 func (s *Server) schedulePendingBestEffort() {
-	scheduled, err := s.scheduler.SchedulePending()
-	if err != nil {
-		if errors.Is(err, store.ErrCompactFailed) {
-			log.Printf("controlplane: auto compact failed during SchedulePending: %v", err)
-		} else {
-			log.Printf("controlplane: SchedulePending failed: %v", err)
+	pending := s.store.ListContainers(store.ContainerFilter{
+		DesiredState: domain.DesiredRunning,
+		ActualState:  domain.ActualPending,
+	})
+	scheduled := 0
+	for _, c := range pending {
+		rec, ok, err := s.scheduler.ScheduleOne(c.ID)
+		if err != nil {
+			if errors.Is(err, store.ErrCompactFailed) {
+				log.Printf("controlplane: auto compact failed during ScheduleOne(%s): %v", c.ID, err)
+			} else if errors.Is(err, store.ErrVersionConflict) || errors.Is(err, store.ErrNotFound) {
+				continue
+			} else {
+				log.Printf("controlplane: ScheduleOne(%s) failed: %v", c.ID, err)
+				break
+			}
+		}
+		if ok {
+			scheduled++
+			s.clearScheduleFailed(rec.ID)
+			s.emitEvent(domain.EventRecord{
+				Type:         domain.EventNormal,
+				Reason:       "Scheduled",
+				ResourceKind: "Container",
+				ResourceID:   rec.ID,
+				NodeID:       rec.NodeID,
+				Epoch:        rec.PlacementEpoch,
+				Message:      fmt.Sprintf("scheduled onto node %s (epoch=%d)", rec.NodeID, rec.PlacementEpoch),
+			})
+			continue
+		}
+		// 仅在仍为 Pending 且 DesiredRunning 时记录节流告警，避免并发 Stop/Delete 后误报。
+		if rec.DesiredState == domain.DesiredRunning && rec.ActualState == domain.ActualPending {
+			s.emitScheduleFailedThrottled(rec.ID, rec.StatusMessage)
 		}
 	}
 	if scheduled > 0 {
