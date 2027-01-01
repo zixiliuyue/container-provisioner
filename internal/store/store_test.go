@@ -952,3 +952,78 @@ func TestStoreCreateContainerRejectsPreassignedNodeAndInvalidState(t *testing.T)
 		t.Fatalf("expected normalized Pending with empty NodeID, got %+v", got)
 	}
 }
+
+func TestStoreRollbackUnscheduledContainer(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 100})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	if _, err := st.UpsertNode(makeTestNode("node-1", 4000, 4096, 10240)); err != nil {
+		t.Fatalf("UpsertNode failed: %v", err)
+	}
+
+	// 不存在的容器返回 reclaimed=false 且无错误。
+	if reclaimed, err := st.RollbackUnscheduledContainer("missing", 1); err != nil || reclaimed {
+		t.Fatalf("expected missing rollback to return (false, nil), got (%v, %v)", reclaimed, err)
+	}
+
+	// 版本不匹配时不删除容器也不删除幂等键。
+	c1, _, err := st.CreateContainer(makeTestContainer("c-rb-1", 500, 256, 100), "k-rb-1", "h-1")
+	if err != nil {
+		t.Fatalf("CreateContainer c1 failed: %v", err)
+	}
+	if reclaimed, err := st.RollbackUnscheduledContainer(c1.ID, c1.Version+1); err != nil || reclaimed {
+		t.Fatalf("expected version mismatch to return (false, nil), got (%v, %v)", reclaimed, err)
+	}
+	if _, err := st.GetContainer(c1.ID); err != nil {
+		t.Fatalf("c1 must remain after version mismatch, got %v", err)
+	}
+
+	// 正常回滚 Pending && NodeID=="" 容器：物理删除容器和幂等键（不写墓碑）。
+	reclaimed, err := st.RollbackUnscheduledContainer(c1.ID, c1.Version)
+	if err != nil || !reclaimed {
+		t.Fatalf("expected rollback (true, nil), got (%v, %v)", reclaimed, err)
+	}
+	if _, err := st.GetContainer(c1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected c1 removed after rollback, got %v", err)
+	}
+
+	// 已被并发调度绑定的容器，即使版本匹配也不允许回滚删除。
+	c2, _, err := st.CreateContainer(makeTestContainer("c-rb-2", 500, 256, 100), "k-rb-2", "h-2")
+	if err != nil {
+		t.Fatalf("CreateContainer c2 failed: %v", err)
+	}
+	c2, err = st.AssignContainer(c2.ID, "node-1", c2.Version)
+	if err != nil {
+		t.Fatalf("AssignContainer c2 failed: %v", err)
+	}
+	if reclaimed, err := st.RollbackUnscheduledContainer(c2.ID, c2.Version); err != nil || reclaimed {
+		t.Fatalf("expected scheduled container rollback to return (false, nil), got (%v, %v)", reclaimed, err)
+	}
+	if _, err := st.GetContainer(c2.ID); err != nil {
+		t.Fatalf("scheduled container c2 must not be deleted, got %v", err)
+	}
+
+	// 关闭重开后验证 WAL 回放一致性：c1 及其幂等键 k-rb-1 均已移除，允许同键重新创建。
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	st2, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 100})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer st2.Close()
+
+	if _, err := st2.GetContainer(c1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected c1 absent after reopen, got %v", err)
+	}
+	recreated, replayed, err := st2.CreateContainer(makeTestContainer("c-rb-1-retry", 500, 256, 100), "k-rb-1", "h-1-new")
+	if err != nil || replayed || recreated.ID != "c-rb-1-retry" {
+		t.Fatalf("expected k-rb-1 reusable without tombstone after rollback, got rec=%+v replayed=%v err=%v", recreated, replayed, err)
+	}
+	if _, err := st2.GetContainer(c2.ID); err != nil {
+		t.Fatalf("expected c2 preserved after reopen, got %v", err)
+	}
+}

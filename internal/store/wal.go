@@ -26,21 +26,23 @@ const (
 type walRecordType string
 
 const (
-	walOpUpsertNode      walRecordType = "upsert_node"
-	walOpCreateContainer walRecordType = "create_container"
-	walOpUpdateContainer walRecordType = "update_container"
-	walOpDeleteContainer walRecordType = "delete_container"
+	walOpUpsertNode        walRecordType = "upsert_node"
+	walOpCreateContainer   walRecordType = "create_container"
+	walOpUpdateContainer   walRecordType = "update_container"
+	walOpDeleteContainer   walRecordType = "delete_container"
+	walOpRollbackContainer walRecordType = "rollback_container"
 )
 
 // walRecord 记录单次事务提交后的完整实体快照，确保回放与快照压缩结果 100% 幂等一致。
 // Nodes 使用切片而非单指针，以支持单帧原子提交跨节点迁移时的旧节点释放与新节点预扣。
 type walRecord struct {
-	Seq               uint64                     `json:"seq"`
-	Type              walRecordType              `json:"type"`
-	Nodes             []domain.NodeRecord        `json:"nodes,omitempty"`
-	Container         *domain.ContainerRecord    `json:"container,omitempty"`
-	DeleteContainerID string                     `json:"delete_container_id,omitempty"`
-	Idempotencies     []domain.IdempotencyRecord `json:"idempotencies,omitempty"`
+	Seq                   uint64                     `json:"seq"`
+	Type                  walRecordType              `json:"type"`
+	Nodes                 []domain.NodeRecord        `json:"nodes,omitempty"`
+	Container             *domain.ContainerRecord    `json:"container,omitempty"`
+	DeleteContainerID     string                     `json:"delete_container_id,omitempty"`
+	Idempotencies         []domain.IdempotencyRecord `json:"idempotencies,omitempty"`
+	DeleteIdempotencyKeys []string                   `json:"delete_idempotency_keys,omitempty"`
 }
 
 // walFile 抽象底层 WAL 文件操作，生产环境直接由 *os.File 实现，单测中可注入部分 I/O 失败验证回滚与熔断。

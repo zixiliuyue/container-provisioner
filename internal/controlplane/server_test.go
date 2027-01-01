@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -882,4 +883,417 @@ func TestControlPlaneServeListenerLifecycle(t *testing.T) {
 	// 幂等 Stop 验证：重复调用不应 panic 或阻塞。
 	srv.Stop()
 	srv.Stop()
+}
+
+func TestControlPlaneFailFastIdempotencyRetryAfterCapacityRestored(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{Strategy: domain.StrategyBinPack})
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 500, 512, 500, nil)
+
+	ctx := context.Background()
+	spec := domain.ContainerSpec{
+		Image:     "app:big",
+		Resources: domain.ResourceSpec{CPUMillis: 800, MemoryMB: 256, DiskMB: 100},
+	}
+
+	// 容量不足时 FailFast 返回 ResourceExhausted，且不得墓碑化幂等键。
+	_, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		IdempotencyKey: "k-ff-retry",
+		Name:           "big-svc",
+		Spec:           spec,
+		FailFast:       true,
+	})
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted on FailFast create, got %v", err)
+	}
+	listResp, err := env.cpClient.ListContainers(ctx, &apiv1.ListContainersReq{})
+	if err != nil {
+		t.Fatalf("ListContainers failed: %v", err)
+	}
+	if len(listResp.Containers) != 0 {
+		t.Fatalf("expected no lingering containers after FailFast rollback, got %+v", listResp.Containers)
+	}
+
+	// 容量恢复后，携带相同 IdempotencyKey 重试必须创建成功而非返回 FailedPrecondition。
+	registerNode(t, env, "node-b", "127.0.0.1:19992", 1000, 1024, 1000, nil)
+	retryResp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		IdempotencyKey: "k-ff-retry",
+		Name:           "big-svc",
+		Spec:           spec,
+		FailFast:       true,
+	})
+	if err != nil {
+		t.Fatalf("expected retry with same IdempotencyKey to succeed after capacity restored, got %v", err)
+	}
+	if retryResp.Replayed {
+		t.Fatalf("expected Replayed=false after rollback created fresh container")
+	}
+	if retryResp.Container.NodeID != "node-b" || retryResp.Container.ActualState != domain.ActualScheduled {
+		t.Fatalf("unexpected container after retry: %+v", retryResp.Container)
+	}
+}
+
+func TestControlPlaneStartRejectsStopping(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{Strategy: domain.StrategyBinPack})
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
+
+	ctx := context.Background()
+	created, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "stop-race",
+		Spec: domain.ContainerSpec{
+			Image:     "app:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 300, MemoryMB: 128, DiskMB: 50},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+	c1 := created.Container
+	heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+		ContainerID: c1.ID,
+		Epoch:       c1.PlacementEpoch,
+		ActualState: domain.ActualRunning,
+	})
+
+	if _, err := env.cpClient.StopContainer(ctx, &apiv1.StopContainerReq{ID: c1.ID}); err != nil {
+		t.Fatalf("StopContainer failed: %v", err)
+	}
+	_, err = env.cpClient.StartContainer(ctx, &apiv1.StartContainerReq{ID: c1.ID})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition when starting stopping container, got %v", err)
+	}
+	got, err := env.cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: c1.ID})
+	if err != nil {
+		t.Fatalf("GetContainer failed: %v", err)
+	}
+	if got.Container.DesiredState != domain.DesiredStopped || got.Container.ActualState != domain.ActualStopping {
+		t.Fatalf("container state must remain DesiredStopped/ActualStopping, got %+v", got.Container)
+	}
+
+	// Agent 收敛上报 ActualStopped 后再调用 StartContainer 必须正常唤醒并递增 Epoch。
+	heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+		ContainerID: c1.ID,
+		Epoch:       c1.PlacementEpoch,
+		ActualState: domain.ActualStopped,
+	})
+	started, err := env.cpClient.StartContainer(ctx, &apiv1.StartContainerReq{ID: c1.ID})
+	if err != nil {
+		t.Fatalf("StartContainer after stopped failed: %v", err)
+	}
+	if started.Container.DesiredState != domain.DesiredRunning ||
+		started.Container.ActualState != domain.ActualScheduled ||
+		started.Container.PlacementEpoch != 2 {
+		t.Fatalf("unexpected container state after restart: %+v", started.Container)
+	}
+}
+
+func TestControlPlaneConcurrentFirstRegisterNode(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{Strategy: domain.StrategyBinPack})
+
+	// 场景 1：16 个并发首次 RegisterNode 竞争同一 nodeID。
+	const workers = 16
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_, err := env.agentClient.RegisterNode(ctx, &apiv1.RegisterNodeReq{
+				NodeID:         "node-race",
+				Address:        "127.0.0.1:19995",
+				Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2000},
+				PortRangeStart: 20000,
+				PortRangeEnd:   20100,
+				Labels:         map[string]string{"slot": string(rune('a' + (idx % 4)))},
+			})
+			errCh <- err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent RegisterNode failed: %v", err)
+		}
+	}
+	nr := findNode(t, env, "node-race")
+	if nr.Version < workers {
+		t.Fatalf("expected serialized RegisterNode version >= %d, got %d", workers, nr.Version)
+	}
+
+	// 场景 2：在 node-race 上调度容器（含静态端口）并置 Draining 后，并发重复 RegisterNode 不得覆盖账本或 Draining。
+	ctx := context.Background()
+	cResp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "pin-svc",
+		Spec: domain.ContainerSpec{
+			Image:     "app:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 400, MemoryMB: 256, DiskMB: 100},
+			Ports:     []domain.PortMapping{{ContainerPort: 80, HostPort: 20010}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+	if _, err := env.cpClient.DrainNode(ctx, &apiv1.DrainNodeReq{NodeID: "node-race"}); err != nil {
+		t.Fatalf("DrainNode failed: %v", err)
+	}
+
+	start2 := make(chan struct{})
+	errCh2 := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start2
+			rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer rcancel()
+			_, err := env.agentClient.RegisterNode(rctx, &apiv1.RegisterNodeReq{
+				NodeID:         "node-race",
+				Address:        "127.0.0.1:19995",
+				Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2000},
+				PortRangeStart: 20000,
+				PortRangeEnd:   20100,
+			})
+			errCh2 <- err
+		}()
+	}
+	close(start2)
+	wg.Wait()
+	close(errCh2)
+	for err := range errCh2 {
+		if err != nil {
+			t.Fatalf("concurrent re-RegisterNode failed: %v", err)
+		}
+	}
+
+	after := findNode(t, env, "node-race")
+	if !after.Draining {
+		t.Fatalf("expected Draining=true preserved across concurrent RegisterNode")
+	}
+	if after.Allocated.CPUMillis != 400 || after.Allocated.MemoryMB != 256 || after.Allocated.DiskMB != 100 {
+		t.Fatalf("expected Allocated preserved across concurrent RegisterNode, got %+v", after.Allocated)
+	}
+	if after.AllocatedPorts[20010] != cResp.Container.ID {
+		t.Fatalf("expected AllocatedPorts[20010]=%s preserved, got %+v", cResp.Container.ID, after.AllocatedPorts)
+	}
+}
+
+func TestControlPlaneHeartbeatIgnoresPendingReport(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{Strategy: domain.StrategyBinPack})
+	registerNode(t, env, "node-a", "127.0.0.1:19991", 1000, 1024, 1000, nil)
+
+	ctx := context.Background()
+	cResp, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "keep-bound",
+		Spec: domain.ContainerSpec{
+			Image:     "app:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 200},
+			Ports: []domain.PortMapping{
+				{ContainerPort: 80, HostPort: 20007},
+				{ContainerPort: 81, HostPort: 0},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+	c1 := cResp.Container
+	heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+		ContainerID:   c1.ID,
+		Epoch:         c1.PlacementEpoch,
+		ActualState:   domain.ActualRunning,
+		Pid:           4321,
+		AssignedPorts: []domain.PortMapping{{ContainerPort: 81, HostPort: 20008, Protocol: "tcp"}},
+	})
+
+	// 异常/滞后 Agent 上报 ActualPending 或空 ActualState 时，控制面必须忽略，不得清空绑定与释放 DiskMB。
+	for _, badState := range []domain.ActualState{domain.ActualPending, ""} {
+		heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+			ContainerID: c1.ID,
+			Epoch:       c1.PlacementEpoch,
+			ActualState: badState,
+		})
+	}
+
+	got, err := env.cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: c1.ID})
+	if err != nil {
+		t.Fatalf("GetContainer failed: %v", err)
+	}
+	if got.Container.NodeID != "node-a" ||
+		got.Container.ActualState != domain.ActualRunning ||
+		got.Container.PlacementEpoch != 1 ||
+		len(got.Container.AssignedPorts) != 1 ||
+		got.Container.AssignedPorts[0].HostPort != 20008 {
+		t.Fatalf("invalid heartbeat report corrupted container state: %+v", got.Container)
+	}
+	nodeA := findNode(t, env, "node-a")
+	if nodeA.Allocated.CPUMillis != 500 || nodeA.Allocated.MemoryMB != 256 || nodeA.Allocated.DiskMB != 200 {
+		t.Fatalf("invalid heartbeat report corrupted node allocated: %+v", nodeA.Allocated)
+	}
+	if nodeA.AllocatedPorts[20007] != c1.ID || nodeA.AllocatedPorts[20008] != c1.ID {
+		t.Fatalf("invalid heartbeat report corrupted node ports: %+v", nodeA.AllocatedPorts)
+	}
+}
+
+type blockingLogAgentService struct {
+	started chan struct{}
+	exited  chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingLogAgentService) DispatchContainer(context.Context, *apiv1.DispatchReq) (*apiv1.AckResp, error) {
+	return &apiv1.AckResp{Accepted: true}, nil
+}
+
+func (s *blockingLogAgentService) StopContainer(context.Context, *apiv1.StopReq) (*apiv1.AckResp, error) {
+	return &apiv1.AckResp{Accepted: true}, nil
+}
+
+func (s *blockingLogAgentService) StreamLogs(_ *apiv1.StreamLogsReq, stream apiv1.NodeAgentService_StreamLogsServer) error {
+	defer close(s.exited)
+	if err := stream.Send(&apiv1.LogEntry{Timestamp: time.Now().UTC(), Stream: "stdout", Line: "line-1"}); err != nil {
+		return err
+	}
+	s.once.Do(func() { close(s.started) })
+	select {
+	case <-stream.Context().Done():
+		return stream.Context().Err()
+	case <-time.After(5 * time.Second):
+		return nil
+	}
+}
+
+type trackingCPServer struct {
+	apiv1.ControlPlaneServiceServer
+	handlerExited chan struct{}
+}
+
+func (s *trackingCPServer) StreamContainerLogs(req *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error {
+	defer close(s.handlerExited)
+	return s.ControlPlaneServiceServer.StreamContainerLogs(req, stream)
+}
+
+func TestControlPlaneStreamLogsCancelNoLeak(t *testing.T) {
+	// 启动阻塞式 Agent 日志流桩。
+	agentStub := &blockingLogAgentService{
+		started: make(chan struct{}),
+		exited:  make(chan struct{}),
+	}
+	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen stub agent failed: %v", err)
+	}
+	agentGS := apiv1.NewServer()
+	apiv1.RegisterNodeAgentServiceServer(agentGS, agentStub)
+	go func() { _ = agentGS.Serve(agentLis) }()
+	defer agentGS.Stop()
+
+	srv, err := controlplane.New(controlplane.Config{
+		DataDir:           t.TempDir(),
+		HeartbeatInterval: 50 * time.Millisecond,
+		LeaseTTL:          5 * time.Second,
+		ReconcileInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("controlplane.New failed: %v", err)
+	}
+	defer srv.Stop()
+
+	cpExited := make(chan struct{})
+	gs := apiv1.NewServer()
+	apiv1.RegisterControlPlaneServiceServer(gs, &trackingCPServer{
+		ControlPlaneServiceServer: srv,
+		handlerExited:             cpExited,
+	})
+	apiv1.RegisterAgentControlServiceServer(gs, srv)
+
+	lis := bufconn.Listen(testBufSize)
+	go func() { _ = gs.Serve(lis) }()
+	defer func() {
+		gs.Stop()
+		_ = lis.Close()
+	}()
+
+	conn, err := apiv1.Dial(context.Background(), "passthrough:///bufconn",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+			return lis.Dial()
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("dial controlplane failed: %v", err)
+	}
+	defer conn.Close()
+
+	cpClient := apiv1.NewControlPlaneServiceClient(conn)
+	agentClient := apiv1.NewAgentControlServiceClient(conn)
+	if _, err := agentClient.RegisterNode(context.Background(), &apiv1.RegisterNodeReq{
+		NodeID:         "node-a",
+		Address:        agentLis.Addr().String(),
+		Capacity:       domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 1000},
+		PortRangeStart: 20000,
+		PortRangeEnd:   20100,
+	}); err != nil {
+		t.Fatalf("RegisterNode failed: %v", err)
+	}
+	created, err := cpClient.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		Name: "stream-cancel",
+		Spec: domain.ContainerSpec{
+			Image:     "app:log",
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+
+	streamCtx, cancelStream := context.WithCancel(context.Background())
+	logStream, err := cpClient.StreamContainerLogs(streamCtx, &apiv1.StreamLogsReq{
+		ContainerID: created.Container.ID,
+		Follow:      true,
+	})
+	if err != nil {
+		cancelStream()
+		t.Fatalf("StreamContainerLogs failed: %v", err)
+	}
+
+	first, err := logStream.Recv()
+	if err != nil || first.Line != "line-1" {
+		cancelStream()
+		t.Fatalf("expected first line-1, got entry=%+v err=%v", first, err)
+	}
+	<-agentStub.started
+
+	// 取消客户端上下文后，客户端 Recv、控制面服务端 handler 与 Agent 桩必须全部迅速退出。
+	cancelStream()
+	clientDone := make(chan error, 1)
+	go func() {
+		_, recvErr := logStream.Recv()
+		clientDone <- recvErr
+	}()
+
+	select {
+	case recvErr := <-clientDone:
+		if recvErr == nil {
+			t.Fatalf("expected error from Recv after ctx cancel")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("client StreamContainerLogs Recv did not exit after cancel")
+	}
+
+	select {
+	case <-cpExited:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("controlplane StreamContainerLogs handler did not exit after cancel")
+	}
+
+	select {
+	case <-agentStub.exited:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("agent StreamLogs stub did not exit after cancel")
+	}
 }

@@ -72,6 +72,7 @@ type Server struct {
 	mu                sync.Mutex
 	grpcServer        *grpc.Server
 	reconcileMu       sync.Mutex // 串行化单次对账扫描，避免慢盘或短间隔下多个 tick 重叠执行
+	registerMu        sync.Mutex // 串行化 RegisterNode 的查改/首次 UpsertNode，防止并发首次注册互相覆盖账本或 Draining
 	baseCtx           context.Context
 	baseCancel        context.CancelFunc
 	reconcilerStarted bool
@@ -285,9 +286,17 @@ func (s *Server) CreateContainer(_ context.Context, req *apiv1.CreateContainerRe
 	}
 
 	if !scheduled && req.FailFast {
-		// FailFast 失败后立即清理 Pending 记录，避免容量恢复时该“已失败创建”的容器被后台对账意外拉起。
-		if err := s.finalizeDeleteCAS(created.ID); err != nil {
-			log.Printf("controlplane: rollback fail-fast container %s failed: %v", created.ID, err)
+		// FailFast 失败后执行无墓碑回滚：仅在容器仍处 Pending && NodeID=="" 时删除记录与幂等键，
+		// 使容量恢复后调用方可用同一 IdempotencyKey 重试；若期间已被后台调度抢先绑定则直接返回该已调度记录。
+		reclaimed, latest, rbErr := s.rollbackFailFastContainer(created.ID, scheduledRec.Version)
+		if rbErr != nil {
+			return nil, status.Errorf(codes.Internal, "rollback fail-fast container %s: %v", created.ID, rbErr)
+		}
+		if !reclaimed {
+			if latest.NodeID != "" && isDesiredActiveState(latest.ActualState) {
+				s.dispatchAsync(latest)
+			}
+			return &apiv1.CreateContainerResp{Container: latest, Replayed: false}, nil
 		}
 		return nil, status.Errorf(codes.ResourceExhausted, "insufficient capacity for container %s", created.ID)
 	}
@@ -378,6 +387,11 @@ func (s *Server) StartContainer(_ context.Context, req *apiv1.StartContainerReq)
 	cur, _, err := s.updateContainerCAS(req.ID, func(c *domain.ContainerRecord) error {
 		if c.DesiredState == domain.DesiredDeleted {
 			return fmt.Errorf("%w: container %s is deleted", errPrecondition, c.ID)
+		}
+		// 停机尚未收敛时禁止改写为 DesiredRunning：否则 Agent 随后上报 ActualStopped 后，
+		// 容器会永久停留在 DesiredRunning + ActualStopped（心跳不再下发，SchedulePending 也不再拾取）。
+		if c.ActualState == domain.ActualStopping {
+			return fmt.Errorf("%w: container %s is stopping, retry after stopped", errPrecondition, c.ID)
 		}
 		if c.DesiredState == domain.DesiredRunning &&
 			c.RestartCount == 0 &&
@@ -567,6 +581,11 @@ func (s *Server) RegisterNode(_ context.Context, req *apiv1.RegisterNodeReq) (*a
 	now := time.Now().UTC()
 	leaseExp := now.Add(s.cfg.LeaseTTL)
 
+	// 持 registerMu 串行化“查改/首次创建”路径，防止并发首次注册同一 nodeID 时双双命中 ErrNotFound，
+	// 导致后一次 UpsertNode 覆盖先一步落盘的 Allocated、AllocatedPorts 或 Draining 标记。
+	s.registerMu.Lock()
+	defer s.registerMu.Unlock()
+
 	node, _, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
 		n.Address = req.Address
 		n.Capacity = req.Capacity
@@ -733,6 +752,12 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 }
 
 func applyReportFields(cur *domain.ContainerRecord, rep apiv1.ContainerStatusReport) error {
+	// Agent 心跳绝不应将已绑定容器回退为 Pending 或空状态；
+	// 否则 Store.UpdateContainerState 会清空 NodeID/AssignedPorts 并错误释放 DiskMB 预占。
+	if rep.ActualState == "" || rep.ActualState == domain.ActualPending {
+		log.Printf("controlplane: ignoring invalid heartbeat actual_state=%q for container %s", rep.ActualState, cur.ID)
+		return errNoOp
+	}
 	if !domain.CanTransitionActual(cur.ActualState, rep.ActualState) {
 		// 例如控制面已置 ActualStopping 时收到在途的旧 ActualRunning 心跳，必须忽略防止状态倒流。
 		return errNoOp
@@ -930,6 +955,38 @@ func (s *Server) updateNodeCAS(id string, mutate func(*domain.NodeRecord) error)
 		return cur, false, err
 	}
 	return domain.NodeRecord{}, false, fmt.Errorf("%w: update node %s", store.ErrVersionConflict, id)
+}
+
+func (s *Server) rollbackFailFastContainer(containerID string, initialVersion uint64) (bool, domain.ContainerRecord, error) {
+	expectedVersion := initialVersion
+	for i := 0; i < maxCASRetries; i++ {
+		reclaimed, err := s.store.RollbackUnscheduledContainer(containerID, expectedVersion)
+		if err != nil {
+			if errors.Is(err, store.ErrCompactFailed) && reclaimed {
+				// 回滚已落盘提交，仅自动快照压缩失败，不应再重试或向上层报错。
+				log.Printf("controlplane: auto compact failed after rolling back fail-fast container %s: %v", containerID, err)
+				return true, domain.ContainerRecord{}, nil
+			}
+			return false, domain.ContainerRecord{}, err
+		}
+		if reclaimed {
+			return true, domain.ContainerRecord{}, nil
+		}
+
+		// 回滚未生效：复核最新记录是否已被后台调度器抢先绑定，还是仅在 Pending 态推进了版本号。
+		latest, getErr := s.store.GetContainer(containerID)
+		if getErr != nil {
+			if errors.Is(getErr, store.ErrNotFound) {
+				return true, domain.ContainerRecord{}, nil
+			}
+			return false, domain.ContainerRecord{}, getErr
+		}
+		if latest.ActualState != domain.ActualPending || latest.NodeID != "" {
+			return false, latest, nil
+		}
+		expectedVersion = latest.Version
+	}
+	return false, domain.ContainerRecord{}, fmt.Errorf("%w: rollback fail-fast container %s", store.ErrVersionConflict, containerID)
 }
 
 func (s *Server) finalizeDeleteCAS(containerID string) error {

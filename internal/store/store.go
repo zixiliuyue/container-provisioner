@@ -415,6 +415,52 @@ func (s *Store) FinalizeDeleteContainer(containerID string, expectedVersion uint
 	return compactErr
 }
 
+// RollbackUnscheduledContainer 在 FailFast 创建未能成功调度时，无墓碑地原子撤销未分配容器及其幂等键：
+// 仅当记录存在、Version 匹配且处于 ActualPending && NodeID == "" 时才物理删除容器与对应 IdempotencyRecord，
+// 避免像 FinalizeDeleteContainer 那样留下 Deleted=true 墓碑导致容量恢复后同一幂等键无法重试。
+// 若记录不存在、版本已变或已被并发调度绑定节点，则不做任何修改并返回 reclaimed=false, err=nil。
+// 若返回 errors.Is(err, ErrCompactFailed) 且 reclaimed=true，表示回滚事务已提交落盘，仅自动压缩失败，不应重试。
+func (s *Store) RollbackUnscheduledContainer(containerID string, expectedVersion uint64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false, errStoreClosed
+	}
+
+	oldC, ok := s.containers[containerID]
+	if !ok {
+		return false, nil
+	}
+	if oldC.Version != expectedVersion {
+		return false, nil
+	}
+	// 写锁内复核容器仍未脱离 Pending 且未绑定任何节点，防止误删刚被后台 SchedulePending 抢先调度的实例。
+	if oldC.ActualState != domain.ActualPending || oldC.NodeID != "" {
+		return false, nil
+	}
+
+	var delKeys []string
+	for key, idem := range s.idempotency {
+		// 仅物理移除尚未墓碑化的关联幂等键，保持已删除历史墓碑的不变性。
+		if idem.ContainerID == containerID && !idem.Deleted {
+			delKeys = append(delKeys, key)
+		}
+	}
+	sort.Strings(delKeys)
+
+	walRec := walRecord{
+		Seq:                   s.lastSeq + 1,
+		Type:                  walOpRollbackContainer,
+		DeleteContainerID:     containerID,
+		DeleteIdempotencyKeys: delKeys,
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return false, err
+	}
+	return true, compactErr
+}
+
 // UpsertNode 新增或替换节点记录，并自动维护单调递增的节点版本号。
 // 注意：若节点重连注册需保留既有 Allocated、AllocatedPorts 与 Draining 标记，调用方应使用 UpdateNode。
 // 若返回 errors.Is(err, ErrCompactFailed)，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
@@ -589,6 +635,9 @@ func (s *Store) applyWALRecord(rec walRecord) {
 	}
 	for _, idem := range rec.Idempotencies {
 		s.idempotency[idem.Key] = idem
+	}
+	for _, key := range rec.DeleteIdempotencyKeys {
+		delete(s.idempotency, key)
 	}
 	s.lastSeq = rec.Seq
 }
