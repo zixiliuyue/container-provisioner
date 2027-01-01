@@ -1,0 +1,216 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	apiv1 "container-provisioner/api/v1"
+	"container-provisioner/internal/domain"
+	"container-provisioner/internal/runtime"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// 编译期断言确保 grpcServer 完整实现 NodeAgentServiceServer 契约。
+var _ apiv1.NodeAgentServiceServer = (*grpcServer)(nil)
+
+type grpcServer struct {
+	agent *Agent
+}
+
+// DispatchContainer 接收控制面主动推送的容器分配，按 Epoch 幂等接管并立即尝试拉起。
+func (s *grpcServer) DispatchContainer(ctx context.Context, req *apiv1.DispatchReq) (*apiv1.AckResp, error) {
+	if req == nil || req.Assignment.ContainerID == "" {
+		return nil, status.Error(codes.InvalidArgument, "assignment container_id must not be empty")
+	}
+
+	a := s.agent
+	a.reconcileMu.Lock()
+	defer a.reconcileMu.Unlock()
+
+	if a.isStopping() {
+		return nil, status.Error(codes.Unavailable, "agent is shutting down")
+	}
+
+	assign := req.Assignment
+	a.mu.Lock()
+	entry, exists := a.managed[assign.ContainerID]
+	var entryEpoch uint64
+	if exists {
+		entryEpoch = entry.Epoch
+	}
+	a.mu.Unlock()
+
+	if exists {
+		if assign.Epoch < entryEpoch {
+			return &apiv1.AckResp{Accepted: false, Message: "stale epoch ignored"}, nil
+		}
+		if assign.Epoch == entryEpoch {
+			// 同 Epoch 重复推送保持幂等，不重置退避计数或重启正在运行的容器。
+			return &apiv1.AckResp{Accepted: true, Message: "already managed"}, nil
+		}
+	}
+
+	msg, started := a.startNewAssignmentLocked(ctx, assign, entry)
+	if !started {
+		return nil, status.Errorf(codes.Internal, "replace container %s: %s", assign.ContainerID, msg)
+	}
+	return &apiv1.AckResp{Accepted: true, Message: msg}, nil
+}
+
+// StopContainer 接收控制面主动停机或删除指令，严格校验 Epoch 避免误杀已重新调度的更高 Epoch 实例。
+func (s *grpcServer) StopContainer(ctx context.Context, req *apiv1.StopReq) (*apiv1.AckResp, error) {
+	if req == nil || req.ContainerID == "" {
+		return nil, status.Error(codes.InvalidArgument, "container_id must not be empty")
+	}
+
+	grace := time.Duration(req.GracePeriodSec) * time.Second
+	if grace <= 0 {
+		grace = defaultGracePeriod
+	}
+
+	a := s.agent
+	a.reconcileMu.Lock()
+	defer a.reconcileMu.Unlock()
+
+	a.mu.Lock()
+	entry, exists := a.managed[req.ContainerID]
+	var entryEpoch uint64
+	if exists {
+		entryEpoch = entry.Epoch
+	}
+	a.mu.Unlock()
+
+	if exists {
+		if req.Epoch > 0 && entryEpoch != req.Epoch {
+			return &apiv1.AckResp{Accepted: false, Message: "epoch mismatch ignored"}, nil
+		}
+		if err := a.drv.Stop(ctx, req.ContainerID, grace); err != nil {
+			return nil, status.Errorf(codes.Internal, "stop container %s: %v", req.ContainerID, err)
+		}
+		if req.Remove {
+			if err := a.drv.Remove(ctx, req.ContainerID); err != nil {
+				// Remove 失败时保留托管记录，防止心跳漏报导致控制面提前终结删除。
+				return nil, status.Errorf(codes.Internal, "remove container %s: %v", req.ContainerID, err)
+			}
+			fenceEpoch := req.Epoch
+			if fenceEpoch == 0 {
+				fenceEpoch = entryEpoch
+			}
+			a.mu.Lock()
+			if a.managed[req.ContainerID] == entry {
+				delete(a.managed, req.ContainerID)
+			}
+			a.removedAfterStart[req.ContainerID] = stopFence{epoch: fenceEpoch, seq: a.nextSeqLocked()}
+			a.mu.Unlock()
+			a.signalWake()
+			return &apiv1.AckResp{Accepted: true, Message: "stopped and removed"}, nil
+		}
+
+		// 非删除停机保留 RuntimeDriver 记录与 managed 终态，供心跳向控制面上报 ActualStopped。
+		a.mu.Lock()
+		if a.managed[req.ContainerID] == entry {
+			entry.State = domain.ActualStopped
+			entry.Pid = 0
+			entry.AssignedPorts = nil
+			entry.NextRestartAt = time.Time{}
+			entry.LastMessage = "stopped"
+			entry.mutationSeq = a.nextSeqLocked()
+		}
+		a.mu.Unlock()
+		a.signalWake()
+		return &apiv1.AckResp{Accepted: true, Message: "stopped"}, nil
+	}
+
+	// 容器不在 managed 时仍检查底层驱动，幂等清理可能残留的孤儿实例并保护更高 Epoch。
+	st, err := a.drv.Inspect(ctx, req.ContainerID)
+	if err != nil {
+		if errors.Is(err, runtime.ErrContainerNotFound) {
+			if req.Remove {
+				a.mu.Lock()
+				a.removedAfterStart[req.ContainerID] = stopFence{epoch: req.Epoch, seq: a.nextSeqLocked()}
+				a.mu.Unlock()
+			}
+			return &apiv1.AckResp{Accepted: true, Message: "not found"}, nil
+		}
+		return nil, status.Errorf(codes.Internal, "inspect container %s: %v", req.ContainerID, err)
+	}
+	if req.Epoch > 0 && st.Epoch != 0 && st.Epoch != req.Epoch {
+		return &apiv1.AckResp{Accepted: false, Message: "epoch mismatch ignored"}, nil
+	}
+	if err := a.drv.Stop(ctx, req.ContainerID, grace); err != nil {
+		return nil, status.Errorf(codes.Internal, "stop unmanaged container %s: %v", req.ContainerID, err)
+	}
+	if req.Remove {
+		if err := a.drv.Remove(ctx, req.ContainerID); err != nil {
+			return nil, status.Errorf(codes.Internal, "remove unmanaged container %s: %v", req.ContainerID, err)
+		}
+		a.mu.Lock()
+		a.removedAfterStart[req.ContainerID] = stopFence{epoch: req.Epoch, seq: a.nextSeqLocked()}
+		a.mu.Unlock()
+	}
+	return &apiv1.AckResp{Accepted: true, Message: "stopped unmanaged"}, nil
+}
+
+// StreamLogs 将 RuntimeDriver 的日志通道转发为 gRPC 服务端流，不加 reconcileMu 以免阻塞心跳与停机控制。
+func (s *grpcServer) StreamLogs(req *apiv1.StreamLogsReq, stream apiv1.NodeAgentService_StreamLogsServer) error {
+	if req == nil || req.ContainerID == "" {
+		return status.Error(codes.InvalidArgument, "container_id must not be empty")
+	}
+
+	ctx := stream.Context()
+	ch, err := s.agent.drv.StreamLogs(ctx, req.ContainerID, req.Follow)
+	if err != nil {
+		if errors.Is(err, runtime.ErrContainerNotFound) {
+			return status.Errorf(codes.NotFound, "container %s not found", req.ContainerID)
+		}
+		return status.Errorf(codes.Internal, "stream logs %s: %v", req.ContainerID, err)
+	}
+
+	if req.Tail > 0 && !req.Follow {
+		// 非 follow 模式支持在本地裁剪最近 Tail 条记录，避免将大量历史日志全部推给调用方。
+		var buf []runtime.LogLine
+		for {
+			select {
+			case <-ctx.Done():
+				return status.FromContextError(ctx.Err()).Err()
+			case line, ok := <-ch:
+				if !ok {
+					if len(buf) > req.Tail {
+						buf = buf[len(buf)-req.Tail:]
+					}
+					for _, entry := range buf {
+						if err := stream.Send(&apiv1.LogEntry{
+							Timestamp: entry.Timestamp,
+							Stream:    entry.Stream,
+							Line:      entry.Line,
+						}); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+				buf = append(buf, line)
+			}
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
+		case line, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if err := stream.Send(&apiv1.LogEntry{
+				Timestamp: line.Timestamp,
+				Stream:    line.Stream,
+				Line:      line.Line,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+}

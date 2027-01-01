@@ -1,0 +1,1047 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"sort"
+	"sync"
+	"time"
+
+	apiv1 "container-provisioner/api/v1"
+	"container-provisioner/internal/domain"
+	"container-provisioner/internal/runtime"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+)
+
+const (
+	defaultBackoffBase       = 500 * time.Millisecond
+	defaultBackoffMax        = 10 * time.Second
+	defaultPortRangeStart    = int32(20000)
+	defaultPortRangeEnd      = int32(29999)
+	defaultHeartbeatInterval = time.Second
+	defaultGracePeriod       = 5 * time.Second
+	defaultRetryInterval     = 200 * time.Millisecond
+	defaultRPCTimeout        = 3 * time.Second
+	deregisterTimeout        = 2 * time.Second
+)
+
+// Config 定义 Node Agent 的身份、控制面地址、可选监听/通告地址、容量端口账本与本地退避重启参数。
+type Config struct {
+	NodeID         string
+	MasterAddr     string
+	ListenAddr     string
+	AdvertiseAddr  string
+	Capacity       domain.ResourceSpec
+	PortRangeStart int32
+	PortRangeEnd   int32
+	Labels         map[string]string
+	BackoffBase    time.Duration
+	BackoffMax     time.Duration
+	DialOpts       []grpc.DialOption
+}
+
+// managedContainer 记录 Agent 本地纳管的单个容器运行态、Epoch 围栏与指数退避重试上下文。
+type managedContainer struct {
+	ID            string
+	Epoch         uint64
+	Spec          domain.ContainerSpec
+	State         domain.ActualState // 仅取 Starting/Running/Stopping/Stopped/Failed，严禁向控制面上报 Pending
+	RestartCount  int
+	NextRestartAt time.Time
+	LastExitCode  int
+	LastMessage   string
+	Pid           int
+	AssignedPorts []domain.PortMapping
+	IPAddress     string
+	PermanentFail bool   // 已因重启策略、MaxRestarts 上限或不可恢复启动错误进入终态，本 Epoch 内不再拉起
+	mutationSeq   uint64 // 单调变更序号，防止在途心跳响应误停刚刚由 DispatchContainer 下发的新容器
+}
+
+// stopFence 记录在途心跳发出后被本地 Stop(Remove=true) 或 FenceStop 删除的容器 Epoch，
+// 避免并发到达的旧 HeartbeatResp 将已删除容器重新拉起。
+type stopFence struct {
+	epoch uint64
+	seq   uint64
+}
+
+// Agent 管理单机容器生命周期、向控制面注册与续租心跳、执行 Fence 清理以及本地指数退避重启。
+type Agent struct {
+	cfg Config
+	drv runtime.RuntimeDriver
+
+	// 锁序约定：reconcileMu -> mu。所有对 drv 的变更与对账必须持有 reconcileMu，
+	// 而 mu 仅用于保护内存字段读写，严禁在持有 mu 期间执行 gRPC 或 RuntimeDriver I/O。
+	reconcileMu sync.Mutex
+
+	mu                sync.Mutex
+	advertiseAddr     string
+	managed           map[string]*managedContainer
+	removedAfterStart map[string]stopFence
+	mutationSeq       uint64
+	stopping          bool
+
+	// wakeCh 用于在 DispatchContainer 或状态进入退避等待后唤醒 Run 主循环重算 backoff 定时器。
+	wakeCh chan struct{}
+}
+
+// New 校验配置、补全默认值并构造绑定指定 RuntimeDriver 的 Agent 实例。
+func New(cfg Config, drv runtime.RuntimeDriver) (*Agent, error) {
+	if cfg.NodeID == "" {
+		return nil, errors.New("agent node_id must not be empty")
+	}
+	if cfg.MasterAddr == "" {
+		return nil, errors.New("agent master_addr must not be empty")
+	}
+	if drv == nil {
+		return nil, errors.New("agent runtime driver must not be nil")
+	}
+
+	if cfg.BackoffBase <= 0 {
+		cfg.BackoffBase = defaultBackoffBase
+	}
+	if cfg.BackoffMax <= 0 {
+		cfg.BackoffMax = defaultBackoffMax
+	}
+	if cfg.PortRangeStart <= 0 {
+		cfg.PortRangeStart = defaultPortRangeStart
+	}
+	if cfg.PortRangeEnd <= 0 {
+		cfg.PortRangeEnd = defaultPortRangeEnd
+	}
+	if cfg.PortRangeEnd < cfg.PortRangeStart {
+		return nil, fmt.Errorf("invalid port range [%d, %d]", cfg.PortRangeStart, cfg.PortRangeEnd)
+	}
+	cfg.Labels = cloneStringMap(cfg.Labels)
+	if len(cfg.DialOpts) == 0 {
+		cfg.DialOpts = []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	} else {
+		// 深拷贝切片，防止调用方后续修改引发并发数据竞争。
+		cfg.DialOpts = append([]grpc.DialOption(nil), cfg.DialOpts...)
+	}
+
+	return &Agent{
+		cfg:               cfg,
+		drv:               drv,
+		advertiseAddr:     cfg.AdvertiseAddr,
+		managed:           make(map[string]*managedContainer),
+		removedAfterStart: make(map[string]stopFence),
+		wakeCh:            make(chan struct{}, 1),
+	}, nil
+}
+
+// RegisterOnGRPC 将 NodeAgentService 服务端实现注册到外部提供的 gRPC Server 上（便于 bufconn 测试或宿主复用）。
+func (a *Agent) RegisterOnGRPC(s *grpc.Server) {
+	apiv1.RegisterNodeAgentServiceServer(s, &grpcServer{agent: a})
+}
+
+// Run 启动可选本地 gRPC 服务（当 ListenAddr 非空时先绑定并回填真实通告端口）、
+// 向控制面注册并维持心跳与局部退避重启循环，直到 ctx 取消后执行优雅停机与 DeregisterNode。
+func (a *Agent) Run(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var (
+		lis       net.Listener
+		gs        *grpc.Server
+		serveDone chan struct{}
+	)
+	if a.cfg.ListenAddr != "" {
+		var err error
+		lis, err = net.Listen("tcp", a.cfg.ListenAddr)
+		if err != nil {
+			return fmt.Errorf("agent listen %s: %w", a.cfg.ListenAddr, err)
+		}
+		// 若使用 :0 动态端口，必须在 RegisterNode 前用真实监听端口回填通告地址，确保控制面可拨号回连。
+		a.setAdvertiseAddr(resolveAdvertiseAddr(a.cfg.AdvertiseAddr, lis.Addr().String()))
+		gs = apiv1.NewServer()
+		a.RegisterOnGRPC(gs)
+		serveDone = make(chan struct{})
+		go func() {
+			defer close(serveDone)
+			if serveErr := gs.Serve(lis); serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) {
+				log.Printf("agent[%s]: grpc serve exited with error: %v", a.cfg.NodeID, serveErr)
+			}
+		}()
+	}
+
+	stopInternalGRPC := func() {
+		if gs != nil {
+			gs.Stop()
+		}
+		if lis != nil {
+			_ = lis.Close()
+		}
+		if serveDone != nil {
+			<-serveDone
+		}
+	}
+
+	a.mu.Lock()
+	a.stopping = false
+	a.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		a.markStopping()
+		stopInternalGRPC()
+		a.stopAllManaged()
+		return nil
+	}
+
+	conn, err := apiv1.Dial(ctx, a.cfg.MasterAddr, a.cfg.DialOpts...)
+	if err != nil {
+		a.markStopping()
+		stopInternalGRPC()
+		a.stopAllManaged()
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("agent dial master %s: %w", a.cfg.MasterAddr, err)
+	}
+	client := apiv1.NewAgentControlServiceClient(conn)
+
+	log.Printf("agent[%s]: started (master=%s, advertise=%s, driver=%s)",
+		a.cfg.NodeID, a.cfg.MasterAddr, a.getAdvertiseAddr(), a.drv.Name())
+
+	hbInterval := defaultHeartbeatInterval
+	registered := false
+	hbTimer := time.NewTimer(0)
+	defer stopTimer(hbTimer)
+	var backoffTimer *time.Timer
+	defer func() {
+		stopTimer(backoffTimer)
+	}()
+
+	resetHeartbeatTimer := func(d time.Duration) {
+		stopTimer(hbTimer)
+		hbTimer.Reset(d)
+	}
+
+	resetBackoffTimer := func() <-chan time.Time {
+		earliest, ok := a.earliestBackoff()
+		if !ok {
+			stopTimer(backoffTimer)
+			return nil
+		}
+		wait := time.Until(earliest)
+		if wait < 0 {
+			wait = 0
+		}
+		if backoffTimer == nil {
+			backoffTimer = time.NewTimer(wait)
+		} else {
+			stopTimer(backoffTimer)
+			backoffTimer.Reset(wait)
+		}
+		return backoffTimer.C
+	}
+
+	var backoffCh <-chan time.Time
+
+loop:
+	for {
+		if ctx.Err() != nil {
+			break loop
+		}
+
+		if !registered {
+			interval, regErr := a.registerOnce(ctx, client)
+			if regErr != nil {
+				if ctx.Err() != nil {
+					break loop
+				}
+				log.Printf("agent[%s]: register to %s failed: %v (retrying in %s)",
+					a.cfg.NodeID, a.cfg.MasterAddr, regErr, defaultRetryInterval)
+				if !sleepWithContext(ctx, defaultRetryInterval) {
+					break loop
+				}
+				continue
+			}
+			registered = true
+			if interval > 0 {
+				hbInterval = interval
+			}
+			log.Printf("agent[%s]: registered (heartbeat_interval=%s)", a.cfg.NodeID, hbInterval)
+			// 注册成功后立即发首拍心跳，快速同步存量分配或清理指令。
+			resetHeartbeatTimer(0)
+		}
+
+		backoffCh = resetBackoffTimer()
+
+		select {
+		case <-ctx.Done():
+			break loop
+		case <-hbTimer.C:
+			hbErr := a.heartbeatOnce(ctx, client)
+			if hbErr != nil {
+				if ctx.Err() != nil {
+					break loop
+				}
+				log.Printf("agent[%s]: heartbeat failed: %v", a.cfg.NodeID, hbErr)
+				code := status.Code(hbErr)
+				// 控制面重启丢内存或节点失联重建时，重新执行幂等 RegisterNode 以恢复节点记录。
+				if code == codes.NotFound || code == codes.Unavailable {
+					registered = false
+				}
+				resetHeartbeatTimer(defaultRetryInterval)
+				continue
+			}
+			resetHeartbeatTimer(hbInterval)
+		case <-backoffCh:
+			backoffCh = nil
+			a.retryDueBackoffs(ctx)
+		case <-a.wakeCh:
+		}
+	}
+
+	// 优雅退出顺序：先置 stopping 并关闭入站 gRPC 阻止新 Dispatch/StreamLogs，
+	// 再停止全部托管容器，最后以独立的 2s 上下文调用 DeregisterNode 通知控制面立即释放迁出。
+	a.markStopping()
+	stopInternalGRPC()
+	a.stopAllManaged()
+	a.deregisterBestEffort(client)
+	_ = conn.Close()
+	log.Printf("agent[%s]: stopped gracefully", a.cfg.NodeID)
+	return nil
+}
+
+func (a *Agent) registerOnce(ctx context.Context, client apiv1.AgentControlServiceClient) (time.Duration, error) {
+	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+	defer cancel()
+
+	resp, err := client.RegisterNode(rpcCtx, &apiv1.RegisterNodeReq{
+		NodeID:         a.cfg.NodeID,
+		Address:        a.getAdvertiseAddr(),
+		Capacity:       a.cfg.Capacity,
+		PortRangeStart: a.cfg.PortRangeStart,
+		PortRangeEnd:   a.cfg.PortRangeEnd,
+		Labels:         cloneStringMap(a.cfg.Labels),
+	})
+	if err != nil {
+		return 0, err
+	}
+	if resp.HeartbeatIntervalMs > 0 {
+		return time.Duration(resp.HeartbeatIntervalMs) * time.Millisecond, nil
+	}
+	return defaultHeartbeatInterval, nil
+}
+
+func (a *Agent) heartbeatOnce(ctx context.Context, client apiv1.AgentControlServiceClient) error {
+	// 先在本地串行刷新运行态快照与变更序号，但不在持有 reconcileMu 期间发起网络 RPC，
+	// 防止慢心跳阻塞控制面主动下发的 DispatchContainer 或 StopContainer。
+	a.reconcileMu.Lock()
+	a.refreshManagedLocked(ctx)
+	hbSeq, reports := a.snapshotReportsLocked()
+	a.reconcileMu.Unlock()
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+	defer cancel()
+
+	resp, err := client.Heartbeat(rpcCtx, &apiv1.HeartbeatReq{
+		NodeID:     a.cfg.NodeID,
+		Containers: reports,
+	})
+	if err != nil {
+		return err
+	}
+
+	a.reconcileMu.Lock()
+	defer a.reconcileMu.Unlock()
+	if ctx.Err() != nil || a.isStopping() {
+		return ctx.Err()
+	}
+	a.applyHeartbeatRespLocked(ctx, resp, hbSeq)
+	return nil
+}
+
+// refreshManagedLocked 仅巡检当前标记为 ActualRunning 的容器并同步真实 Inspect 状态；
+// 跳过处于 ActualStarting 退避等待期的容器，避免重复消费 RestartCount。
+func (a *Agent) refreshManagedLocked(ctx context.Context) {
+	type target struct {
+		id    string
+		epoch uint64
+		entry *managedContainer
+	}
+	a.mu.Lock()
+	targets := make([]target, 0, len(a.managed))
+	for _, entry := range a.managed {
+		if entry.State == domain.ActualRunning && !entry.PermanentFail {
+			targets = append(targets, target{id: entry.ID, epoch: entry.Epoch, entry: entry})
+		}
+	}
+	a.mu.Unlock()
+
+	sort.Slice(targets, func(i, j int) bool {
+		return targets[i].id < targets[j].id
+	})
+
+	now := time.Now()
+	for _, t := range targets {
+		if ctx.Err() != nil {
+			return
+		}
+		st, err := a.drv.Inspect(ctx, t.id)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, runtime.ErrContainerNotFound) {
+				// 运行时实例意外消失时按非零退出交由重启策略裁决，避免持续误报 ActualRunning。
+				a.handleExitLocked(t.entry, runtime.RuntimeStatus{
+					ID:       t.id,
+					Epoch:    t.epoch,
+					State:    runtime.StateExited,
+					ExitCode: -1,
+					Message:  "container disappeared from runtime",
+				}, now)
+			} else {
+				log.Printf("agent[%s]: inspect container %s failed: %v", a.cfg.NodeID, t.id, err)
+			}
+			continue
+		}
+
+		if st.State == runtime.StateExited || st.State == runtime.StateFailed {
+			a.handleExitLocked(t.entry, st, now)
+			continue
+		}
+
+		a.mu.Lock()
+		if a.managed[t.id] == t.entry && t.entry.State == domain.ActualRunning {
+			t.entry.Pid = st.Pid
+			t.entry.AssignedPorts = clonePorts(st.AssignedPorts)
+			t.entry.IPAddress = st.IPAddress
+			t.entry.LastMessage = st.Message
+		}
+		a.mu.Unlock()
+	}
+}
+
+func (a *Agent) snapshotReportsLocked() (uint64, []apiv1.ContainerStatusReport) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	reports := make([]apiv1.ContainerStatusReport, 0, len(a.managed))
+	for _, entry := range a.managed {
+		// 兜底防线：严禁向控制面上报空状态或 ActualPending，以免触发 Store 回退清空 NodeID/DiskMB。
+		state := entry.State
+		if state == "" || state == domain.ActualPending {
+			state = domain.ActualStarting
+		}
+		reports = append(reports, apiv1.ContainerStatusReport{
+			ContainerID:   entry.ID,
+			Epoch:         entry.Epoch,
+			ActualState:   state,
+			Pid:           entry.Pid,
+			ExitCode:      entry.LastExitCode,
+			Message:       entry.LastMessage,
+			AssignedPorts: clonePorts(entry.AssignedPorts),
+			IPAddress:     entry.IPAddress,
+		})
+	}
+	sort.Slice(reports, func(i, j int) bool {
+		return reports[i].ContainerID < reports[j].ContainerID
+	})
+	return a.mutationSeq, reports
+}
+
+// applyHeartbeatRespLocked 按严格顺序收敛心跳指令：
+// A. 执行 FenceStops（强制 Stop + Remove 僵尸与待删除实例）；
+// B. 隐式停机不在 DesiredAssignments 中且未在本次心跳后被本地新变更的活跃容器（仅 Stop 不 Remove）；
+// C. 幂等补齐 DesiredAssignments（新分配、高 Epoch 唤醒或已到期的局部退避重启）。
+func (a *Agent) applyHeartbeatRespLocked(ctx context.Context, resp *apiv1.HeartbeatResp, hbSeq uint64) {
+	if resp == nil {
+		return
+	}
+
+	fencedInBatch := make(map[string]struct{}, len(resp.FenceStops))
+	for _, fs := range resp.FenceStops {
+		if ctx.Err() != nil {
+			return
+		}
+		if a.executeFenceStopLocked(ctx, fs) {
+			fencedInBatch[fs.ContainerID] = struct{}{}
+		}
+	}
+
+	desiredMap := make(map[string]apiv1.ContainerAssignment, len(resp.DesiredAssignments))
+	desiredIDs := make([]string, 0, len(resp.DesiredAssignments))
+	for _, assign := range resp.DesiredAssignments {
+		if assign.ContainerID == "" {
+			continue
+		}
+		if _, dup := desiredMap[assign.ContainerID]; !dup {
+			desiredIDs = append(desiredIDs, assign.ContainerID)
+		}
+		desiredMap[assign.ContainerID] = assign
+	}
+	sort.Strings(desiredIDs)
+
+	// Step B: 隐式 DesiredStopped —— 停止但不 Remove，以便 Heartbeat 上报 ActualStopped 且保留磁盘。
+	a.mu.Lock()
+	var toStop []*managedContainer
+	for _, entry := range a.managed {
+		if _, wanted := desiredMap[entry.ID]; wanted {
+			continue
+		}
+		// 若该容器在心跳发出后刚被本地 DispatchContainer 更新，跳过本轮隐式停机避免误杀。
+		if entry.mutationSeq > hbSeq {
+			continue
+		}
+		if entry.State == domain.ActualStarting || entry.State == domain.ActualRunning || entry.State == domain.ActualStopping {
+			toStop = append(toStop, entry)
+		}
+	}
+	a.mu.Unlock()
+
+	sort.Slice(toStop, func(i, j int) bool {
+		return toStop[i].ID < toStop[j].ID
+	})
+	for _, entry := range toStop {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := a.drv.Stop(ctx, entry.ID, defaultGracePeriod); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("agent[%s]: implicit stop container %s failed: %v", a.cfg.NodeID, entry.ID, err)
+			continue
+		}
+		a.mu.Lock()
+		if a.managed[entry.ID] == entry {
+			entry.State = domain.ActualStopped
+			entry.Pid = 0
+			entry.AssignedPorts = nil
+			entry.NextRestartAt = time.Time{}
+			entry.LastMessage = "stopped by desired state"
+			entry.mutationSeq = a.nextSeqLocked()
+		}
+		a.mu.Unlock()
+	}
+
+	// Step C: 收敛期望分配清单。
+	now := time.Now()
+	for _, id := range desiredIDs {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, fenced := fencedInBatch[id]; fenced {
+			continue
+		}
+		assign := desiredMap[id]
+		if a.isBlockedByRemovalLocked(assign.ContainerID, assign.Epoch, hbSeq) {
+			continue
+		}
+
+		a.mu.Lock()
+		entry, exists := a.managed[id]
+		var (
+			entryEpoch uint64
+			entryState domain.ActualState
+			permFail   bool
+			nextRetry  time.Time
+		)
+		if exists {
+			entryEpoch = entry.Epoch
+			entryState = entry.State
+			permFail = entry.PermanentFail
+			nextRetry = entry.NextRestartAt
+		}
+		a.mu.Unlock()
+
+		if !exists {
+			a.startNewAssignmentLocked(ctx, assign, nil)
+			continue
+		}
+		if assign.Epoch < entryEpoch {
+			// 忽略在途旧心跳携带的低 Epoch 分配，防止回退覆盖高 Epoch 实例。
+			continue
+		}
+		if assign.Epoch > entryEpoch {
+			a.startNewAssignmentLocked(ctx, assign, entry)
+			continue
+		}
+		// 相同 Epoch 下已进入终态时不再重启，等待控制面消费终态心跳后移出 DesiredAssignments。
+		if permFail || entryState == domain.ActualStopped || entryState == domain.ActualFailed {
+			continue
+		}
+		if entryState == domain.ActualStarting && (nextRetry.IsZero() || !now.Before(nextRetry)) {
+			a.restartBackoffEntryLocked(ctx, entry)
+		}
+	}
+
+	// 清理已被本轮心跳时间点覆盖的删除围栏记录，防止 map 无限增长。
+	a.mu.Lock()
+	for id, fence := range a.removedAfterStart {
+		if fence.seq <= hbSeq {
+			delete(a.removedAfterStart, id)
+		}
+	}
+	a.mu.Unlock()
+}
+
+func (a *Agent) executeFenceStopLocked(ctx context.Context, fs apiv1.FenceStop) bool {
+	if fs.ContainerID == "" {
+		return false
+	}
+
+	a.mu.Lock()
+	entry, exists := a.managed[fs.ContainerID]
+	var entryEpoch uint64
+	if exists {
+		entryEpoch = entry.Epoch
+	}
+	a.mu.Unlock()
+
+	if exists {
+		// 围栏指定了非零 Epoch 且与本地新 Epoch 不匹配时，严禁误杀新实例。
+		if fs.Epoch != 0 && entryEpoch != fs.Epoch {
+			log.Printf("agent[%s]: ignore stale fence stop for container %s (fence_epoch=%d local_epoch=%d reason=%s)",
+				a.cfg.NodeID, fs.ContainerID, fs.Epoch, entryEpoch, fs.Reason)
+			return false
+		}
+		if err := a.drv.Stop(ctx, fs.ContainerID, defaultGracePeriod); err != nil {
+			log.Printf("agent[%s]: fence stop container %s failed: %v", a.cfg.NodeID, fs.ContainerID, err)
+			return false
+		}
+		if err := a.drv.Remove(ctx, fs.ContainerID); err != nil {
+			// Stop 成功但 Remove 失败时暂留托管记录（转为 ActualStopped），确保下轮心跳继续重试清理而非提前确认删除。
+			log.Printf("agent[%s]: fence remove container %s failed: %v", a.cfg.NodeID, fs.ContainerID, err)
+			a.mu.Lock()
+			if a.managed[fs.ContainerID] == entry {
+				entry.State = domain.ActualStopped
+				entry.Pid = 0
+				entry.AssignedPorts = nil
+				entry.NextRestartAt = time.Time{}
+				entry.LastMessage = fmt.Sprintf("fence remove failed: %v", err)
+				entry.mutationSeq = a.nextSeqLocked()
+			}
+			a.mu.Unlock()
+			return false
+		}
+		fenceEpoch := fs.Epoch
+		if fenceEpoch == 0 {
+			fenceEpoch = entryEpoch
+		}
+		a.mu.Lock()
+		if a.managed[fs.ContainerID] == entry {
+			delete(a.managed, fs.ContainerID)
+		}
+		a.removedAfterStart[fs.ContainerID] = stopFence{epoch: fenceEpoch, seq: a.nextSeqLocked()}
+		a.mu.Unlock()
+		log.Printf("agent[%s]: fenced and removed container %s (epoch=%d reason=%s)",
+			a.cfg.NodeID, fs.ContainerID, fenceEpoch, fs.Reason)
+		return true
+	}
+
+	// 不在 managed 中的实例也执行 best-effort Inspect 核对与清理，以消除重启遗留或注入的孤儿僵尸容器。
+	st, err := a.drv.Inspect(ctx, fs.ContainerID)
+	if err != nil {
+		if !errors.Is(err, runtime.ErrContainerNotFound) {
+			log.Printf("agent[%s]: inspect unmanaged fenced container %s failed: %v", a.cfg.NodeID, fs.ContainerID, err)
+		}
+		return false
+	}
+	if fs.Epoch != 0 && st.Epoch != 0 && st.Epoch != fs.Epoch {
+		log.Printf("agent[%s]: ignore stale fence stop for unmanaged container %s (fence_epoch=%d runtime_epoch=%d)",
+			a.cfg.NodeID, fs.ContainerID, fs.Epoch, st.Epoch)
+		return false
+	}
+	if err := a.drv.Stop(ctx, fs.ContainerID, defaultGracePeriod); err != nil {
+		log.Printf("agent[%s]: fence stop unmanaged container %s failed: %v", a.cfg.NodeID, fs.ContainerID, err)
+		return false
+	}
+	if err := a.drv.Remove(ctx, fs.ContainerID); err != nil {
+		log.Printf("agent[%s]: fence remove unmanaged container %s failed: %v", a.cfg.NodeID, fs.ContainerID, err)
+		return false
+	}
+	log.Printf("agent[%s]: fenced and removed unmanaged container %s (epoch=%d reason=%s)",
+		a.cfg.NodeID, fs.ContainerID, fs.Epoch, fs.Reason)
+	return true
+}
+
+func (a *Agent) startNewAssignmentLocked(ctx context.Context, assign apiv1.ContainerAssignment, oldEntry *managedContainer) (string, bool) {
+	if oldEntry != nil {
+		// 更高 Epoch 接管前先彻底停止并移除旧实例，防止端口占用冲突或旧进程残留。
+		if err := a.drv.Stop(ctx, assign.ContainerID, defaultGracePeriod); err != nil {
+			log.Printf("agent[%s]: stop old epoch %d container %s failed: %v",
+				a.cfg.NodeID, oldEntry.Epoch, assign.ContainerID, err)
+			return err.Error(), false
+		}
+		if err := a.drv.Remove(ctx, assign.ContainerID); err != nil {
+			log.Printf("agent[%s]: remove old epoch %d container %s failed: %v",
+				a.cfg.NodeID, oldEntry.Epoch, assign.ContainerID, err)
+			// Stop 已成功而 Remove 失败时，将旧 Epoch 锁定为终态 Stopped，避免下轮巡检误按旧规格重启。
+			a.mu.Lock()
+			if a.managed[assign.ContainerID] == oldEntry {
+				oldEntry.State = domain.ActualStopped
+				oldEntry.PermanentFail = true
+				oldEntry.Pid = 0
+				oldEntry.AssignedPorts = nil
+				oldEntry.NextRestartAt = time.Time{}
+				oldEntry.LastMessage = fmt.Sprintf("remove old epoch %d failed: %v", oldEntry.Epoch, err)
+				oldEntry.mutationSeq = a.nextSeqLocked()
+			}
+			a.mu.Unlock()
+			return err.Error(), false
+		}
+	}
+
+	entry := &managedContainer{
+		ID:    assign.ContainerID,
+		Epoch: assign.Epoch,
+		Spec:  assign.Spec.Normalized(),
+		State: domain.ActualStarting,
+	}
+	a.mu.Lock()
+	entry.mutationSeq = a.nextSeqLocked()
+	a.managed[entry.ID] = entry
+	delete(a.removedAfterStart, entry.ID)
+	a.mu.Unlock()
+
+	msg := a.launchContainerLocked(ctx, entry)
+	return msg, true
+}
+
+func (a *Agent) restartBackoffEntryLocked(ctx context.Context, entry *managedContainer) {
+	if err := a.drv.Remove(ctx, entry.ID); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		log.Printf("agent[%s]: remove exited container %s before restart failed: %v", a.cfg.NodeID, entry.ID, err)
+		a.mu.Lock()
+		if a.managed[entry.ID] == entry && entry.State == domain.ActualStarting && !entry.PermanentFail {
+			entry.NextRestartAt = time.Now().Add(defaultRetryInterval)
+			entry.LastMessage = fmt.Sprintf("remove before restart failed: %v", err)
+			entry.mutationSeq = a.nextSeqLocked()
+		}
+		a.mu.Unlock()
+		a.signalWake()
+		return
+	}
+	a.launchContainerLocked(ctx, entry)
+}
+
+func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContainer) string {
+	a.mu.Lock()
+	spec := runtime.ContainerSpec{
+		ID:        entry.ID,
+		Epoch:     entry.Epoch,
+		Image:     entry.Spec.Image,
+		Command:   append([]string(nil), entry.Spec.Command...),
+		Args:      append([]string(nil), entry.Spec.Args...),
+		Env:       cloneStringMap(entry.Spec.Env),
+		Resources: entry.Spec.Resources,
+		Ports:     clonePorts(entry.Spec.Ports),
+	}
+	a.mu.Unlock()
+
+	st, err := a.drv.CreateAndStart(ctx, spec)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err().Error()
+		}
+		a.handleStartErrorLocked(entry, err, time.Now())
+		return err.Error()
+	}
+
+	if st.State == runtime.StateExited || st.State == runtime.StateFailed {
+		a.handleExitLocked(entry, st, time.Now())
+		return st.Message
+	}
+
+	a.mu.Lock()
+	if a.managed[entry.ID] == entry {
+		entry.State = domain.ActualRunning
+		entry.NextRestartAt = time.Time{}
+		entry.Pid = st.Pid
+		entry.AssignedPorts = clonePorts(st.AssignedPorts)
+		entry.IPAddress = st.IPAddress
+		entry.LastExitCode = 0
+		entry.LastMessage = st.Message
+		entry.mutationSeq = a.nextSeqLocked()
+	}
+	a.mu.Unlock()
+	return st.Message
+}
+
+func (a *Agent) handleStartErrorLocked(entry *managedContainer, startErr error, now time.Time) {
+	const startFailExitCode = -1
+	a.mu.Lock()
+	if a.managed[entry.ID] != entry {
+		a.mu.Unlock()
+		return
+	}
+	if domain.ShouldRestart(entry.Spec.RestartPolicy, startFailExitCode, entry.RestartCount, entry.Spec.MaxRestarts) {
+		wait := domain.CalcRestartBackoff(entry.RestartCount, a.cfg.BackoffBase, a.cfg.BackoffMax)
+		entry.RestartCount++
+		entry.State = domain.ActualStarting
+		entry.NextRestartAt = now.Add(wait)
+		entry.LastExitCode = startFailExitCode
+		entry.LastMessage = startErr.Error()
+		entry.Pid = 0
+		entry.AssignedPorts = nil
+		entry.mutationSeq = a.nextSeqLocked()
+		log.Printf("agent[%s]: start container %s failed (%v), scheduled restart #%d in %s",
+			a.cfg.NodeID, entry.ID, startErr, entry.RestartCount, wait)
+	} else {
+		entry.State = domain.ActualFailed
+		entry.PermanentFail = true
+		entry.NextRestartAt = time.Time{}
+		entry.LastExitCode = startFailExitCode
+		entry.LastMessage = startErr.Error()
+		entry.Pid = 0
+		entry.AssignedPorts = nil
+		entry.mutationSeq = a.nextSeqLocked()
+		log.Printf("agent[%s]: start container %s failed permanently (%v)", a.cfg.NodeID, entry.ID, startErr)
+	}
+	a.mu.Unlock()
+	a.signalWake()
+}
+
+func (a *Agent) handleExitLocked(entry *managedContainer, st runtime.RuntimeStatus, now time.Time) {
+	a.mu.Lock()
+	if a.managed[entry.ID] != entry {
+		a.mu.Unlock()
+		return
+	}
+	if domain.ShouldRestart(entry.Spec.RestartPolicy, st.ExitCode, entry.RestartCount, entry.Spec.MaxRestarts) {
+		wait := domain.CalcRestartBackoff(entry.RestartCount, a.cfg.BackoffBase, a.cfg.BackoffMax)
+		entry.RestartCount++
+		entry.State = domain.ActualStarting
+		entry.NextRestartAt = now.Add(wait)
+		entry.LastExitCode = st.ExitCode
+		entry.LastMessage = st.Message
+		entry.Pid = 0
+		entry.AssignedPorts = nil
+		entry.mutationSeq = a.nextSeqLocked()
+		log.Printf("agent[%s]: container %s exited (code=%d), scheduled restart #%d in %s",
+			a.cfg.NodeID, entry.ID, st.ExitCode, entry.RestartCount, wait)
+	} else {
+		if st.ExitCode == 0 && st.State == runtime.StateExited {
+			entry.State = domain.ActualStopped
+		} else {
+			entry.State = domain.ActualFailed
+		}
+		entry.PermanentFail = true
+		entry.NextRestartAt = time.Time{}
+		entry.LastExitCode = st.ExitCode
+		entry.LastMessage = st.Message
+		entry.Pid = 0
+		entry.AssignedPorts = nil
+		entry.mutationSeq = a.nextSeqLocked()
+		log.Printf("agent[%s]: container %s finalized as %s (code=%d restarts=%d)",
+			a.cfg.NodeID, entry.ID, entry.State, st.ExitCode, entry.RestartCount)
+	}
+	a.mu.Unlock()
+	a.signalWake()
+}
+
+func (a *Agent) retryDueBackoffs(ctx context.Context) {
+	a.reconcileMu.Lock()
+	defer a.reconcileMu.Unlock()
+	if ctx.Err() != nil || a.isStopping() {
+		return
+	}
+
+	now := time.Now()
+	a.mu.Lock()
+	var due []*managedContainer
+	for _, entry := range a.managed {
+		if entry.State == domain.ActualStarting &&
+			!entry.PermanentFail &&
+			!entry.NextRestartAt.IsZero() &&
+			!now.Before(entry.NextRestartAt) {
+			due = append(due, entry)
+		}
+	}
+	a.mu.Unlock()
+
+	sort.Slice(due, func(i, j int) bool {
+		return due[i].ID < due[j].ID
+	})
+	for _, entry := range due {
+		if ctx.Err() != nil {
+			return
+		}
+		a.restartBackoffEntryLocked(ctx, entry)
+	}
+}
+
+func (a *Agent) stopAllManaged() {
+	a.reconcileMu.Lock()
+	defer a.reconcileMu.Unlock()
+
+	a.mu.Lock()
+	var targets []*managedContainer
+	for _, entry := range a.managed {
+		if entry.State == domain.ActualStarting || entry.State == domain.ActualRunning || entry.State == domain.ActualStopping {
+			targets = append(targets, entry)
+		}
+	}
+	a.mu.Unlock()
+
+	sort.Slice(targets, func(i, j int) bool {
+		return targets[i].ID < targets[j].ID
+	})
+	stopCtx, cancel := context.WithTimeout(context.Background(), defaultGracePeriod)
+	defer cancel()
+
+	for _, entry := range targets {
+		if err := a.drv.Stop(stopCtx, entry.ID, defaultGracePeriod); err != nil {
+			log.Printf("agent[%s]: stop container %s during shutdown failed: %v", a.cfg.NodeID, entry.ID, err)
+			continue
+		}
+		a.mu.Lock()
+		if a.managed[entry.ID] == entry {
+			entry.State = domain.ActualStopped
+			entry.Pid = 0
+			entry.AssignedPorts = nil
+			entry.NextRestartAt = time.Time{}
+			entry.LastMessage = "agent shutdown"
+			entry.mutationSeq = a.nextSeqLocked()
+		}
+		a.mu.Unlock()
+	}
+}
+
+func (a *Agent) deregisterBestEffort(client apiv1.AgentControlServiceClient) {
+	ctx, cancel := context.WithTimeout(context.Background(), deregisterTimeout)
+	defer cancel()
+
+	if _, err := client.DeregisterNode(ctx, &apiv1.DeregisterNodeReq{NodeID: a.cfg.NodeID}); err != nil {
+		if status.Code(err) != codes.NotFound {
+			log.Printf("agent[%s]: deregister failed: %v", a.cfg.NodeID, err)
+		}
+	}
+}
+
+func (a *Agent) earliestBackoff() (time.Time, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var (
+		earliest time.Time
+		found    bool
+	)
+	for _, entry := range a.managed {
+		if entry.State == domain.ActualStarting && !entry.PermanentFail && !entry.NextRestartAt.IsZero() {
+			if !found || entry.NextRestartAt.Before(earliest) {
+				earliest = entry.NextRestartAt
+				found = true
+			}
+		}
+	}
+	return earliest, found
+}
+
+func (a *Agent) isBlockedByRemovalLocked(id string, epoch, hbSeq uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	fence, ok := a.removedAfterStart[id]
+	if !ok || fence.seq <= hbSeq {
+		return false
+	}
+	return fence.epoch == 0 || epoch <= fence.epoch
+}
+
+func (a *Agent) nextSeqLocked() uint64 {
+	a.mutationSeq++
+	return a.mutationSeq
+}
+
+func (a *Agent) signalWake() {
+	select {
+	case a.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (a *Agent) markStopping() {
+	a.mu.Lock()
+	a.stopping = true
+	a.mu.Unlock()
+}
+
+func (a *Agent) isStopping() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.stopping
+}
+
+func (a *Agent) setAdvertiseAddr(addr string) {
+	a.mu.Lock()
+	a.advertiseAddr = addr
+	a.mu.Unlock()
+}
+
+func (a *Agent) getAdvertiseAddr() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.advertiseAddr
+}
+
+func resolveAdvertiseAddr(configured, bound string) string {
+	if configured == "" {
+		return bound
+	}
+	host, port, err := net.SplitHostPort(configured)
+	if err == nil && port == "0" {
+		if _, boundPort, bErr := net.SplitHostPort(bound); bErr == nil {
+			return net.JoinHostPort(host, boundPort)
+		}
+	}
+	return configured
+}
+
+func stopTimer(t *time.Timer) {
+	if t == nil {
+		return
+	}
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer stopTimer(timer)
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func clonePorts(in []domain.PortMapping) []domain.PortMapping {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]domain.PortMapping, len(in))
+	copy(out, in)
+	return out
+}
