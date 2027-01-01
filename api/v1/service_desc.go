@@ -3,6 +3,7 @@ package apiv1
 import (
 	"context"
 
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 	"google.golang.org/grpc"
 )
 
@@ -18,6 +19,10 @@ const (
 	ControlPlaneService_ListNodes_FullMethodName           = "/provisioner.v1.ControlPlaneService/ListNodes"
 	ControlPlaneService_DrainNode_FullMethodName           = "/provisioner.v1.ControlPlaneService/DrainNode"
 	ControlPlaneService_UncordonNode_FullMethodName        = "/provisioner.v1.ControlPlaneService/UncordonNode"
+	ControlPlaneService_ListEvents_FullMethodName          = "/provisioner.v1.ControlPlaneService/ListEvents"
+	ControlPlaneService_StreamEvents_FullMethodName        = "/provisioner.v1.ControlPlaneService/StreamEvents"
+	ControlPlaneService_GetContainerStats_FullMethodName   = "/provisioner.v1.ControlPlaneService/GetContainerStats"
+	ControlPlaneService_ExecContainer_FullMethodName       = "/provisioner.v1.ControlPlaneService/ExecContainer"
 
 	AgentControlService_RegisterNode_FullMethodName   = "/provisioner.v1.AgentControlService/RegisterNode"
 	AgentControlService_Heartbeat_FullMethodName      = "/provisioner.v1.AgentControlService/Heartbeat"
@@ -26,6 +31,8 @@ const (
 	NodeAgentService_DispatchContainer_FullMethodName = "/provisioner.v1.NodeAgentService/DispatchContainer"
 	NodeAgentService_StopContainer_FullMethodName     = "/provisioner.v1.NodeAgentService/StopContainer"
 	NodeAgentService_StreamLogs_FullMethodName        = "/provisioner.v1.NodeAgentService/StreamLogs"
+	NodeAgentService_Exec_FullMethodName              = "/provisioner.v1.NodeAgentService/Exec"
+	NodeAgentService_GetStats_FullMethodName          = "/provisioner.v1.NodeAgentService/GetStats"
 )
 
 // ControlPlaneServiceClient 定义控制面面向 CLI/外部调用方的 gRPC 客户端接口。
@@ -40,6 +47,10 @@ type ControlPlaneServiceClient interface {
 	ListNodes(ctx context.Context, in *ListNodesReq, opts ...grpc.CallOption) (*ListNodesResp, error)
 	DrainNode(ctx context.Context, in *DrainNodeReq, opts ...grpc.CallOption) (*NodeResp, error)
 	UncordonNode(ctx context.Context, in *UncordonNodeReq, opts ...grpc.CallOption) (*NodeResp, error)
+	ListEvents(ctx context.Context, in *ListEventsReq, opts ...grpc.CallOption) (*ListEventsResp, error)
+	StreamEvents(ctx context.Context, in *ListEventsReq, opts ...grpc.CallOption) (ControlPlaneService_StreamEventsClient, error)
+	GetContainerStats(ctx context.Context, in *GetContainerStatsReq, opts ...grpc.CallOption) (*GetContainerStatsResp, error)
+	ExecContainer(ctx context.Context, opts ...grpc.CallOption) (ControlPlaneService_ExecContainerClient, error)
 }
 
 type controlPlaneServiceClient struct {
@@ -157,6 +168,88 @@ func (c *controlPlaneServiceClient) UncordonNode(ctx context.Context, in *Uncord
 	return out, nil
 }
 
+func (c *controlPlaneServiceClient) ListEvents(ctx context.Context, in *ListEventsReq, opts ...grpc.CallOption) (*ListEventsResp, error) {
+	out := new(ListEventsResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListEvents_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) StreamEvents(ctx context.Context, in *ListEventsReq, opts ...grpc.CallOption) (ControlPlaneService_StreamEventsClient, error) {
+	stream, err := c.cc.NewStream(ctx, &ControlPlaneService_ServiceDesc.Streams[1], ControlPlaneService_StreamEvents_FullMethodName, opts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &controlPlaneServiceStreamEventsClient{stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	// 服务端流发送完过滤请求后立即半关闭，告知服务端不会再有后续请求帧。
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// ControlPlaneService_StreamEventsClient 封装控制面事件流接收端。
+type ControlPlaneService_StreamEventsClient interface {
+	Recv() (*domain.EventRecord, error)
+	grpc.ClientStream
+}
+
+type controlPlaneServiceStreamEventsClient struct {
+	grpc.ClientStream
+}
+
+func (x *controlPlaneServiceStreamEventsClient) Recv() (*domain.EventRecord, error) {
+	m := new(domain.EventRecord)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (c *controlPlaneServiceClient) GetContainerStats(ctx context.Context, in *GetContainerStatsReq, opts ...grpc.CallOption) (*GetContainerStatsResp, error) {
+	out := new(GetContainerStatsResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetContainerStats_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ExecContainer(ctx context.Context, opts ...grpc.CallOption) (ControlPlaneService_ExecContainerClient, error) {
+	// 双向流不得在建流时 CloseSend，调用方需继续发送 Init、stdin 与 Resize 帧。
+	stream, err := c.cc.NewStream(ctx, &ControlPlaneService_ServiceDesc.Streams[2], ControlPlaneService_ExecContainer_FullMethodName, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &controlPlaneServiceExecContainerClient{stream}, nil
+}
+
+// ControlPlaneService_ExecContainerClient 封装控制面双向流式 Exec 客户端读写通道。
+type ControlPlaneService_ExecContainerClient interface {
+	Send(*ExecFrame) error
+	Recv() (*ExecFrame, error)
+	grpc.ClientStream
+}
+
+type controlPlaneServiceExecContainerClient struct {
+	grpc.ClientStream
+}
+
+func (x *controlPlaneServiceExecContainerClient) Send(m *ExecFrame) error {
+	return x.ClientStream.SendMsg(m)
+}
+
+func (x *controlPlaneServiceExecContainerClient) Recv() (*ExecFrame, error) {
+	m := new(ExecFrame)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 // ControlPlaneServiceServer 定义控制面服务端必须实现的全部 RPC 接口。
 type ControlPlaneServiceServer interface {
 	CreateContainer(context.Context, *CreateContainerReq) (*CreateContainerResp, error)
@@ -169,6 +262,10 @@ type ControlPlaneServiceServer interface {
 	ListNodes(context.Context, *ListNodesReq) (*ListNodesResp, error)
 	DrainNode(context.Context, *DrainNodeReq) (*NodeResp, error)
 	UncordonNode(context.Context, *UncordonNodeReq) (*NodeResp, error)
+	ListEvents(context.Context, *ListEventsReq) (*ListEventsResp, error)
+	StreamEvents(*ListEventsReq, ControlPlaneService_StreamEventsServer) error
+	GetContainerStats(context.Context, *GetContainerStatsReq) (*GetContainerStatsResp, error)
+	ExecContainer(ControlPlaneService_ExecContainerServer) error
 }
 
 // RegisterControlPlaneServiceServer 将 ControlPlaneService 实现注册到 gRPC Server。
@@ -188,6 +285,43 @@ type controlPlaneServiceStreamContainerLogsServer struct {
 
 func (x *controlPlaneServiceStreamContainerLogsServer) Send(m *LogEntry) error {
 	return x.ServerStream.SendMsg(m)
+}
+
+// ControlPlaneService_StreamEventsServer 封装控制面事件流发送端。
+type ControlPlaneService_StreamEventsServer interface {
+	Send(*domain.EventRecord) error
+	grpc.ServerStream
+}
+
+type controlPlaneServiceStreamEventsServer struct {
+	grpc.ServerStream
+}
+
+func (x *controlPlaneServiceStreamEventsServer) Send(m *domain.EventRecord) error {
+	return x.ServerStream.SendMsg(m)
+}
+
+// ControlPlaneService_ExecContainerServer 封装控制面双向流式 Exec 服务端读写通道。
+type ControlPlaneService_ExecContainerServer interface {
+	Send(*ExecFrame) error
+	Recv() (*ExecFrame, error)
+	grpc.ServerStream
+}
+
+type controlPlaneServiceExecContainerServer struct {
+	grpc.ServerStream
+}
+
+func (x *controlPlaneServiceExecContainerServer) Send(m *ExecFrame) error {
+	return x.ServerStream.SendMsg(m)
+}
+
+func (x *controlPlaneServiceExecContainerServer) Recv() (*ExecFrame, error) {
+	m := new(ExecFrame)
+	if err := x.ServerStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 func _ControlPlaneService_CreateContainer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -360,6 +494,55 @@ func _ControlPlaneService_UncordonNode_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ControlPlaneService_ListEvents_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListEventsReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).ListEvents(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_ListEvents_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).ListEvents(ctx, req.(*ListEventsReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_StreamEvents_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ListEventsReq)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(ControlPlaneServiceServer).StreamEvents(m, &controlPlaneServiceStreamEventsServer{stream})
+}
+
+func _ControlPlaneService_GetContainerStats_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetContainerStatsReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).GetContainerStats(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_GetContainerStats_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).GetContainerStats(ctx, req.(*GetContainerStatsReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// _ControlPlaneService_ExecContainer_Handler 不预读首帧，将握手校验（首帧必含 Init）留给业务实现统一返回 InvalidArgument。
+func _ControlPlaneService_ExecContainer_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(ControlPlaneServiceServer).ExecContainer(&controlPlaneServiceExecContainerServer{stream})
+}
+
 // ControlPlaneService_ServiceDesc 是 ControlPlaneService 的 gRPC 路由描述表。
 // ServiceName 与方法名同 api/proto/v1/provisioner.proto 保持一致。
 var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
@@ -402,11 +585,30 @@ var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "UncordonNode",
 			Handler:    _ControlPlaneService_UncordonNode_Handler,
 		},
+		{
+			MethodName: "ListEvents",
+			Handler:    _ControlPlaneService_ListEvents_Handler,
+		},
+		{
+			MethodName: "GetContainerStats",
+			Handler:    _ControlPlaneService_GetContainerStats_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
 			StreamName:    "StreamContainerLogs",
 			Handler:       _ControlPlaneService_StreamContainerLogs_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "StreamEvents",
+			Handler:       _ControlPlaneService_StreamEvents_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "ExecContainer",
+			Handler:       _ControlPlaneService_ExecContainer_Handler,
+			ClientStreams: true,
 			ServerStreams: true,
 		},
 	},
@@ -546,6 +748,8 @@ type NodeAgentServiceClient interface {
 	DispatchContainer(ctx context.Context, in *DispatchReq, opts ...grpc.CallOption) (*AckResp, error)
 	StopContainer(ctx context.Context, in *StopReq, opts ...grpc.CallOption) (*AckResp, error)
 	StreamLogs(ctx context.Context, in *StreamLogsReq, opts ...grpc.CallOption) (NodeAgentService_StreamLogsClient, error)
+	Exec(ctx context.Context, opts ...grpc.CallOption) (NodeAgentService_ExecClient, error)
+	GetStats(ctx context.Context, in *GetStatsReq, opts ...grpc.CallOption) (*GetStatsResp, error)
 }
 
 type nodeAgentServiceClient struct {
@@ -607,11 +811,53 @@ func (x *nodeAgentServiceStreamLogsClient) Recv() (*LogEntry, error) {
 	return m, nil
 }
 
+func (c *nodeAgentServiceClient) Exec(ctx context.Context, opts ...grpc.CallOption) (NodeAgentService_ExecClient, error) {
+	// 双向流不得在建流时 CloseSend，调用方需持续发送 Init、stdin 与 Resize 帧。
+	stream, err := c.cc.NewStream(ctx, &NodeAgentService_ServiceDesc.Streams[1], NodeAgentService_Exec_FullMethodName, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &nodeAgentServiceExecClient{stream}, nil
+}
+
+// NodeAgentService_ExecClient 封装节点 Agent 双向流式 Exec 客户端读写通道。
+type NodeAgentService_ExecClient interface {
+	Send(*ExecFrame) error
+	Recv() (*ExecFrame, error)
+	grpc.ClientStream
+}
+
+type nodeAgentServiceExecClient struct {
+	grpc.ClientStream
+}
+
+func (x *nodeAgentServiceExecClient) Send(m *ExecFrame) error {
+	return x.ClientStream.SendMsg(m)
+}
+
+func (x *nodeAgentServiceExecClient) Recv() (*ExecFrame, error) {
+	m := new(ExecFrame)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (c *nodeAgentServiceClient) GetStats(ctx context.Context, in *GetStatsReq, opts ...grpc.CallOption) (*GetStatsResp, error) {
+	out := new(GetStatsResp)
+	if err := c.cc.Invoke(ctx, NodeAgentService_GetStats_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // NodeAgentServiceServer 定义节点 Agent 服务端必须实现的 RPC 接口。
 type NodeAgentServiceServer interface {
 	DispatchContainer(context.Context, *DispatchReq) (*AckResp, error)
 	StopContainer(context.Context, *StopReq) (*AckResp, error)
 	StreamLogs(*StreamLogsReq, NodeAgentService_StreamLogsServer) error
+	Exec(NodeAgentService_ExecServer) error
+	GetStats(context.Context, *GetStatsReq) (*GetStatsResp, error)
 }
 
 // RegisterNodeAgentServiceServer 将 NodeAgentService 实现注册到 gRPC Server。
@@ -631,6 +877,29 @@ type nodeAgentServiceStreamLogsServer struct {
 
 func (x *nodeAgentServiceStreamLogsServer) Send(m *LogEntry) error {
 	return x.ServerStream.SendMsg(m)
+}
+
+// NodeAgentService_ExecServer 封装节点 Agent 双向流式 Exec 服务端读写通道。
+type NodeAgentService_ExecServer interface {
+	Send(*ExecFrame) error
+	Recv() (*ExecFrame, error)
+	grpc.ServerStream
+}
+
+type nodeAgentServiceExecServer struct {
+	grpc.ServerStream
+}
+
+func (x *nodeAgentServiceExecServer) Send(m *ExecFrame) error {
+	return x.ServerStream.SendMsg(m)
+}
+
+func (x *nodeAgentServiceExecServer) Recv() (*ExecFrame, error) {
+	m := new(ExecFrame)
+	if err := x.ServerStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 func _NodeAgentService_DispatchContainer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -677,6 +946,29 @@ func _NodeAgentService_StreamLogs_Handler(srv interface{}, stream grpc.ServerStr
 	return srv.(NodeAgentServiceServer).StreamLogs(m, &nodeAgentServiceStreamLogsServer{stream})
 }
 
+// _NodeAgentService_Exec_Handler 不预读首帧，将握手校验（首帧必含 Init）留给节点 Agent 实现统一处理。
+func _NodeAgentService_Exec_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(NodeAgentServiceServer).Exec(&nodeAgentServiceExecServer{stream})
+}
+
+func _NodeAgentService_GetStats_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetStatsReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NodeAgentServiceServer).GetStats(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NodeAgentService_GetStats_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NodeAgentServiceServer).GetStats(ctx, req.(*GetStatsReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // NodeAgentService_ServiceDesc 是 NodeAgentService 的 gRPC 路由描述表。
 var NodeAgentService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "provisioner.v1.NodeAgentService",
@@ -690,11 +982,21 @@ var NodeAgentService_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "StopContainer",
 			Handler:    _NodeAgentService_StopContainer_Handler,
 		},
+		{
+			MethodName: "GetStats",
+			Handler:    _NodeAgentService_GetStats_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
 			StreamName:    "StreamLogs",
 			Handler:       _NodeAgentService_StreamLogs_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "Exec",
+			Handler:       _NodeAgentService_Exec_Handler,
+			ClientStreams: true,
 			ServerStreams: true,
 		},
 	},

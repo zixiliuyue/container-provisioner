@@ -23,16 +23,33 @@ type FenceStop struct {
 	Reason      string `json:"reason,omitempty"`
 }
 
+// AgentEvent 表示由节点 Agent 缓存并在下次心跳中上报的容器关键状态边沿事件。
+// 通过批量缓冲并在心跳成功后确认清除，避免重启退避短于心跳周期时丢失瞬态事件。
+type AgentEvent struct {
+	ID          string           `json:"id"`
+	Timestamp   time.Time        `json:"timestamp"`
+	Type        domain.EventType `json:"type"`
+	Reason      string           `json:"reason"`
+	ContainerID string           `json:"container_id,omitempty"`
+	Epoch       uint64           `json:"epoch,omitempty"`
+	Message     string           `json:"message"`
+}
+
 // ContainerStatusReport 由节点 Agent 在心跳中上报的单个容器实时运行态快照。
+// Ready 不带 omitempty，确保未就绪态 false 也能显式覆盖控制面旧快照；Stats 仅作内存态汇总，不入 WAL。
 type ContainerStatusReport struct {
-	ContainerID   string               `json:"container_id"`
-	Epoch         uint64               `json:"epoch"`
-	ActualState   domain.ActualState   `json:"actual_state"`
-	Pid           int                  `json:"pid,omitempty"`
-	ExitCode      int                  `json:"exit_code,omitempty"`
-	Message       string               `json:"message,omitempty"`
-	AssignedPorts []domain.PortMapping `json:"assigned_ports,omitempty"`
-	IPAddress     string               `json:"ip_address,omitempty"`
+	ContainerID   string                 `json:"container_id"`
+	Epoch         uint64                 `json:"epoch"`
+	ActualState   domain.ActualState     `json:"actual_state"`
+	Pid           int                    `json:"pid,omitempty"`
+	ExitCode      int                    `json:"exit_code,omitempty"`
+	Message       string                 `json:"message,omitempty"`
+	AssignedPorts []domain.PortMapping   `json:"assigned_ports,omitempty"`
+	IPAddress     string                 `json:"ip_address,omitempty"`
+	Ready         bool                   `json:"ready"`
+	ProbeMessage  string                 `json:"probe_message,omitempty"`
+	RestartCount  int                    `json:"restart_count,omitempty"`
+	Stats         *domain.ContainerStats `json:"stats,omitempty"`
 }
 
 // LogEntry 表示容器日志流中的单条结构化输出记录。
@@ -149,10 +166,11 @@ type RegisterNodeResp struct {
 	LeaseTTLMs          int64             `json:"lease_ttl_ms"`
 }
 
-// HeartbeatReq 节点定期心跳请求，携带当前节点所知全部容器状态上报。
+// HeartbeatReq 节点定期心跳请求，携带当前节点所知全部容器状态上报与待确认的关键事件批次。
 type HeartbeatReq struct {
 	NodeID     string                  `json:"node_id"`
 	Containers []ContainerStatusReport `json:"containers,omitempty"`
+	Events     []AgentEvent            `json:"events,omitempty"`
 }
 
 // HeartbeatResp 心跳响应返回最新期望分配列表、需强制清理的围栏指令以及续期后的租约截止时间。
@@ -183,4 +201,70 @@ type StopReq struct {
 	Epoch          uint64 `json:"epoch"`
 	GracePeriodSec int64  `json:"grace_period_sec,omitempty"`
 	Remove         bool   `json:"remove,omitempty"`
+}
+
+// ListEventsReq 查询或订阅集群事件的过滤参数；SinceSeq == 0 返回最新尾部窗口，> 0 用于前向游标分页。
+type ListEventsReq struct {
+	ResourceKind string `json:"resource_kind,omitempty"`
+	ResourceID   string `json:"resource_id,omitempty"`
+	NodeID       string `json:"node_id,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	SinceSeq     uint64 `json:"since_seq,omitempty"`
+	Limit        int    `json:"limit,omitempty"`
+}
+
+// ListEventsResp 集群事件列表响应。
+type ListEventsResp struct {
+	Events []domain.EventRecord `json:"events,omitempty"`
+}
+
+// GetContainerStatsReq 控制面容器实时指标查询请求；空字段表示不过滤对应维度。
+type GetContainerStatsReq struct {
+	ContainerID string `json:"container_id,omitempty"`
+	NodeID      string `json:"node_id,omitempty"`
+}
+
+// GetContainerStatsResp 控制面汇总的容器实时指标响应。
+type GetContainerStatsResp struct {
+	Stats []domain.ContainerStats `json:"stats,omitempty"`
+}
+
+// GetStatsReq 节点 Agent 按需实时采集容器指标请求；ContainerID 为空时返回当前节点运行中容器指标。
+type GetStatsReq struct {
+	ContainerID string `json:"container_id,omitempty"`
+}
+
+// GetStatsResp 节点 Agent 实时采集的容器指标响应。
+type GetStatsResp struct {
+	Stats []domain.ContainerStats `json:"stats,omitempty"`
+}
+
+// ExecInit 是双向流式 Exec 的握手首帧载荷，定义目标容器、命令、环境变量与终端模式。
+type ExecInit struct {
+	ContainerID string            `json:"container_id"`
+	Command     []string          `json:"command"`
+	Env         map[string]string `json:"env,omitempty"`
+	WorkDir     string            `json:"work_dir,omitempty"`
+	TTY         bool              `json:"tty,omitempty"`
+	Rows        uint16            `json:"rows,omitempty"`
+	Cols        uint16            `json:"cols,omitempty"`
+}
+
+// ExecResize 描述交互式 PTY 终端的新行列尺寸。
+type ExecResize struct {
+	Rows uint16 `json:"rows"`
+	Cols uint16 `json:"cols"`
+}
+
+// ExecFrame 封装双向流式 Exec 的单帧消息；Data 由 JSON 编解码器自动按 base64 编解码。
+// 握手约定：客户端发送的首帧必须包含非空 Init，否则服务端应立即以 InvalidArgument 终止流。
+type ExecFrame struct {
+	Init       *ExecInit   `json:"init,omitempty"`
+	Stream     string      `json:"stream,omitempty"`
+	Data       []byte      `json:"data,omitempty"`
+	CloseStdin bool        `json:"close_stdin,omitempty"`
+	Resize     *ExecResize `json:"resize,omitempty"`
+	Exited     bool        `json:"exited,omitempty"`
+	ExitCode   int32       `json:"exit_code,omitempty"`
+	Error      string      `json:"error,omitempty"`
 }

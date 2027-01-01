@@ -94,6 +94,50 @@ func ValidateContainerSpec(spec ContainerSpec) error {
 			seenStaticHostPorts[p.HostPort] = struct{}{}
 		}
 	}
+
+	if err := validateProbeSpec("liveness_probe", spec.LivenessProbe); err != nil {
+		return err
+	}
+	if err := validateProbeSpec("readiness_probe", spec.ReadinessProbe); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateProbeSpec 在执行默认参数规范化之前校验探针原始字段，防止负周期或负阈值被默认值掩盖。
+func validateProbeSpec(field string, p *ProbeSpec) error {
+	if p == nil {
+		return nil
+	}
+	if p.InitialDelay < 0 {
+		return fmt.Errorf("%s.initial_delay must be >= 0, got %v", field, p.InitialDelay)
+	}
+	if p.Period < 0 {
+		return fmt.Errorf("%s.period must be >= 0, got %v", field, p.Period)
+	}
+	if p.Timeout < 0 {
+		return fmt.Errorf("%s.timeout must be >= 0, got %v", field, p.Timeout)
+	}
+	if p.FailureThreshold < 0 {
+		return fmt.Errorf("%s.failure_threshold must be >= 0, got %d", field, p.FailureThreshold)
+	}
+	if p.SuccessThreshold < 0 {
+		return fmt.Errorf("%s.success_threshold must be >= 0, got %d", field, p.SuccessThreshold)
+	}
+
+	probeType := ProbeType(strings.ToLower(strings.TrimSpace(string(p.Type))))
+	switch probeType {
+	case ProbeHTTP, ProbeTCP:
+		if p.Port <= 0 || p.Port > 65535 {
+			return fmt.Errorf("%s.port %d out of range [1, 65535]", field, p.Port)
+		}
+	case ProbeExec:
+		if len(p.Command) == 0 || strings.TrimSpace(p.Command[0]) == "" {
+			return fmt.Errorf("%s.command must contain at least one non-empty element", field)
+		}
+	default:
+		return fmt.Errorf("%s.type %q must be http, tcp, or exec", field, p.Type)
+	}
 	return nil
 }
 

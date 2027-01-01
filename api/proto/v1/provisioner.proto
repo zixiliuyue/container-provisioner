@@ -43,6 +43,31 @@ enum RestartPolicy {
   RESTART_POLICY_ALWAYS = 3;
 }
 
+enum ProbeType {
+  PROBE_TYPE_UNSPECIFIED = 0;
+  PROBE_TYPE_HTTP = 1;
+  PROBE_TYPE_TCP = 2;
+  PROBE_TYPE_EXEC = 3;
+}
+
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  EVENT_TYPE_NORMAL = 1;
+  EVENT_TYPE_WARNING = 2;
+}
+
+message ProbeSpec {
+  ProbeType type = 1;
+  string path = 2;
+  int32 port = 3;
+  repeated string command = 4;
+  int64 initial_delay = 5;
+  int64 period = 6;
+  int64 timeout = 7;
+  int32 failure_threshold = 8;
+  int32 success_threshold = 9;
+}
+
 message ResourceSpec {
   int64 cpu_millis = 1;
   int64 memory_mb = 2;
@@ -65,6 +90,8 @@ message ContainerSpec {
   map<string, string> node_selector = 7;
   RestartPolicy restart_policy = 8;
   int32 max_restarts = 9;
+  ProbeSpec liveness_probe = 10;
+  ProbeSpec readiness_probe = 11;
 }
 
 message NodeRecord {
@@ -100,6 +127,45 @@ message ContainerRecord {
   int32 exit_code = 13;
   google.protobuf.Timestamp created_at = 14;
   google.protobuf.Timestamp updated_at = 15;
+  bool ready = 16;
+  string probe_message = 17;
+}
+
+message EventRecord {
+  string id = 1;
+  uint64 seq = 2;
+  google.protobuf.Timestamp timestamp = 3;
+  EventType type = 4;
+  string reason = 5;
+  string resource_kind = 6;
+  string resource_id = 7;
+  string node_id = 8;
+  uint64 epoch = 9;
+  string message = 10;
+}
+
+// AgentEvent 由节点 Agent 在心跳批次中携带，防止短周期重启或探针抖动在两次心跳之间丢失状态边沿。
+message AgentEvent {
+  string id = 1;
+  google.protobuf.Timestamp timestamp = 2;
+  EventType type = 3;
+  string reason = 4;
+  string container_id = 5;
+  uint64 epoch = 6;
+  string message = 7;
+}
+
+message ContainerStats {
+  string container_id = 1;
+  string node_id = 2;
+  uint64 epoch = 3;
+  uint64 cpu_usage_nanos = 4;
+  double cpu_percent = 5;
+  int64 memory_bytes = 6;
+  int64 memory_limit_bytes = 7;
+  int64 pids_current = 8;
+  int64 pids_limit = 9;
+  google.protobuf.Timestamp collected_at = 10;
 }
 
 // ContainerAssignment 携带单调递增的 Epoch 围栏编号与完整规格，供 Agent 幂等执行。
@@ -125,6 +191,10 @@ message ContainerStatusReport {
   string message = 6;
   repeated PortMapping assigned_ports = 7;
   string ip_address = 8;
+  bool ready = 9;
+  string probe_message = 10;
+  int32 restart_count = 11;
+  ContainerStats stats = 12;
 }
 
 message LogEntry {
@@ -224,6 +294,7 @@ message RegisterNodeResp {
 message HeartbeatReq {
   string node_id = 1;
   repeated ContainerStatusReport containers = 2;
+  repeated AgentEvent events = 3;
 }
 
 message HeartbeatResp {
@@ -251,7 +322,65 @@ message StopReq {
   bool remove = 4;
 }
 
-// ControlPlaneService 面向 CLI/外部调用方暴露容器生命周期与节点运维接口。
+message ListEventsReq {
+  string resource_kind = 1;
+  string resource_id = 2;
+  string node_id = 3;
+  string reason = 4;
+  uint64 since_seq = 5;
+  int32 limit = 6;
+}
+
+message ListEventsResp {
+  repeated EventRecord events = 1;
+}
+
+message GetContainerStatsReq {
+  string container_id = 1;
+  string node_id = 2;
+}
+
+message GetContainerStatsResp {
+  repeated ContainerStats stats = 1;
+}
+
+message GetStatsReq {
+  string container_id = 1;
+}
+
+message GetStatsResp {
+  repeated ContainerStats stats = 1;
+}
+
+message ExecInit {
+  string container_id = 1;
+  repeated string command = 2;
+  map<string, string> env = 3;
+  string work_dir = 4;
+  bool tty = 5;
+  uint32 rows = 6;
+  uint32 cols = 7;
+}
+
+message ExecResize {
+  uint32 rows = 1;
+  uint32 cols = 2;
+}
+
+// ExecFrame 承载双向流式交互 Exec 的握手、标准输入输出、终端尺寸调整与退出码终态帧。
+// 客户端首帧必须携带 init（container_id 与非空 command），否则服务端立即返回 InvalidArgument。
+message ExecFrame {
+  ExecInit init = 1;
+  string stream = 2;
+  bytes data = 3;
+  bool close_stdin = 4;
+  ExecResize resize = 5;
+  bool exited = 6;
+  int32 exit_code = 7;
+  string error = 8;
+}
+
+// ControlPlaneService 面向 CLI/外部调用方暴露容器生命周期、可观测性与节点运维接口。
 service ControlPlaneService {
   rpc CreateContainer(CreateContainerReq) returns (CreateContainerResp);
   rpc GetContainer(GetContainerReq) returns (ContainerResp);
@@ -263,6 +392,10 @@ service ControlPlaneService {
   rpc ListNodes(ListNodesReq) returns (ListNodesResp);
   rpc DrainNode(DrainNodeReq) returns (NodeResp);
   rpc UncordonNode(UncordonNodeReq) returns (NodeResp);
+  rpc ListEvents(ListEventsReq) returns (ListEventsResp);
+  rpc StreamEvents(ListEventsReq) returns (stream EventRecord);
+  rpc GetContainerStats(GetContainerStatsReq) returns (GetContainerStatsResp);
+  rpc ExecContainer(stream ExecFrame) returns (stream ExecFrame);
 }
 
 // AgentControlService 由 Control Plane 实现，承接节点注册、心跳对账与优雅下线。
@@ -272,9 +405,11 @@ service AgentControlService {
   rpc DeregisterNode(DeregisterNodeReq) returns (DeregisterNodeResp);
 }
 
-// NodeAgentService 由 Node Agent 实现，承接容器主动下发、停止清理与日志流透传。
+// NodeAgentService 由 Node Agent 实现，承接容器主动下发、停止清理、日志流、实时统计与本地交互 Exec。
 service NodeAgentService {
   rpc DispatchContainer(DispatchReq) returns (AckResp);
   rpc StopContainer(StopReq) returns (AckResp);
   rpc StreamLogs(StreamLogsReq) returns (stream LogEntry);
+  rpc Exec(stream ExecFrame) returns (stream ExecFrame);
+  rpc GetStats(GetStatsReq) returns (GetStatsResp);
 }

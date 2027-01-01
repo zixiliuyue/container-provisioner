@@ -73,6 +73,102 @@ const (
 	StrategySpread ScheduleStrategy = "Spread"
 )
 
+// ProbeType 定义容器健康探针的探测协议类型。
+type ProbeType string
+
+const (
+	// ProbeHTTP 通过 HTTP GET 探测容器指定端口与路径，期望状态码落在 [200, 400)。
+	ProbeHTTP ProbeType = "http"
+	// ProbeTCP 通过建立 TCP 连接探测容器监听端口是否可达。
+	ProbeTCP ProbeType = "tcp"
+	// ProbeExec 在容器内部执行指定命令，以退出码 0 判定为健康。
+	ProbeExec ProbeType = "exec"
+)
+
+// ProbeSpec 定义容器存活探针（LivenessProbe）或就绪探针（ReadinessProbe）的参数契约。
+// 所有时间周期与阈值在持久化或执行前应通过 Normalized 补齐默认值，避免零值导致忙轮询或永不触发。
+type ProbeSpec struct {
+	Type             ProbeType     `json:"type"`
+	Path             string        `json:"path,omitempty"`
+	Port             int32         `json:"port,omitempty"`
+	Command          []string      `json:"command,omitempty"`
+	InitialDelay     time.Duration `json:"initial_delay,omitempty"`
+	Period           time.Duration `json:"period,omitempty"`
+	Timeout          time.Duration `json:"timeout,omitempty"`
+	FailureThreshold int32         `json:"failure_threshold,omitempty"`
+	SuccessThreshold int32         `json:"success_threshold,omitempty"`
+}
+
+// Normalized 返回规范化并深拷贝 Command 切片的探针副本，不会修改调用方原始对象。
+// 注意：负值字段的拒绝由 ValidateContainerSpec 在规范化前完成，此处仅对 <= 0 补齐安全默认运行参数。
+func (p ProbeSpec) Normalized() ProbeSpec {
+	out := p
+	out.Type = ProbeType(strings.ToLower(strings.TrimSpace(string(p.Type))))
+	if out.Type == ProbeHTTP {
+		trimmedPath := strings.TrimSpace(p.Path)
+		if trimmedPath == "" {
+			out.Path = "/"
+		} else {
+			out.Path = trimmedPath
+		}
+	}
+	if len(p.Command) > 0 {
+		out.Command = append([]string(nil), p.Command...)
+	}
+	if out.Period <= 0 {
+		out.Period = 5 * time.Second
+	}
+	if out.Timeout <= 0 {
+		out.Timeout = time.Second
+	}
+	if out.FailureThreshold <= 0 {
+		out.FailureThreshold = 3
+	}
+	if out.SuccessThreshold <= 0 {
+		out.SuccessThreshold = 1
+	}
+	return out
+}
+
+// EventType 表示集群结构化事件的严重级别。
+type EventType string
+
+const (
+	// EventNormal 表示正常的生命周期推进、调度或健康恢复事件。
+	EventNormal EventType = "Normal"
+	// EventWarning 表示异常退出、探针失败、节点失联或围栏隔离等告警事件。
+	EventWarning EventType = "Warning"
+)
+
+// EventRecord 表示控制面事件账本中的单条持久化事件，Seq 在集群维度单调递增用于游标分页与流式补发。
+type EventRecord struct {
+	ID           string    `json:"id"`
+	Seq          uint64    `json:"seq"`
+	Timestamp    time.Time `json:"timestamp"`
+	Type         EventType `json:"type"`
+	Reason       string    `json:"reason"`
+	ResourceKind string    `json:"resource_kind"`
+	ResourceID   string    `json:"resource_id"`
+	NodeID       string    `json:"node_id,omitempty"`
+	Epoch        uint64    `json:"epoch,omitempty"`
+	Message      string    `json:"message"`
+}
+
+// ContainerStats 表示单次采样的容器运行时资源占用指标（CPU 百分比以 100.0 代表占满 1 个逻辑核）。
+// 该结构仅经由心跳在内存中汇总展示，不写入 WAL 以避免高频指标造成写放大。
+type ContainerStats struct {
+	ContainerID      string    `json:"container_id"`
+	NodeID           string    `json:"node_id,omitempty"`
+	Epoch            uint64    `json:"epoch,omitempty"`
+	CPUUsageNanos    uint64    `json:"cpu_usage_nanos"`
+	CPUPercent       float64   `json:"cpu_percent"`
+	MemoryBytes      int64     `json:"memory_bytes"`
+	MemoryLimitBytes int64     `json:"memory_limit_bytes"`
+	PidsCurrent      int64     `json:"pids_current"`
+	PidsLimit        int64     `json:"pids_limit"`
+	CollectedAt      time.Time `json:"collected_at"`
+}
+
 // ResourceSpec 描述节点容量或容器占用的三维计算与存储资源配额。
 type ResourceSpec struct {
 	CPUMillis int64 `json:"cpu_millis"`
@@ -132,18 +228,21 @@ func (p PortMapping) Normalized() PortMapping {
 
 // ContainerSpec 描述用户声明的容器运行规格与调度约束。
 type ContainerSpec struct {
-	Image         string            `json:"image"`
-	Command       []string          `json:"command,omitempty"`
-	Args          []string          `json:"args,omitempty"`
-	Env           map[string]string `json:"env,omitempty"`
-	Resources     ResourceSpec      `json:"resources"`
-	Ports         []PortMapping     `json:"ports,omitempty"`
-	NodeSelector  map[string]string `json:"node_selector,omitempty"`
-	RestartPolicy RestartPolicy     `json:"restart_policy"`
-	MaxRestarts   int               `json:"max_restarts"`
+	Image          string            `json:"image"`
+	Command        []string          `json:"command,omitempty"`
+	Args           []string          `json:"args,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	Resources      ResourceSpec      `json:"resources"`
+	Ports          []PortMapping     `json:"ports,omitempty"`
+	NodeSelector   map[string]string `json:"node_selector,omitempty"`
+	RestartPolicy  RestartPolicy     `json:"restart_policy"`
+	MaxRestarts    int               `json:"max_restarts"`
+	LivenessProbe  *ProbeSpec        `json:"liveness_probe,omitempty"`
+	ReadinessProbe *ProbeSpec        `json:"readiness_probe,omitempty"`
 }
 
-// Normalized 返回端口协议已补全默认值的 ContainerSpec 浅拷贝，避免未规范化协议影响持久化与匹配。
+// Normalized 返回端口协议与健康探针均已补全默认值的 ContainerSpec 副本。
+// 同时克隆 Ports 切片与探针指针/Command 切片，避免后续修改污染原始规格。
 func (s ContainerSpec) Normalized() ContainerSpec {
 	out := s
 	if len(s.Ports) > 0 {
@@ -151,6 +250,14 @@ func (s ContainerSpec) Normalized() ContainerSpec {
 		for i, p := range s.Ports {
 			out.Ports[i] = p.Normalized()
 		}
+	}
+	if s.LivenessProbe != nil {
+		p := s.LivenessProbe.Normalized()
+		out.LivenessProbe = &p
+	}
+	if s.ReadinessProbe != nil {
+		p := s.ReadinessProbe.Normalized()
+		out.ReadinessProbe = &p
 	}
 	return out
 }
@@ -187,6 +294,8 @@ type ContainerRecord struct {
 	RestartCount   int           `json:"restart_count"`
 	Version        uint64        `json:"version"`
 	StatusMessage  string        `json:"status_message,omitempty"`
+	Ready          bool          `json:"ready"`
+	ProbeMessage   string        `json:"probe_message,omitempty"`
 	Pid            int           `json:"pid,omitempty"`
 	ExitCode       int           `json:"exit_code,omitempty"`
 	CreatedAt      time.Time     `json:"created_at"`

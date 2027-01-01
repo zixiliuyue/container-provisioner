@@ -296,3 +296,155 @@ func TestResourceSpecAndFits(t *testing.T) {
 		t.Fatal("allocated exceeding capacity should not fit")
 	}
 }
+
+func TestValidateAndNormalizeProbes(t *testing.T) {
+	baseSpec := func() ContainerSpec {
+		return ContainerSpec{
+			Image: "alpine:3.19",
+			Resources: ResourceSpec{
+				CPUMillis: 500,
+				MemoryMB:  256,
+				DiskMB:    512,
+			},
+			RestartPolicy: RestartOnFailure,
+			MaxRestarts:   3,
+		}
+	}
+
+	// 合法 HTTP 探针允许空路径与零值周期/超时/阈值，Normalized 应补齐默认值且不污染原始切片/指针。
+	httpSpec := baseSpec()
+	httpSpec.ReadinessProbe = &ProbeSpec{
+		Type: ProbeHTTP,
+		Port: 8080,
+	}
+	if err := ValidateContainerSpec(httpSpec); err != nil {
+		t.Fatalf("expected valid http probe to pass, got error: %v", err)
+	}
+	normHTTP := httpSpec.Normalized()
+	if normHTTP.ReadinessProbe == nil {
+		t.Fatal("expected normalized ReadinessProbe to be non-nil")
+	}
+	if normHTTP.ReadinessProbe == httpSpec.ReadinessProbe {
+		t.Fatal("expected Normalized to clone ReadinessProbe pointer")
+	}
+	got := normHTTP.ReadinessProbe
+	if got.Path != "/" || got.Period != 5*time.Second || got.Timeout != time.Second || got.FailureThreshold != 3 || got.SuccessThreshold != 1 {
+		t.Fatalf("unexpected normalized http probe defaults: %+v", got)
+	}
+	if httpSpec.ReadinessProbe.Path != "" || httpSpec.ReadinessProbe.Period != 0 {
+		t.Fatalf("expected original probe spec to remain unchanged, got %+v", httpSpec.ReadinessProbe)
+	}
+
+	// 合法 TCP 与 Exec 探针应通过校验，且 Normalized 应深拷贝 Command 切片。
+	tcpExecSpec := baseSpec()
+	tcpExecSpec.LivenessProbe = &ProbeSpec{
+		Type:    ProbeTCP,
+		Port:    8080,
+		Timeout: 2 * time.Second,
+	}
+	origCmd := []string{"/bin/app", "-mode=exit"}
+	tcpExecSpec.ReadinessProbe = &ProbeSpec{
+		Type:             ProbeExec,
+		Command:          origCmd,
+		InitialDelay:     1 * time.Second,
+		Period:           3 * time.Second,
+		FailureThreshold: 2,
+		SuccessThreshold: 2,
+	}
+	if err := ValidateContainerSpec(tcpExecSpec); err != nil {
+		t.Fatalf("expected valid tcp/exec probes to pass, got error: %v", err)
+	}
+	normTCPExec := tcpExecSpec.Normalized()
+	normTCPExec.ReadinessProbe.Command[0] = "/mutated"
+	if origCmd[0] != "/bin/app" {
+		t.Fatalf("expected Normalized to clone probe Command slice, original mutated to %q", origCmd[0])
+	}
+
+	invalidCases := []struct {
+		name   string
+		mutate func(*ContainerSpec)
+	}{
+		{
+			name: "invalid probe type icmp",
+			mutate: func(s *ContainerSpec) {
+				s.LivenessProbe = &ProbeSpec{Type: ProbeType("icmp"), Port: 80}
+			},
+		},
+		{
+			name: "http port zero",
+			mutate: func(s *ContainerSpec) {
+				s.ReadinessProbe = &ProbeSpec{Type: ProbeHTTP, Port: 0}
+			},
+		},
+		{
+			name: "http port 65536",
+			mutate: func(s *ContainerSpec) {
+				s.LivenessProbe = &ProbeSpec{Type: ProbeHTTP, Port: 65536}
+			},
+		},
+		{
+			name: "tcp port out of range",
+			mutate: func(s *ContainerSpec) {
+				s.LivenessProbe = &ProbeSpec{Type: ProbeTCP, Port: -1}
+			},
+		},
+		{
+			name: "exec nil command",
+			mutate: func(s *ContainerSpec) {
+				s.LivenessProbe = &ProbeSpec{Type: ProbeExec, Command: nil}
+			},
+		},
+		{
+			name: "exec empty command element",
+			mutate: func(s *ContainerSpec) {
+				s.ReadinessProbe = &ProbeSpec{Type: ProbeExec, Command: []string{""}}
+			},
+		},
+		{
+			name: "exec whitespace command element",
+			mutate: func(s *ContainerSpec) {
+				s.ReadinessProbe = &ProbeSpec{Type: ProbeExec, Command: []string{"   "}}
+			},
+		},
+		{
+			name: "negative initial delay",
+			mutate: func(s *ContainerSpec) {
+				s.LivenessProbe = &ProbeSpec{Type: ProbeTCP, Port: 8080, InitialDelay: -time.Second}
+			},
+		},
+		{
+			name: "negative period",
+			mutate: func(s *ContainerSpec) {
+				s.LivenessProbe = &ProbeSpec{Type: ProbeTCP, Port: 8080, Period: -time.Second}
+			},
+		},
+		{
+			name: "negative timeout",
+			mutate: func(s *ContainerSpec) {
+				s.ReadinessProbe = &ProbeSpec{Type: ProbeTCP, Port: 8080, Timeout: -time.Millisecond}
+			},
+		},
+		{
+			name: "negative failure threshold",
+			mutate: func(s *ContainerSpec) {
+				s.LivenessProbe = &ProbeSpec{Type: ProbeTCP, Port: 8080, FailureThreshold: -1}
+			},
+		},
+		{
+			name: "negative success threshold",
+			mutate: func(s *ContainerSpec) {
+				s.ReadinessProbe = &ProbeSpec{Type: ProbeTCP, Port: 8080, SuccessThreshold: -1}
+			},
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := baseSpec()
+			tc.mutate(&s)
+			if err := ValidateContainerSpec(s); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
