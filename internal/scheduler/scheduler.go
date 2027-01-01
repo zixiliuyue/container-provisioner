@@ -13,10 +13,20 @@ const insufficientCapacityMessage = "insufficient capacity"
 // errSkipStatusUpdate 用于在 UpdateContainerState 回调内短路幂等检查，避免无变化的冗余 WAL 写入。
 var errSkipStatusUpdate = errors.New("skip status message update")
 
+// schedulerStore 抽象调度器依赖的最小存储操作集合，默认由 *store.Store 实现，
+// 同时允许单元测试在真实存储调用前插入并发冲突以确定性验证错误透传语义。
+type schedulerStore interface {
+	GetContainer(id string) (domain.ContainerRecord, error)
+	ListContainers(filter store.ContainerFilter) []domain.ContainerRecord
+	ListNodes() []domain.NodeRecord
+	AssignContainer(containerID, nodeID string, expectedContainerVersion uint64) (domain.ContainerRecord, error)
+	UpdateContainerState(containerID string, expectedVersion uint64, mutate func(*domain.ContainerRecord) error) (domain.ContainerRecord, error)
+}
+
 // Scheduler 根据节点健康状态、标签选择器、静态端口冲突及三维资源容量执行容器过滤、打分与原子调度。
 // 自身不持有额外可变状态，并发零超卖由 Store.AssignContainer 在写锁与 WAL 事务内统一保证。
 type Scheduler struct {
-	store    *store.Store
+	store    schedulerStore
 	strategy domain.ScheduleStrategy
 }
 
@@ -92,6 +102,8 @@ func (s *Scheduler) ScoreNode(c domain.ContainerRecord, n domain.NodeRecord) flo
 }
 
 // ScheduleOne 尝试为单个待调度（或需重新唤醒）的容器挑选最高分节点并通过 Store.AssignContainer 原子预扣。
+// 调用边界：对 ActualStopped/ActualFailed 的调度仅用于显式 StartContainer 唤醒，不得用于后台无条件巡检，
+// 否则会把已停止/永久失败但 DesiredState 仍为 Running 的容器错误拉起。
 // 若遇并发争抢导致候选节点返回 ErrInsufficientResource、ErrPortConflict 或 ErrNodeNotSchedulable，
 // 会自动顺延尝试次优候选节点；全部候选不可用时保持原状态不变并记录 StatusMessage = "insufficient capacity"。
 // 注意：若 errors.Is(err, store.ErrCompactFailed) 且返回 true，表示节点分配已提交成功，仅自动快照压缩失败，不应重试。
@@ -151,7 +163,9 @@ func (s *Scheduler) SchedulePending() (int, error) {
 	return scheduled, nil
 }
 
-// rankCandidates 过滤节点并按得分降序、节点 ID 字典序升序排列，保证同分结果确定可复现。
+// rankCandidates 过滤节点并按得分降序排列；
+// 同分决胜时，对仍绑定原节点的 Stopped/Failed 容器优先选择原节点 c.NodeID 以避免无谓跨节点迁移与磁盘重建，
+// 其余情况按节点 ID 字典序升序决胜，保证同分结果确定可复现。
 func (s *Scheduler) rankCandidates(c domain.ContainerRecord, nodes []domain.NodeRecord) []scoredNode {
 	candidates := s.FilterNodes(c, nodes)
 	ranked := make([]scoredNode, len(candidates))
@@ -161,9 +175,17 @@ func (s *Scheduler) rankCandidates(c domain.ContainerRecord, nodes []domain.Node
 			score: s.ScoreNode(c, n),
 		}
 	}
+	preferHome := (c.ActualState == domain.ActualStopped || c.ActualState == domain.ActualFailed) && c.NodeID != ""
 	sort.Slice(ranked, func(i, j int) bool {
 		if ranked[i].score != ranked[j].score {
 			return ranked[i].score > ranked[j].score
+		}
+		if preferHome {
+			iHome := ranked[i].node.ID == c.NodeID
+			jHome := ranked[j].node.ID == c.NodeID
+			if iHome != jHome {
+				return iHome
+			}
 		}
 		return ranked[i].node.ID < ranked[j].node.ID
 	})
@@ -171,6 +193,8 @@ func (s *Scheduler) rankCandidates(c domain.ContainerRecord, nodes []domain.Node
 }
 
 // markInsufficientCapacity 在无可用节点时幂等记录失败原因，避免重复无变化写入消耗 WAL 与版本号。
+// 若在提交前容器被并发修改或删除（ErrVersionConflict/ErrNotFound），必须与 AssignContainer 分支保持一致原样透传错误，
+// 防止向上层返回过期的旧 Pending 快照。
 func (s *Scheduler) markInsufficientCapacity(c domain.ContainerRecord) (domain.ContainerRecord, bool, error) {
 	if c.StatusMessage == insufficientCapacityMessage {
 		return c, false, nil
@@ -186,15 +210,14 @@ func (s *Scheduler) markInsufficientCapacity(c domain.ContainerRecord) (domain.C
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, errSkipStatusUpdate) ||
-			errors.Is(err, store.ErrVersionConflict) ||
-			errors.Is(err, store.ErrNotFound) {
+		if errors.Is(err, errSkipStatusUpdate) {
 			return c, false, nil
 		}
 		if errors.Is(err, store.ErrCompactFailed) {
 			// 状态说明已成功落盘，仅自动快照压缩失败，返回最新记录及压缩错误供调用方显式感知。
 			return updated, false, err
 		}
+		// ErrVersionConflict、ErrNotFound 及底层 WAL 错误均原样返回，避免吞掉并发状态变更或返回过期快照。
 		return c, false, err
 	}
 	return updated, false, nil

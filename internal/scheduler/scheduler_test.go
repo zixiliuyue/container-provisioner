@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -485,7 +486,7 @@ func TestSchedulerSchedulePendingFIFOAndSkipNonRunnable(t *testing.T) {
 		if err != nil {
 			t.Fatalf("assign c-wake: %v", err)
 		}
-		// 停止后节点保留 800MB 磁盘，仅余 200MB 账面磁盘；将期望切回 Running 后应仍能就地唤醒。
+		// 停止后节点保留 800MB 磁盘，仅余 200MB 账面磁盘；校验释放与唤醒后预扣均准确无双扣。
 		c, err = st.UpdateContainerState(c.ID, c.Version, func(rec *domain.ContainerRecord) error {
 			rec.DesiredState = domain.DesiredRunning
 			rec.ActualState = domain.ActualStopped
@@ -493,6 +494,13 @@ func TestSchedulerSchedulePendingFIFOAndSkipNonRunnable(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("stop c-wake: %v", err)
+		}
+		nodeAfterStop, err := st.GetNode("node-disk")
+		if err != nil {
+			t.Fatalf("get node-disk after stop: %v", err)
+		}
+		if nodeAfterStop.Allocated != (domain.ResourceSpec{DiskMB: 800}) {
+			t.Fatalf("expected node-disk allocated {0,0,800} after stop, got %+v", nodeAfterStop.Allocated)
 		}
 
 		sched := New(st, domain.StrategyBinPack)
@@ -502,6 +510,13 @@ func TestSchedulerSchedulePendingFIFOAndSkipNonRunnable(t *testing.T) {
 		}
 		if woken.NodeID != "node-disk" || woken.ActualState != domain.ActualScheduled || woken.PlacementEpoch != c.PlacementEpoch+1 {
 			t.Fatalf("unexpected woken container: %+v", woken)
+		}
+		nodeAfterWake, err := st.GetNode("node-disk")
+		if err != nil {
+			t.Fatalf("get node-disk after wake: %v", err)
+		}
+		if nodeAfterWake.Allocated != req {
+			t.Fatalf("expected node-disk allocated %+v after wake, got %+v", req, nodeAfterWake.Allocated)
 		}
 	})
 
@@ -556,4 +571,203 @@ func TestSchedulerSchedulePendingFIFOAndSkipNonRunnable(t *testing.T) {
 			t.Fatalf("expected one container on node-a and one on node-b, got %v", seen)
 		}
 	})
+}
+
+// hookStore 嵌入真实 *store.Store，仅在 UpdateContainerState 转发前执行一次并发副作用，
+// 用于确定性复现 markInsufficientCapacity 提交窗口内的版本冲突与容器删除。
+type hookStore struct {
+	*store.Store
+	beforeUpdate func(containerID string)
+}
+
+func (h *hookStore) UpdateContainerState(containerID string, expectedVersion uint64, mutate func(*domain.ContainerRecord) error) (domain.ContainerRecord, error) {
+	if h.beforeUpdate != nil {
+		h.beforeUpdate(containerID)
+	}
+	return h.Store.UpdateContainerState(containerID, expectedVersion, mutate)
+}
+
+// TestSchedulerMarkInsufficientCapacityPropagatesErrors 验证无可用节点进入 markInsufficientCapacity 时，
+// 若容器在提交前被并发修改或删除，ScheduleOne 原样透传 ErrVersionConflict/ErrNotFound 而非静默吞掉；
+// 同时确认 SchedulePending 仍会跳过这两个并发错误而不阻断后续容器。
+func TestSchedulerMarkInsufficientCapacityPropagatesErrors(t *testing.T) {
+	req := domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 1000}
+
+	t.Run("UpdateContainerState版本冲突时ScheduleOne透传ErrVersionConflict", func(t *testing.T) {
+		st := newTestStore(t)
+		c := mustCreateContainer(t, st, makePendingContainer("c-conflict", req, time.Now().UTC()))
+
+		hooked := &hookStore{
+			Store: st,
+			beforeUpdate: func(containerID string) {
+				// 模拟另一并发请求在 ScheduleOne 写 status_message 前先一步修改了容器。
+				if _, err := st.UpdateContainerState(containerID, c.Version, func(rec *domain.ContainerRecord) error {
+					rec.DesiredState = domain.DesiredStopped
+					return nil
+				}); err != nil {
+					t.Errorf("concurrent stop failed: %v", err)
+				}
+			},
+		}
+		sched := &Scheduler{store: hooked, strategy: domain.StrategyBinPack}
+
+		_, ok, err := sched.ScheduleOne(c.ID)
+		if ok {
+			t.Fatalf("expected scheduled=false on version conflict")
+		}
+		if !errors.Is(err, store.ErrVersionConflict) {
+			t.Fatalf("expected ErrVersionConflict, got %v", err)
+		}
+	})
+
+	t.Run("UpdateContainerState容器不存在时ScheduleOne透传ErrNotFound", func(t *testing.T) {
+		st := newTestStore(t)
+		c := mustCreateContainer(t, st, makePendingContainer("c-deleted", req, time.Now().UTC()))
+
+		hooked := &hookStore{
+			Store: st,
+			beforeUpdate: func(containerID string) {
+				// 模拟另一并发请求在 ScheduleOne 写 status_message 前彻底删除了容器。
+				if err := st.FinalizeDeleteContainer(containerID, c.Version); err != nil {
+					t.Errorf("concurrent delete failed: %v", err)
+				}
+			},
+		}
+		sched := &Scheduler{store: hooked, strategy: domain.StrategyBinPack}
+
+		_, ok, err := sched.ScheduleOne(c.ID)
+		if ok {
+			t.Fatalf("expected scheduled=false when container deleted")
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound, got %v", err)
+		}
+	})
+
+	t.Run("SchedulePending跳过markInsufficientCapacity阶段的版本冲突与不存在错误", func(t *testing.T) {
+		st := newTestStore(t)
+		base := time.Date(2027, 1, 1, 1, 0, 0, 0, time.UTC)
+		cConflict := mustCreateContainer(t, st, makePendingContainer("c-1-conflict", req, base))
+		cDeleted := mustCreateContainer(t, st, makePendingContainer("c-2-deleted", req, base.Add(time.Second)))
+		cRemain := mustCreateContainer(t, st, makePendingContainer("c-3-remain", req, base.Add(2*time.Second)))
+
+		hooked := &hookStore{
+			Store: st,
+			beforeUpdate: func(containerID string) {
+				switch containerID {
+				case cConflict.ID:
+					if _, err := st.UpdateContainerState(containerID, cConflict.Version, func(rec *domain.ContainerRecord) error {
+						rec.DesiredState = domain.DesiredStopped
+						return nil
+					}); err != nil {
+						t.Errorf("concurrent stop c-1 failed: %v", err)
+					}
+				case cDeleted.ID:
+					if err := st.FinalizeDeleteContainer(containerID, cDeleted.Version); err != nil {
+						t.Errorf("concurrent delete c-2 failed: %v", err)
+					}
+				}
+			},
+		}
+		sched := &Scheduler{store: hooked, strategy: domain.StrategyBinPack}
+
+		n, err := sched.SchedulePending()
+		if err != nil || n != 0 {
+			t.Fatalf("SchedulePending expected (0, nil), got (%d, %v)", n, err)
+		}
+		gotRemain, err := st.GetContainer(cRemain.ID)
+		if err != nil {
+			t.Fatalf("get %s: %v", cRemain.ID, err)
+		}
+		if gotRemain.StatusMessage != "insufficient capacity" {
+			t.Fatalf("expected %s to still be processed with status 'insufficient capacity', got %q", cRemain.ID, gotRemain.StatusMessage)
+		}
+	})
+}
+
+// TestSchedulerWakeupPrefersHomeNodeOnTie 验证停在字典序靠后节点 node-b 上的 Stopped/Failed 容器，
+// 在与空节点 node-a 打分完全相等时优先原地唤醒不迁移，并核验停止后与唤醒后的节点资源账本。
+func TestSchedulerWakeupPrefersHomeNodeOnTie(t *testing.T) {
+	cap3D := domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 1000}
+	req := domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 800}
+
+	for _, tc := range []struct {
+		name     string
+		strategy domain.ScheduleStrategy
+		state    domain.ActualState
+	}{
+		{name: "BinPack_Stopped优先原节点node-b", strategy: domain.StrategyBinPack, state: domain.ActualStopped},
+		{name: "Spread_Stopped优先原节点node-b", strategy: domain.StrategySpread, state: domain.ActualStopped},
+		{name: "BinPack_Failed优先原节点node-b", strategy: domain.StrategyBinPack, state: domain.ActualFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newTestStore(t)
+			mustUpsertNode(t, st, makeReadyNode("node-a", cap3D, domain.ResourceSpec{}))
+			mustUpsertNode(t, st, makeReadyNode("node-b", cap3D, domain.ResourceSpec{}))
+
+			c := mustCreateContainer(t, st, makePendingContainer("c-home", req, time.Now().UTC()))
+			c, err := st.AssignContainer(c.ID, "node-b", c.Version)
+			if err != nil {
+				t.Fatalf("assign to node-b: %v", err)
+			}
+			// 切为 Stopped/Failed（保留 DesiredRunning 模拟后续显式 StartContainer 唤醒前的状态）。
+			c, err = st.UpdateContainerState(c.ID, c.Version, func(rec *domain.ContainerRecord) error {
+				rec.DesiredState = domain.DesiredRunning
+				rec.ActualState = tc.state
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("transition to %s: %v", tc.state, err)
+			}
+
+			nodeABefore, err := st.GetNode("node-a")
+			if err != nil {
+				t.Fatalf("get node-a: %v", err)
+			}
+			nodeBBefore, err := st.GetNode("node-b")
+			if err != nil {
+				t.Fatalf("get node-b: %v", err)
+			}
+			if nodeBBefore.Allocated != (domain.ResourceSpec{DiskMB: 800}) {
+				t.Fatalf("expected node-b allocated {0,0,800} after %s, got %+v", tc.state, nodeBBefore.Allocated)
+			}
+			if nodeABefore.Allocated != (domain.ResourceSpec{}) {
+				t.Fatalf("expected node-a allocated {0,0,0}, got %+v", nodeABefore.Allocated)
+			}
+
+			sched := New(st, tc.strategy)
+			// 确认两台节点在扣除原节点保留 DiskMB 后打分确实完全相等，从而证明选中 node-b 来自原节点优先规则。
+			scoreA := sched.ScoreNode(c, nodeABefore)
+			scoreB := sched.ScoreNode(c, nodeBBefore)
+			if scoreA != scoreB {
+				t.Fatalf("expected equal score between node-a and node-b, got %v vs %v", scoreA, scoreB)
+			}
+
+			woken, ok, err := sched.ScheduleOne(c.ID)
+			if err != nil || !ok {
+				t.Fatalf("ScheduleOne wake failed: ok=%v err=%v", ok, err)
+			}
+			if woken.NodeID != "node-b" {
+				t.Fatalf("expected wakeup to stay on home node-b, got migrated to %s", woken.NodeID)
+			}
+			if woken.ActualState != domain.ActualScheduled || woken.PlacementEpoch != c.PlacementEpoch+1 {
+				t.Fatalf("unexpected woken container state/epoch: %+v", woken)
+			}
+
+			nodeAAfter, err := st.GetNode("node-a")
+			if err != nil {
+				t.Fatalf("get node-a after wake: %v", err)
+			}
+			nodeBAfter, err := st.GetNode("node-b")
+			if err != nil {
+				t.Fatalf("get node-b after wake: %v", err)
+			}
+			if nodeBAfter.Allocated != req {
+				t.Fatalf("expected node-b allocated %+v after wake, got %+v", req, nodeBAfter.Allocated)
+			}
+			if nodeAAfter.Allocated != (domain.ResourceSpec{}) {
+				t.Fatalf("expected node-a to remain untouched {0,0,0}, got %+v", nodeAAfter.Allocated)
+			}
+		})
+	}
 }
