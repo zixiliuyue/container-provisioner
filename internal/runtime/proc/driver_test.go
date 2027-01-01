@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -275,4 +276,142 @@ func pidAlive(pid int) bool {
 	}
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// TestProcDriverReapsGrandchildOnMainExit 验证主进程自行退出但留下同进程组后台孙进程
+// （且继承 stdout/stderr 写端）时，reapProcess 会借助 waitid(WNOWAIT) + SIGKILL(-pgid)
+// 及时清理孙进程并关闭日志流，不留下孤儿进程也不阻塞 StreamLogs。
+func TestProcDriverReapsGrandchildOnMainExit(t *testing.T) {
+	baseDir := t.TempDir()
+	drv, err := NewDriver(baseDir, runtime.NewPortAllocator(23200, 23210, false))
+	if err != nil {
+		t.Fatalf("创建 ProcDriver 失败: %v", err)
+	}
+	ctx := context.Background()
+
+	st, err := drv.CreateAndStart(ctx, runtime.ContainerSpec{
+		ID:      "orphan-child",
+		Epoch:   1,
+		Command: []string{"/bin/sh", "-c", "sleep 30 & echo child=$!; exit 0"},
+	})
+	if err != nil {
+		t.Fatalf("启动 orphan-child 失败: %v", err)
+	}
+	if st.Pid <= 0 {
+		t.Fatalf("期望有效主进程 PID，实际 %d", st.Pid)
+	}
+
+	logCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ch, err := drv.StreamLogs(logCtx, "orphan-child", true)
+	if err != nil {
+		t.Fatalf("StreamLogs 失败: %v", err)
+	}
+
+	var childPID int
+	var output []string
+	streamClosed := false
+	for {
+		select {
+		case line, ok := <-ch:
+			if !ok {
+				streamClosed = true
+				goto done
+			}
+			output = append(output, line.Line)
+			if strings.HasPrefix(line.Line, "child=") {
+				if parsed, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line.Line, "child="))); err == nil {
+					childPID = parsed
+					t.Cleanup(func() {
+						_ = syscall.Kill(childPID, syscall.SIGKILL)
+					})
+				}
+			}
+		case <-logCtx.Done():
+			t.Fatalf("主进程退出后 StreamLogs 未在 2s 内关闭，已收输出=%v, childPID=%d", output, childPID)
+		}
+	}
+done:
+	if !streamClosed {
+		t.Fatalf("期望日志 channel 已关闭")
+	}
+	if childPID <= 0 {
+		t.Fatalf("未解析到后台孙进程 PID，日志输出=%v", output)
+	}
+	// 给予内核极短时间完成 SIGKILL 回收，确保孙进程不再存活。
+	t.Cleanup(func() {
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+	})
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for pidAlive(childPID) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pidAlive(childPID) {
+		t.Fatalf("主进程退出后同组后台孙进程 %d 仍存活（孤儿泄漏）", childPID)
+	}
+	inspected, err := drv.Inspect(ctx, "orphan-child")
+	if err != nil {
+		t.Fatalf("Inspect 失败: %v", err)
+	}
+	if inspected.State != runtime.StateExited || inspected.ExitCode != 0 {
+		t.Fatalf("期望退出码 0 的 Exited 状态，实际 %+v", inspected)
+	}
+}
+
+// TestProcDriverDetachedGrandchildDrainTimeout 验证极少数调用 setsid 脱离进程组并仍占用
+// pipe 写端的孙进程不会令 StreamLogs 与 reapProcess 永久挂死，超过排空宽限期后会主动关闭读端收敛。
+func TestProcDriverDetachedGrandchildDrainTimeout(t *testing.T) {
+	baseDir := t.TempDir()
+	drv, err := NewDriver(baseDir, runtime.NewPortAllocator(23220, 23230, false))
+	if err != nil {
+		t.Fatalf("创建 ProcDriver 失败: %v", err)
+	}
+	ctx := context.Background()
+
+	_, err = drv.CreateAndStart(ctx, runtime.ContainerSpec{
+		ID:      "setsid-child",
+		Epoch:   1,
+		// 在新会话的 sh 内打印 child=$$，确保主进程 exit 0 前 setsid 已完成且脱离原进程组，
+		// 从而稳定命中 ioDrainTimeout（而非在 setsid 生效前被 -pgid SIGKILL 误杀）。
+		Command: []string{"/bin/sh", "-c", "setsid /bin/sh -c 'echo child=$$; sleep 5' & sleep 0.1; exit 0"},
+	})
+	if err != nil {
+		t.Fatalf("启动 setsid-child 失败: %v", err)
+	}
+
+	logCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ch, err := drv.StreamLogs(logCtx, "setsid-child", true)
+	if err != nil {
+		t.Fatalf("StreamLogs 失败: %v", err)
+	}
+
+	start := time.Now()
+	var childPID int
+	for {
+		select {
+		case line, ok := <-ch:
+			if !ok {
+				goto finished
+			}
+			if strings.HasPrefix(line.Line, "child=") {
+				if parsed, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line.Line, "child="))); err == nil {
+					childPID = parsed
+					t.Cleanup(func() {
+						_ = syscall.Kill(-childPID, syscall.SIGKILL)
+						_ = syscall.Kill(childPID, syscall.SIGKILL)
+					})
+				}
+			}
+		case <-logCtx.Done():
+			t.Fatalf("脱离进程组的孙进程占用写端时 StreamLogs 未能在排空超时后关闭，childPID=%d", childPID)
+		}
+	}
+finished:
+	if childPID <= 0 {
+		t.Fatalf("未解析到 setsid 孙进程 PID")
+	}
+	if elapsed := time.Since(start); elapsed < 250*time.Millisecond {
+		t.Fatalf("预期命中排空超时（>=250ms），实际耗时仅 %v（可能未真正进入 setsid 脱离分支）", elapsed)
+	}
 }

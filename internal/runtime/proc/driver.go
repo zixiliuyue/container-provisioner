@@ -14,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"container-provisioner/internal/domain"
 	"container-provisioner/internal/runtime"
@@ -23,6 +24,7 @@ const (
 	defaultLogCapacity = 512
 	maxLogLineBytes    = 1024 * 1024
 	removeStopGrace    = 100 * time.Millisecond
+	ioDrainTimeout     = 300 * time.Millisecond
 )
 
 // 编译期断言确保 ProcDriver 严格满足 RuntimeDriver 契约。
@@ -207,13 +209,22 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	go pumpStream(stdoutR, "stdout", entry.logs, &ioWG)
 	go pumpStream(stderrR, "stderr", entry.logs, &ioWG)
 
-	go d.reapProcess(spec.ID, entry, cmd, &ioWG)
+	go d.reapProcess(spec.ID, entry, cmd, pid, stdoutR, stderrR, &ioWG)
 	return st, nil
 }
 
-// reapProcess 负责回收子进程、先释放端口并更新状态再关闭 entry.done，
-// 最后等待 stdout/stderr 读端完全排空后关闭日志流，保证退出后日志无截断且 Stop 返回即可复用端口。
-func (d *Driver) reapProcess(id string, entry *procContainer, cmd *exec.Cmd, ioWG *sync.WaitGroup) {
+// reapProcess 负责回收子进程：
+// 1. 先通过 Linux waitid(P_PID, pid, WEXITED|WNOWAIT) 等待主进程退出但保持其僵尸态，
+//    确保向 -pgid 发送 SIGKILL 清理同组残留孙进程期间 pgid 不会被内核回收复用；
+// 2. 再调用 cmd.Wait() 回收主进程、取得退出码，在 d.mu 内原子释放端口并关闭 entry.done；
+// 3. 最后对 stdout/stderr 排空设短暂超时兜底，防止脱离进程组（setsid）的孙进程永久占住写端
+//    导致 pumpStream、reapProcess 泄漏及 StreamLogs 挂死。
+func (d *Driver) reapProcess(id string, entry *procContainer, cmd *exec.Cmd, pgid int, stdoutR, stderrR *os.File, ioWG *sync.WaitGroup) {
+	if err := waitMainProcessWithoutReaping(pgid); err == nil {
+		// 主进程仍为僵尸态，pgid 尚不会被复用，可安全向整组发 SIGKILL 清理后台孙进程。
+		_ = signalProcessGroup(pgid, syscall.SIGKILL)
+	}
+
 	waitErr := cmd.Wait()
 	exitCode := -1
 	if cmd.ProcessState != nil {
@@ -239,7 +250,23 @@ func (d *Driver) reapProcess(id string, entry *procContainer, cmd *exec.Cmd, ioW
 	close(entry.done)
 	d.mu.Unlock()
 
-	ioWG.Wait()
+	ioDone := make(chan struct{})
+	go func() {
+		ioWG.Wait()
+		close(ioDone)
+	}()
+
+	timer := time.NewTimer(ioDrainTimeout)
+	select {
+	case <-ioDone:
+		timer.Stop()
+	case <-timer.C:
+		// 极少数调用 setsid 脱离进程组的孙进程仍持有 pipe 写端时，
+		// 主动关闭读端唤醒阻塞中的 scanner.Scan()，保证 pumpStream 与日志流必然收敛关闭。
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		<-ioDone
+	}
 	entry.logs.Close()
 }
 
@@ -400,6 +427,39 @@ func mergeEnv(base []string, overlay map[string]string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// waitMainProcessWithoutReaping 调用 Linux waitid(P_PID, pid, &siginfo, WEXITED|WNOWAIT, 0)：
+// 等待主进程终止但暂不回收其僵尸项，防止向 -pgid 发送 SIGKILL 之前该 pgid 被系统回收复用。
+func waitMainProcessWithoutReaping(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	const (
+		pPID    = 1
+		wExited = 0x4
+		wNoWait = 0x01000000
+	)
+	// siginfo_t 在 Linux 上固定为 128 字节；使用 [16]uint64 确保 8 字节对齐。
+	var siginfo [16]uint64
+	for {
+		_, _, errno := syscall.Syscall6(
+			syscall.SYS_WAITID,
+			pPID,
+			uintptr(pid),
+			uintptr(unsafe.Pointer(&siginfo[0])),
+			wExited|wNoWait,
+			0,
+			0,
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		return nil
+	}
 }
 
 func signalProcessGroup(pgid int, sig syscall.Signal) error {
