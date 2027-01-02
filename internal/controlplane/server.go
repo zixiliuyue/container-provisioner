@@ -95,7 +95,9 @@ type Server struct {
 	mu                sync.Mutex
 	grpcServer        *grpc.Server
 	reconcileMu       sync.Mutex // 串行化单次对账扫描，避免慢盘或短间隔下多个 tick 重叠执行
+	schedMu           sync.Mutex // 串行化调度选点与绑定，锁序严格为 reconcileMu -> schedMu，严禁持锁执行远程 gRPC 推送
 	registerMu        sync.Mutex // 串行化 RegisterNode 的查改/首次 UpsertNode，防止并发首次注册互相覆盖账本或 Draining
+	reconcileWakeCh   chan struct{}
 	baseCtx           context.Context
 	baseCancel        context.CancelFunc
 	leaderActive      bool
@@ -129,6 +131,10 @@ type Server struct {
 
 	// scheduleOneFn 仅用于包内白盒单测确定性注入 ScheduleOne 并发冲突；生产路径为 nil 并走 s.scheduler.ScheduleOne。
 	scheduleOneFn func(containerID string) (domain.ContainerRecord, bool, error)
+	// nowFn 仅用于包内白盒单测注入可控时钟验证 NoExecute 宽限驱逐；生产路径为 nil 并走 time.Now().UTC()。
+	nowFn func() time.Time
+	// reconcileWakeFn 仅用于包内白盒单测拦截部署提交后的异步唤醒；生产路径为 nil 并走非阻塞 reconcileWakeCh。
+	reconcileWakeFn func()
 }
 
 // New 初始化控制面配置默认值、校验 TLS Fail-Closed 约束、打开底层 Store/RaftStore 并构造调度器。
@@ -151,6 +157,7 @@ func New(cfg Config) (*Server, error) {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	srv := &Server{
 		cfg:                 cfg,
+		reconcileWakeCh:     make(chan struct{}, 1),
 		baseCtx:             baseCtx,
 		baseCancel:          baseCancel,
 		latestStats:         make(map[string]domain.ContainerStats),
@@ -720,6 +727,10 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request must not be nil")
 	}
+	// 保留 "dep:" 前缀专供 Deployment 幂等键命名空间，防止单容器重试与 Deployment 发生冲突或误墓碑化。
+	if strings.HasPrefix(req.IdempotencyKey, "dep:") {
+		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\"")
+	}
 
 	spec := req.Spec
 	// 仅在调用方未指定 RestartPolicy 时补全默认值 OnFailure 与 MaxRestarts=3；
@@ -784,7 +795,7 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 	)
 	for attempt := 0; attempt < maxCASRetries; attempt++ {
 		var schedErr error
-		scheduledRec, scheduled, schedErr = s.scheduleOne(created.ID)
+		scheduledRec, scheduled, schedErr = s.scheduleOneSerialized(created.ID)
 		if schedErr == nil {
 			break
 		}
@@ -1011,7 +1022,7 @@ func (s *Server) StartContainer(ctx context.Context, req *apiv1.StartContainerRe
 	)
 	// 对 ScheduleOne 的 ErrVersionConflict 做有界重试，避免并发心跳或短暂状态变更导致吞错返回旧 Epoch。
 	for i := 0; i < maxCASRetries; i++ {
-		scheduledRec, scheduled, schedErr = s.scheduler.ScheduleOne(req.ID)
+		scheduledRec, scheduled, schedErr = s.scheduleOneSerialized(req.ID)
 		if schedErr == nil {
 			break
 		}
@@ -1657,6 +1668,8 @@ func (s *Server) RegisterNode(ctx context.Context, req *apiv1.RegisterNodeReq) (
 		n.PortRangeStart = req.PortRangeStart
 		n.PortRangeEnd = req.PortRangeEnd
 		n.Labels = cloneStringMap(req.Labels)
+		// 显式保留控制面持久化的节点污点，防止节点重启或重连注册清空运维设置的 Taints。
+		n.Taints = domain.CloneTaints(n.Taints)
 		n.Connectivity = domain.NodeReady
 		n.LeaseTTL = s.cfg.LeaseTTL
 		n.LastHeartbeat = now
@@ -2234,6 +2247,38 @@ func (s *Server) scheduleOne(containerID string) (domain.ContainerRecord, bool, 
 		return s.scheduleOneFn(containerID)
 	}
 	return s.scheduler.ScheduleOne(containerID)
+}
+
+// scheduleOneSerialized 在 schedMu 互斥保护下执行单容器选点与原子绑定，
+// 防止并发 CreateContainer、StartContainer 与 Deployment 对账读取陈旧同伴视图而击穿反亲和约束。
+// 调用方严禁在持有 schedMu 期间调用 dispatchAsync/stopAsync 或反向获取 reconcileMu。
+func (s *Server) scheduleOneSerialized(containerID string) (domain.ContainerRecord, bool, error) {
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	return s.scheduleOne(containerID)
+}
+
+func (s *Server) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// triggerReconcileAsync 在 Deployment/Taint 提交完成后做非阻塞、尽力而为的对账唤醒，
+// 绝不会阻塞请求线程，也绝不会因 Raft 切主而返回错误或 LeaderHint 诱导调用方重放。
+func (s *Server) triggerReconcileAsync() {
+	if s.reconcileWakeFn != nil {
+		s.reconcileWakeFn()
+		return
+	}
+	if s.reconcileWakeCh == nil {
+		return
+	}
+	select {
+	case s.reconcileWakeCh <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Server) updateContainerCAS(id string, mutate func(*domain.ContainerRecord) error) (domain.ContainerRecord, bool, error) {

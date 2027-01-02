@@ -3005,3 +3005,329 @@ func TestVolumeContainerNodePinningAcrossFailoverDrainAndStart(t *testing.T) {
 		t.Fatalf("expected final reschedule back to node-a with epoch > %d, got %+v", epoch3, afterFinal)
 	}
 }
+
+// TestSetNodeTaintsPreservedAcrossHeartbeatAndRegisterNode 验证 SetNodeTaints 原子增删污点，
+// 且后续节点 Heartbeat 与断线重连 RegisterNode 均完整保留持久化污点（含离线重注册）。
+func TestSetNodeTaintsPreservedAcrossHeartbeatAndRegisterNode(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, controlplane.Config{ReconcileInterval: time.Hour, LeaseTTL: 30 * time.Second})
+	registerNode(t, env, "node-t", "127.0.0.1:0", 2000, 2048, 2048, map[string]string{"zone": "a"})
+
+	// 添加两个污点并验证幂等更新。
+	resp, err := env.cpClient.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
+		NodeID: "node-t",
+		Upsert: []domain.Taint{
+			{Key: "gpu", Value: "true", Effect: domain.TaintEffectNoSchedule},
+			{Key: "maint", Value: "1", Effect: domain.TaintEffectNoExecute},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SetNodeTaints add failed: %v", err)
+	}
+	if len(resp.Node.Taints) != 2 {
+		t.Fatalf("expected 2 taints, got %+v", resp.Node.Taints)
+	}
+
+	// 校验 ExpectedVersion 不匹配时拒绝覆盖。
+	if _, err := env.cpClient.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
+		NodeID:          "node-t",
+		Remove:          []domain.Taint{{Key: "gpu"}},
+		ExpectedVersion: resp.Node.Version - 1,
+	}); status.Code(err) != codes.Aborted {
+		t.Fatalf("expected Aborted for stale ExpectedVersion, got %v", err)
+	}
+
+	// 精确删除 (maint, NoExecute) 并覆盖 gpu=nvidia。
+	resp2, err := env.cpClient.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
+		NodeID: "node-t",
+		Remove: []domain.Taint{{Key: "maint", Effect: domain.TaintEffectNoExecute}},
+		Upsert: []domain.Taint{{Key: "gpu", Value: "nvidia", Effect: domain.TaintEffectNoSchedule}},
+	})
+	if err != nil {
+		t.Fatalf("SetNodeTaints update failed: %v", err)
+	}
+	if len(resp2.Node.Taints) != 1 || resp2.Node.Taints[0].Key != "gpu" || resp2.Node.Taints[0].Value != "nvidia" {
+		t.Fatalf("unexpected taints after remove+upsert: %+v", resp2.Node.Taints)
+	}
+
+	// 心跳与重连 RegisterNode（含 DeregisterNode 后重注册）均须保留污点。
+	heartbeat(t, env, "node-t")
+	if got := findNode(t, env, "node-t"); len(got.Taints) != 1 || got.Taints[0].Value != "nvidia" {
+		t.Fatalf("heartbeat wiped node taints: %+v", got.Taints)
+	}
+	registerNode(t, env, "node-t", "127.0.0.1:1234", 2000, 2048, 2048, map[string]string{"zone": "b"})
+	if got := findNode(t, env, "node-t"); len(got.Taints) != 1 || got.Taints[0].Value != "nvidia" || got.Labels["zone"] != "b" {
+		t.Fatalf("RegisterNode reconnect wiped node taints: %+v", got)
+	}
+	if _, err := env.agentClient.DeregisterNode(ctx, &apiv1.DeregisterNodeReq{NodeID: "node-t"}); err != nil {
+		t.Fatalf("DeregisterNode failed: %v", err)
+	}
+	registerNode(t, env, "node-t", "127.0.0.1:1234", 2000, 2048, 2048, map[string]string{"zone": "c"})
+	if got := findNode(t, env, "node-t"); len(got.Taints) != 1 || got.Taints[0].Value != "nvidia" {
+		t.Fatalf("RegisterNode from offline wiped node taints: %+v", got)
+	}
+}
+
+// TestDeploymentPauseResumeScaleAndCascadeDelete 验证 Scale 不递增 Revision、Pause 冻结变更、
+// CreateContainer 拒绝保留前缀 "dep:"、DeleteDeployment 级联清理完毕后允许同名重建及 WebUI 只读快照。
+func TestDeploymentPauseResumeScaleAndCascadeDelete(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, controlplane.Config{ReconcileInterval: 30 * time.Millisecond, LeaseTTL: 30 * time.Second})
+
+	// 单容器 CreateContainer 禁止使用保留幂等前缀 "dep:"。
+	if _, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		IdempotencyKey: "dep:forbidden",
+		Name:           "bad-prefix",
+		Spec: domain.ContainerSpec{
+			Image:     "busybox:1",
+			Command:   []string{"sleep", "5"},
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 64},
+		},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for reserved dep: IdempotencyKey, got %v", err)
+	}
+
+	registerNode(t, env, "n-1", "127.0.0.1:0", 4000, 4096, 4096, nil)
+	registerNode(t, env, "n-2", "127.0.0.1:0", 4000, 4096, 4096, nil)
+
+	createResp, err := env.cpClient.CreateDeployment(ctx, &apiv1.CreateDeploymentReq{
+		IdempotencyKey: "svc-key",
+		Name:           "svc",
+		Replicas:       2,
+		Strategy:       domain.DeploymentStrategy{Type: domain.StrategyRollingUpdate},
+		Template: domain.ContainerSpec{
+			Image:     "svc:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 128},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDeployment failed: %v", err)
+	}
+	dep := createResp.Deployment
+
+	waitFor(t, 3*time.Second, "2 initial replicas scheduled", func() bool {
+		if len(env.srv.SnapshotDeployments()) != 1 {
+			return false
+		}
+		cs := listDeploymentContainers(t, env, dep.ID)
+		if len(cs) != 2 {
+			return false
+		}
+		// 必须同时等待 NodeID 绑定完成，避免落在 CreateContainer 与 ScheduleOne 之间的瞬态窗口。
+		for _, c := range cs {
+			if c.NodeID == "" {
+				return false
+			}
+		}
+		return true
+	})
+	initial := listDeploymentContainers(t, env, dep.ID)
+	for _, c := range initial {
+		heartbeat(t, env, c.NodeID, apiv1.ContainerStatusReport{
+			ContainerID: c.ID, Epoch: c.PlacementEpoch, ActualState: domain.ActualRunning, Ready: true,
+		})
+	}
+
+	// Scale 到 3 不应递增 CurrentRevision，且不替换已有健康副本。
+	scaled, err := env.cpClient.ScaleDeployment(ctx, &apiv1.ScaleDeploymentReq{ID: dep.Name, Replicas: 3})
+	if err != nil {
+		t.Fatalf("ScaleDeployment up failed: %v", err)
+	}
+	if scaled.Deployment.CurrentRevision != 1 || scaled.Deployment.Replicas != 3 {
+		t.Fatalf("expected Scale not to bump CurrentRevision, got %+v", scaled.Deployment)
+	}
+	waitFor(t, 3*time.Second, "scaled to 3 replicas", func() bool {
+		return len(listDeploymentContainers(t, env, dep.ID)) == 3
+	})
+	for _, c := range initial {
+		if _, err := env.cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: c.ID}); err != nil {
+			t.Fatalf("expected healthy replica %s preserved after scale, got %v", c.ID, err)
+		}
+	}
+
+	// Pause 后更新模板不得触发新副本创建或旧副本淘汰。
+	if _, err := env.cpClient.PauseDeployment(ctx, &apiv1.PauseDeploymentReq{ID: dep.ID}); err != nil {
+		t.Fatalf("PauseDeployment failed: %v", err)
+	}
+	if _, err := env.cpClient.UpdateDeployment(ctx, &apiv1.UpdateDeploymentReq{
+		ID: dep.ID,
+		Template: domain.ContainerSpec{
+			Image:     "svc:v2",
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 128},
+		},
+	}); err != nil {
+		t.Fatalf("UpdateDeployment while paused failed: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	for _, c := range listDeploymentContainers(t, env, dep.ID) {
+		if c.Spec.Image != "svc:v1" {
+			t.Fatalf("expected paused deployment to freeze rollout, found %+v", c)
+		}
+	}
+
+	// Resume 后开始滚动更新。
+	if _, err := env.cpClient.ResumeDeployment(ctx, &apiv1.ResumeDeploymentReq{ID: dep.ID}); err != nil {
+		t.Fatalf("ResumeDeployment failed: %v", err)
+	}
+	waitFor(t, 3*time.Second, "rollout creates v2 replica after resume", func() bool {
+		for _, c := range listDeploymentContainers(t, env, dep.ID) {
+			if c.Spec.Image == "svc:v2" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// DeleteDeployment 设置 Deleting=true，未收到节点清理确认前不得提前移除主记录。
+	delResp, err := env.cpClient.DeleteDeployment(ctx, &apiv1.DeleteDeploymentReq{ID: dep.ID})
+	if err != nil {
+		t.Fatalf("DeleteDeployment failed: %v", err)
+	}
+	if !delResp.Deployment.Deleting {
+		t.Fatalf("expected Deleting=true, got %+v", delResp.Deployment)
+	}
+	waitFor(t, 3*time.Second, "managed containers marked DesiredDeleted", func() bool {
+		cs := listDeploymentContainers(t, env, dep.ID)
+		if len(cs) == 0 {
+			return false
+		}
+		for _, c := range cs {
+			if c.DesiredState != domain.DesiredDeleted {
+				return false
+			}
+		}
+		return true
+	})
+	if _, err := env.cpClient.GetDeployment(ctx, &apiv1.GetDeploymentReq{ID: dep.ID}); err != nil {
+		t.Fatalf("expected Deployment record kept until containers finalized, got %v", err)
+	}
+
+	// 心跳上报空容器清单确认节点全部清理完成，Deployment 记录随后应被自动清除。
+	heartbeat(t, env, "n-1")
+	heartbeat(t, env, "n-2")
+	waitFor(t, 3*time.Second, "deployment removed after cascade delete", func() bool {
+		_, err := env.cpClient.GetDeployment(ctx, &apiv1.GetDeploymentReq{ID: dep.ID})
+		return status.Code(err) == codes.NotFound
+	})
+
+	// 级联删除完成后允许复用相同 Name（换新 IdempotencyKey）重建。
+	recreate, err := env.cpClient.CreateDeployment(ctx, &apiv1.CreateDeploymentReq{
+		IdempotencyKey: "svc-key-2",
+		Name:           "svc",
+		Replicas:       1,
+		Strategy:       domain.DeploymentStrategy{Type: domain.StrategyRollingUpdate},
+		Template: domain.ContainerSpec{
+			Image:     "svc:v3",
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 128},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected recreate with same Name to succeed after delete, got %v", err)
+	}
+	if recreate.Deployment.ID == dep.ID {
+		t.Fatalf("expected new Deployment ID on recreate, got %s", recreate.Deployment.ID)
+	}
+}
+
+// TestConcurrentCreateContainerAndDeploymentAntiAffinitySerialized 验证并发单容器 CreateContainer
+// 与 Deployment 对账在 schedMu + StateEngine 双保险下绝不违反同节点反亲和（Review Focus #3）。
+func TestConcurrentCreateContainerAndDeploymentAntiAffinitySerialized(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, controlplane.Config{ReconcileInterval: 20 * time.Millisecond, LeaseTTL: 30 * time.Second})
+
+	const numNodes = 6
+	for i := 0; i < numNodes; i++ {
+		registerNode(t, env, "aa-"+string(rune('a'+i)), "127.0.0.1:0", 4000, 4096, 4096, nil)
+	}
+
+	aaSpec := func(img string) domain.ContainerSpec {
+		return domain.ContainerSpec{
+			Image:     img,
+			Command:   []string{"sleep", "60"},
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 128},
+			Labels:    map[string]string{"app": "exclusive"},
+			Affinity: &domain.AffinitySpec{
+				ContainerAntiAffinity: &domain.ContainerAffinityRule{
+					RequiredDuringScheduling: []domain.ContainerAffinityTerm{{
+						TopologyKey: "node",
+						LabelSelector: domain.LabelSelector{
+							MatchLabels: map[string]string{"app": "exclusive"},
+						},
+					}},
+				},
+			},
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var depErr error
+	go func() {
+		defer wg.Done()
+		_, depErr = env.cpClient.CreateDeployment(ctx, &apiv1.CreateDeploymentReq{
+			Name:     "exclusive-dep",
+			Replicas: 4,
+			Strategy: domain.DeploymentStrategy{Type: domain.StrategyRollingUpdate},
+			Template: aaSpec("app:dep"),
+		})
+	}()
+
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		idx := i
+		go func() {
+			defer wg.Done()
+			_, _ = env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+				Name: "solo-" + string(rune('0'+idx)),
+				Spec: aaSpec("app:solo"),
+			})
+		}()
+	}
+	wg.Wait()
+	if depErr != nil {
+		t.Fatalf("CreateDeployment failed: %v", depErr)
+	}
+
+	waitFor(t, 3*time.Second, "all 6 nodes occupied with unique exclusive containers", func() bool {
+		resp, err := env.cpClient.ListContainers(ctx, &apiv1.ListContainersReq{})
+		if err != nil {
+			return false
+		}
+		assigned := 0
+		for _, c := range resp.Containers {
+			if c.NodeID != "" {
+				assigned++
+			}
+		}
+		return assigned == numNodes
+	})
+
+	resp, err := env.cpClient.ListContainers(ctx, &apiv1.ListContainersReq{})
+	if err != nil {
+		t.Fatalf("ListContainers failed: %v", err)
+	}
+	nodeOwners := make(map[string]string)
+	for _, c := range resp.Containers {
+		if c.NodeID == "" {
+			continue
+		}
+		if prev, dup := nodeOwners[c.NodeID]; dup {
+			t.Fatalf("anti-affinity double-placement on node %s: %s and %s", c.NodeID, prev, c.ID)
+		}
+		nodeOwners[c.NodeID] = c.ID
+	}
+	if len(nodeOwners) != numNodes {
+		t.Fatalf("expected %d distinct occupied nodes, got %d", numNodes, len(nodeOwners))
+	}
+}
+
+func listDeploymentContainers(t *testing.T, env *testEnv, depID string) []domain.ContainerRecord {
+	t.Helper()
+	var out []domain.ContainerRecord
+	for _, c := range env.srv.SnapshotContainers() {
+		if c.DeploymentID == depID {
+			out = append(out, c)
+		}
+	}
+	return out
+}

@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -301,4 +302,697 @@ func TestCreateContainerFailFastErrVersionConflictDeterministic(t *testing.T) {
 			t.Fatalf("unexpected container: %+v", resp.Container)
 		}
 	})
+}
+
+func newWhiteBoxServer(t *testing.T, clock *time.Time) *Server {
+	t.Helper()
+	srv, err := New(Config{
+		DataDir:           t.TempDir(),
+		Strategy:          domain.StrategySpread,
+		HeartbeatInterval: time.Second,
+		LeaseTTL:          time.Hour,
+		ReconcileInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	if clock != nil {
+		srv.nowFn = func() time.Time { return *clock }
+	}
+	t.Cleanup(srv.Stop)
+	return srv
+}
+
+func int32Ptr(v int32) *int32 { return &v }
+func int64Ptr(v int64) *int64 { return &v }
+
+func reportContainerState(t *testing.T, srv *Server, nodeID string, c domain.ContainerRecord, state domain.ActualState, ready bool, msg string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := srv.Heartbeat(ctx, &apiv1.HeartbeatReq{
+		NodeID: nodeID,
+		Containers: []apiv1.ContainerStatusReport{{
+			ContainerID: c.ID,
+			Epoch:       c.PlacementEpoch,
+			ActualState: state,
+			Ready:       ready,
+			Message:     msg,
+		}},
+	}); err != nil {
+		t.Fatalf("Heartbeat(%s, %s, %s) failed: %v", nodeID, c.ID, state, err)
+	}
+}
+
+func countEventsByReason(srv *Server, resourceID, reason string) int {
+	evs := srv.store.ListEvents(store.EventFilter{ResourceID: resourceID, Reason: reason, Limit: 100})
+	return len(evs)
+}
+
+func antiAffinityOnNode(app string) *domain.AffinitySpec {
+	return &domain.AffinitySpec{
+		ContainerAntiAffinity: &domain.ContainerAffinityRule{
+			RequiredDuringScheduling: []domain.ContainerAffinityTerm{{
+				TopologyKey: "node",
+				LabelSelector: domain.LabelSelector{
+					MatchLabels: map[string]string{"app": app},
+				},
+			}},
+		},
+	}
+}
+
+// TestReconcilerNoExecuteEvictionTightensAndClears 验证 NoExecute 污点对账的完整宽限生命周期：
+// 1. 未容忍 NoExecute 立即驱逐回 Pending（保留有卷容器 PinnedNodeID，下一次调度递增 Epoch）；
+// 2. 有限宽限仅首次写入一次 TaintEvictAfter 并记录 TaintEvictScheduled，空转对账不递增版本号；
+// 3. 注入更短宽限污点时收紧截止时间；撤销全部污点后清零 TaintEvictAfter；
+// 4. 伪时钟越过截止时间后触发 TaintEvicted 驱逐并清零 TaintEvictAfter。
+func TestReconcilerNoExecuteEvictionTightensAndClears(t *testing.T) {
+	ctx := context.Background()
+	fakeNow := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	srv := newWhiteBoxServer(t, &fakeNow)
+
+	for _, id := range []string{"node-1", "node-2"} {
+		if _, err := srv.RegisterNode(ctx, &apiv1.RegisterNodeReq{
+			NodeID:   id,
+			Address:  "127.0.0.1:0",
+			Capacity: domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4096},
+		}); err != nil {
+			t.Fatalf("RegisterNode(%s) failed: %v", id, err)
+		}
+	}
+
+	// 容器 A：无容忍 + 持久化卷（用于校验驱逐时保留 PinnedNodeID 与下拍调度递增 Epoch）。
+	volResp, err := srv.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "ctr-untolerated-vol",
+		Spec: domain.ContainerSpec{
+			Image:     "busybox:1",
+			Command:   []string{"sleep", "60"},
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 128},
+			Volumes:   []domain.VolumeMount{{Type: domain.VolumeTypeVolume, Name: "data", Target: "/data"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer A failed: %v", err)
+	}
+	ctrA := volResp.Container
+	nodeA := ctrA.NodeID
+	epochA1 := ctrA.PlacementEpoch
+	reportContainerState(t, srv, nodeA, ctrA, domain.ActualRunning, true, "")
+
+	// 给 nodeA 打未容忍 NoExecute 污点，确认立即驱逐但保留 PinnedNodeID 与旧 Epoch（等待下一轮重调度）。
+	if _, err := srv.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
+		NodeID: nodeA,
+		Upsert: []domain.Taint{{Key: "evict", Value: "now", Effect: domain.TaintEffectNoExecute}},
+	}); err != nil {
+		t.Fatalf("SetNodeTaints immediate failed: %v", err)
+	}
+	srv.reconcileOnce()
+
+	afterA, err := srv.store.GetContainer(ctrA.ID)
+	if err != nil {
+		t.Fatalf("GetContainer A failed: %v", err)
+	}
+	if afterA.ActualState != domain.ActualPending || afterA.NodeID != "" || afterA.PinnedNodeID != nodeA || afterA.TaintEvictAfter != nil {
+		t.Fatalf("expected immediate eviction preserving PinnedNodeID=%s, got %+v", nodeA, afterA)
+	}
+	if afterA.PlacementEpoch != epochA1 {
+		t.Fatalf("expected PlacementEpoch preserved during eviction (%d), got %d", epochA1, afterA.PlacementEpoch)
+	}
+	if countEventsByReason(srv, ctrA.ID, "TaintEvicted") != 1 {
+		t.Fatalf("expected 1 TaintEvicted event for A, got %d", countEventsByReason(srv, ctrA.ID, "TaintEvicted"))
+	}
+
+	// 移除 nodeA 污点后再次对账，应重调度回原固定节点并递增 Epoch。
+	if _, err := srv.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
+		NodeID: nodeA,
+		Remove: []domain.Taint{{Key: "evict"}},
+	}); err != nil {
+		t.Fatalf("SetNodeTaints remove evict failed: %v", err)
+	}
+	srv.reconcileOnce()
+	reschedA, _ := srv.store.GetContainer(ctrA.ID)
+	if reschedA.NodeID != nodeA || reschedA.PlacementEpoch <= epochA1 {
+		t.Fatalf("expected A rescheduled to %s with epoch > %d, got %+v", nodeA, epochA1, reschedA)
+	}
+
+	// 容器 B：容忍 t1 30s、容忍 t2 10s。
+	tolResp, err := srv.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "ctr-tolerated",
+		Spec: domain.ContainerSpec{
+			Image:     "busybox:1",
+			Command:   []string{"sleep", "60"},
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 128},
+			Tolerations: []domain.Toleration{
+				{Key: "t1", Operator: domain.TolerationOpExists, Effect: domain.TaintEffectNoExecute, TolerationSeconds: int64Ptr(30)},
+				{Key: "t2", Operator: domain.TolerationOpExists, Effect: domain.TaintEffectNoExecute, TolerationSeconds: int64Ptr(10)},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer B failed: %v", err)
+	}
+	ctrB := tolResp.Container
+	nodeB := ctrB.NodeID
+	reportContainerState(t, srv, nodeB, ctrB, domain.ActualRunning, true, "")
+
+	// 添加 t1 (30s)，连续多拍对账应只写一次 TaintEvictAfter 与一次 TaintEvictScheduled。
+	if _, err := srv.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
+		NodeID: nodeB,
+		Upsert: []domain.Taint{{Key: "t1", Value: "v", Effect: domain.TaintEffectNoExecute}},
+	}); err != nil {
+		t.Fatalf("SetNodeTaints t1 failed: %v", err)
+	}
+	srv.reconcileOnce()
+	b1, _ := srv.store.GetContainer(ctrB.ID)
+	wantDeadline30 := fakeNow.Add(30 * time.Second)
+	if b1.TaintEvictAfter == nil || !b1.TaintEvictAfter.Equal(wantDeadline30) {
+		t.Fatalf("expected TaintEvictAfter=%s, got %+v", wantDeadline30, b1.TaintEvictAfter)
+	}
+	verAfterFirst := b1.Version
+	fakeNow = fakeNow.Add(2 * time.Second)
+	srv.reconcileOnce()
+	fakeNow = fakeNow.Add(2 * time.Second)
+	srv.reconcileOnce()
+	bIdle, _ := srv.store.GetContainer(ctrB.ID)
+	if bIdle.Version != verAfterFirst {
+		t.Fatalf("expected idle ticks not to bump Version (%d), got %d", verAfterFirst, bIdle.Version)
+	}
+	if countEventsByReason(srv, ctrB.ID, "TaintEvictScheduled") != 1 {
+		t.Fatalf("expected 1 TaintEvictScheduled event, got %d", countEventsByReason(srv, ctrB.ID, "TaintEvictScheduled"))
+	}
+
+	// 叠加更短宽限的 t2 (10s)，必须将截止时间收紧至 fakeNow+10s。
+	if _, err := srv.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
+		NodeID: nodeB,
+		Upsert: []domain.Taint{{Key: "t2", Value: "v", Effect: domain.TaintEffectNoExecute}},
+	}); err != nil {
+		t.Fatalf("SetNodeTaints t2 failed: %v", err)
+	}
+	srv.reconcileOnce()
+	bTight, _ := srv.store.GetContainer(ctrB.ID)
+	wantDeadline10 := fakeNow.Add(10 * time.Second)
+	if bTight.TaintEvictAfter == nil || !bTight.TaintEvictAfter.Equal(wantDeadline10) {
+		t.Fatalf("expected tightened TaintEvictAfter=%s, got %+v", wantDeadline10, bTight.TaintEvictAfter)
+	}
+
+	// 撤销全部污点后，必须清零 TaintEvictAfter。
+	if _, err := srv.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
+		NodeID: nodeB,
+		Remove: []domain.Taint{{Key: "t1"}, {Key: "t2"}},
+	}); err != nil {
+		t.Fatalf("SetNodeTaints clear failed: %v", err)
+	}
+	srv.reconcileOnce()
+	bCleared, _ := srv.store.GetContainer(ctrB.ID)
+	if bCleared.TaintEvictAfter != nil {
+		t.Fatalf("expected TaintEvictAfter cleared to nil, got %+v", bCleared.TaintEvictAfter)
+	}
+
+	// 重新注入 t2 (10s) 并推进伪时钟越过截止点，必须触发 TaintEvicted 且清零截止时间。
+	if _, err := srv.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
+		NodeID: nodeB,
+		Upsert: []domain.Taint{{Key: "t2", Value: "v", Effect: domain.TaintEffectNoExecute}},
+	}); err != nil {
+		t.Fatalf("SetNodeTaints re-add t2 failed: %v", err)
+	}
+	srv.reconcileOnce()
+	bReSched, _ := srv.store.GetContainer(ctrB.ID)
+	if bReSched.TaintEvictAfter == nil {
+		t.Fatalf("expected TaintEvictAfter set on re-add")
+	}
+	fakeNow = bReSched.TaintEvictAfter.Add(time.Second)
+	// 先独立验证步骤 2 的驱逐结果：退回 ActualPending、清空 NodeID 与 TaintEvictAfter 并记录 TaintEvicted；
+	// 完整 reconcileOnce 的步骤 5 因 TolerationSeconds(10)>0 允许新落点，可能在同一拍将其重调度并递增 Epoch。
+	srv.reconcileMu.Lock()
+	srv.reconcileNoExecuteTaintsLocked(fakeNow)
+	srv.reconcileMu.Unlock()
+	bEvicted, _ := srv.store.GetContainer(ctrB.ID)
+	if bEvicted.ActualState != domain.ActualPending || bEvicted.NodeID != "" {
+		t.Fatalf("expected container B evicted to Pending from %s after grace expired, got %+v", nodeB, bEvicted)
+	}
+	if bEvicted.TaintEvictAfter != nil {
+		t.Fatalf("expected TaintEvictAfter cleared after eviction, got %+v", bEvicted.TaintEvictAfter)
+	}
+	if countEventsByReason(srv, ctrB.ID, "TaintEvicted") != 1 {
+		t.Fatalf("expected 1 TaintEvicted event for B, got %d", countEventsByReason(srv, ctrB.ID, "TaintEvicted"))
+	}
+	// 随后执行完整对账，确认重新调度时 PlacementEpoch 单调递增以围栏隔离旧落点。
+	srv.reconcileOnce()
+	bResched, _ := srv.store.GetContainer(ctrB.ID)
+	if bResched.NodeID == "" || bResched.PlacementEpoch <= bReSched.PlacementEpoch {
+		t.Fatalf("expected rescheduled B with epoch > %d, got %+v", bReSched.PlacementEpoch, bResched)
+	}
+}
+
+// TestDeploymentRollingUpdateSurgeZeroUnavailableAndFailedV2Stall 验证：
+// 1. 4 节点 + 3 副本 + 反亲和(node) + MaxSurge=1/MaxUnavailable=0 首拍串行分散至 3 个不同节点；
+// 2. 升级到故障 V2 时仅激增第 4 节点，V2 失败后保留槽位且绝不淘汰健康 V1（AvailableReplicas 维持 3）；
+// 3. 升级到修复版 V3 后严格计入在途 DesiredDeleted 副本于 totalExisting，全程 AvailableReplicas >= 3；
+// 4. RollbackDeployment 回滚至 V1 时递增 CurrentRevision、遵守 [2, 50] 历史上限，并复用同 SpecHash 健康副本。
+func TestDeploymentRollingUpdateSurgeZeroUnavailableAndFailedV2Stall(t *testing.T) {
+	ctx := context.Background()
+	fakeNow := time.Date(2027, 1, 2, 12, 10, 0, 0, time.UTC)
+	srv := newWhiteBoxServer(t, &fakeNow)
+
+	for i := 1; i <= 4; i++ {
+		if _, err := srv.RegisterNode(ctx, &apiv1.RegisterNodeReq{
+			NodeID:   fmt.Sprintf("w-%d", i),
+			Address:  "127.0.0.1:0",
+			Capacity: domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4096},
+		}); err != nil {
+			t.Fatalf("RegisterNode w-%d failed: %v", i, err)
+		}
+	}
+
+	makeTmpl := func(img string) domain.ContainerSpec {
+		return domain.ContainerSpec{
+			Image:     img,
+			Resources: domain.ResourceSpec{CPUMillis: 500, MemoryMB: 512, DiskMB: 256},
+			Labels:    map[string]string{"app": "web"},
+			Affinity:  antiAffinityOnNode("web"),
+		}
+	}
+
+	createResp, err := srv.CreateDeployment(ctx, &apiv1.CreateDeploymentReq{
+		IdempotencyKey: "dep-web-v1",
+		Name:           "web",
+		Replicas:       3,
+		Strategy: domain.DeploymentStrategy{
+			Type: domain.StrategyRollingUpdate,
+			RollingUpdate: &domain.RollingUpdateStrategy{
+				MaxSurge:       int32Ptr(1),
+				MaxUnavailable: int32Ptr(0),
+			},
+		},
+		RevisionHistoryLimit: 3,
+		Template:             makeTmpl("web:v1"),
+	})
+	if err != nil {
+		t.Fatalf("CreateDeployment failed: %v", err)
+	}
+	dep := createResp.Deployment
+	v1Hash := dep.SpecHash
+
+	// 验证 CreateDeployment 幂等哈希覆盖全建参（仅修改 Replicas 重试必须报 AlreadyExists）。
+	if _, err := srv.CreateDeployment(ctx, &apiv1.CreateDeploymentReq{
+		IdempotencyKey: "dep-web-v1",
+		Name:           "web",
+		Replicas:       2,
+		Strategy:       dep.Strategy,
+		Template:       makeTmpl("web:v1"),
+	}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("expected AlreadyExists for mismatched create idempotency args, got %v", err)
+	}
+
+	// 单拍对账即完成 3 个副本串行落盘至 3 个不同节点。
+	srv.reconcileOnce()
+	v1Ctrs := srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID})
+	if len(v1Ctrs) != 3 {
+		t.Fatalf("expected 3 V1 replicas in 1 cycle, got %d", len(v1Ctrs))
+	}
+	seenNodes := make(map[string]struct{}, 3)
+	for _, c := range v1Ctrs {
+		if c.NodeID == "" {
+			t.Fatalf("expected replica %s scheduled, got Pending", c.ID)
+		}
+		if _, dup := seenNodes[c.NodeID]; dup {
+			t.Fatalf("anti-affinity violated: duplicate placement on node %s", c.NodeID)
+		}
+		seenNodes[c.NodeID] = struct{}{}
+		reportContainerState(t, srv, c.NodeID, c, domain.ActualRunning, true, "")
+	}
+	srv.reconcileOnce()
+	gotDep, err := srv.GetDeployment(ctx, &apiv1.GetDeploymentReq{ID: "web"})
+	if err != nil {
+		t.Fatalf("GetDeployment by name failed: %v", err)
+	}
+	if gotDep.Deployment.Status.AvailableReplicas != 3 || gotDep.Deployment.Status.ReadyReplicas != 3 {
+		t.Fatalf("expected AvailableReplicas=3 ReadyReplicas=3, got %+v", gotDep.Deployment.Status)
+	}
+
+	// 仅修改 RevisionHistoryLimit（模板未变）不得递增 CurrentRevision。
+	noopUpdate, err := srv.UpdateDeployment(ctx, &apiv1.UpdateDeploymentReq{
+		ID:                   dep.ID,
+		Template:             makeTmpl("web:v1"),
+		RevisionHistoryLimit: 4,
+		ExpectedVersion:      gotDep.Deployment.Version,
+	})
+	if err != nil {
+		t.Fatalf("strategy/limit-only UpdateDeployment failed: %v", err)
+	}
+	if noopUpdate.Deployment.CurrentRevision != 1 || len(noopUpdate.Deployment.Revisions) != 1 {
+		t.Fatalf("expected no revision bump on identical template, got rev=%d len=%d",
+			noopUpdate.Deployment.CurrentRevision, len(noopUpdate.Deployment.Revisions))
+	}
+
+	// 升级到故障 V2（未就绪 -> ActualFailed）。
+	updV2, err := srv.UpdateDeployment(ctx, &apiv1.UpdateDeploymentReq{
+		ID:              dep.ID,
+		Template:        makeTmpl("web:v2-broken"),
+		ChangeReason:    "deploy broken v2",
+		ExpectedVersion: noopUpdate.Deployment.Version,
+	})
+	if err != nil {
+		t.Fatalf("UpdateDeployment v2 failed: %v", err)
+	}
+	v2Hash := updV2.Deployment.SpecHash
+	srv.reconcileOnce()
+
+	all := srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID})
+	if len(all) != 4 {
+		t.Fatalf("expected totalExisting=4 during surge, got %d", len(all))
+	}
+	var v2Ctr domain.ContainerRecord
+	for _, c := range all {
+		if c.DeploymentSpecHash == v2Hash {
+			v2Ctr = c
+		}
+	}
+	if v2Ctr.ID == "" || v2Ctr.NodeID == "" {
+		t.Fatalf("expected V2 replica scheduled on 4th node, got %+v", v2Ctr)
+	}
+	if _, exists := seenNodes[v2Ctr.NodeID]; exists {
+		t.Fatalf("expected V2 on 4th distinct node, got %s", v2Ctr.NodeID)
+	}
+
+	reportContainerState(t, srv, v2Ctr.NodeID, v2Ctr, domain.ActualFailed, false, "crash loop")
+	srv.reconcileOnce()
+	srv.reconcileOnce()
+	all = srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID})
+	if len(all) != 4 {
+		t.Fatalf("expected failed V2 held in place (totalExisting=4), got %d", len(all))
+	}
+	foundV2Failed := false
+	v1Alive := 0
+	for _, c := range all {
+		if c.ID == v2Ctr.ID && c.ActualState == domain.ActualFailed && c.DesiredState == domain.DesiredRunning {
+			foundV2Failed = true
+		}
+		if c.DeploymentSpecHash == v1Hash && c.DesiredState == domain.DesiredRunning {
+			v1Alive++
+		}
+	}
+	if !foundV2Failed || v1Alive != 3 {
+		t.Fatalf("expected failed V2 preserved and all 3 V1 alive, foundV2Failed=%v v1Alive=%d", foundV2Failed, v1Alive)
+	}
+	depAfterV2, _ := srv.store.GetDeployment(dep.ID)
+	if depAfterV2.Status.AvailableReplicas != 3 {
+		t.Fatalf("expected AvailableReplicas kept at 3 on broken V2, got %+v", depAfterV2.Status)
+	}
+
+	// 修复为 V3 并逐个滚动，校验在途 DesiredDeleted 计入 totalExisting 且全程 AvailableReplicas >= 3。
+	updV3, err := srv.UpdateDeployment(ctx, &apiv1.UpdateDeploymentReq{
+		ID:              dep.ID,
+		Template:        makeTmpl("web:v3"),
+		ChangeReason:    "fix with v3",
+		ExpectedVersion: depAfterV2.Version,
+	})
+	if err != nil {
+		t.Fatalf("UpdateDeployment v3 failed: %v", err)
+	}
+	v3Hash := updV3.Deployment.SpecHash
+
+	// 首拍应先淘汰失败 V2 腾出槽位（不提前新建 V3）。
+	srv.reconcileOnce()
+	// 模拟 Agent 移除失败 V2 后心跳确认终结删除。
+	if _, err := srv.Heartbeat(ctx, &apiv1.HeartbeatReq{NodeID: v2Ctr.NodeID}); err != nil {
+		t.Fatalf("Heartbeat confirm remove failed V2: %v", err)
+	}
+
+	for step := 0; step < 3; step++ {
+		srv.reconcileOnce()
+		all = srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID})
+		if len(all) != 4 {
+			t.Fatalf("step %d: expected totalExisting=4 after surging V3, got %d", step, len(all))
+		}
+		var newestV3 domain.ContainerRecord
+		for _, c := range all {
+			if c.DeploymentSpecHash == v3Hash && c.ActualState != domain.ActualRunning {
+				newestV3 = c
+			}
+		}
+		if newestV3.ID == "" {
+			t.Fatalf("step %d: expected a new V3 replica created", step)
+		}
+		reportContainerState(t, srv, newestV3.NodeID, newestV3, domain.ActualRunning, true, "")
+		srv.reconcileOnce()
+
+		// 此时恰有 1 个旧 V1 被置 DesiredDeleted 且尚未被心跳移除，totalExisting 必须仍为 4，
+		// 再执行一拍对账不得超配新建下一个 V3（Review Focus #4）。
+		all = srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID})
+		var terminatingOld domain.ContainerRecord
+		for _, c := range all {
+			if c.DesiredState == domain.DesiredDeleted {
+				terminatingOld = c
+			}
+		}
+		if terminatingOld.ID == "" || len(all) != 4 {
+			t.Fatalf("step %d: expected 1 terminating V1 with totalExisting=4, got len=%d term=%s", step, len(all), terminatingOld.ID)
+		}
+		srv.reconcileOnce()
+		if got := len(srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID})); got != 4 {
+			t.Fatalf("step %d: reconciler surged past maxTotal while old replica terminating: got %d", step, got)
+		}
+		dSnap, _ := srv.store.GetDeployment(dep.ID)
+		if dSnap.Status.AvailableReplicas < 3 {
+			t.Fatalf("step %d: AvailableReplicas dropped below 3: %+v", step, dSnap.Status)
+		}
+
+		// 确认旧 V1 移除（保留其他仍在同节点运行的其他容器）。
+		var keepReports []apiv1.ContainerStatusReport
+		for _, c := range srv.store.ListContainers(store.ContainerFilter{NodeID: terminatingOld.NodeID}) {
+			if c.ID != terminatingOld.ID && c.DesiredState == domain.DesiredRunning {
+				keepReports = append(keepReports, apiv1.ContainerStatusReport{
+					ContainerID: c.ID, Epoch: c.PlacementEpoch, ActualState: c.ActualState, Ready: c.Ready,
+				})
+			}
+		}
+		if _, err := srv.Heartbeat(ctx, &apiv1.HeartbeatReq{NodeID: terminatingOld.NodeID, Containers: keepReports}); err != nil {
+			t.Fatalf("step %d: Heartbeat confirm old V1 removal failed: %v", step, err)
+		}
+	}
+
+	// 验证 RollbackDeployment 回滚至 revision 1（先验证 RevisionHistoryLimit 仅保留最新 4 条），
+	// 并确认当仍存在匹配 v1Hash 的健康容器时直接复用而不重建。
+	rbResp, err := srv.RollbackDeployment(ctx, &apiv1.RollbackDeploymentReq{
+		ID:       dep.ID,
+		Revision: 1,
+	})
+	if err != nil {
+		t.Fatalf("RollbackDeployment to v1 failed: %v", err)
+	}
+	if rbResp.Deployment.CurrentRevision != 4 || rbResp.Deployment.SpecHash != v1Hash {
+		t.Fatalf("unexpected rollback deployment: rev=%d hash=%s (want 4, %s)",
+			rbResp.Deployment.CurrentRevision, rbResp.Deployment.SpecHash, v1Hash)
+	}
+	if len(rbResp.Deployment.Revisions) != 4 || len(rbResp.Deployment.Revisions) < 2 || len(rbResp.Deployment.Revisions) > 50 {
+		t.Fatalf("expected bounded Revisions within [2, 50] (4), got %d", len(rbResp.Deployment.Revisions))
+	}
+
+	// 人工将 1 个 V3 的 SpecHash 场景对照：缩小 Limit 至 2 后更新，确认历史严格截断到 2 条；
+	// 并在回滚到 v1Hash 之前模拟 1 个健康 V1 副本仍存活，验证直接复用而非重建。
+	srv.reconcileOnce()
+	afterRB := srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID})
+	var v1AfterRB domain.ContainerRecord
+	for _, c := range afterRB {
+		if c.DeploymentSpecHash == v1Hash {
+			v1AfterRB = c
+			break
+		}
+	}
+	if v1AfterRB.ID == "" {
+		t.Fatalf("expected rollback to spawn V1 replica")
+	}
+	reportContainerState(t, srv, v1AfterRB.NodeID, v1AfterRB, domain.ActualRunning, true, "")
+	// 再次更新到 V3 然后立刻回滚到 v1Hash，确认存活的健康 V1 被复用且未重复创建。
+	updReuse, err := srv.UpdateDeployment(ctx, &apiv1.UpdateDeploymentReq{
+		ID:                   dep.ID,
+		Template:             makeTmpl("web:v3"),
+		RevisionHistoryLimit: 2,
+	})
+	if err != nil {
+		t.Fatalf("UpdateDeployment reuse check failed: %v", err)
+	}
+	if len(updReuse.Deployment.Revisions) != 2 {
+		t.Fatalf("expected Revisions trimmed to 2, got %d", len(updReuse.Deployment.Revisions))
+	}
+	if _, err := srv.RollbackDeployment(ctx, &apiv1.RollbackDeploymentReq{ID: dep.ID, Revision: 4}); err != nil {
+		t.Fatalf("RollbackDeployment to rev 4 (v1Hash) failed: %v", err)
+	}
+	srv.reconcileOnce()
+	if _, err := srv.store.GetContainer(v1AfterRB.ID); err != nil {
+		t.Fatalf("expected healthy V1 replica %s reused across rollback, got err=%v", v1AfterRB.ID, err)
+	}
+}
+
+// TestDeploymentRecreateWaitsForTerminatingOldReplicas 验证 Recreate 策略严格等待所有旧版本容器
+// （包含已标记 DesiredDeleted 且仍处 ActualStopping 的在途副本）从存储彻底摘除后才新建新版本（Review Focus #4）。
+func TestDeploymentRecreateWaitsForTerminatingOldReplicas(t *testing.T) {
+	ctx := context.Background()
+	fakeNow := time.Date(2027, 1, 2, 12, 20, 0, 0, time.UTC)
+	srv := newWhiteBoxServer(t, &fakeNow)
+
+	for _, id := range []string{"r-1", "r-2"} {
+		if _, err := srv.RegisterNode(ctx, &apiv1.RegisterNodeReq{
+			NodeID:   id,
+			Address:  "127.0.0.1:0",
+			Capacity: domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4096},
+		}); err != nil {
+			t.Fatalf("RegisterNode(%s) failed: %v", id, err)
+		}
+	}
+
+	makeTmpl := func(img string) domain.ContainerSpec {
+		return domain.ContainerSpec{
+			Image:     img,
+			Resources: domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 256},
+		}
+	}
+
+	createResp, err := srv.CreateDeployment(ctx, &apiv1.CreateDeploymentReq{
+		Name:     "db",
+		Replicas: 2,
+		Strategy: domain.DeploymentStrategy{Type: domain.StrategyRecreate},
+		Template: makeTmpl("db:v1"),
+	})
+	if err != nil {
+		t.Fatalf("CreateDeployment failed: %v", err)
+	}
+	dep := createResp.Deployment
+	srv.reconcileOnce()
+	v1Ctrs := srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID})
+	if len(v1Ctrs) != 2 {
+		t.Fatalf("expected 2 V1 replicas, got %d", len(v1Ctrs))
+	}
+	for _, c := range v1Ctrs {
+		reportContainerState(t, srv, c.NodeID, c, domain.ActualRunning, true, "")
+	}
+
+	updResp, err := srv.UpdateDeployment(ctx, &apiv1.UpdateDeploymentReq{
+		ID:       dep.ID,
+		Template: makeTmpl("db:v2"),
+	})
+	if err != nil {
+		t.Fatalf("UpdateDeployment v2 failed: %v", err)
+	}
+	v2Hash := updResp.Deployment.SpecHash
+
+	// 首拍标记旧 V1 为 DesiredDeleted + ActualStopping，不创建 V2。
+	srv.reconcileOnce()
+	all := srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID})
+	if len(all) != 2 {
+		t.Fatalf("expected 2 terminating V1 replicas and 0 V2, got %d", len(all))
+	}
+	for _, c := range all {
+		if c.DeploymentSpecHash == v2Hash {
+			t.Fatalf("expected 0 V2 replicas while V1 terminating")
+		}
+		if c.DesiredState != domain.DesiredDeleted || c.ActualState != domain.ActualStopping {
+			t.Fatalf("expected V1 DesiredDeleted+ActualStopping, got %+v", c)
+		}
+	}
+
+	// 再执行一拍对账（旧 V1 仍在停止中）仍不得创建任何 V2；仅确认 1 个移除时仍需继续等待。
+	srv.reconcileOnce()
+	if got := len(srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID})); got != 2 {
+		t.Fatalf("expected still waiting for terminating V1, got %d containers", got)
+	}
+	if _, err := srv.Heartbeat(ctx, &apiv1.HeartbeatReq{NodeID: v1Ctrs[0].NodeID}); err != nil {
+		t.Fatalf("Heartbeat confirm V1[0] removed failed: %v", err)
+	}
+	srv.reconcileOnce()
+	for _, c := range srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID}) {
+		if c.DeploymentSpecHash == v2Hash {
+			t.Fatalf("expected 0 V2 replicas while second V1 still terminating")
+		}
+	}
+
+	// 第二个旧 V1 彻底摘除后，下一拍必须立刻创建并调度 2 个 V2 副本。
+	if _, err := srv.Heartbeat(ctx, &apiv1.HeartbeatReq{NodeID: v1Ctrs[1].NodeID}); err != nil {
+		t.Fatalf("Heartbeat confirm V1[1] removed failed: %v", err)
+	}
+	srv.reconcileOnce()
+	v2Ctrs := srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID})
+	if len(v2Ctrs) != 2 {
+		t.Fatalf("expected 2 V2 replicas after all V1 finalized, got %d", len(v2Ctrs))
+	}
+	for _, c := range v2Ctrs {
+		if c.DeploymentSpecHash != v2Hash || c.NodeID == "" {
+			t.Fatalf("expected scheduled V2 replica, got %+v", c)
+		}
+	}
+}
+
+// TestUpdateDeploymentLeaderStepDownDuringWakeupNoDuplicate 验证：
+// CreateDeployment / UpdateDeployment 在提交存储后若异步唤醒失败或瞬间失主，
+// 绝不得返回 FailedPrecondition+LeaderHint 诱导调用方重放造成重复 Revision（Review Focus #5）。
+func TestUpdateDeploymentLeaderStepDownDuringWakeupNoDuplicate(t *testing.T) {
+	ctx := context.Background()
+	srv := newWhiteBoxServer(t, nil)
+
+	wakeCalls := 0
+	srv.reconcileWakeFn = func() {
+		wakeCalls++
+		// 模拟提交后唤醒瞬间失主。
+		srv.mu.Lock()
+		srv.leaderActive = false
+		srv.mu.Unlock()
+	}
+
+	createResp, err := srv.CreateDeployment(ctx, &apiv1.CreateDeploymentReq{
+		IdempotencyKey: "k-stepdown",
+		Name:           "api",
+		Replicas:       1,
+		Strategy:       domain.DeploymentStrategy{Type: domain.StrategyRollingUpdate},
+		Template: domain.ContainerSpec{
+			Image:     "api:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 128, DiskMB: 64},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDeployment should succeed even if post-commit wakeup sees stepdown, got %v", err)
+	}
+	if createResp.Deployment.CurrentRevision != 1 || len(createResp.Deployment.Revisions) != 1 {
+		t.Fatalf("unexpected created deployment revision state: %+v", createResp.Deployment)
+	}
+
+	updResp, err := srv.UpdateDeployment(ctx, &apiv1.UpdateDeploymentReq{
+		ID: createResp.Deployment.ID,
+		Template: domain.ContainerSpec{
+			Image:     "api:v2",
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 128, DiskMB: 64},
+		},
+		ExpectedVersion: createResp.Deployment.Version,
+	})
+	if err != nil {
+		t.Fatalf("UpdateDeployment must not fail after commit on wakeup stepdown, got code=%s err=%v", status.Code(err), err)
+	}
+	if updResp.Deployment.CurrentRevision != 2 || len(updResp.Deployment.Revisions) != 2 {
+		t.Fatalf("expected single revision bump to 2, got rev=%d len=%d",
+			updResp.Deployment.CurrentRevision, len(updResp.Deployment.Revisions))
+	}
+	if wakeCalls != 2 {
+		t.Fatalf("expected 2 post-commit wake calls, got %d", wakeCalls)
+	}
+
+	stored, err := srv.store.GetDeployment(createResp.Deployment.ID)
+	if err != nil {
+		t.Fatalf("GetDeployment from store failed: %v", err)
+	}
+	if stored.CurrentRevision != 2 || len(stored.Revisions) != 2 {
+		t.Fatalf("expected no duplicate revisions persisted, got rev=%d len=%d",
+			stored.CurrentRevision, len(stored.Revisions))
+	}
+
+	// 顺带验证 ExpectedVersion 过期时返回 Aborted 且不递增版本。
+	if _, err := srv.UpdateDeployment(ctx, &apiv1.UpdateDeploymentReq{
+		ID: createResp.Deployment.ID,
+		Template: domain.ContainerSpec{
+			Image:     "api:v3",
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 128, DiskMB: 64},
+		},
+		ExpectedVersion: createResp.Deployment.Version,
+	}); status.Code(err) != codes.Aborted {
+		t.Fatalf("expected Aborted for stale ExpectedVersion, got %v", err)
+	}
 }
