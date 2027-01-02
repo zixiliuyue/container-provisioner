@@ -138,9 +138,10 @@ func PrepareContainerRootfs(containerDir, imageSource string) (string, error) {
 // 3. 对 rootfsDir 自绑定 MS_BIND|MS_REC，满足 pivot_root(2) 对 new_root 必须是独立挂载点的内核要求；
 // 4. 挂载独立 proc、只读 sysfs、干净 tmpfs /dev 及最小设备节点，并按需限制 /tmp 容量；
 // 5. 在 /tmp tmpfs 之后、pivot_root 之前，按无符号链接方式逐条 bind-mount 卷（只读卷追加 MS_REMOUNT|MS_RDONLY）；
-// 6. 调用 PivotRoot 切换根后 chdir("/") 并以 MNT_DETACH 卸载移除 /.pivot_old；
-// 7. 若 readOnlyRootfs 为 true，仅对 `/` 非递归 remount 只读，保留 /tmp tmpfs 与可写卷可写。
-func PivotRootAndMount(rootfsDir string, diskMB int64, mounts []PreparedMount, overlayOpts *OverlayMountConfig, readOnlyRootfs bool) error {
+// 6. 在 overlay 挂载完成且 pivot_root/readOnlyRootfs 冻结前直接写入 /etc/resolv.conf（绕开卷挂载的目录校验）；
+// 7. 调用 PivotRoot 切换根后 chdir("/") 并以 MNT_DETACH 卸载移除 /.pivot_old；
+// 8. 若 readOnlyRootfs 为 true，仅对 `/` 非递归 remount 只读，保留 /tmp tmpfs 与可写卷可写。
+func PivotRootAndMount(rootfsDir string, diskMB int64, mounts []PreparedMount, overlayOpts *OverlayMountConfig, readOnlyRootfs bool, resolvConfContent string) error {
 	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		return fmt.Errorf("remount / as private: %w", err)
 	}
@@ -271,6 +272,13 @@ func PivotRootAndMount(rootfsDir string, diskMB int64, mounts []PreparedMount, o
 		}
 	}
 
+	// /etc/resolv.conf 是普通文件，不能走 ResolveContainerMountTarget 的卷目录校验；
+	// 必须在 overlay 挂载之后写入（避免污染只读 lowerdir），且必须在 pivot_root 与 readOnlyRootfs 只读 remount 之前写入，
+	// 确保只读根文件系统容器也能拿到集群 DNS 配置。
+	if err := writeContainerResolvConf(absRoot, resolvConfContent); err != nil {
+		return fmt.Errorf("write container /etc/resolv.conf: %w", err)
+	}
+
 	putOld := filepath.Join(absRoot, ".pivot_old")
 	if err := os.MkdirAll(putOld, 0o700); err != nil {
 		return fmt.Errorf("create pivot old root dir: %w", err)
@@ -293,6 +301,88 @@ func PivotRootAndMount(rootfsDir string, diskMB int64, mounts []PreparedMount, o
 		if err := syscall.Mount("", "/", "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, ""); err != nil {
 			return fmt.Errorf("remount root / read-only: %w", err)
 		}
+	}
+	return nil
+}
+
+// writeContainerResolvConf 安全地在容器新根 absRoot 内写入 /etc/resolv.conf：
+//  1. 若 /etc 为符号链接则直接拒绝，防止路径逃逸覆盖宿主机配置；
+//  2. 若镜像自带的 /etc/resolv.conf 是悬空符号链接（常见于 systemd-resolved 基础镜像），
+//     先用 os.Remove 删除该链接再以 O_NOFOLLOW 创建普通 0644 文件，确保不会穿透写入容器外且非 root 进程可读。
+func writeContainerResolvConf(absRoot, content string) error {
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+	etcDir := filepath.Join(absRoot, "etc")
+	etcInfo, err := os.Lstat(etcDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("lstat %s: %w", etcDir, err)
+		}
+		if err := os.Mkdir(etcDir, 0o755); err != nil {
+			return fmt.Errorf("create %s: %w", etcDir, err)
+		}
+	} else {
+		if etcInfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write resolv.conf: %s must not be a symlink", etcDir)
+		}
+		if !etcInfo.IsDir() {
+			return fmt.Errorf("refusing to write resolv.conf: %s is not a directory", etcDir)
+		}
+	}
+
+	resolvPath := filepath.Join(etcDir, "resolv.conf")
+	resolvInfo, err := os.Lstat(resolvPath)
+	if err == nil {
+		if resolvInfo.Mode()&os.ModeSymlink != 0 {
+			if rmErr := os.Remove(resolvPath); rmErr != nil {
+				return fmt.Errorf("remove symlink %s: %w", resolvPath, rmErr)
+			}
+		} else if resolvInfo.IsDir() {
+			return fmt.Errorf("refusing to overwrite directory %s", resolvPath)
+		} else if !resolvInfo.Mode().IsRegular() {
+			// 拒绝 FIFO/设备节点/Unix socket，防止 OpenFile(O_WRONLY) 永久阻塞容器 init 或误写设备节点。
+			return fmt.Errorf("refusing to overwrite non-regular file %s (mode=%v)", resolvPath, resolvInfo.Mode())
+		} else if st, ok := resolvInfo.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+			// 拒绝多硬链接文件，防止 VFS 等共享 inode 场景下 O_TRUNC 截断宿主或其他镜像层文件。
+			return fmt.Errorf("refusing to overwrite hardlinked %s (nlink=%d)", resolvPath, st.Nlink)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("lstat %s: %w", resolvPath, err)
+	}
+
+	// 不在 OpenFile 传入 os.O_TRUNC，避免 TOCTOU 窗口内文件被替换为多硬链接时在 f.Stat() 校验前截断共享 inode；
+	// 附加 O_NONBLOCK 防止 Lstat 与 OpenFile 之间被替换为 FIFO 后阻塞 init。
+	f, err := os.OpenFile(resolvPath, os.O_WRONLY|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", resolvPath, err)
+	}
+	if fi, err := f.Stat(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("stat opened %s: %w", resolvPath, err)
+	} else if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return fmt.Errorf("refusing to write non-regular file %s (mode=%v)", resolvPath, fi.Mode())
+	} else if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+		_ = f.Close()
+		return fmt.Errorf("refusing to write hardlinked %s (nlink=%d)", resolvPath, st.Nlink)
+	}
+	// 确认已打开 FD 为单链接普通文件后再截断至 0 字节，防止短内容覆盖长内容时残留旧尾字节。
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("truncate %s: %w", resolvPath, err)
+	}
+	if _, err := io.WriteString(f, content); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write %s: %w", resolvPath, err)
+	}
+	// 显式修正权限为 0644，防止进程 umask 收紧读权限导致容器内非 root 用户无法解析 DNS。
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("chmod %s: %w", resolvPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", resolvPath, err)
 	}
 	return nil
 }

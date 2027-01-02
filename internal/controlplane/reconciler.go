@@ -81,13 +81,14 @@ func (s *Server) reconcileOnce() {
 	s.reconcileOnceWithContext(s.currentLeaderContext())
 }
 
-// reconcileOnceWithContext 执行一轮确定性 5 步串行化对账：
+// reconcileOnceWithContext 执行一轮确定性 6 步串行化对账：
 //  1. 探测租约超时节点（尊重切主宽限窗口）并置为 NodeUnreachable，释放其 DesiredRunning 容器及终结 DesiredDeleted 容器；
 //     并对已经处于 Unreachable/Offline 的节点执行幂等清理，修补并发 AssignContainer 或控制面重启留下的孤儿分配；
 //  2. 评估节点 NoExecute 污点对在运行容器的驱逐与宽限截止时间（reconcileNoExecuteTaintsLocked）；
 //  3. 终结所属节点已消失或不可达的 DesiredDeleted 墓碑；
 //  4. 执行 Deployment 声明式控制器对账（级联删除、暂停、Recreate/RollingUpdate 扩缩与状态回写）；
-//  5. 唤醒队列中 DesiredRunning && ActualPending 的容器执行调度（不触碰 Stopped/Failed）。
+//  5. 唤醒队列中 DesiredRunning && ActualPending 的容器执行调度（不触碰 Stopped/Failed）；
+//  6. 执行 Service/Endpoints 对账（删除收尾清理与按容器就绪态实时摘流）。
 func (s *Server) reconcileOnceWithContext(ctx context.Context) {
 	s.reconcileMu.Lock()
 	defer s.reconcileMu.Unlock()
@@ -171,6 +172,11 @@ func (s *Server) reconcileOnceWithContext(ctx context.Context) {
 		return
 	}
 	s.schedulePendingBestEffort()
+
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	s.reconcileServicesLocked(ctx)
 }
 
 // releaseNodeContainers 释放指定节点上活跃的 DesiredRunning 容器回 Pending 以触发重调度；
@@ -199,6 +205,7 @@ func (s *Server) releaseNodeContainers(nodeID, reason string, finalizeDeleted bo
 			cur.ActualState = domain.ActualPending
 			cur.NodeID = ""
 			cur.AssignedPorts = nil
+			cur.IPAddress = ""
 			cur.Pid = 0
 			cur.Ready = false
 			cur.ProbeMessage = ""

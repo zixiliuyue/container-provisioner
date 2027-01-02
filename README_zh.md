@@ -344,7 +344,43 @@ curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_namespace'
 核心参数与语义：
 - `rail-master`：`-rbac-enabled`（默认 `false`；启用后 fail-closed 要求同时配置 `-tls-ca`、`-tls-cert`、`-tls-key`）与 `-rbac-admins`（逗号分隔初始集群管理员证书 `CN` 白名单，拒绝空片段）。
 - `railctl`：新增 `-n`/`-namespace` 作用域参数，以及 `ns`（`create`、`get`、`list`、`update-quota`、`delete`）、`role`（`apply`、`get`、`list`、`delete`、`-cluster`、`-include-cluster`）、`rolebinding`（`apply`、`get`、`list`、`delete`、`-n`、`-cluster`、`-role`、`-role-cluster`、`-subject`、`-include-cluster`）。
-- 鉴权语义：`Principal` 严格取自已验签证书链 `VerifiedChains[0][0]`（`CN` 为用户、`O` 为组、`OU` 为角色）；启用 RBAC 后 `ControlPlaneService` 全部 38 个 RPC 默认拒绝；`DeleteNamespace` 拒绝删除 `default` 或非空命名空间（`FailedPrecondition`）；拒绝事件按 10s 窗口节流并以空 `Namespace`（集群级审计作用域）写入 `RBACDenied`。完整规范见 [docs/architecture.md](docs/architecture.md) §12。
+- 鉴权语义：`Principal` 严格取自已验签证书链 `VerifiedChains[0][0]`（`CN` 为用户、`O` 为组、`OU` 为角色）；启用 RBAC 后 `ControlPlaneService` 全部 44 个 RPC（41 个 Unary + 3 个流式，含 Phase 9 新增 6 个 Service/Endpoints RPC）默认拒绝；`DeleteNamespace` 拒绝删除 `default` 或非空命名空间（`FailedPrecondition`）；拒绝事件按 10s 窗口节流并以空 `Namespace`（集群级审计作用域）写入 `RBACDenied`。完整规范见 [docs/architecture.md](docs/architecture.md) §12。
+
+### 5.2.4 Phase 9 跨节点服务发现、Cluster DNS 与 L4 代理
+
+```bash
+# 控制面启动：自定义 Service ClusterIP 网段（默认 10.96.0.0/16，IPv4 前缀 [8, 29]）
+./bin/rail-master -node-id master-1 -peers "$PEERS" -listen 127.0.0.1:9091 -data-dir /tmp/rail-m1 \
+  -service-cidr 10.97.0.0/24
+
+# 节点 Agent 启动：启用本地 Cluster DNS（UDP/TCP）与四层 L4 ServiceProxy
+./bin/rail-agent -node-id agent-1 -master "$MASTERS" -driver linux \
+  -dns-enabled -dns-listen 10.88.0.1:53 -dns-upstreams 8.8.8.8,1.1.1.1 -dns-cluster-domain cluster.local \
+  -service-proxy-enabled
+
+# 通过 railctl svc（别名 service）管理 ClusterIP / Headless Service 与实时 Endpoints
+./bin/railctl -master "$MASTERS" svc create -n team-a -name api -port http:80:8080/tcp -selector app=api
+./bin/railctl -master "$MASTERS" svc create -n team-a -name db -port pg:5432/tcp -cluster-ip None -selector app=db
+./bin/railctl -master "$MASTERS" svc list -n team-a -output table
+./bin/railctl -master "$MASTERS" svc endpoints -n team-a api -output table
+./bin/railctl -master "$MASTERS" svc update -n team-a api -session-affinity ClientIP -expected-version 1
+./bin/railctl -master "$MASTERS" svc update -n team-a api -selector ""   # 清空选择器并摘除 Ready 端点
+./bin/railctl -master "$MASTERS" svc delete -n team-a api
+
+# 只读 Web 看板与 Prometheus 服务发现指标（Leader 与已复制 Follower 均可用）
+curl -s "http://127.0.0.1:8081/api/v1/overview?namespace=team-a"
+curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_service'
+```
+
+关键参数与语义说明：
+- `rail-master`：`-service-cidr`（默认 `10.96.0.0/16`，启动期调用 `domain.ValidateServiceCIDR` fail-closed 拦截过小前缀或 IPv6）。
+- `rail-agent`：
+  - `-dns-enabled`（默认 `false`）：启用纯 Go UDP/TCP Cluster DNS；集群根域内未命中权威返回 `NXDOMAIN` 且不泄漏上游；
+  - `-dns-listen`（启用且留空时默认 `10.88.0.1:53`）、`-dns-upstreams`（逗号分隔上游 DNS）、`-dns-cluster-domain`（默认 `cluster.local`）；
+  - `-service-proxy-enabled`（默认 `false`）、`-service-proxy-listen-host`（可选监听 IP 覆盖）；在 `-driver=linux` 且未设置 `-service-proxy-listen-host` 时自动挂载 `linux.NewNetlinkVIPManager("lo")` 将 `<ClusterIP>/32` 幂等绑定/摘除至 `lo`；非 `linux` 驱动（`sim`/`proc`）或非特权环境需显式配置 `-service-proxy-listen-host` 或外部预置宿主机 VIP（否则启动日志输出告警）；
+  - 使用 `-driver=linux` 时，`buildLinuxConfig` 自动将 `-dns-listen` 的单播 IP 写入容器 `/etc/resolv.conf`（`0.0.0.0`/`::`/空 host 回退至网桥网关 IP），仅在 `-dns-enabled=true` 时透传上游 DNS，并按 `-dns-cluster-domain` 写入 `search <ns>.svc.<clusterDomain> svc.<clusterDomain> <clusterDomain>`。
+- **`railctl svc` 参数语义**：`create` 端口支持 `[name:]port[:targetPort][/tcp|udp]`（可重复或逗号分隔），未传 `-idempotency-key` 时自动生成 UUIDv4 并拦截 `dep:`/`ns:`/`svc:` 保留前缀；`update` 仅在显式传入 `-expected-version > 0` 时允许 `LeaderPool` 切主重试；`-selector ""` 经无 `omitempty` 的 `json:"selector"` 序列化为 `{}` 以清空既有选择器（未传 `-selector` 时序列化为 `null` 保持不变）。
+- **Prometheus 指标**：`/metrics` 导出 `rail_services_total` 与 `rail_service_endpoints_ready{service_id,namespace,name}`（Headless 或尚无 Endpoints 的 Service 稳定输出 `0`）。完整架构见 [docs/architecture.md](docs/architecture.md) §13。
 
 ### 5.3 混沌验收测试套件
 

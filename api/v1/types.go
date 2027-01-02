@@ -9,10 +9,11 @@ import (
 // 本文件定义与 api/proto/v1/provisioner.proto 一一对应的强类型 Go 消息结构体。
 // 直接复用 internal/domain 的核心类型可消除冗余 DTO 转换层，并保证 JSON 线上契约与持久化字段口径一致。
 
-// ContainerAssignment 表示控制面向节点下发的容器期望分配，包含用于脑裂围栏的 Epoch。
+// ContainerAssignment 表示控制面向节点下发的容器期望分配，包含用于脑裂围栏的 Epoch 及可选所属命名空间。
 type ContainerAssignment struct {
 	ContainerID string               `json:"container_id"`
 	Epoch       uint64               `json:"epoch"`
+	Namespace   string               `json:"namespace,omitempty"`
 	Spec        domain.ContainerSpec `json:"spec"`
 }
 
@@ -175,17 +176,31 @@ type RegisterNodeResp struct {
 }
 
 // HeartbeatReq 节点定期心跳请求，携带当前节点所知全部容器状态上报与待确认的关键事件批次。
+// KnownServicesRevision 上报节点本地已同步的服务目录版本号，使控制面仅在目录有变更时才下发快照，避免无效全量载荷。
 type HeartbeatReq struct {
-	NodeID     string                  `json:"node_id"`
-	Containers []ContainerStatusReport `json:"containers,omitempty"`
-	Events     []AgentEvent            `json:"events,omitempty"`
+	NodeID                string                  `json:"node_id"`
+	Containers            []ContainerStatusReport `json:"containers,omitempty"`
+	Events                []AgentEvent            `json:"events,omitempty"`
+	KnownServicesRevision uint64                  `json:"known_services_revision,omitempty"`
+}
+
+// ServiceEndpointsSnapshot 将单个 Service 及其已计算出的就绪后端地址与 EndpointsVersion 打包，
+// 保证节点数据面（ClusterIP NAT/代理）与本机 DNS 在单次心跳内原子接收一致的服务视图。
+type ServiceEndpointsSnapshot struct {
+	Service          domain.ServiceRecord     `json:"service"`
+	ReadyAddresses   []domain.EndpointAddress `json:"ready_addresses"`
+	EndpointsVersion uint64                   `json:"endpoints_version"`
 }
 
 // HeartbeatResp 心跳响应返回最新期望分配列表、需强制清理的围栏指令以及续期后的租约截止时间。
+// 当服务端服务目录版本高于节点 KnownServicesRevision 时，随本次响应下发 ServicesRevision 与全量 ClusterServices 快照；
+// 若版本未变化则省略 ClusterServices（omitempty），将稳态心跳带宽开销降至最低。
 type HeartbeatResp struct {
-	DesiredAssignments []ContainerAssignment `json:"desired_assignments,omitempty"`
-	FenceStops         []FenceStop           `json:"fence_stops,omitempty"`
-	LeaseExpiresAt     time.Time             `json:"lease_expires_at"`
+	DesiredAssignments []ContainerAssignment      `json:"desired_assignments,omitempty"`
+	FenceStops         []FenceStop                `json:"fence_stops,omitempty"`
+	LeaseExpiresAt     time.Time                  `json:"lease_expires_at"`
+	ServicesRevision   uint64                     `json:"services_revision,omitempty"`
+	ClusterServices    []ServiceEndpointsSnapshot `json:"cluster_services,omitempty"`
 }
 
 // DeregisterNodeReq 节点优雅退出时上报下线的请求。
@@ -565,4 +580,69 @@ type DeleteRoleBindingReq struct {
 	ID               string `json:"id"`
 	Namespace        string `json:"namespace,omitempty"`
 	IsClusterBinding bool   `json:"is_cluster_binding,omitempty"`
+}
+
+// CreateServiceReq 创建 Service 请求；IdempotencyKey 非空时允许 LeaderPool 在 Unavailable 下安全重试，
+// 防止网络超时重试在旧 Leader 已提交后造成重复 ClusterIP 分配或冲突。
+// ClusterIP 为空时由控制面从 ServiceCIDR 自动分配，显式传入 "None" 则创建 Headless Service。
+type CreateServiceReq struct {
+	IdempotencyKey  string               `json:"idempotency_key,omitempty"`
+	Namespace       string               `json:"namespace,omitempty"`
+	Name            string               `json:"name"`
+	ClusterIP       string               `json:"cluster_ip,omitempty"`
+	Ports           []domain.ServicePort `json:"ports"`
+	Selector        map[string]string    `json:"selector,omitempty"`
+	SessionAffinity string               `json:"session_affinity,omitempty"`
+}
+
+// ServiceResp 返回单个 Service 记录；Replayed 不带 omitempty，以显式区分首次创建与幂等重放。
+type ServiceResp struct {
+	Service  domain.ServiceRecord `json:"service"`
+	Replayed bool                 `json:"replayed"`
+}
+
+// GetServiceReq 按 ID 或 Name 查询单个 Service 详情；Namespace 为空时按 default 归一化。
+type GetServiceReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+}
+
+// ListServicesReq 查询 Service 列表请求；Namespace 非空时按租户过滤，为空时按服务端约定范围查询。
+type ListServicesReq struct {
+	Namespace string `json:"namespace,omitempty"`
+}
+
+// ListServicesResp 返回 Service 列表。
+type ListServicesResp struct {
+	Services []domain.ServiceRecord `json:"services,omitempty"`
+}
+
+// UpdateServiceReq 更新 Service 端口、标签选择器或会话亲和性配置；
+// ExpectedVersion > 0 时启用 CAS 版本锁，此时 LeaderPool 可在 Unavailable 后安全重试而不会覆盖并发变更。
+// Selector 不带 omitempty：nil 会序列化为 JSON null（控制面视为保留原选择器），
+// 而显式空 map{} 会序列化为 JSON {}（触发清空既有选择器语义，避免被 omitempty 静默剥离）。
+type UpdateServiceReq struct {
+	Namespace       string               `json:"namespace,omitempty"`
+	ID              string               `json:"id"`
+	Ports           []domain.ServicePort `json:"ports,omitempty"`
+	Selector        map[string]string    `json:"selector"`
+	SessionAffinity string               `json:"session_affinity,omitempty"`
+	ExpectedVersion uint64               `json:"expected_version,omitempty"`
+}
+
+// DeleteServiceReq 标记 Service 进入删除收敛流程，释放 ClusterIP 并从数据面/DNS 移除路由。
+type DeleteServiceReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+}
+
+// GetEndpointsReq 按 Service ID（或 Name）查询其当前对账出的后端端点快照。
+type GetEndpointsReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ServiceID string `json:"service_id"`
+}
+
+// EndpointsResp 返回单个 Service 对应的 EndpointsRecord 快照。
+type EndpointsResp struct {
+	Endpoints domain.EndpointsRecord `json:"endpoints"`
 }

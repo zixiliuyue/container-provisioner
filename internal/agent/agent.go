@@ -54,11 +54,14 @@ type Config struct {
 	ServerTLS      *tlsx.Config
 	ClientTLS      *tlsx.Config
 	Dialer         apiv1.LeaderDialFunc
+	DNS            *DNSConfig
+	ServiceProxy   *ServiceProxyConfig
 }
 
 // managedContainer 记录 Agent 本地纳管的单个容器运行态、Epoch 围栏与指数退避重试上下文。
 type managedContainer struct {
 	ID                string
+	Namespace         string
 	Epoch             uint64
 	Spec              domain.ContainerSpec
 	State             domain.ActualState // 仅取 Starting/Running/Stopping/Stopped/Failed，严禁向控制面上报 Pending
@@ -99,12 +102,18 @@ type pendingHeartbeat struct {
 
 // Agent 管理单机容器生命周期、向控制面注册与续租心跳、执行 Fence 清理以及本地指数退避重启。
 type Agent struct {
-	cfg Config
-	drv runtime.RuntimeDriver
+	cfg       Config
+	drv       runtime.RuntimeDriver
+	dnsServer *DNSServer
+	svcProxy  *ServiceProxy
 
 	// 锁序约定：reconcileMu -> mu。所有对 drv 的变更与对账必须持有 reconcileMu，
 	// 而 mu 仅用于保护内存字段读写，严禁在持有 mu 期间执行 gRPC 或 RuntimeDriver I/O。
 	reconcileMu sync.Mutex
+
+	// knownServicesRev 仅由 heartbeatOnce 与 applyServicesSnapshot 原子读写，独立于 reconcileMu/mu，
+	// 确保慢镜像拉取或容器 Stop 期间仍能即时同步集群 Service/Endpoints 快照。
+	knownServicesRev atomic.Uint64
 
 	mu                   sync.Mutex
 	advertiseAddr        string
@@ -178,14 +187,56 @@ func New(cfg Config, drv runtime.RuntimeDriver) (*Agent, error) {
 		cfg.ServerOpts = append([]grpc.ServerOption(nil), cfg.ServerOpts...)
 	}
 
+	var dnsSrv *DNSServer
+	if cfg.DNS != nil {
+		dnsCfg := *cfg.DNS
+		if len(cfg.DNS.UpstreamServers) > 0 {
+			dnsCfg.UpstreamServers = append([]string(nil), cfg.DNS.UpstreamServers...)
+		}
+		cfg.DNS = &dnsCfg
+		if dnsCfg.Enabled {
+			dnsSrv, err = NewDNSServer(dnsCfg)
+			if err != nil {
+				return nil, fmt.Errorf("agent init dns server: %w", err)
+			}
+		}
+	}
+
+	var svcProxy *ServiceProxy
+	if cfg.ServiceProxy != nil {
+		proxyCfg := *cfg.ServiceProxy
+		if proxyCfg.NodeID == "" {
+			proxyCfg.NodeID = cfg.NodeID
+		}
+		cfg.ServiceProxy = &proxyCfg
+		if proxyCfg.Enabled {
+			svcProxy, err = NewServiceProxy(proxyCfg)
+			if err != nil {
+				return nil, fmt.Errorf("agent init service proxy: %w", err)
+			}
+		}
+	}
+
 	return &Agent{
 		cfg:               cfg,
 		drv:               drv,
+		dnsServer:         dnsSrv,
+		svcProxy:          svcProxy,
 		advertiseAddr:     cfg.AdvertiseAddr,
 		managed:           make(map[string]*managedContainer),
 		removedAfterStart: make(map[string]stopFence),
 		wakeCh:            make(chan struct{}, 1),
 	}, nil
+}
+
+// DNSServer 返回 Agent 持有的可选 Cluster DNS 服务实例（未启用时返回 nil），指针在构造后不可变故并发安全。
+func (a *Agent) DNSServer() *DNSServer {
+	return a.dnsServer
+}
+
+// ServiceProxy 返回 Agent 持有的可选 L4 ServiceProxy 实例（未启用时返回 nil），指针在构造后不可变故并发安全。
+func (a *Agent) ServiceProxy() *ServiceProxy {
+	return a.svcProxy
 }
 
 // RegisterOnGRPC 将 NodeAgentService 服务端实现注册到外部提供的 gRPC Server 上（便于 bufconn 测试或宿主复用）。
@@ -253,6 +304,19 @@ func (a *Agent) Run(ctx context.Context) error {
 		return nil
 	}
 
+	stopServiceDataPlane := func() {
+		if a.svcProxy != nil {
+			if err := a.svcProxy.Stop(); err != nil {
+				log.Printf("agent[%s]: service proxy stop error: %v", a.cfg.NodeID, err)
+			}
+		}
+		if a.dnsServer != nil {
+			if err := a.dnsServer.Stop(); err != nil {
+				log.Printf("agent[%s]: dns server stop error: %v", a.cfg.NodeID, err)
+			}
+		}
+	}
+
 	pool, err := apiv1.NewLeaderPool(a.cfg.MasterAddrs, a.cfg.ClientTLS, a.cfg.DialOpts, a.cfg.Dialer)
 	if err != nil {
 		a.markStopping()
@@ -262,6 +326,32 @@ func (a *Agent) Run(ctx context.Context) error {
 			return nil
 		}
 		return fmt.Errorf("agent init leader pool %v: %w", a.cfg.MasterAddrs, err)
+	}
+
+	if a.dnsServer != nil {
+		if err := a.dnsServer.Start(ctx); err != nil {
+			a.markStopping()
+			stopInternalGRPC()
+			a.stopAllManaged()
+			_ = pool.Close()
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("agent start dns server: %w", err)
+		}
+	}
+	if a.svcProxy != nil {
+		if err := a.svcProxy.Start(ctx); err != nil {
+			a.markStopping()
+			stopInternalGRPC()
+			a.stopAllManaged()
+			stopServiceDataPlane()
+			_ = pool.Close()
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("agent start service proxy: %w", err)
+		}
 	}
 
 	log.Printf("agent[%s]: started (masters=%v, advertise=%s, driver=%s)",
@@ -337,12 +427,15 @@ loop:
 	}
 
 	// 优雅退出顺序：先置 stopping -> 关闭入站 gRPC 阻止新 Dispatch/StreamLogs ->
-	// 取消并等待 reconcileWorker 退出 -> 并发停止全部托管容器 -> best-effort DeregisterNode -> 关闭连接池。
+	// 取消并等待 reconcileWorker 退出 -> 并发停止全部托管容器 ->
+	// 再停止 ServiceProxy 与 DNSServer（确保运行中容器退场前仍可访问 DNS/VIP）->
+	// best-effort DeregisterNode -> 关闭连接池。
 	a.markStopping()
 	stopInternalGRPC()
 	workerCancel()
 	<-workerDone
 	a.stopAllManaged()
+	stopServiceDataPlane()
 	a.deregisterBestEffort(pool)
 	_ = pool.Close()
 	log.Printf("agent[%s]: stopped gracefully", a.cfg.NodeID)
@@ -464,6 +557,7 @@ func (a *Agent) heartbeatOnce(ctx context.Context, pool *apiv1.LeaderPool) error
 	}
 
 	var resp *apiv1.HeartbeatResp
+	knownRev := a.knownServicesRev.Load()
 	err := pool.Invoke(ctx, true, func(callCtx context.Context, cc *grpc.ClientConn, setHeaderTrailer func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
 		// 心跳携稳定 AgentEvent.ID 且服务端按 ID 去重，允许切主期间跨候选重试。
 		rpcCtx, cancel := context.WithTimeout(callCtx, defaultRPCTimeout)
@@ -471,9 +565,10 @@ func (a *Agent) heartbeatOnce(ctx context.Context, pool *apiv1.LeaderPool) error
 		var header, trailer metadata.MD
 		var rpcErr error
 		resp, rpcErr = apiv1.NewAgentControlServiceClient(cc).Heartbeat(rpcCtx, &apiv1.HeartbeatReq{
-			NodeID:     a.cfg.NodeID,
-			Containers: reports,
-			Events:     events,
+			NodeID:                a.cfg.NodeID,
+			Containers:            reports,
+			Events:                events,
+			KnownServicesRevision: knownRev,
 		}, setHeaderTrailer(&header, &trailer)...)
 		return rpcErr
 	})
@@ -491,8 +586,29 @@ func (a *Agent) heartbeatOnce(ctx context.Context, pool *apiv1.LeaderPool) error
 	if ctx.Err() != nil || a.isStopping() {
 		return ctx.Err()
 	}
+	// 在 reconcileMu 与 a.mu 锁外直接同步服务目录快照至本机 DNS 与 ServiceProxy，
+	// 避免慢镜像拉取或容器停机阻塞服务发现与故障端点摘除。
+	a.applyServicesSnapshot(resp)
 	a.enqueuePendingHeartbeat(resp, hbSeq)
 	return nil
+}
+
+// applyServicesSnapshot 在完全不持有 reconcileMu/mu 的前提下原子推送集群服务快照。
+// 即使 ClusterServices 为空（如最后一个 Service 被删除），只要 ServicesRevision 推进或携带了显式切片即触发更新。
+func (a *Agent) applyServicesSnapshot(resp *apiv1.HeartbeatResp) {
+	if resp == nil || resp.ServicesRevision == 0 {
+		return
+	}
+	prevRev := a.knownServicesRev.Load()
+	if resp.ServicesRevision != prevRev || resp.ClusterServices != nil {
+		if a.dnsServer != nil {
+			a.dnsServer.UpdateSnapshot(resp.ServicesRevision, resp.ClusterServices)
+		}
+		if a.svcProxy != nil {
+			a.svcProxy.UpdateSnapshot(resp.ServicesRevision, resp.ClusterServices)
+		}
+		a.knownServicesRev.Store(resp.ServicesRevision)
+	}
 }
 
 type runningTarget struct {
@@ -961,10 +1077,11 @@ func (a *Agent) startNewAssignmentLocked(ctx context.Context, assign apiv1.Conta
 	}
 
 	entry := &managedContainer{
-		ID:    assign.ContainerID,
-		Epoch: assign.Epoch,
-		Spec:  assign.Spec.Normalized(),
-		State: domain.ActualStarting,
+		ID:        assign.ContainerID,
+		Namespace: domain.NormalizeNamespace(assign.Namespace),
+		Epoch:     assign.Epoch,
+		Spec:      assign.Spec.Normalized(),
+		State:     domain.ActualStarting,
 	}
 	a.mu.Lock()
 	entry.mutationSeq = a.nextSeqLocked()
@@ -1125,6 +1242,7 @@ func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContain
 	a.mu.Lock()
 	spec := runtime.ContainerSpec{
 		ID:        entry.ID,
+		Namespace: domain.NormalizeNamespace(entry.Namespace),
 		Epoch:     entry.Epoch,
 		Image:     entry.Spec.Image,
 		Command:   append([]string(nil), entry.Spec.Command...),

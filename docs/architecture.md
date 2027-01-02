@@ -381,9 +381,9 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 - **跨租户同名隔离查询**：`GetDeploymentInNamespace(namespace, idOrName)`、`ListDeploymentsFiltered(DeploymentFilter)` 与 `ContainerFilter.Namespace` 保障不同命名空间内同名 Deployment/容器完全隔离共存，避免按名称查询误撞 `default` 或他租户对象。
 - **命名空间删除守卫、局部 RBAC 级联清理与原子 CAS**：`OpFinalizeDeleteNamespace` / `FinalizeDeleteNamespace(name, expectedVersion)` 严禁删除 `default`（返回 `ErrCannotDeleteDefaultNamespace`）；若目标命名空间仍存在未终结删除的容器或 Deployment，拒绝删除并返回 `ErrNamespaceNotEmpty`（控制面映射为 `codes.FailedPrecondition`）；清空后物理移除该命名空间并级联清理其局部 `Role`/`RoleBinding`，同时保留集群级 `ClusterRole`/`ClusterRoleBinding`。`ApplyRole`/`ApplyRoleBinding` 在 `StateEngine` 层执行原子的 `ExpectedVersion` CAS 校验（消除并发删除后静默按 `Version=1` 复活及 Raft 切主竞态）。
 
-### 12.3 mTLS Principal 提取、38-RPC Fail-Closed RBAC 与审计节流 (`internal/tlsx`, `internal/controlplane`)
+### 12.3 mTLS Principal 提取、44-RPC Fail-Closed RBAC 与审计节流 (`internal/tlsx`, `internal/controlplane`)
 - **`tlsx.ExtractPrincipal(ctx)`**：严格复用 `PeerCert(ctx)`，仅读取经 CA 链校验的 `VerifiedChains[0][0]`（绝不回退未验签 `PeerCertificates`），提取并裁剪去重 `CN` -> `Principal.Name`、`O` -> `Principal.Groups`、`OU` -> `Principal.OUs`；三者皆空返回 `false`。
-- **`ControlPlaneService` 38-RPC 默认拒绝鉴权**：`ControlPlaneService` 共 38 个 RPC（35 个 Unary + 3 个流式：`StreamContainerLogs`、`StreamEvents`、`ExecContainer`）。启用 `-rbac-enabled` 后，`authorizeRequest` 按 fail-closed 语义校验：
+- **`ControlPlaneService` 44-RPC 默认拒绝鉴权**：`ControlPlaneService` 共 44 个 RPC（41 个 Unary + 3 个流式：`StreamContainerLogs`、`StreamEvents`、`ExecContainer`，含 Phase 9 新增的 6 个服务发现 RPC）。启用 `-rbac-enabled` 后，`authorizeRequest` 按 fail-closed 语义校验：
   - 缺失已验证 Principal 返回 `codes.Unauthenticated`；
   - `OU=master` 内部证书与 `-rbac-admins` 指定的 `BootstrapClusterAdmins`（CN 白名单）直接放行；
   - 其余主体经 `domain.Authorize` 校验命名空间/集群级 `Role`/`RoleBinding`，未授权返回 `codes.PermissionDenied`，并保证 `ExecContainer`/`StreamContainerLogs` 拒绝请求绝不穿透到目标 Agent。
@@ -404,3 +404,60 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
   - 可选接口 `NamespaceInspector { ListNamespaces() []domain.NamespaceRecord }` 由 `ControlPlaneAdapter` 委托 `SnapshotNamespaces()`，Follower 节点同样可直接展示已复制的命名空间与配额视图。
   - `/api/v1/overview?namespace=<ns>` 对 `deployments`、`containers`、`stats` 与 `events` 执行命名空间筛选（`nodes` 与 `namespaces` 维持集群全量视图以支撑前端筛选下拉框）；`/api/v1/events` 支持精确 `namespace=` 过滤。
   - `/metrics` 新增 6 项 `gauge`：`rail_namespaces_total`、`rail_namespace_containers_total`、`rail_namespace_deployments_total`、`rail_namespace_quota_cpu_millis`、`rail_namespace_quota_memory_mb`、`rail_namespace_quota_max_containers`。
+
+---
+
+## 13. Phase 9：跨节点服务发现、内部 DNS 与 L4 VIP/代理流量面
+
+### 13.1 领域模型与校验原语 (`internal/domain/service.go`, `rbac.go`)
+- **常量契约**：`DefaultServiceCIDR = "10.96.0.0/16"`、`ClusterIPNone = "None"`（Headless Service）、`SessionAffinityNone = "None"`、`SessionAffinityClientIP = "ClientIP"`、`ClusterDomain = "cluster.local"`。
+- **核心记录**：
+  - `ServicePort`（`Name`、`Protocol`、`Port`、`TargetPort`）：`TargetPort == 0` 在归一化时回填为 `Port`；协议仅允许 `tcp`/`udp`（缺省 `tcp`）；非空 `Name` 遵循 DNS-1123 且同 Service 内唯一以支撑 SRV 解析。
+  - `ServiceRecord`（`ID`、`Namespace`、`Name`、`ClusterIP`、`Ports`、`Selector`、`SessionAffinity`、`Deleting`、`Version`）：`Selector` 为空时不自动匹配集群内全部容器（`MatchServiceSelector` 强制返回 `false`）。
+  - `EndpointAddress`（`ContainerID`、`NodeID`、`PodIP`、`HostIP`、`HostPort`、`TargetPort`）与 `EndpointsRecord`（`ServiceID`、`Namespace`、`Name`、`ReadyAddresses`、`NotReadyAddresses`、`Version`）。
+- **网段与端口校验**：`ValidateServiceCIDR` 仅接受前缀长度在 `[8, 29]` 内的 IPv4 CIDR（排除 `.0`、`.1` 及广播地址后保留可用主机位）；`ResolveContainerHostPort` 按容器已分配端口映射解析 `(TargetPort, Protocol) -> HostPort`。
+- **RBAC 资源常量**：新增 `ResourceServices = "services"` 与 `ResourceEndpoints = "endpoints"`。
+
+### 13.2 存储层持久化与确定性 ClusterIP IPAM (`internal/store`)
+- **可配网段与启动期 Fail-Closed**：`StoreConfig.ServiceCIDR` 与 `RaftStoreConfig.ServiceCIDR` 透传至 `NewStateEngineWithConfig`，在创建 WAL/Raft 目录前即完成 CIDR 校验（空串回落 `DefaultServiceCIDR`）。
+- **确定性 ClusterIP IPAM**：在 `[2, totalHosts-2]` 主机偏移范围内按序分配（跳过 `.0` 网络地址、`.1` 网关/保留地址及广播地址）；Headless（`ClusterIP == "None"`）不占 IP；`Deleting` 期间继续锁定原 IP，直至 `FinalizeDeleteService` 释放 IP、级联删除 `EndpointsRecord` 并按序墓碑化幂等键。
+- **命名空间分桶幂等隔离与守卫**：保留前缀扩展为 `"dep:"`、`"ns:"`、`"svc:"`；非 `default` 命名空间隔离为 `"ns:<ns>:svc:<key>"`；`UpdateService` 严格锁定 `ID`/`Namespace`/`Name`/`ClusterIP` 不可变并校验 CAS 版本；`prepareFinalizeDeleteNamespace` 拦截仍含活跃 Service 的命名空间删除；`prepareUpdateContainer` 在进入 `Pending`/`Stopped`/`Failed` 时清空旧 `IPAddress`；`StateSnapshot` 兼容 Phase 1~8 遗留快照并按字典序确定性重建索引。
+
+### 13.3 线协议、`UpdateServiceReq.Selector` 契约与 `LeaderPool` 重试 (`api/v1`)
+- **6 个新增 `ControlPlaneService` RPC**（全部受 `/provisioner.v1.ControlPlaneService/` mTLS + RBAC 保护）：`CreateService`、`GetService`、`ListServices`、`UpdateService`、`DeleteService`、`GetEndpoints`。
+- **`UpdateServiceReq.Selector` 显式区分 `null` 与 `{}`**：结构体标签设为 ``json:"selector"``（不带 `omitempty`），使未修改选择器时 `nil` 序列化为 JSON `null`（服务端保留原选择器），而显式传入空 `map[string]string{}` 序列化为 JSON `{}`（服务端清空选择器并排空 Endpoints）。
+- **心跳增量同步与命名空间透传**：`HeartbeatReq.KnownServicesRevision` 上报节点本地已同步版本；仅当服务端版本变更时 `HeartbeatResp` 携带 `ServicesRevision` 与全量 `ClusterServices`（`[]ServiceEndpointsSnapshot`）；`ContainerAssignment.Namespace` 向节点透传容器所属命名空间以生成 `/etc/resolv.conf` 搜索域。
+- **`LeaderPool` 重试矩阵**：`CreateService` 仅在 `IdempotencyKey` 非空白时对 `Unavailable` 自动重试；`UpdateService` 仅在 `ExpectedVersion > 0`（CAS）时允许 `Unavailable` 重试；`GetService`、`ListServices`、`DeleteService`、`GetEndpoints` 均允许安全切主重试。
+
+### 13.4 控制面服务对账与确定性目录版本号 (`internal/controlplane/services.go`, `server.go`)
+- **`controlplane.Config.ServiceCIDR`**：`controlplane.New` 将 `ServiceCIDR` 透传给 `store.OpenRaft` / `store.Open`。
+- **就绪摘流规则**：仅当匹配容器同时满足 `DesiredRunning && ActualRunning && Ready` 且具备可达端点（`PodIP != ""` 或 `HostIP != "" && HostPort > 0`）时才进入 `ReadyAddresses`；容器一旦被标记 `DesiredDeleted`、退出 `Running` 或 `Ready == false`，立即移入 `NotReadyAddresses` 摘流。
+- **删除收敛**：`svc.Deleting == true` 时先清空既有 `EndpointsRecord`，再执行 `FinalizeDeleteService` 回收 ClusterIP 并记录 `ServiceDeleted`（配套事件 `ServiceCreated`、`ServiceUpdated`、`ServiceDeleting`、`ServiceDeleted`）。
+- **无状态确定性 `ServicesRevision`**：`buildClusterServicesSnapshot` 基于全部已复制 Service/Endpoints 的 `(ID, Version, Deleting, ClusterIP, ep.Version, len(ReadyAddresses))` 计算 FNV-64a 摘要（保留 `0` 作为 Agent 初始哨兵，空集群收敛为 `1`），避免 Raft 切主后内存计数器归零与节点旧版本碰撞导致漏推。
+- **RBAC Zero Oracle**：跨命名空间访问返回 `PermissionDenied`；在调用方已授权命名空间内探测他租户 Service/Endpoints ID 统一返回 `NotFound`。
+
+### 13.5 节点数据面：Cluster DNS、`ServiceProxy` 与 `/etc/resolv.conf` (`internal/agent`, `internal/runtime/linux`)
+- **`DNSServer` (`internal/agent/dns.go`)**：
+  - 基于 `golang.org/x/net/dns/dnsmessage` 同时监听 UDP 与 TCP，使用 `atomic.Pointer[dnsTable]` 实现解析表无锁原子替换。
+  - 支持 `<svc>.<ns>.svc.<clusterDomain>` 的 `A` 记录（ClusterIP 返回单 IP；Headless 返回排序后按原子游标轮询旋转的多 PodIP）与 `_<portName>._<proto>.<svc>.<ns>.svc.<clusterDomain>` 的 `SRV` 记录；支持按 RFC 6891 §6.2.3 将 EDNS OPT UDP 响应上限夹紧在 `[512, 4096]`。
+  - 集群根域内未知服务权威返回 `NXDOMAIN`（绝不泄漏至上游 DNS）；非集群域名转发至 `UpstreamServers`，并通过 `context.AfterFunc` 在 `Stop()` 时即时打断在途上游连接。
+- **`ServiceProxy` (`internal/agent/service_proxy.go`)**：
+  - 为非 Headless 且未标记 `Deleting` 的 Service 端口维护常驻 TCP/UDP 监听器，快照变更时就地原子替换 `atomic.Pointer[endpointSet]`（不重建监听器，滚动升级零断流）。
+  - 可选 `VIPIfaceManager` 通过 `vipMu` 对 `ClusterIP` 做引用计数幂等 `EnsureVIP`/`RemoveVIP`；`internal/runtime/linux/vip_linux.go` 提供 `NetlinkVIPManager`，在 `-driver=linux` 且未覆盖 `-service-proxy-listen-host` 时自动于 `lo` 挂载 `<ClusterIP>/32`（忽略 `EEXIST`/`EADDRNOTAVAIL`/`ENOENT`）。
+  - 后端拨号优先级：`NodeID == selfNodeID` 且非 `127.0.0.1` 的 `PodIP:TargetPort` -> `HostIP:HostPort` -> 本节点 loopback `PodIP:TargetPort`。
+  - `None` 按原子轮询、`ClientIP` 按源 IP FNV-1a 选择候选序列；TCP `handleTCPConn` 在拨号遇拒时顺序故障转移至其余候选后端。
+- **Agent 心跳与优雅退出 (`internal/agent/agent.go`)**：`applyServicesSnapshot` 在 `reconcileMu` 与 `a.mu` 锁外独立同步 DNS/ServiceProxy 并更新 `knownServicesRev`；退出顺序为先停容器，再停 `ServiceProxy` 与 `DNSServer`。
+- **`LinuxDriver` `/etc/resolv.conf` 注入 (`internal/runtime/linux/driver_linux.go`, `rootfs_linux.go`)**：
+  - 首选 `DNSServerIP`（为空时回退网桥网关 IP），追加剥离端口并去重后的 `DNSUpstream`，并写入 `search <ns>.svc.cluster.local svc.cluster.local cluster.local`。
+  - 在 `pivot_root` / `readOnlyRootfs` 冻结前安全写入，显式拒绝目录、FIFO、多硬链接及符号链接目录越界。
+
+### 13.6 生产启动旗标、`railctl svc` 与只读 WebUI / Prometheus 指标
+- **`rail-master` (`cmd/rail-master`)**：新增 `-service-cidr`（默认 `10.96.0.0/16`，启动期 `domain.ValidateServiceCIDR` fail-closed 校验）。
+- **`rail-agent` (`cmd/rail-agent`)**：新增 `-dns-enabled`（默认 `false`）、`-dns-listen`（启用且留空时默认 `10.88.0.1:53`）、`-dns-upstreams`（逗号分隔）、`-dns-cluster-domain`（默认 `cluster.local`）、`-service-proxy-enabled`（默认 `false`）、`-service-proxy-listen-host`（可选 IP 校验）。`parseAgentFlags` 对显式非空的 DNS/代理地址及自定义根域执行启动期 fail-closed 校验；`-driver=linux` 且启用 `-service-proxy-enabled`、未设置 `-service-proxy-listen-host` 时自动挂载 `linux.NewNetlinkVIPManager("lo")` 管理 `<ClusterIP>/32` VIP（非 `linux` 驱动或无特权环境需显式配置 `-service-proxy-listen-host` 或手工预置宿主机 VIP，否则启动日志输出告警）；`buildLinuxConfig` 提取 `-dns-listen` 的单播 host 映射至 `linux.Config.DNSServerIP`（`0.0.0.0`/`::`/空 host 回退为空以使用网桥网关），仅在 `-dns-enabled=true` 时透传 `DNSUpstream`，并透传 `DNSClusterDomain`。
+- **`railctl svc`（别名 `service`，`cmd/railctl/service.go`）**：支持 `create`、`get`、`list`、`update`、`delete`、`endpoints`；全部非法参数拨号前 fail-closed 拦截；`create` 默认生成 UUIDv4 幂等键并拦截 `dep:`/`ns:`/`svc:` 保留前缀；`update -selector ""` 可经 gRPC JSON `{}` 清空选择器。
+- **只读 WebUI 与 `/metrics` (`internal/webui`)**：新增可选接口 `ServiceInspector`（由 `ControlPlaneAdapter` 委托 `SnapshotServices`/`SnapshotEndpoints`）；`/api/v1/overview` 新增 `services`、`endpoints`、`summary.services_total` 与 `summary.endpoints_ready_total` 并支持 `?namespace=` 过滤；KPI 网格扩为 8 列并新增只读 Services 面板；`/metrics` 新增 `rail_services_total` 与 `rail_service_endpoints_ready{service_id,namespace,name}`（无 Endpoints 的服务亦输出 `0`）。
+
+### 13.7 多节点 HA 端到端集成验证 (`internal/controlplane/phase9_service_ha_test.go`)
+1. `TestPhase9ClusterDNSAndHeadlessE2E`：3 节点 mTLS Raft + 2 真实 `agent.Agent` 验证自定义 `ServiceCIDR`、心跳快照同步、ClusterIP `A`/`SRV`、Headless 多 `A` 轮询、未知集群域 `NXDOMAIN` 零泄漏上游与非集群域转发。
+2. `TestPhase9HAServiceZeroLossRollingUpdateAndFailover`：在 `RollingUpdate(MaxSurge=1, MaxUnavailable=0)` 发布 `v1 -> v2` 并中途强杀 Raft Leader 期间，持续高频请求不变的 `ServiceProxy` 监听端点，断言零失败、监听地址恒定且流量平滑切换至 `v2`。
+3. `TestPhase9MultiTenantServiceRBACAndProxyIsolation`：启用 RBAC 的 3 节点 mTLS Raft 集群验证 `team-a`/`team-b` 同名 Service 独立 ClusterIP、跨租户 `PermissionDenied`/`NotFound`（Zero Oracle）、DNS/ServiceProxy 隔离及切主后策略保持。

@@ -113,7 +113,7 @@ func (s *Server) CreateDeployment(ctx context.Context, req *apiv1.CreateDeployme
 		return nil, err
 	}
 	if isReservedIdempotencyPrefix(req.IdempotencyKey) {
-		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\" or \"ns:\"")
+		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\", \"ns:\" or \"svc:\"")
 	}
 
 	normStrategy, normLimit, normTemplate, err := domain.ValidateDeploymentCreate(
@@ -741,6 +741,7 @@ func (s *Server) evictContainerForTaintLocked(containerID, nodeID, reason string
 		cur.ActualState = domain.ActualPending
 		cur.NodeID = ""
 		cur.AssignedPorts = nil
+		cur.IPAddress = ""
 		cur.Pid = 0
 		cur.Ready = false
 		cur.ProbeMessage = ""

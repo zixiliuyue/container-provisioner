@@ -34,6 +34,7 @@ type masterConfig struct {
 	HTTPListenAddr        string
 	DataDir               string
 	Strategy              domain.ScheduleStrategy
+	ServiceCIDR           string
 	HeartbeatInterval     time.Duration
 	LeaseTTL              time.Duration
 	ReconcileInterval     time.Duration
@@ -61,6 +62,7 @@ func main() {
 		ListenAddr:            cfg.ListenAddr,
 		DataDir:               cfg.DataDir,
 		Strategy:              cfg.Strategy,
+		ServiceCIDR:           cfg.ServiceCIDR,
 		HeartbeatInterval:     cfg.HeartbeatInterval,
 		LeaseTTL:              cfg.LeaseTTL,
 		ReconcileInterval:     cfg.ReconcileInterval,
@@ -115,8 +117,8 @@ func main() {
 			httpLis.Addr().String(), cfg.HTTPTLSConfig != nil, cfg.HTTPTLSClientCA != "")
 	}
 
-	log.Printf("rail-master: starting (node_id=%s, peers=%d, listen=%s, http_listen=%s, data_dir=%s, strategy=%s, heartbeat=%s, lease_ttl=%s, reconcile=%s, compact_threshold=%d, raft_snapshot=%d, raft_hb=%s, raft_election=%s, tls=%v, rbac_enabled=%v, http_tls=%v, http_mtls=%v)",
-		cfg.NodeID, len(cfg.Peers), cfg.ListenAddr, cfg.HTTPListenAddr, cfg.DataDir, cfg.Strategy,
+	log.Printf("rail-master: starting (node_id=%s, peers=%d, listen=%s, http_listen=%s, data_dir=%s, strategy=%s, service_cidr=%s, heartbeat=%s, lease_ttl=%s, reconcile=%s, compact_threshold=%d, raft_snapshot=%d, raft_hb=%s, raft_election=%s, tls=%v, rbac_enabled=%v, http_tls=%v, http_mtls=%v)",
+		cfg.NodeID, len(cfg.Peers), cfg.ListenAddr, cfg.HTTPListenAddr, cfg.DataDir, cfg.Strategy, cfg.ServiceCIDR,
 		cfg.HeartbeatInterval, cfg.LeaseTTL, cfg.ReconcileInterval, cfg.CompactThreshold,
 		cfg.RaftSnapshotThreshold, cfg.RaftHeartbeatInterval, cfg.RaftElectionTimeout,
 		cfg.TLS != nil, cfg.RBACEnabled, cfg.HTTPTLSConfig != nil, cfg.HTTPTLSClientCA != "")
@@ -146,6 +148,7 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 	httpListenAddr := fs.String("http-listen", "", "可选的内置 Web 监控看板与 Prometheus /metrics 监听地址（默认空字符串禁用）")
 	dataDir := fs.String("data-dir", "/tmp/rail-master-data", "WAL 与快照持久化目录")
 	strategyFlag := fs.String("strategy", string(domain.StrategyBinPack), "调度策略: BinPack 或 Spread")
+	serviceCIDRFlag := fs.String("service-cidr", domain.DefaultServiceCIDR, "Service ClusterIP 分配 IPv4 CIDR（前缀长度范围 [8, 29]）")
 	heartbeatInterval := fs.Duration("heartbeat-interval", time.Second, "节点心跳间隔")
 	leaseTTL := fs.Duration("lease-ttl", 5*time.Second, "节点租约过期时间")
 	reconcileInterval := fs.Duration("reconcile-interval", 500*time.Millisecond, "控制面对账扫描周期")
@@ -172,6 +175,11 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 	strategy, err := parseStrategy(*strategyFlag)
 	if err != nil {
 		return masterConfig{}, err
+	}
+	// 启动期即校验 ServiceCIDR，避免非法网段绕过参数解析等到打开 WAL/Raft 目录时才失败。
+	serviceCIDR := strings.TrimSpace(*serviceCIDRFlag)
+	if _, err := domain.ValidateServiceCIDR(serviceCIDR); err != nil {
+		return masterConfig{}, fmt.Errorf("invalid -service-cidr: %w", err)
 	}
 
 	nodeID := strings.TrimSpace(*nodeIDFlag)
@@ -267,6 +275,7 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 		HTTPListenAddr:        strings.TrimSpace(*httpListenAddr),
 		DataDir:               *dataDir,
 		Strategy:              strategy,
+		ServiceCIDR:           serviceCIDR,
 		HeartbeatInterval:     *heartbeatInterval,
 		LeaseTTL:              *leaseTTL,
 		ReconcileInterval:     *reconcileInterval,

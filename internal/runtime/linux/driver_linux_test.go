@@ -2360,3 +2360,111 @@ func assertPhase5ProbeReport(t *testing.T, rep testProbeReport, wantPersist stri
 			rep.SeccompMode, rep.SeccompError, rep.UnshareEPERM, rep.UnshareErrno, rep.UnshareError)
 	}
 }
+
+func TestBuildContainerResolvConfAndGatewayIP(t *testing.T) {
+	nm, err := NewNetworkManager("railtest0", "10.88.0.0/16", nil)
+	if err != nil {
+		t.Fatalf("NewNetworkManager failed: %v", err)
+	}
+	if got := nm.GatewayIP(); got != "10.88.0.1" {
+		t.Fatalf("GatewayIP() = %q, want 10.88.0.1", got)
+	}
+	var nilNM *NetworkManager
+	if got := nilNM.GatewayIP(); got != "" {
+		t.Fatalf("nil NetworkManager GatewayIP() = %q, want empty", got)
+	}
+
+	gotDefault, err := buildContainerResolvConf("", "10.88.0.1", nil, "")
+	if err != nil {
+		t.Fatalf("default buildContainerResolvConf failed: %v", err)
+	}
+	wantDefault := "nameserver 10.88.0.1\nsearch default.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n"
+	if gotDefault != wantDefault {
+		t.Fatalf("default resolv.conf mismatch:\ngot:\n%s\nwant:\n%s", gotDefault, wantDefault)
+	}
+
+	gotNS, err := buildContainerResolvConf("team-a", "10.96.0.10", []string{"8.8.8.8", "1.1.1.1:53", "10.96.0.10", "bad\nentry", "8.8.8.8"}, "mesh.internal.")
+	if err != nil {
+		t.Fatalf("namespaced buildContainerResolvConf failed: %v", err)
+	}
+	wantNS := "nameserver 10.96.0.10\nnameserver 8.8.8.8\nnameserver 1.1.1.1\nsearch team-a.svc.mesh.internal svc.mesh.internal mesh.internal\noptions ndots:5\n"
+	if gotNS != wantNS {
+		t.Fatalf("namespaced resolv.conf mismatch:\ngot:\n%s\nwant:\n%s", gotNS, wantNS)
+	}
+
+	if got, err := buildContainerResolvConf("team-a", "", nil, ""); err != nil || got != "" {
+		t.Fatalf("expected empty resolv.conf when dnsIP is empty, got %q err=%v", got, err)
+	}
+
+	// 验证命名空间与自定义 clusterDomain 的换行、空格、空标签、下划线或大写注入均被 Fail-Closed 永久拒绝。
+	for _, badNS := range []string{"team-a\nnameserver 1.2.3.4", "team a", "team-a\n", "   ", "TEAM_A"} {
+		if _, err := buildContainerResolvConf(badNS, "10.88.0.1", nil, ""); err == nil || !domain.IsPermanent(err) {
+			t.Fatalf("expected permanent error for bad namespace %q, got %v", badNS, err)
+		}
+	}
+	for _, badDomain := range []string{"bad..domain", "mesh.local\n", "mesh local", "mesh_local", "Mesh.Local", "   "} {
+		if _, err := buildContainerResolvConf("team-a", "10.88.0.1", nil, badDomain); err == nil || !domain.IsPermanent(err) {
+			t.Fatalf("expected permanent error for bad clusterDomain %q, got %v", badDomain, err)
+		}
+	}
+
+	if _, err := NewDriver(Config{StateDir: t.TempDir(), DNSServerIP: "not-an-ip"}); err == nil {
+		t.Fatal("expected NewDriver to reject invalid DNSServerIP")
+	}
+	if _, err := NewDriver(Config{StateDir: t.TempDir(), DNSClusterDomain: "bad..domain"}); err == nil || !domain.IsPermanent(err) {
+		t.Fatalf("expected NewDriver to fail permanently for invalid DNSClusterDomain, got %v", err)
+	}
+
+	// 验证自定义 DNSClusterDomain 透传至 buildResolvConfForSpec。
+	dCustom, err := NewDriver(Config{StateDir: t.TempDir(), BridgeCIDR: "10.89.0.0/16", DNSClusterDomain: "corp.local"})
+	if err != nil {
+		t.Fatalf("NewDriver custom domain failed: %v", err)
+	}
+	gotCustomDrv, err := dCustom.buildResolvConfForSpec(runtime.ContainerSpec{Namespace: "prod"})
+	if err != nil {
+		t.Fatalf("buildResolvConfForSpec custom domain failed: %v", err)
+	}
+	if !strings.Contains(gotCustomDrv, "search prod.svc.corp.local svc.corp.local corp.local\n") {
+		t.Fatalf("expected custom cluster domain in resolv.conf, got:\n%s", gotCustomDrv)
+	}
+
+	// 验证默认回退网桥网关 IP，以及显式 DNSServerIP 覆盖行为。
+	dDefault, err := NewDriver(Config{StateDir: t.TempDir(), BridgeCIDR: "10.89.0.0/16"})
+	if err != nil {
+		t.Fatalf("NewDriver default failed: %v", err)
+	}
+	gotDefaultDrv, err := dDefault.buildResolvConfForSpec(runtime.ContainerSpec{Namespace: "prod"})
+	if err != nil {
+		t.Fatalf("buildResolvConfForSpec default failed: %v", err)
+	}
+	if !strings.Contains(gotDefaultDrv, "nameserver 10.89.0.1\n") ||
+		!strings.Contains(gotDefaultDrv, "search prod.svc.cluster.local svc.cluster.local cluster.local\n") {
+		t.Fatalf("unexpected default driver resolv.conf: %q", gotDefaultDrv)
+	}
+	if _, err := dDefault.CreateAndStart(context.Background(), runtime.ContainerSpec{
+		ID:        "ctr-bad-ns",
+		Namespace: "team-a\nnameserver 1.2.3.4",
+		Image:     "/bin/sh",
+		Command:   []string{"/bin/sh"},
+	}); err == nil || !domain.IsPermanent(err) {
+		t.Fatalf("expected CreateAndStart to permanently reject injected namespace, got %v", err)
+	}
+
+	dOverride, err := NewDriver(Config{
+		StateDir:    t.TempDir(),
+		BridgeCIDR:  "10.89.0.0/16",
+		DNSServerIP: "10.96.0.53",
+		DNSUpstream: []string{"9.9.9.9"},
+	})
+	if err != nil {
+		t.Fatalf("NewDriver override failed: %v", err)
+	}
+	gotOverride, err := dOverride.buildResolvConfForSpec(runtime.ContainerSpec{Namespace: "staging"})
+	if err != nil {
+		t.Fatalf("buildResolvConfForSpec override failed: %v", err)
+	}
+	if !strings.Contains(gotOverride, "nameserver 10.96.0.53\nnameserver 9.9.9.9\n") ||
+		!strings.Contains(gotOverride, "search staging.svc.cluster.local svc.cluster.local cluster.local\n") {
+		t.Fatalf("unexpected override driver resolv.conf: %q", gotOverride)
+	}
+}

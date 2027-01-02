@@ -48,6 +48,14 @@ const (
 	OpApplyRoleBinding CommandOp = "apply_role_binding"
 	// OpDeleteRoleBinding 按 ID 删除指定 RoleBinding 或 ClusterRoleBinding。
 	OpDeleteRoleBinding CommandOp = "delete_role_binding"
+	// OpCreateService 创建 Service、按确定性 IPAM 分配/校验 ClusterIP，并按 "svc:" 前缀登记幂等键。
+	OpCreateService CommandOp = "create_service"
+	// OpUpdateService 在 CAS 乐观锁与 Name/Namespace/ClusterIP 不可变守卫下更新 Service 记录。
+	OpUpdateService CommandOp = "update_service"
+	// OpFinalizeDeleteService 物理移除 Service、释放 ClusterIP、级联清除 Endpoints 并墓碑化 "svc:" 幂等键。
+	OpFinalizeDeleteService CommandOp = "finalize_delete_service"
+	// OpUpsertEndpoints 在所属 Service 存在且 CAS（ExpectedVersion > 0）匹配时覆盖更新 Endpoints 记录。
+	OpUpsertEndpoints CommandOp = "upsert_endpoints"
 	// OpAppendEvent 为集群事件分配单调 Seq 并追加至有界事件账本。
 	OpAppendEvent CommandOp = "append_event"
 )
@@ -76,6 +84,9 @@ type Command struct {
 	DeleteRoleID         string                    `json:"delete_role_id,omitempty"`
 	RoleBinding          *domain.RoleBindingRecord `json:"role_binding,omitempty"`
 	DeleteRoleBindingID  string                    `json:"delete_role_binding_id,omitempty"`
+	Service              *domain.ServiceRecord     `json:"service,omitempty"`
+	ServiceID            string                    `json:"service_id,omitempty"`
+	Endpoints            *domain.EndpointsRecord   `json:"endpoints,omitempty"`
 	Event                *domain.EventRecord       `json:"event,omitempty"`
 }
 
@@ -87,6 +98,8 @@ type ApplyResult struct {
 	Namespace   domain.NamespaceRecord
 	Role        domain.RoleRecord
 	RoleBinding domain.RoleBindingRecord
+	Service     domain.ServiceRecord
+	Endpoints   domain.EndpointsRecord
 	Event       domain.EventRecord
 	Replayed    bool
 	Reclaimed   bool

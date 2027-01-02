@@ -69,9 +69,11 @@ type RBACConfig struct {
 
 // Config 定义控制面服务的监听地址、持久化目录、调度策略、租约/对账周期及可选 Raft/mTLS/RBAC 配置。
 type Config struct {
-	ListenAddr            string
-	DataDir               string
-	Strategy              domain.ScheduleStrategy
+	ListenAddr string
+	DataDir    string
+	Strategy   domain.ScheduleStrategy
+	// ServiceCIDR 定义 Service ClusterIP 分配网段；为空时回落至 domain.DefaultServiceCIDR，非法值在启动期 fail-closed。
+	ServiceCIDR           string
 	HeartbeatInterval     time.Duration
 	LeaseTTL              time.Duration
 	ReconcileInterval     time.Duration
@@ -199,6 +201,7 @@ func New(cfg Config) (*Server, error) {
 			NodeID:            cfg.NodeID,
 			Peers:             cfg.Peers,
 			DataDir:           cfg.DataDir,
+			ServiceCIDR:       cfg.ServiceCIDR,
 			ElectionTimeout:   cfg.RaftElectionTimeout,
 			HeartbeatInterval: cfg.RaftHeartbeatInterval,
 			SnapshotThreshold: cfg.SnapshotThreshold,
@@ -220,6 +223,7 @@ func New(cfg Config) (*Server, error) {
 	st, err := store.Open(store.StoreConfig{
 		DataDir:          cfg.DataDir,
 		CompactThreshold: cfg.CompactThreshold,
+		ServiceCIDR:      cfg.ServiceCIDR,
 	})
 	if err != nil {
 		baseCancel()
@@ -764,9 +768,9 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 	if _, err := s.authorizeRequest(ctx, domain.VerbCreate, domain.ResourceContainers, ns, ""); err != nil {
 		return nil, err
 	}
-	// 保留 "dep:" 与 "ns:" 前缀专供内部幂等键命名空间隔离，防止单容器重试跨资源或跨租户碰撞。
+	// 保留 "dep:"、"ns:" 与 "svc:" 前缀专供内部幂等键命名空间隔离，防止单容器重试跨资源或跨租户碰撞。
 	if isReservedIdempotencyPrefix(req.IdempotencyKey) {
-		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\" or \"ns:\"")
+		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\", \"ns:\" or \"svc:\"")
 	}
 
 	spec := req.Spec
@@ -865,6 +869,8 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 				if latest.NodeID != "" && isDesiredActiveState(latest.ActualState) {
 					s.dispatchAsync(latest)
 				}
+				// 新容器已入库并推进状态，立即唤醒对账器以免 Service Endpoints 等待 ReconcileInterval。
+				s.triggerReconcileAsync()
 				return &apiv1.CreateContainerResp{Container: latest, Replayed: false}, nil
 			}
 			if attempt == maxCASRetries-1 {
@@ -893,6 +899,8 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 			if latest.NodeID != "" && isDesiredActiveState(latest.ActualState) {
 				s.dispatchAsync(latest)
 			}
+			// 并发调度已接管该容器，唤醒对账器及时刷新 Service Endpoints。
+			s.triggerReconcileAsync()
 			return &apiv1.CreateContainerResp{Container: latest, Replayed: false}, nil
 		}
 		s.emitScheduleFailedThrottled(created.Namespace, created.ID, "insufficient capacity (fail-fast rolled back)")
@@ -916,6 +924,8 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 	} else {
 		s.emitScheduleFailedThrottled(created.Namespace, created.ID, scheduledRec.StatusMessage)
 	}
+	// 创建提交后立即非阻塞唤醒对账器，缩短新工作负载与 Service Endpoints 视图收敛延迟。
+	s.triggerReconcileAsync()
 	return &apiv1.CreateContainerResp{Container: scheduledRec, Replayed: false}, nil
 }
 
@@ -1053,6 +1063,10 @@ func (s *Server) StopContainer(ctx context.Context, req *apiv1.StopContainerReq)
 	if (changed && shouldPushStop) || (!changed && updated.ActualState == domain.ActualStopping && updated.NodeID != "") {
 		s.stopAsync(updated, req.GracePeriodSec, false)
 	}
+	if changed {
+		// 停机后容器已离开 Ready，立即唤醒对账器将旧后端移出 Service ReadyAddresses。
+		s.triggerReconcileAsync()
+	}
 	return &apiv1.ContainerResp{Container: updated}, nil
 }
 
@@ -1068,7 +1082,7 @@ func (s *Server) StartContainer(ctx context.Context, req *apiv1.StartContainerRe
 	if _, err := s.resolveAuthorizedContainer(ctx, domain.VerbUpdate, domain.ResourceContainers, req.Namespace, req.ID); err != nil {
 		return nil, err
 	}
-	cur, _, err := s.updateContainerCAS(req.ID, func(c *domain.ContainerRecord) error {
+	cur, startChanged, err := s.updateContainerCAS(req.ID, func(c *domain.ContainerRecord) error {
 		if c.DesiredState == domain.DesiredDeleted {
 			return fmt.Errorf("%w: container %s is deleted", errPrecondition, c.ID)
 		}
@@ -1149,6 +1163,8 @@ func (s *Server) StartContainer(ctx context.Context, req *apiv1.StartContainerRe
 			Message:      fmt.Sprintf("scheduled onto node %s (epoch=%d)", scheduledRec.NodeID, scheduledRec.PlacementEpoch),
 		})
 		s.dispatchAsync(scheduledRec)
+		// 唤醒对账器同步最新调度节点/状态至 Service Endpoints。
+		s.triggerReconcileAsync()
 		return &apiv1.ContainerResp{Container: scheduledRec}, nil
 	}
 
@@ -1167,6 +1183,7 @@ func (s *Server) StartContainer(ctx context.Context, req *apiv1.StartContainerRe
 		c.ActualState = domain.ActualPending
 		c.NodeID = ""
 		c.AssignedPorts = nil
+		c.IPAddress = ""
 		c.Pid = 0
 		c.ExitCode = 0
 		c.Ready = false
@@ -1185,6 +1202,10 @@ func (s *Server) StartContainer(ctx context.Context, req *apiv1.StartContainerRe
 	if parkedChanged {
 		s.evictContainerStats(req.ID)
 		s.emitScheduleFailedThrottled(parked.Namespace, req.ID, parked.StatusMessage)
+	}
+	if startChanged || parkedChanged {
+		// 唤醒态或停泊回 Pending 变更后立即触发对账，确保调度与 Endpoints 一致收敛。
+		s.triggerReconcileAsync()
 	}
 	if parked.ID != "" {
 		return &apiv1.ContainerResp{Container: parked}, nil
@@ -1208,7 +1229,7 @@ func (s *Server) DeleteContainer(ctx context.Context, req *apiv1.DeleteContainer
 	if _, err := s.resolveAuthorizedContainer(ctx, domain.VerbDelete, domain.ResourceContainers, req.Namespace, req.ID); err != nil {
 		return nil, err
 	}
-	updated, _, err := s.updateContainerCAS(req.ID, func(c *domain.ContainerRecord) error {
+	updated, delChanged, err := s.updateContainerCAS(req.ID, func(c *domain.ContainerRecord) error {
 		nextActual := c.ActualState
 		if c.NodeID != "" && isDesiredActiveState(c.ActualState) &&
 			domain.CanTransitionActual(c.ActualState, domain.ActualStopping) {
@@ -1238,10 +1259,17 @@ func (s *Server) DeleteContainer(ctx context.Context, req *apiv1.DeleteContainer
 		updated.DesiredState = domain.DesiredDeleted
 		updated.ActualState = domain.ActualStopped
 		updated.AssignedPorts = nil
+		updated.IPAddress = ""
+		// 立即终结删除后唤醒对账器从 Endpoints 移除该容器。
+		s.triggerReconcileAsync()
 		return &apiv1.ContainerResp{Container: updated}, nil
 	}
 
 	s.stopAsync(updated, 0, true)
+	if delChanged {
+		// DesiredDeleted 必须在等待 Agent 停机前即刻从 ReadyAddresses 摘流，避免删除过渡期流量误入。
+		s.triggerReconcileAsync()
+	}
 	return &apiv1.ContainerResp{Container: updated}, nil
 }
 
@@ -1363,6 +1391,10 @@ func (s *Server) DrainNode(ctx context.Context, req *apiv1.DrainNodeReq) (*apiv1
 			node = latest
 		}
 	}
+	if changed || req.Evict {
+		// 排空或驱逐可能释放容器并变更节点归属，立即唤醒对账器刷新 Endpoints 与后续调度。
+		s.triggerReconcileAsync()
+	}
 	return &apiv1.NodeResp{Node: node}, nil
 }
 
@@ -1398,6 +1430,10 @@ func (s *Server) UncordonNode(ctx context.Context, req *apiv1.UncordonNodeReq) (
 		})
 	}
 	s.schedulePendingBestEffort()
+	if changed {
+		// 节点恢复可调度后立即唤醒对账器，加速 Pending 容器调度与 Endpoints 补齐。
+		s.triggerReconcileAsync()
+	}
 	return &apiv1.NodeResp{Node: node}, nil
 }
 
@@ -1981,15 +2017,19 @@ func (s *Server) Heartbeat(ctx context.Context, req *apiv1.HeartbeatReq) (*apiv1
 
 	reported := make(map[string]apiv1.ContainerStatusReport, len(req.Containers))
 	var fenceStops []apiv1.FenceStop
+	reconcileNeeded := false
 
 	for _, rep := range req.Containers {
 		reported[rep.ContainerID] = rep
-		fs, procErr := s.processContainerReport(req.NodeID, rep, agentEventReasons)
+		fs, changed, procErr := s.processContainerReport(req.NodeID, rep, agentEventReasons)
 		if procErr != nil {
 			if errors.Is(procErr, raft.ErrNotLeader) {
 				return nil, s.notLeaderErrFrom(ctx, procErr)
 			}
 			return nil, status.Errorf(codes.Internal, "process report for container %s: %v", rep.ContainerID, procErr)
+		}
+		if changed {
+			reconcileNeeded = true
 		}
 		if fs != nil {
 			fenceStops = append(fenceStops, *fs)
@@ -2008,7 +2048,9 @@ func (s *Server) Heartbeat(ctx context.Context, req *apiv1.HeartbeatReq) (*apiv1
 		if c.DesiredState == domain.DesiredDeleted {
 			// Agent 已将标记删除的容器从心跳上报中移除，视为清理确认，终结删除并保留幂等墓碑。
 			if _, stillPresent := reported[c.ID]; !stillPresent {
-				s.finalizeDeleteOnNodeAbsence(c.ID, req.NodeID)
+				if s.finalizeDeleteOnNodeAbsence(c.ID, req.NodeID) {
+					reconcileNeeded = true
+				}
 			}
 			continue
 		}
@@ -2017,15 +2059,26 @@ func (s *Server) Heartbeat(ctx context.Context, req *apiv1.HeartbeatReq) (*apiv1
 			desiredAssignments = append(desiredAssignments, apiv1.ContainerAssignment{
 				ContainerID: c.ID,
 				Epoch:       c.PlacementEpoch,
+				Namespace:   domain.NormalizeNamespace(c.Namespace),
 				Spec:        c.Spec,
 			})
 		}
 	}
 
+	if reconcileNeeded {
+		// 容器状态/就绪度/IP 变更或删除终结后立即唤醒对账器，避免 Endpoints 摘流或更新拖延一个 ReconcileInterval。
+		s.triggerReconcileAsync()
+	}
+
+	// 仅在节点上报的 KnownServicesRevision 与基于复制状态计算的确定性版本不一致时才附带全量服务快照。
+	servicesRev, clusterServices := s.buildClusterServicesSnapshot(req.KnownServicesRevision)
+
 	return &apiv1.HeartbeatResp{
 		DesiredAssignments: desiredAssignments,
 		FenceStops:         fenceStops,
 		LeaseExpiresAt:     node.LeaseExpiresAt,
+		ServicesRevision:   servicesRev,
+		ClusterServices:    clusterServices,
 	}, nil
 }
 
@@ -2037,13 +2090,13 @@ type agentEventKey struct {
 
 // processContainerReport 处理单个容器的心跳上报，严格在 CAS 回调内复核 Epoch 围栏与删除状态，
 // 防止并发故障转移/删除期间旧心跳覆盖新节点状态；同时驱动内存态 Stats 更新/驱逐及标准生命周期事件记录。
-func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatusReport, agentEventReasons map[agentEventKey]struct{}) (*apiv1.FenceStop, error) {
+func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatusReport, agentEventReasons map[agentEventKey]struct{}) (*apiv1.FenceStop, bool, error) {
 	c, err := s.store.GetContainer(rep.ContainerID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "unknown container"}, nil
+			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "unknown container"}, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 
 	if domain.IsFenced(c.NodeID, c.PlacementEpoch, nodeID, rep.Epoch) {
@@ -2057,12 +2110,12 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 			Epoch:        rep.Epoch,
 			Message:      fmt.Sprintf("fenced report from node %s epoch=%d (active node=%s epoch=%d)", nodeID, rep.Epoch, c.NodeID, c.PlacementEpoch),
 		})
-		return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "fenced"}, nil
+		return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "fenced"}, false, nil
 	}
 
 	if c.DesiredState == domain.DesiredDeleted {
 		// 对仍处本节点有效 Epoch 的待删除容器仅顺带同步合法的实际状态，并下发 deleted 围栏催促 Agent 移除。
-		_, _, syncErr := s.updateContainerCAS(rep.ContainerID, func(cur *domain.ContainerRecord) error {
+		_, syncChanged, syncErr := s.updateContainerCAS(rep.ContainerID, func(cur *domain.ContainerRecord) error {
 			if domain.IsFenced(cur.NodeID, cur.PlacementEpoch, nodeID, rep.Epoch) {
 				return errNoOp
 			}
@@ -2072,7 +2125,7 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 			log.Printf("controlplane: sync deleted container %s state failed: %v", rep.ContainerID, syncErr)
 		}
 		s.evictContainerStats(rep.ContainerID)
-		return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "deleted"}, nil
+		return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "deleted"}, syncChanged, nil
 	}
 
 	var (
@@ -2111,7 +2164,7 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "unknown container"}, nil
+			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "unknown container"}, false, nil
 		case errors.Is(err, errFenced):
 			s.emitEvent(domain.EventRecord{
 				Type:         domain.EventWarning,
@@ -2123,16 +2176,16 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 				Epoch:        rep.Epoch,
 				Message:      fmt.Sprintf("fenced report from node %s epoch=%d during CAS", nodeID, rep.Epoch),
 			})
-			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "fenced"}, nil
+			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "fenced"}, false, nil
 		case errors.Is(err, errDeleted):
 			s.evictContainerStats(rep.ContainerID)
-			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "deleted"}, nil
+			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "deleted"}, false, nil
 		case errors.Is(err, store.ErrPortConflict):
 			// 上报的动态端口与节点已有占用冲突时，显式将容器置 Failed 记录原因并下发 FenceStop，避免静默吞错。
-			s.markReportPortConflict(nodeID, rep, err)
-			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "port conflict"}, nil
+			conflictChanged := s.markReportPortConflict(nodeID, rep, err)
+			return &apiv1.FenceStop{ContainerID: rep.ContainerID, Epoch: rep.Epoch, Reason: "port conflict"}, conflictChanged, nil
 		default:
-			return nil, err
+			return nil, false, err
 		}
 	}
 
@@ -2193,7 +2246,7 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 			})
 		}
 	}
-	return nil, nil
+	return nil, changed, nil
 }
 
 func applyReportFields(cur *domain.ContainerRecord, rep apiv1.ContainerStatusReport) error {
@@ -2220,6 +2273,12 @@ func applyReportFields(cur *domain.ContainerRecord, rep apiv1.ContainerStatusRep
 		rep.ActualState != domain.ActualPending {
 		nextPorts = clonePorts(rep.AssignedPorts)
 	}
+	// IPAddress 仅在 Starting/Running 态保留并更新；一旦进入 Stopping/Stopped/Failed 立即清空，
+	// 确保正在停机退出的容器不会继续携带过期容器 IP 暴露在 Service Endpoints 中。
+	nextIP := ""
+	if rep.ActualState == domain.ActualStarting || rep.ActualState == domain.ActualRunning {
+		nextIP = strings.TrimSpace(rep.IPAddress)
+	}
 	nextReady := rep.Ready
 	if rep.ActualState != domain.ActualRunning {
 		// 只要离开运行态就强制清零 Ready，避免旧就绪状态残留在 Starting/Stopping/Stopped/Failed 中。
@@ -2237,8 +2296,9 @@ func applyReportFields(cur *domain.ContainerRecord, rep apiv1.ContainerStatusRep
 		cur.Ready == nextReady &&
 		cur.ProbeMessage == rep.ProbeMessage &&
 		cur.RestartCount == nextRestartCount &&
+		cur.IPAddress == nextIP &&
 		portsEqual(cur.AssignedPorts, nextPorts) {
-		// 稳态心跳无变化（含探针与重启计数均未变）时跳过 WAL 写入，避免频繁无效落盘与压缩抖动。
+		// 稳态心跳无变化（含 IP、探针与重启计数均未变）时跳过 WAL 写入，避免频繁无效落盘与压缩抖动。
 		return errNoOp
 	}
 	cur.ActualState = rep.ActualState
@@ -2248,11 +2308,12 @@ func applyReportFields(cur *domain.ContainerRecord, rep apiv1.ContainerStatusRep
 	cur.Ready = nextReady
 	cur.ProbeMessage = rep.ProbeMessage
 	cur.RestartCount = nextRestartCount
+	cur.IPAddress = nextIP
 	cur.AssignedPorts = nextPorts
 	return nil
 }
 
-func (s *Server) markReportPortConflict(nodeID string, rep apiv1.ContainerStatusReport, conflictErr error) {
+func (s *Server) markReportPortConflict(nodeID string, rep apiv1.ContainerStatusReport, conflictErr error) bool {
 	var failedNS string
 	_, changed, err := s.updateContainerCAS(rep.ContainerID, func(cur *domain.ContainerRecord) error {
 		if domain.IsFenced(cur.NodeID, cur.PlacementEpoch, nodeID, rep.Epoch) ||
@@ -2264,6 +2325,7 @@ func (s *Server) markReportPortConflict(nodeID string, rep apiv1.ContainerStatus
 			cur.ActualState = domain.ActualFailed
 		}
 		cur.AssignedPorts = nil
+		cur.IPAddress = ""
 		cur.Pid = 0
 		cur.Ready = false
 		cur.StatusMessage = conflictErr.Error()
@@ -2271,7 +2333,7 @@ func (s *Server) markReportPortConflict(nodeID string, rep apiv1.ContainerStatus
 	})
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		log.Printf("controlplane: mark port conflict for container %s failed: %v", rep.ContainerID, err)
-		return
+		return false
 	}
 	s.evictContainerStats(rep.ContainerID)
 	if changed {
@@ -2286,6 +2348,7 @@ func (s *Server) markReportPortConflict(nodeID string, rep apiv1.ContainerStatus
 			Message:      conflictErr.Error(),
 		})
 	}
+	return changed
 }
 
 // DeregisterNode 处理节点优雅下线：立即置为 NodeOffline、释放其运行中容器触发迁移并终结已标记删除的容器。
@@ -2319,6 +2382,8 @@ func (s *Server) DeregisterNode(ctx context.Context, req *apiv1.DeregisterNodeRe
 	}
 	s.releaseNodeContainers(req.NodeID, "node offline", true)
 	s.schedulePendingBestEffort()
+	// 节点下线可能释放多个运行中容器或终结删除墓碑，立即唤醒对账器收敛 Service Endpoints。
+	s.triggerReconcileAsync()
 	return &apiv1.DeregisterNodeResp{Accepted: true}, nil
 }
 
@@ -2333,6 +2398,7 @@ func (s *Server) dispatchAsync(c domain.ContainerRecord) {
 	assignment := apiv1.ContainerAssignment{
 		ContainerID: c.ID,
 		Epoch:       c.PlacementEpoch,
+		Namespace:   domain.NormalizeNamespace(c.Namespace),
 		Spec:        c.Spec,
 	}
 	s.runAsyncPush(defaultAgentPushTimeout, func(ctx context.Context) {
@@ -2618,18 +2684,18 @@ func (s *Server) finalizeDeleteCAS(containerID string) error {
 	return fmt.Errorf("%w: finalize container %s", store.ErrVersionConflict, containerID)
 }
 
-func (s *Server) finalizeDeleteOnNodeAbsence(containerID, nodeID string) {
+func (s *Server) finalizeDeleteOnNodeAbsence(containerID, nodeID string) bool {
 	for i := 0; i < maxCASRetries; i++ {
 		cur, err := s.store.GetContainer(containerID)
 		if err != nil {
 			if !errors.Is(err, store.ErrNotFound) {
 				log.Printf("controlplane: get deleted container %s failed: %v", containerID, err)
 			}
-			return
+			return false
 		}
 		// 复核容器仍属于该节点且仍处 DesiredDeleted，防止并发迁移或变更后误删。
 		if cur.DesiredState != domain.DesiredDeleted || cur.NodeID != nodeID {
-			return
+			return false
 		}
 		err = s.store.FinalizeDeleteContainer(containerID, cur.Version)
 		if err == nil || errors.Is(err, store.ErrCompactFailed) {
@@ -2648,17 +2714,18 @@ func (s *Server) finalizeDeleteOnNodeAbsence(containerID, nodeID string) {
 				Epoch:        cur.PlacementEpoch,
 				Message:      fmt.Sprintf("container %s deleted after node %s confirmation/absence", containerID, nodeID),
 			})
-			return
+			return true
 		}
 		if errors.Is(err, store.ErrNotFound) {
-			return
+			return false
 		}
 		if errors.Is(err, store.ErrVersionConflict) {
 			continue
 		}
 		log.Printf("controlplane: finalize deleted container %s failed: %v", containerID, err)
-		return
+		return false
 	}
+	return false
 }
 
 func (s *Server) emitEvent(ev domain.EventRecord) {

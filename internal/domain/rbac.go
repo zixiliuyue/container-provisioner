@@ -37,6 +37,8 @@ const (
 const (
 	ResourceContainers     = "containers"
 	ResourceDeployments    = "deployments"
+	ResourceServices       = "services"
+	ResourceEndpoints      = "endpoints"
 	ResourceNamespaces     = "namespaces"
 	ResourceRoles          = "roles"
 	ResourceRoleBindings   = "rolebindings"
@@ -76,6 +78,8 @@ var (
 	validRBACResources = map[string]struct{}{
 		ResourceContainers:     {},
 		ResourceDeployments:    {},
+		ResourceServices:       {},
+		ResourceEndpoints:      {},
 		ResourceNamespaces:     {},
 		ResourceRoles:          {},
 		ResourceRoleBindings:   {},

@@ -2406,8 +2406,9 @@ func TestWebUIIndexHTMLNamespaceControlsAndReadOnly(t *testing.T) {
 	if got := strings.Count(html, "</form>"); got != 1 {
 		t.Fatalf("expected only 1 read-only filter </form>, got %d", got)
 	}
-	if got := strings.Count(html, "<th>Namespace</th>"); got != 3 {
-		t.Fatalf("expected 3 Namespace table headers (Deployments/Containers/Events), got %d", got)
+	// Deployments、Services、Containers 与 Events 四张资源表各包含 1 列 Namespace 表头。
+	if got := strings.Count(html, "<th>Namespace</th>"); got != 4 {
+		t.Fatalf("expected 4 Namespace table headers (Deployments/Services/Containers/Events), got %d", got)
 	}
 	for _, want := range []string{
 		`aria-label="Namespace 筛选"`,
@@ -2447,6 +2448,564 @@ func TestWebUIIndexHTMLNamespaceControlsAndReadOnly(t *testing.T) {
 		`method: "put"`,
 		`method: "delete"`,
 		`method: "patch"`,
+	} {
+		if strings.Contains(lowerHTML, forbidden) {
+			t.Fatalf("dashboard HTML contains forbidden marker %q", forbidden)
+		}
+	}
+}
+
+type serviceMockInspector struct {
+	*namespaceMockInspector
+	services  []domain.ServiceRecord
+	endpoints []domain.EndpointsRecord
+}
+
+func (s *serviceMockInspector) ListServices() []domain.ServiceRecord {
+	if s.services == nil {
+		return nil
+	}
+	out := make([]domain.ServiceRecord, len(s.services))
+	copy(out, s.services)
+	return out
+}
+
+func (s *serviceMockInspector) ListEndpoints() []domain.EndpointsRecord {
+	if s.endpoints == nil {
+		return nil
+	}
+	out := make([]domain.EndpointsRecord, len(s.endpoints))
+	copy(out, s.endpoints)
+	return out
+}
+
+func TestWebUIInspectorWithoutServiceSupportDegradesGracefully(t *testing.T) {
+	// mockInspector 仅实现 ClusterInspector，未实现 ServiceInspector。
+	mock := newMockInspector()
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/v1/overview")
+	if err != nil {
+		t.Fatalf("GET /api/v1/overview: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read overview: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("overview status = %d, want 200", resp.StatusCode)
+	}
+	rawStr := string(raw)
+	// 未实现 ServiceInspector 时 JSON 必须显式输出非 null 空数组 []，避免前端遍历异常。
+	for _, want := range []string{`"services":[]`, `"endpoints":[]`} {
+		if !strings.Contains(rawStr, want) {
+			t.Fatalf("expected %s in degraded overview JSON, got: %s", want, rawStr)
+		}
+	}
+	var payload webui.OverviewResponse
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal overview: %v", err)
+	}
+	if payload.Summary.ServicesTotal != 0 || payload.Summary.EndpointsReadyTotal != 0 ||
+		payload.Services == nil || len(payload.Services) != 0 ||
+		payload.Endpoints == nil || len(payload.Endpoints) != 0 {
+		t.Fatalf("unexpected degraded overview payload: %+v", payload)
+	}
+
+	mResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	mRaw, err := io.ReadAll(mResp.Body)
+	mResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read metrics: %v", err)
+	}
+	if mResp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200", mResp.StatusCode)
+	}
+	mBody := string(mRaw)
+	for _, want := range []string{
+		"# HELP rail_services_total Total number of services.\n# TYPE rail_services_total gauge\nrail_services_total 0\n",
+		"# HELP rail_service_endpoints_ready Number of ready backend endpoints per service.\n# TYPE rail_service_endpoints_ready gauge\n",
+	} {
+		if !strings.Contains(mBody, want) {
+			t.Fatalf("degraded metrics missing %q\nfull output:\n%s", want, mBody)
+		}
+	}
+}
+
+func TestWebUIOverviewServicesEndpointsAndNamespaceFilter(t *testing.T) {
+	// 编译期断言 ControlPlaneAdapter 实现可选 ServiceInspector 接口，且 nil 实例安全降级。
+	var _ webui.ServiceInspector = (*webui.ControlPlaneAdapter)(nil)
+	if got := webui.NewControlPlaneAdapter(nil).ListServices(); got != nil {
+		t.Fatalf("nil adapter ListServices() = %v, want nil", got)
+	}
+	if got := webui.NewControlPlaneAdapter(nil).ListEndpoints(); got != nil {
+		t.Fatalf("nil adapter ListEndpoints() = %v, want nil", got)
+	}
+
+	now := time.Date(2027, 1, 2, 16, 0, 0, 0, time.UTC)
+	base := newMockInspector()
+	nsMock := &namespaceMockInspector{
+		mockInspector: base,
+		namespaces: []domain.NamespaceRecord{
+			{Name: "default", Version: 1, CreatedAt: now, UpdatedAt: now},
+			{Name: "team-a", Version: 1, CreatedAt: now, UpdatedAt: now},
+			{Name: "team-b", Version: 1, CreatedAt: now, UpdatedAt: now},
+		},
+	}
+	// 故意按逆序注入 Service 与 Endpoints，验证输出按 ID / ServiceID 稳定排序。
+	mock := &serviceMockInspector{
+		namespaceMockInspector: nsMock,
+		services: []domain.ServiceRecord{
+			{
+				ID:        "svc-legacy",
+				Namespace: "",
+				Name:      "legacy-api",
+				ClusterIP: "10.96.0.20",
+				Ports:     []domain.ServicePort{{Protocol: "tcp", Port: 80, TargetPort: 8080}},
+				Selector:  map[string]string{"app": "legacy"},
+				CreatedAt: now,
+				UpdatedAt: now,
+			},
+			{
+				ID:        "svc-b",
+				Namespace: "team-b",
+				Name:      "worker-b",
+				ClusterIP: "10.96.0.12",
+				Ports:     []domain.ServicePort{{Protocol: "tcp", Port: 9000, TargetPort: 9000}},
+				Selector:  map[string]string{"app": "worker"},
+				CreatedAt: now,
+				UpdatedAt: now,
+			},
+			{
+				ID:        "svc-a-headless",
+				Namespace: "team-a",
+				Name:      "db-headless",
+				ClusterIP: domain.ClusterIPNone,
+				Ports:     []domain.ServicePort{{Protocol: "tcp", Port: 5432, TargetPort: 5432}},
+				CreatedAt: now,
+				UpdatedAt: now,
+			},
+			{
+				ID:        "svc-a-1",
+				Namespace: "team-a",
+				Name:      "web-a",
+				ClusterIP: "10.96.0.10",
+				Ports:     []domain.ServicePort{{Name: "http", Protocol: "tcp", Port: 80, TargetPort: 8080}},
+				Selector:  map[string]string{"app": "web"},
+				CreatedAt: now,
+				UpdatedAt: now,
+			},
+		},
+		endpoints: []domain.EndpointsRecord{
+			{
+				ServiceID: "svc-legacy",
+				Namespace: "",
+				Name:      "legacy-api",
+				ReadyAddresses: []domain.EndpointAddress{
+					{ContainerID: "ctr-l1", NodeID: "n1", PodIP: "10.244.0.9", TargetPort: 8080},
+				},
+			},
+			{
+				ServiceID: "svc-b",
+				Namespace: "team-b",
+				Name:      "worker-b",
+				ReadyAddresses: []domain.EndpointAddress{
+					{ContainerID: "ctr-b1", NodeID: "n1", PodIP: "10.244.0.5", TargetPort: 9000},
+					{ContainerID: "ctr-b2", NodeID: "n2", PodIP: "10.244.0.6", TargetPort: 9000},
+					{ContainerID: "ctr-b3", NodeID: "n2", PodIP: "10.244.0.7", TargetPort: 9000},
+				},
+			},
+			{
+				ServiceID: "svc-a-1",
+				Namespace: "team-a",
+				Name:      "web-a",
+				ReadyAddresses: []domain.EndpointAddress{
+					{ContainerID: "ctr-a1", NodeID: "n1", PodIP: "10.244.0.1", TargetPort: 8080},
+					{ContainerID: "ctr-a2", NodeID: "n2", PodIP: "10.244.0.2", TargetPort: 8080},
+				},
+				NotReadyAddresses: []domain.EndpointAddress{
+					{ContainerID: "ctr-a3", NodeID: "n2", PodIP: "10.244.0.3", TargetPort: 8080},
+				},
+			},
+		},
+	}
+
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	t.Run("unfiltered overview returns sorted services and endpoints", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/v1/overview")
+		if err != nil {
+			t.Fatalf("GET /api/v1/overview: %v", err)
+		}
+		defer resp.Body.Close()
+		var ov webui.OverviewResponse
+		if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
+			t.Fatalf("decode overview: %v", err)
+		}
+		if ov.Summary.ServicesTotal != 4 || ov.Summary.EndpointsReadyTotal != 6 {
+			t.Fatalf("unexpected unfiltered service summary: %+v", ov.Summary)
+		}
+		if len(ov.Services) != 4 || ov.Services[0].ID != "svc-a-1" || ov.Services[1].ID != "svc-a-headless" ||
+			ov.Services[2].ID != "svc-b" || ov.Services[3].ID != "svc-legacy" {
+			t.Fatalf("services not sorted by ID: %+v", ov.Services)
+		}
+		if len(ov.Endpoints) != 3 || ov.Endpoints[0].ServiceID != "svc-a-1" ||
+			ov.Endpoints[1].ServiceID != "svc-b" || ov.Endpoints[2].ServiceID != "svc-legacy" {
+			t.Fatalf("endpoints not sorted by ServiceID: %+v", ov.Endpoints)
+		}
+	})
+
+	t.Run("namespace=team-a filters services endpoints and summary", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/v1/overview?namespace=team-a")
+		if err != nil {
+			t.Fatalf("GET team-a overview: %v", err)
+		}
+		defer resp.Body.Close()
+		var ov webui.OverviewResponse
+		if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
+			t.Fatalf("decode team-a overview: %v", err)
+		}
+		if ov.Summary.ServicesTotal != 2 || ov.Summary.EndpointsReadyTotal != 2 {
+			t.Fatalf("unexpected team-a service summary: %+v", ov.Summary)
+		}
+		if len(ov.Services) != 2 || ov.Services[0].ID != "svc-a-1" || ov.Services[1].ID != "svc-a-headless" {
+			t.Fatalf("unexpected team-a services: %+v", ov.Services)
+		}
+		if len(ov.Endpoints) != 1 || ov.Endpoints[0].ServiceID != "svc-a-1" || len(ov.Endpoints[0].NotReadyAddresses) != 1 {
+			t.Fatalf("unexpected team-a endpoints: %+v", ov.Endpoints)
+		}
+	})
+
+	t.Run("namespace=default normalizes empty namespace service and endpoints", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/v1/overview?namespace=default")
+		if err != nil {
+			t.Fatalf("GET default overview: %v", err)
+		}
+		defer resp.Body.Close()
+		var ov webui.OverviewResponse
+		if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
+			t.Fatalf("decode default overview: %v", err)
+		}
+		if ov.Summary.ServicesTotal != 1 || ov.Summary.EndpointsReadyTotal != 1 {
+			t.Fatalf("unexpected default service summary: %+v", ov.Summary)
+		}
+		if len(ov.Services) != 1 || ov.Services[0].ID != "svc-legacy" ||
+			len(ov.Endpoints) != 1 || ov.Endpoints[0].ServiceID != "svc-legacy" {
+			t.Fatalf("unexpected default services/endpoints: services=%+v endpoints=%+v", ov.Services, ov.Endpoints)
+		}
+	})
+
+	t.Run("unknown namespace returns empty non-null service arrays", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/v1/overview?namespace=missing-ns")
+		if err != nil {
+			t.Fatalf("GET missing-ns overview: %v", err)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read missing-ns overview: %v", err)
+		}
+		rawStr := string(raw)
+		for _, want := range []string{`"services":[]`, `"endpoints":[]`} {
+			if !strings.Contains(rawStr, want) {
+				t.Fatalf("expected %s in JSON, got %s", want, rawStr)
+			}
+		}
+	})
+
+	t.Run("controlplane adapter exposes real services and reconciled endpoints", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		srv, err := controlplane.New(controlplane.Config{
+			ListenAddr:        lis.Addr().String(),
+			DataDir:           t.TempDir(),
+			Strategy:          domain.StrategyBinPack,
+			HeartbeatInterval: 100 * time.Millisecond,
+			LeaseTTL:          5 * time.Second,
+			ReconcileInterval: 50 * time.Millisecond,
+		})
+		if err != nil {
+			_ = lis.Close()
+			t.Fatalf("controlplane.New: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		// 启动 ServeListener 以驱动单节点控制面对账循环，使 Heartbeat 后自动计算并落盘 Endpoints。
+		go func() {
+			done <- srv.ServeListener(ctx, lis)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			srv.Stop()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+			}
+		})
+
+		if _, err := srv.CreateNamespace(ctx, &apiv1.CreateNamespaceReq{Name: "team-a"}); err != nil {
+			t.Fatalf("CreateNamespace: %v", err)
+		}
+		if _, err := srv.RegisterNode(ctx, &apiv1.RegisterNodeReq{
+			NodeID:         "node-svc-1",
+			Address:        "127.0.0.1:29091",
+			Capacity:       domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 8192, DiskMB: 40960},
+			PortRangeStart: 30000,
+			PortRangeEnd:   30099,
+		}); err != nil {
+			t.Fatalf("RegisterNode: %v", err)
+		}
+		cResp, err := srv.CreateContainer(ctx, &apiv1.CreateContainerReq{
+			Namespace: "team-a",
+			Name:      "web-pod",
+			Spec: domain.ContainerSpec{
+				Image:     "busybox:latest",
+				Labels:    map[string]string{"app": "web"},
+				Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 256},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateContainer: %v", err)
+		}
+		svcResp, err := srv.CreateService(ctx, &apiv1.CreateServiceReq{
+			Namespace: "team-a",
+			Name:      "web-svc",
+			Ports:     []domain.ServicePort{{Name: "http", Protocol: "tcp", Port: 80, TargetPort: 8080}},
+			Selector:  map[string]string{"app": "web"},
+		})
+		if err != nil {
+			t.Fatalf("CreateService: %v", err)
+		}
+		if _, err := srv.Heartbeat(ctx, &apiv1.HeartbeatReq{
+			NodeID: "node-svc-1",
+			Containers: []apiv1.ContainerStatusReport{{
+				ContainerID: cResp.Container.ID,
+				Epoch:       cResp.Container.PlacementEpoch,
+				ActualState: domain.ActualRunning,
+				IPAddress:   "10.244.1.10",
+				Ready:       true,
+			}},
+		}); err != nil {
+			t.Fatalf("Heartbeat: %v", err)
+		}
+
+		adapterTS := httptest.NewServer(webui.NewHandler(webui.NewControlPlaneAdapter(srv)))
+		defer adapterTS.Close()
+
+		var ov webui.OverviewResponse
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			aResp, err := http.Get(adapterTS.URL + "/api/v1/overview?namespace=team-a")
+			if err != nil {
+				t.Fatalf("GET adapter overview: %v", err)
+			}
+			err = json.NewDecoder(aResp.Body).Decode(&ov)
+			aResp.Body.Close()
+			if err != nil {
+				t.Fatalf("decode adapter overview: %v", err)
+			}
+			if ov.Summary.ServicesTotal == 1 && ov.Summary.EndpointsReadyTotal == 1 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if ov.Summary.ServicesTotal != 1 || ov.Summary.EndpointsReadyTotal != 1 ||
+			len(ov.Services) != 1 || ov.Services[0].ID != svcResp.Service.ID ||
+			len(ov.Endpoints) != 1 || ov.Endpoints[0].ServiceID != svcResp.Service.ID {
+			t.Fatalf("unexpected real controlplane overview services/endpoints: %+v", ov)
+		}
+
+		mResp, err := http.Get(adapterTS.URL + "/metrics")
+		if err != nil {
+			t.Fatalf("GET adapter /metrics: %v", err)
+		}
+		mRaw, err := io.ReadAll(mResp.Body)
+		mResp.Body.Close()
+		if err != nil {
+			t.Fatalf("read adapter /metrics: %v", err)
+		}
+		mBody := string(mRaw)
+		wantMetric := fmt.Sprintf(`rail_service_endpoints_ready{service_id="%s",namespace="team-a",name="web-svc"} 1`, svcResp.Service.ID)
+		if !strings.Contains(mBody, "rail_services_total 1\n") || !strings.Contains(mBody, wantMetric) {
+			t.Fatalf("adapter /metrics missing expected service metrics (%q)\nfull:\n%s", wantMetric, mBody)
+		}
+	})
+}
+
+func TestWebUIMetricsServicesAndEndpointsEscaping(t *testing.T) {
+	weirdID := "svc-\"a\n\\1"
+	weirdNS := "ns-\"x\n\\y"
+	weirdName := "web-\"q\n\\z"
+	escapedID := `svc-\"a\n\\1`
+	escapedNS := `ns-\"x\n\\y`
+	escapedName := `web-\"q\n\\z`
+
+	base := newMockInspector()
+	mock := &serviceMockInspector{
+		namespaceMockInspector: &namespaceMockInspector{mockInspector: base},
+		services: []domain.ServiceRecord{
+			{ID: "svc-z", Namespace: "", Name: "legacy"},
+			{ID: "svc-headless", Namespace: "team-a", Name: "db", ClusterIP: domain.ClusterIPNone},
+			{ID: weirdID, Namespace: weirdNS, Name: weirdName},
+		},
+		endpoints: []domain.EndpointsRecord{
+			{
+				ServiceID: weirdID,
+				Namespace: weirdNS,
+				Name:      weirdName,
+				ReadyAddresses: []domain.EndpointAddress{
+					{ContainerID: "c1", PodIP: "10.244.1.1"},
+					{ContainerID: "c2", PodIP: "10.244.1.2"},
+				},
+			},
+			{
+				ServiceID: "svc-z",
+				Namespace: "",
+				Name:      "legacy",
+				ReadyAddresses: []domain.EndpointAddress{
+					{ContainerID: "c3", PodIP: "10.244.1.3"},
+				},
+			},
+		},
+	}
+
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /metrics: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200", resp.StatusCode)
+	}
+	body := string(raw)
+
+	lineWeird := fmt.Sprintf(`rail_service_endpoints_ready{service_id="%s",namespace="%s",name="%s"} 2`, escapedID, escapedNS, escapedName)
+	lineHeadless := `rail_service_endpoints_ready{service_id="svc-headless",namespace="team-a",name="db"} 0`
+	lineLegacy := `rail_service_endpoints_ready{service_id="svc-z",namespace="default",name="legacy"} 1`
+
+	for _, want := range []string{
+		"# HELP rail_services_total Total number of services.\n# TYPE rail_services_total gauge\nrail_services_total 3\n",
+		"# HELP rail_service_endpoints_ready Number of ready backend endpoints per service.\n# TYPE rail_service_endpoints_ready gauge\n",
+		lineWeird,
+		lineHeadless,
+		lineLegacy,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q\nfull output:\n%s", want, body)
+		}
+	}
+
+	// 按 Service.ID 字节序升序输出：svc-"... ('"'=34) < svc-headless ('h'=104) < svc-z ('z'=122)。
+	idxWeird := strings.Index(body, lineWeird)
+	idxHeadless := strings.Index(body, lineHeadless)
+	idxLegacy := strings.Index(body, lineLegacy)
+	if !(idxWeird >= 0 && idxWeird < idxHeadless && idxHeadless < idxLegacy) {
+		t.Fatalf("service endpoint metrics not sorted by service ID: weird=%d headless=%d legacy=%d", idxWeird, idxHeadless, idxLegacy)
+	}
+}
+
+func TestWebUIIndexHTMLContainsReadOnlyServicesSection(t *testing.T) {
+	mock := newMockInspector()
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	html := string(raw)
+
+	for _, want := range []string{
+		"grid-template-columns: repeat(4, minmax(0, 1fr));",
+		`id="kpi-services"`,
+		`id="kpi-services-sub"`,
+		`id="services-panel"`,
+		`id="services-count"`,
+		`id="services-tbody"`,
+		"<th>ClusterIP</th>",
+		"<th>Ports</th>",
+		"<th>Endpoints (Ready / NotReady)</th>",
+		"<th>Selector</th>",
+		"renderServices",
+		"renderNamespaceOptions(namespaces, containers, deployments, services)",
+		`<option value="Deployment">Deployment</option>`,
+		`<option value="Service">Service</option>`,
+		`makeEmptyRow(7,`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("dashboard HTML missing services marker %q", want)
+		}
+	}
+
+	for _, forbidden := range []string{
+		"grid-template-columns: repeat(8, minmax(0, 1fr));",
+		"@media (max-width: 1120px)",
+	} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("dashboard HTML still contains obsolete KPI layout rule %q", forbidden)
+		}
+	}
+
+	// 验证 Services 面板位于 Deployments 面板与容器面板之间。
+	depIdx := strings.Index(html, `id="deployments-panel"`)
+	svcIdx := strings.Index(html, `id="services-panel"`)
+	ctrIdx := strings.Index(html, `id="containers-tbody"`)
+	if !(depIdx >= 0 && depIdx < svcIdx && svcIdx < ctrIdx) {
+		t.Fatalf("expected services-panel between deployments-panel and containers table (dep=%d svc=%d ctr=%d)", depIdx, svcIdx, ctrIdx)
+	}
+
+	// Services 面板本身必须严格只读，不包含任何表单或交互写控件。
+	panelEnd := strings.Index(html[svcIdx:], "</section>")
+	if panelEnd <= 0 {
+		t.Fatalf("failed to locate services-panel closing tag")
+	}
+	panelHTML := strings.ToLower(html[svcIdx : svcIdx+panelEnd])
+	for _, forbidden := range []string{"<form", "<button", "<input", "<select", "<textarea"} {
+		if strings.Contains(panelHTML, forbidden) {
+			t.Fatalf("services panel must be strictly read-only, found %q", forbidden)
+		}
+	}
+
+	lowerHTML := strings.ToLower(html)
+	for _, forbidden := range []string{
+		"innerhtml",
+		"outerhtml",
+		"document.write",
+		`method: "post"`,
+		`method: 'post'`,
+		`method: "put"`,
+		`method: 'put'`,
+		`method: "delete"`,
+		`method: 'delete'`,
+		`method: "patch"`,
+		`method: 'patch'`,
+		"/api/v1/services",
+		"createservice",
+		"deleteservice",
+		"updateservice",
 	} {
 		if strings.Contains(lowerHTML, forbidden) {
 			t.Fatalf("dashboard HTML contains forbidden marker %q", forbidden)

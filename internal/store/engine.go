@@ -2,11 +2,13 @@ package store
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"sort"
 	"strings"
 	"time"
@@ -18,11 +20,13 @@ const (
 	// deploymentIdempotencyPrefix 将 default 命名空间内的 Deployment 幂等键与单容器幂等键隔离在同一 idempotency 表内，
 	// 防止两者使用相同原始幂等键或 ID 时相互覆盖或误写删除墓碑。
 	deploymentIdempotencyPrefix = "dep:"
-	// namespaceIdempotencyPrefix 隔离非 default 命名空间的幂等键（容器: "ns:<ns>:<key>"，部署: "ns:<ns>:dep:<key>"），
+	// serviceIdempotencyPrefix 将 default 命名空间内的 Service 幂等键与容器、Deployment 隔离在同一 idempotency 表内。
+	serviceIdempotencyPrefix = "svc:"
+	// namespaceIdempotencyPrefix 隔离非 default 命名空间的幂等键（容器: "ns:<ns>:<key>"，部署: "ns:<ns>:dep:<key>"，服务: "ns:<ns>:svc:<key>"），
 	// 保持存量 default 命名空间键布局 100% 向后兼容。
 	namespaceIdempotencyPrefix = "ns:"
 	// namespaceMetaIdempotencyPrefix 复用已保留的 "ns:" 前缀隔离命名空间自身创建的幂等键（"ns::<key>"）。
-	// 因 DNS-1123 禁止空命名空间名，不会与 "ns:<ns>:<key>" 容器/部署分桶碰撞，同时继续拦截调用方伪造 "ns:" 前缀。
+	// 因 DNS-1123 禁止空命名空间名，不会与 "ns:<ns>:<key>" 容器/部署/服务分桶碰撞，同时继续拦截调用方伪造 "ns:" 前缀。
 	namespaceMetaIdempotencyPrefix = "ns::"
 )
 
@@ -37,18 +41,25 @@ type rbacScopedKey struct {
 // 单机 *Store 与多副本 *RaftStore 复用同一 StateEngine 实现，消除领域规则重复与行为分叉。
 // 内部不读墙钟也不使用随机源，且不自带互斥锁；并发访问必须由外层（如 Store.mu / RaftStore.mu）串行保护。
 type StateEngine struct {
-	maxEvents        int
-	lastSeq          uint64
-	nodes            map[string]domain.NodeRecord
-	containers       map[string]domain.ContainerRecord
-	deployments      map[string]domain.DeploymentRecord
-	deploymentNames  map[string]string
-	namespaces       map[string]domain.NamespaceRecord
-	roles            map[string]domain.RoleRecord
-	roleIndex        map[rbacScopedKey]string
-	roleBindings     map[string]domain.RoleBindingRecord
-	roleBindingIndex map[rbacScopedKey]string
-	idempotency      map[string]domain.IdempotencyRecord
+	maxEvents         int
+	lastSeq           uint64
+	serviceNet        *net.IPNet
+	serviceBaseUint32 uint32
+	serviceTotalHosts uint32
+	nodes             map[string]domain.NodeRecord
+	containers        map[string]domain.ContainerRecord
+	deployments       map[string]domain.DeploymentRecord
+	deploymentNames   map[string]string
+	namespaces        map[string]domain.NamespaceRecord
+	roles             map[string]domain.RoleRecord
+	roleIndex         map[rbacScopedKey]string
+	roleBindings      map[string]domain.RoleBindingRecord
+	roleBindingIndex  map[rbacScopedKey]string
+	services          map[string]domain.ServiceRecord
+	serviceNames      map[string]string
+	serviceClusterIPs map[string]string
+	endpoints         map[string]domain.EndpointsRecord
+	idempotency       map[string]domain.IdempotencyRecord
 	// eventSeq 为独立于 WAL/Raft 事务 lastSeq 的事件单调序列号，避免节点/容器变更造成事件游标无谓跳号。
 	eventSeq    uint64
 	events      []domain.EventRecord
@@ -56,29 +67,59 @@ type StateEngine struct {
 	subscribers map[uint64]chan domain.EventRecord
 }
 
-// NewStateEngine 创建已完成 map 初始化并自动播种 default 命名空间的空状态机；
+// NewStateEngine 创建使用默认 ServiceCIDR（10.96.0.0/16）并自动播种 default 命名空间的空状态机；
 // maxEvents <= 0 时回落至 defaultMaxEvents(1000)。
 func NewStateEngine(maxEvents int) *StateEngine {
+	eng, err := NewStateEngineWithConfig(maxEvents, domain.DefaultServiceCIDR)
+	if err != nil {
+		// DefaultServiceCIDR 为已校验常量，不可能失败；保留显式 panic 以便常量误改时立即暴露。
+		panic(fmt.Sprintf("store: invalid default service cidr %q: %v", domain.DefaultServiceCIDR, err))
+	}
+	return eng
+}
+
+// NewStateEngineWithConfig 创建带确定性 IPv4 ClusterIP 池配置的状态机；
+// serviceCIDR 为空时回落至 domain.DefaultServiceCIDR，非法 CIDR 直接返回错误（fail-closed）。
+func NewStateEngineWithConfig(maxEvents int, serviceCIDR string) (*StateEngine, error) {
 	if maxEvents <= 0 {
 		maxEvents = defaultMaxEvents
 	}
+	if serviceCIDR == "" {
+		serviceCIDR = domain.DefaultServiceCIDR
+	}
+	svcNet, err := domain.ValidateServiceCIDR(serviceCIDR)
+	if err != nil {
+		return nil, err
+	}
+	ones, bits := svcNet.Mask.Size()
+	mask4 := net.IP(svcNet.Mask).To4()
+	baseIP := binary.BigEndian.Uint32(svcNet.IP.To4()) & binary.BigEndian.Uint32(mask4)
+	totalHosts := uint32(1) << uint32(bits-ones)
+
 	namespaces := map[string]domain.NamespaceRecord{
 		domain.DefaultNamespace: defaultNamespaceRecord(),
 	}
 	return &StateEngine{
-		maxEvents:        maxEvents,
-		nodes:            make(map[string]domain.NodeRecord),
-		containers:       make(map[string]domain.ContainerRecord),
-		deployments:      make(map[string]domain.DeploymentRecord),
-		deploymentNames:  make(map[string]string),
-		namespaces:       namespaces,
-		roles:            make(map[string]domain.RoleRecord),
-		roleIndex:        make(map[rbacScopedKey]string),
-		roleBindings:     make(map[string]domain.RoleBindingRecord),
-		roleBindingIndex: make(map[rbacScopedKey]string),
-		idempotency:      make(map[string]domain.IdempotencyRecord),
-		subscribers:      make(map[uint64]chan domain.EventRecord),
-	}
+		maxEvents:         maxEvents,
+		serviceNet:        svcNet,
+		serviceBaseUint32: baseIP,
+		serviceTotalHosts: totalHosts,
+		nodes:             make(map[string]domain.NodeRecord),
+		containers:        make(map[string]domain.ContainerRecord),
+		deployments:       make(map[string]domain.DeploymentRecord),
+		deploymentNames:   make(map[string]string),
+		namespaces:        namespaces,
+		roles:             make(map[string]domain.RoleRecord),
+		roleIndex:         make(map[rbacScopedKey]string),
+		roleBindings:      make(map[string]domain.RoleBindingRecord),
+		roleBindingIndex:  make(map[rbacScopedKey]string),
+		services:          make(map[string]domain.ServiceRecord),
+		serviceNames:      make(map[string]string),
+		serviceClusterIPs: make(map[string]string),
+		endpoints:         make(map[string]domain.EndpointsRecord),
+		idempotency:       make(map[string]domain.IdempotencyRecord),
+		subscribers:       make(map[uint64]chan domain.EventRecord),
+	}, nil
 }
 
 // LastSeq 返回最近一次已应用到内存状态机的事务/日志序号。
@@ -135,6 +176,14 @@ func (e *StateEngine) PrepareCommand(seq uint64, cmd Command) (ApplyResult, walR
 		return e.prepareApplyRoleBinding(seq, cmd)
 	case OpDeleteRoleBinding:
 		return e.prepareDeleteRoleBinding(seq, cmd)
+	case OpCreateService:
+		return e.prepareCreateService(seq, cmd)
+	case OpUpdateService:
+		return e.prepareUpdateService(seq, cmd)
+	case OpFinalizeDeleteService:
+		return e.prepareFinalizeDeleteService(seq, cmd)
+	case OpUpsertEndpoints:
+		return e.prepareUpsertEndpoints(seq, cmd)
 	case OpAppendEvent:
 		return e.prepareAppendEvent(seq, cmd)
 	default:
@@ -249,6 +298,46 @@ func (e *StateEngine) ApplyWALRecord(rec walRecord) {
 	for _, id := range rec.DeleteRoleBindingIDs {
 		e.deleteRoleBindingByID(id)
 	}
+	if rec.Service != nil {
+		nextSvc := domain.CloneServiceRecord(*rec.Service)
+		// 兼容历史或未归一化记录，在维护 "<ns>/<name>" 唯一索引前统一归入 default。
+		nextSvc.Namespace = domain.NormalizeNamespace(nextSvc.Namespace)
+		if prev, exists := e.services[nextSvc.ID]; exists {
+			prevKey := serviceNameKey(prev.Namespace, prev.Name)
+			nextKey := serviceNameKey(nextSvc.Namespace, nextSvc.Name)
+			if prevKey != nextKey && e.serviceNames[prevKey] == prev.ID {
+				delete(e.serviceNames, prevKey)
+			}
+			if prev.ClusterIP != nextSvc.ClusterIP && prev.ClusterIP != "" && prev.ClusterIP != domain.ClusterIPNone && e.serviceClusterIPs[prev.ClusterIP] == prev.ID {
+				delete(e.serviceClusterIPs, prev.ClusterIP)
+			}
+		}
+		e.services[nextSvc.ID] = nextSvc
+		if nextSvc.Name != "" {
+			e.serviceNames[serviceNameKey(nextSvc.Namespace, nextSvc.Name)] = nextSvc.ID
+		}
+		if nextSvc.ClusterIP != "" && nextSvc.ClusterIP != domain.ClusterIPNone {
+			e.serviceClusterIPs[nextSvc.ClusterIP] = nextSvc.ID
+		}
+	}
+	if rec.DeleteServiceID != "" {
+		if prev, exists := e.services[rec.DeleteServiceID]; exists {
+			prevKey := serviceNameKey(prev.Namespace, prev.Name)
+			if e.serviceNames[prevKey] == prev.ID {
+				delete(e.serviceNames, prevKey)
+			}
+			if prev.ClusterIP != "" && prev.ClusterIP != domain.ClusterIPNone && e.serviceClusterIPs[prev.ClusterIP] == prev.ID {
+				delete(e.serviceClusterIPs, prev.ClusterIP)
+			}
+			delete(e.services, rec.DeleteServiceID)
+		}
+		// 即使主记录已缺失也原子清理关联 Endpoints，杜绝孤儿端点残留。
+		delete(e.endpoints, rec.DeleteServiceID)
+	}
+	if rec.Endpoints != nil {
+		nextEP := normalizeEndpointsRecord(*rec.Endpoints)
+		e.endpoints[nextEP.ServiceID] = nextEP
+	}
 	for _, idem := range rec.Idempotencies {
 		e.idempotency[idem.Key] = idem
 	}
@@ -277,6 +366,8 @@ func (e *StateEngine) ExportSnapshot() StateSnapshot {
 		Namespaces:   make(map[string]domain.NamespaceRecord, len(e.namespaces)),
 		Roles:        make(map[string]domain.RoleRecord, len(e.roles)),
 		RoleBindings: make(map[string]domain.RoleBindingRecord, len(e.roleBindings)),
+		Services:     make(map[string]domain.ServiceRecord, len(e.services)),
+		Endpoints:    make(map[string]domain.EndpointsRecord, len(e.endpoints)),
 		Idempotency:  make(map[string]domain.IdempotencyRecord, len(e.idempotency)),
 		Events:       cloneEventsSlice(e.events),
 	}
@@ -297,6 +388,12 @@ func (e *StateEngine) ExportSnapshot() StateSnapshot {
 	}
 	for k, v := range e.roleBindings {
 		snap.RoleBindings[k] = domain.CloneRoleBindingRecord(v)
+	}
+	for k, v := range e.services {
+		snap.Services[k] = domain.CloneServiceRecord(v)
+	}
+	for k, v := range e.endpoints {
+		snap.Endpoints[k] = domain.CloneEndpointsRecord(v)
 	}
 	for k, v := range e.idempotency {
 		snap.Idempotency[k] = v
@@ -390,6 +487,38 @@ func (e *StateEngine) RestoreSnapshot(snap StateSnapshot) {
 		}
 	}
 
+	// 按键字典序重建 Service 名称与 ClusterIP 唯一索引，确保遗留快照与异常重复快照在所有副本上结果完全确定。
+	services := make(map[string]domain.ServiceRecord, len(snap.Services))
+	serviceNames := make(map[string]string, len(snap.Services))
+	serviceClusterIPs := make(map[string]string, len(snap.Services))
+	svcIDs := make([]string, 0, len(snap.Services))
+	for id := range snap.Services {
+		svcIDs = append(svcIDs, id)
+	}
+	sort.Strings(svcIDs)
+	for _, id := range svcIDs {
+		svc := domain.CloneServiceRecord(snap.Services[id])
+		svc.Namespace = domain.NormalizeNamespace(svc.Namespace)
+		services[id] = svc
+		if svc.Name != "" {
+			serviceNames[serviceNameKey(svc.Namespace, svc.Name)] = svc.ID
+		}
+		if svc.ClusterIP != "" && svc.ClusterIP != domain.ClusterIPNone {
+			serviceClusterIPs[svc.ClusterIP] = svc.ID
+		}
+	}
+
+	endpoints := make(map[string]domain.EndpointsRecord, len(snap.Endpoints))
+	epIDs := make([]string, 0, len(snap.Endpoints))
+	for id := range snap.Endpoints {
+		epIDs = append(epIDs, id)
+	}
+	sort.Strings(epIDs)
+	for _, id := range epIDs {
+		ep := normalizeEndpointsRecord(snap.Endpoints[id])
+		endpoints[id] = ep
+	}
+
 	idempotency := make(map[string]domain.IdempotencyRecord, len(snap.Idempotency))
 	for k, v := range snap.Idempotency {
 		idempotency[k] = v
@@ -405,6 +534,10 @@ func (e *StateEngine) RestoreSnapshot(snap StateSnapshot) {
 	e.roleIndex = roleIndex
 	e.roleBindings = roleBindings
 	e.roleBindingIndex = roleBindingIndex
+	e.services = services
+	e.serviceNames = serviceNames
+	e.serviceClusterIPs = serviceClusterIPs
+	e.endpoints = endpoints
 	e.idempotency = idempotency
 	e.events = cloneEventsSlice(snap.Events)
 
@@ -593,6 +726,98 @@ func (e *StateEngine) ListRoleBindings() []domain.RoleBindingRecord {
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// GetService 先按 ID 精确匹配；未命中时仅回退至 default 命名空间活跃名称索引，保持存量调用兼容。
+func (e *StateEngine) GetService(idOrName string) (domain.ServiceRecord, error) {
+	if svc, ok := e.services[idOrName]; ok {
+		return domain.CloneServiceRecord(svc), nil
+	}
+	if id, ok := e.serviceNames[serviceNameKey(domain.DefaultNamespace, idOrName)]; ok {
+		if svc, exists := e.services[id]; exists {
+			return domain.CloneServiceRecord(svc), nil
+		}
+	}
+	return domain.ServiceRecord{}, ErrNotFound
+}
+
+// GetServiceInNamespace 在指定命名空间内按 ID 或名称查询 Service，拦截跨命名空间越界读取。
+func (e *StateEngine) GetServiceInNamespace(namespace, idOrName string) (domain.ServiceRecord, error) {
+	ns := domain.NormalizeNamespace(namespace)
+	if svc, ok := e.services[idOrName]; ok && domain.NormalizeNamespace(svc.Namespace) == ns {
+		return domain.CloneServiceRecord(svc), nil
+	}
+	if id, ok := e.serviceNames[serviceNameKey(ns, idOrName)]; ok {
+		if svc, exists := e.services[id]; exists && domain.NormalizeNamespace(svc.Namespace) == ns {
+			return domain.CloneServiceRecord(svc), nil
+		}
+	}
+	return domain.ServiceRecord{}, ErrNotFound
+}
+
+// ListServices 按过滤条件返回 Service 深拷贝切片，按 ID 字典序稳定排序。
+func (e *StateEngine) ListServices(filter ServiceFilter) []domain.ServiceRecord {
+	wantNS := ""
+	if filter.Namespace != "" {
+		wantNS = domain.NormalizeNamespace(filter.Namespace)
+	}
+	out := make([]domain.ServiceRecord, 0, len(e.services))
+	for _, svc := range e.services {
+		if wantNS != "" && domain.NormalizeNamespace(svc.Namespace) != wantNS {
+			continue
+		}
+		out = append(out, domain.CloneServiceRecord(svc))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// GetEndpoints 先按 ServiceID 精确匹配；未命中时仅回退至 default 命名空间 Service 名称解析。
+func (e *StateEngine) GetEndpoints(serviceIDOrName string) (domain.EndpointsRecord, error) {
+	if ep, ok := e.endpoints[serviceIDOrName]; ok {
+		return normalizeEndpointsRecord(ep), nil
+	}
+	if svc, err := e.GetService(serviceIDOrName); err == nil {
+		if ep, ok := e.endpoints[svc.ID]; ok {
+			return normalizeEndpointsRecord(ep), nil
+		}
+	}
+	return domain.EndpointsRecord{}, ErrNotFound
+}
+
+// GetEndpointsInNamespace 在指定命名空间内按 ServiceID 或名称查询 Endpoints，防止跨命名空间越界读取。
+func (e *StateEngine) GetEndpointsInNamespace(namespace, serviceIDOrName string) (domain.EndpointsRecord, error) {
+	ns := domain.NormalizeNamespace(namespace)
+	if ep, ok := e.endpoints[serviceIDOrName]; ok && domain.NormalizeNamespace(ep.Namespace) == ns {
+		return normalizeEndpointsRecord(ep), nil
+	}
+	if svc, err := e.GetServiceInNamespace(ns, serviceIDOrName); err == nil {
+		if ep, ok := e.endpoints[svc.ID]; ok && domain.NormalizeNamespace(ep.Namespace) == ns {
+			return normalizeEndpointsRecord(ep), nil
+		}
+	}
+	return domain.EndpointsRecord{}, ErrNotFound
+}
+
+// ListEndpoints 按过滤条件返回 Endpoints 深拷贝切片，按 ServiceID 字典序稳定排序。
+func (e *StateEngine) ListEndpoints(filter ServiceFilter) []domain.EndpointsRecord {
+	wantNS := ""
+	if filter.Namespace != "" {
+		wantNS = domain.NormalizeNamespace(filter.Namespace)
+	}
+	out := make([]domain.EndpointsRecord, 0, len(e.endpoints))
+	for _, ep := range e.endpoints {
+		if wantNS != "" && domain.NormalizeNamespace(ep.Namespace) != wantNS {
+			continue
+		}
+		out = append(out, normalizeEndpointsRecord(ep))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ServiceID < out[j].ServiceID
 	})
 	return out
 }
@@ -970,15 +1195,18 @@ func (e *StateEngine) prepareUpdateContainer(seq uint64, cmd Command) (ApplyResu
 	nextC.Spec = nextC.Spec.Normalized()
 	nextC.AssignedPorts = normalizePorts(nextC.AssignedPorts)
 	// Pending 表示脱离任何节点等待重调度；Stopped/Failed 表示进程已停止，清理动态端口防账本残留。
-	// 三者均不再参与在运行容器的 NoExecute 倒计时，同步清零 TaintEvictAfter；
+	// 三者均不再持有有效运行时容器 IP，同步清空 IPAddress 防止失效地址继续被 Service Endpoints/DNS 路由；
+	// 也不再参与在运行容器的 NoExecute 倒计时，同步清零 TaintEvictAfter；
 	// 故意保留 LastEvictedNodeID/LastEvictedAt，确保冷却窗口内的多跳重调度仍会避让刚驱逐的节点。
 	if nextC.ActualState == domain.ActualPending {
 		nextC.NodeID = ""
 		nextC.AssignedPorts = nil
 		nextC.TaintEvictAfter = nil
+		nextC.IPAddress = ""
 	} else if nextC.ActualState == domain.ActualStopped || nextC.ActualState == domain.ActualFailed {
 		nextC.AssignedPorts = nil
 		nextC.TaintEvictAfter = nil
+		nextC.IPAddress = ""
 	}
 
 	modifiedNodes, err := e.reconcileNodesForContainerChange(oldC, nextC)
@@ -1544,11 +1772,18 @@ func (e *StateEngine) prepareFinalizeDeleteNamespace(seq uint64, cmd Command) (A
 			remainDeployments = append(remainDeployments, id)
 		}
 	}
-	if len(remainContainers) > 0 || len(remainDeployments) > 0 {
+	var remainServices []string
+	for id, svc := range e.services {
+		if domain.NormalizeNamespace(svc.Namespace) == name {
+			remainServices = append(remainServices, id)
+		}
+	}
+	if len(remainContainers) > 0 || len(remainDeployments) > 0 || len(remainServices) > 0 {
 		sort.Strings(remainContainers)
 		sort.Strings(remainDeployments)
-		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace=%s containers=%v deployments=%v",
-			ErrNamespaceNotEmpty, name, remainContainers, remainDeployments)
+		sort.Strings(remainServices)
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace=%s containers=%v deployments=%v services=%v",
+			ErrNamespaceNotEmpty, name, remainContainers, remainDeployments, remainServices)
 	}
 
 	// 按排序 ID 收集本命名空间内残留的局部角色、绑定及 "ns::" 创建幂等键墓碑，保持 WAL 在多副本间字节一致。
@@ -1770,6 +2005,262 @@ func (e *StateEngine) prepareDeleteRoleBinding(seq uint64, cmd Command) (ApplyRe
 		DeleteRoleBindingID: cmd.DeleteRoleBindingID,
 	}
 	return ApplyResult{RoleBinding: domain.CloneRoleBindingRecord(oldRB)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareCreateService(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if err := validateIdempotencyKey(cmd.IdempotencyKey); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if cmd.Service == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("create service command requires service")
+	}
+	targetNS := domain.NormalizeNamespace(cmd.Service.Namespace)
+	if err := domain.ValidateNamespaceName(targetNS); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	// 命名空间合法性、存在性与删除态检查先于幂等查表，阻止畸形命名空间探测其他租户分桶或让删除中租户继续重放。
+	nsRec, ok := e.namespaces[targetNS]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace %s", ErrNotFound, targetNS)
+	}
+	if nsRec.Deleting {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("namespace %s is deleting", targetNS)
+	}
+
+	scopedKey := serviceIdempotencyKey(targetNS, cmd.IdempotencyKey)
+	if cmd.IdempotencyKey != "" {
+		if idem, ok := e.idempotency[scopedKey]; ok {
+			if idem.Deleted {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			existing, exists := e.services[idem.ContainerID]
+			if exists && domain.NormalizeNamespace(existing.Namespace) != targetNS {
+				return ApplyResult{}, walRecord{}, false, fmt.Errorf("idempotency key %q resolves to service %s in namespace %q, not %q",
+					cmd.IdempotencyKey, existing.ID, domain.NormalizeNamespace(existing.Namespace), targetNS)
+			}
+			if idem.SpecHash != cmd.SpecHash {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
+			}
+			if !exists {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			// 幂等重放必须在 ClusterIP 分配之前短路返回既有记录，避免重复消耗虚拟 IP。
+			return ApplyResult{Service: domain.CloneServiceRecord(existing), Replayed: true}, walRecord{}, true, nil
+		}
+	}
+
+	if err := domain.ValidateServiceRecord(*cmd.Service); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	next := domain.NormalizeServiceRecord(*cmd.Service)
+	next.Namespace = targetNS
+	if next.ID == "" {
+		return ApplyResult{}, walRecord{}, false, errors.New("service id must not be empty")
+	}
+	if _, exists := e.services[next.ID]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("service %s already exists", next.ID)
+	}
+	if _, exists := e.serviceNames[serviceNameKey(next.Namespace, next.Name)]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: service %s/%s already exists", ErrDuplicateName, next.Namespace, next.Name)
+	}
+
+	// 确定性 ClusterIP 分配：空串走顺序 IPAM 并固化写入 walRec.Service 供回放复用；
+	// "None" 表示 Headless Service，不占 IP 池；显式指定则校验位于可用主机区间 [2, totalHosts-2] 且未被占用。
+	switch next.ClusterIP {
+	case "":
+		ip, err := e.allocateClusterIP()
+		if err != nil {
+			return ApplyResult{}, walRecord{}, false, err
+		}
+		next.ClusterIP = ip
+	case domain.ClusterIPNone:
+	default:
+		if err := e.validateExplicitClusterIP(next.ClusterIP); err != nil {
+			return ApplyResult{}, walRecord{}, false, err
+		}
+	}
+
+	now := cmd.Now.UTC()
+	if next.Version == 0 {
+		next.Version = 1
+	}
+	if next.CreatedAt.IsZero() {
+		next.CreatedAt = now
+	}
+	if next.UpdatedAt.IsZero() {
+		next.UpdatedAt = next.CreatedAt
+	}
+
+	walRec := walRecord{
+		Seq:     seq,
+		Type:    walOpCreateService,
+		Service: ptrService(domain.CloneServiceRecord(next)),
+	}
+	if cmd.IdempotencyKey != "" {
+		walRec.Idempotencies = []domain.IdempotencyRecord{{
+			Key:         scopedKey,
+			SpecHash:    cmd.SpecHash,
+			ContainerID: next.ID,
+			Deleted:     false,
+			CreatedAt:   now,
+		}}
+	}
+	return ApplyResult{Service: domain.CloneServiceRecord(next)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareUpdateService(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldS, ok := e.services[cmd.ServiceID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldS.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	if cmd.Service == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("update service command requires service")
+	}
+
+	rawNext := domain.CloneServiceRecord(*cmd.Service)
+	// Name、Namespace 与 ClusterIP 构成服务稳定 DNS 与虚 IP 身份，禁止原地修改；
+	// 删除过渡期（Deleting=true）仍保留原 ClusterIP，直到 FinalizeDeleteService 原子回收。
+	if rawNext.ID != oldS.ID {
+		return ApplyResult{}, walRecord{}, false, errors.New("service id is immutable")
+	}
+	if domain.NormalizeNamespace(rawNext.Namespace) != domain.NormalizeNamespace(oldS.Namespace) {
+		return ApplyResult{}, walRecord{}, false, errors.New("service namespace is immutable")
+	}
+	if rawNext.Name != oldS.Name {
+		return ApplyResult{}, walRecord{}, false, errors.New("service name is immutable")
+	}
+	if rawNext.ClusterIP != oldS.ClusterIP {
+		return ApplyResult{}, walRecord{}, false, errors.New("service cluster_ip is immutable")
+	}
+	if err := domain.ValidateServiceRecord(rawNext); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+
+	nextS := domain.NormalizeServiceRecord(rawNext)
+	nextS.Namespace = domain.NormalizeNamespace(oldS.Namespace)
+	nextS.ClusterIP = oldS.ClusterIP
+	nextS.Version = oldS.Version + 1
+	if nextS.UpdatedAt.IsZero() || nextS.UpdatedAt.Equal(oldS.UpdatedAt) {
+		nextS.UpdatedAt = cmd.Now.UTC()
+	}
+
+	walRec := walRecord{
+		Seq:     seq,
+		Type:    walOpUpdateService,
+		Service: ptrService(domain.CloneServiceRecord(nextS)),
+	}
+	return ApplyResult{Service: domain.CloneServiceRecord(nextS)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareFinalizeDeleteService(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldS, ok := e.services[cmd.ServiceID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldS.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+
+	// 仅墓碑化当前 Service 所属命名空间的 "svc:" / "ns:<ns>:svc:" 幂等键，并按 Key 排序保证多副本 WAL 字节一致。
+	var tombstones []domain.IdempotencyRecord
+	for _, idem := range e.idempotency {
+		if serviceIdempotencyKeyInScope(idem.Key, oldS.Namespace) && idem.ContainerID == cmd.ServiceID && !idem.Deleted {
+			idem.Deleted = true
+			tombstones = append(tombstones, idem)
+		}
+	}
+	sort.Slice(tombstones, func(i, j int) bool {
+		return tombstones[i].Key < tombstones[j].Key
+	})
+
+	walRec := walRecord{
+		Seq:             seq,
+		Type:            walOpDeleteService,
+		DeleteServiceID: cmd.ServiceID,
+		Idempotencies:   tombstones,
+	}
+	return ApplyResult{Service: domain.CloneServiceRecord(oldS)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareUpsertEndpoints(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if cmd.Endpoints == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("upsert endpoints command requires endpoints")
+	}
+	next := normalizeEndpointsRecord(*cmd.Endpoints)
+	next.ServiceID = strings.TrimSpace(next.ServiceID)
+	svc, ok := e.services[next.ServiceID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: service %s", ErrNotFound, next.ServiceID)
+	}
+
+	oldEP, exists := e.endpoints[next.ServiceID]
+	if cmd.ExpectedVersion > 0 && (!exists || oldEP.Version != cmd.ExpectedVersion) {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: endpoints for service %s", ErrVersionConflict, next.ServiceID)
+	}
+
+	// 强制对齐所属 Service 的 Namespace 与 Name，防止控制面/调用方误写导致端点索引错位。
+	next.Namespace = domain.NormalizeNamespace(svc.Namespace)
+	next.Name = svc.Name
+	if exists {
+		next.Version = oldEP.Version + 1
+	} else {
+		next.Version = 1
+	}
+	if next.UpdatedAt.IsZero() || (exists && next.UpdatedAt.Equal(oldEP.UpdatedAt)) {
+		next.UpdatedAt = cmd.Now.UTC()
+	}
+
+	walRec := walRecord{
+		Seq:       seq,
+		Type:      walOpUpsertEndpoints,
+		Endpoints: ptrEndpoints(domain.CloneEndpointsRecord(next)),
+	}
+	return ApplyResult{Endpoints: domain.CloneEndpointsRecord(next)}, walRec, false, nil
+}
+
+// allocateClusterIP 按递增主机偏移量从 [2, totalHosts-2] 中选取首个空闲 IPv4。
+// 跳过偏移 0（网络地址）、1（保留/网关地址）和 totalHosts-1（广播地址），保证多副本与回放分配完全确定。
+func (e *StateEngine) allocateClusterIP() (string, error) {
+	for offset := uint32(2); offset <= e.serviceTotalHosts-2; offset++ {
+		candidate := uint32ToIPv4(e.serviceBaseUint32 + offset)
+		if _, taken := e.serviceClusterIPs[candidate]; !taken {
+			return candidate, nil
+		}
+	}
+	return "", ErrClusterIPExhausted
+}
+
+func (e *StateEngine) validateExplicitClusterIP(ipStr string) error {
+	if strings.Contains(ipStr, ":") || ipStr != strings.TrimSpace(ipStr) {
+		return fmt.Errorf("%w: invalid cluster ip %q", ErrClusterIPConflict, ipStr)
+	}
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return fmt.Errorf("%w: invalid cluster ip %q", ErrClusterIPConflict, ipStr)
+	}
+	ip4 := ip.To4()
+	if ip4 == nil || !e.serviceNet.Contains(ip4) {
+		return fmt.Errorf("%w: cluster ip %q out of service cidr %s", ErrClusterIPConflict, ipStr, e.serviceNet.String())
+	}
+	addr := binary.BigEndian.Uint32(ip4)
+	offset := addr - e.serviceBaseUint32
+	if offset < 2 || offset > e.serviceTotalHosts-2 {
+		return fmt.Errorf("%w: cluster ip %q is reserved in service cidr %s", ErrClusterIPConflict, ipStr, e.serviceNet.String())
+	}
+	canonical := ip4.String()
+	if _, taken := e.serviceClusterIPs[canonical]; taken {
+		return fmt.Errorf("%w: cluster ip %q already allocated", ErrClusterIPConflict, canonical)
+	}
+	return nil
+}
+
+func uint32ToIPv4(v uint32) string {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], v)
+	return net.IPv4(b[0], b[1], b[2], b[3]).String()
 }
 
 func (e *StateEngine) prepareAppendEvent(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
@@ -2035,6 +2526,14 @@ func ptrRoleBinding(rb domain.RoleBindingRecord) *domain.RoleBindingRecord {
 	return &rb
 }
 
+func ptrService(svc domain.ServiceRecord) *domain.ServiceRecord {
+	return &svc
+}
+
+func ptrEndpoints(ep domain.EndpointsRecord) *domain.EndpointsRecord {
+	return &ep
+}
+
 func ptrEvent(ev domain.EventRecord) *domain.EventRecord {
 	return &ev
 }
@@ -2050,11 +2549,31 @@ func deploymentNameKey(ns, name string) string {
 	return domain.NormalizeNamespace(ns) + "/" + name
 }
 
+func serviceNameKey(ns, name string) string {
+	return domain.NormalizeNamespace(ns) + "/" + name
+}
+
+// normalizeEndpointsRecord 执行深拷贝、命名空间归一化，并将空的地址切片统一转换为非 nil []EndpointAddress{}，
+// 确保 JSON 序列化输出稳定的 [] 而非 null。
+func normalizeEndpointsRecord(ep domain.EndpointsRecord) domain.EndpointsRecord {
+	out := domain.CloneEndpointsRecord(ep)
+	out.Namespace = domain.NormalizeNamespace(out.Namespace)
+	if out.ReadyAddresses == nil {
+		out.ReadyAddresses = []domain.EndpointAddress{}
+	}
+	if out.NotReadyAddresses == nil {
+		out.NotReadyAddresses = []domain.EndpointAddress{}
+	}
+	return out
+}
+
 // validateIdempotencyKey 拦截内部保留分桶前缀，防止直连 StateEngine/Store 的调用方伪造跨命名空间或跨资源类型的幂等键。
 func validateIdempotencyKey(key string) error {
-	if strings.HasPrefix(key, namespaceIdempotencyPrefix) || strings.HasPrefix(key, deploymentIdempotencyPrefix) {
-		return fmt.Errorf("idempotency key must not start with reserved prefix %q or %q",
-			namespaceIdempotencyPrefix, deploymentIdempotencyPrefix)
+	if strings.HasPrefix(key, namespaceIdempotencyPrefix) ||
+		strings.HasPrefix(key, deploymentIdempotencyPrefix) ||
+		strings.HasPrefix(key, serviceIdempotencyPrefix) {
+		return fmt.Errorf("idempotency key must not start with reserved prefix %q, %q or %q",
+			namespaceIdempotencyPrefix, deploymentIdempotencyPrefix, serviceIdempotencyPrefix)
 	}
 	return nil
 }
@@ -2081,22 +2600,50 @@ func deploymentIdempotencyKey(ns, key string) string {
 	return namespaceIdempotencyPrefix + norm + ":" + deploymentIdempotencyPrefix + key
 }
 
+// serviceIdempotencyKey 将 default 命名空间服务幂等键隔离在 "svc:" 前缀，
+// 非 default 命名空间隔离在 "ns:<ns>:svc:" 前缀，与容器、部署及命名空间自身幂等键互不碰撞。
+func serviceIdempotencyKey(ns, key string) string {
+	if key == "" {
+		return ""
+	}
+	norm := domain.NormalizeNamespace(ns)
+	if norm == domain.DefaultNamespace {
+		return serviceIdempotencyPrefix + key
+	}
+	return namespaceIdempotencyPrefix + norm + ":" + serviceIdempotencyPrefix + key
+}
+
 // idempotencyKeyInScope 精确判断幂等键是否归属指定 (namespace, isDeployment) 分桶，
-// 防止删除或回滚操作误触其他命名空间或同前缀命名空间（如 team-a 与 team-a-2）的键。
+// 明确排除 "svc:" / "ns:<ns>:svc:" / "ns::"，防止删除或回滚操作误触 Service、命名空间或其他租户的键。
 func idempotencyKeyInScope(key, ns string, isDeployment bool) bool {
 	norm := domain.NormalizeNamespace(ns)
 	if norm == domain.DefaultNamespace {
 		if isDeployment {
 			return strings.HasPrefix(key, deploymentIdempotencyPrefix)
 		}
-		return !strings.HasPrefix(key, deploymentIdempotencyPrefix) && !strings.HasPrefix(key, namespaceIdempotencyPrefix)
+		return !strings.HasPrefix(key, deploymentIdempotencyPrefix) &&
+			!strings.HasPrefix(key, serviceIdempotencyPrefix) &&
+			!strings.HasPrefix(key, namespaceIdempotencyPrefix)
 	}
 	ctrPrefix := namespaceIdempotencyPrefix + norm + ":"
 	depPrefix := ctrPrefix + deploymentIdempotencyPrefix
+	svcPrefix := ctrPrefix + serviceIdempotencyPrefix
 	if isDeployment {
 		return strings.HasPrefix(key, depPrefix)
 	}
-	return strings.HasPrefix(key, ctrPrefix) && !strings.HasPrefix(key, depPrefix)
+	return strings.HasPrefix(key, ctrPrefix) &&
+		!strings.HasPrefix(key, depPrefix) &&
+		!strings.HasPrefix(key, svcPrefix) &&
+		!strings.HasPrefix(key, namespaceMetaIdempotencyPrefix)
+}
+
+// serviceIdempotencyKeyInScope 精确匹配指定命名空间的 Service 幂等键分桶，供删除墓碑化使用。
+func serviceIdempotencyKeyInScope(key, ns string) bool {
+	norm := domain.NormalizeNamespace(ns)
+	if norm == domain.DefaultNamespace {
+		return strings.HasPrefix(key, serviceIdempotencyPrefix)
+	}
+	return strings.HasPrefix(key, namespaceIdempotencyPrefix+norm+":"+serviceIdempotencyPrefix)
 }
 
 // saturatingAddInt64 执行防溢出饱和加法，避免多个超大容器累计资源回绕为负数而绕过配额校验。

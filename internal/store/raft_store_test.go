@@ -1021,3 +1021,214 @@ func TestRaftStoreReplicatesNamespacesAndRBAC(t *testing.T) {
 		return true
 	})
 }
+
+func TestRaftStoreReplicatesServicesAndEndpoints(t *testing.T) {
+	// 1. OpenRaft 必须在创建目录或启动节点前 fail-closed 拦截非法 ServiceCIDR。
+	badDir := filepath.Join(t.TempDir(), "bad-raft")
+	if _, err := OpenRaft(RaftStoreConfig{
+		NodeID:      "m1",
+		Peers:       []raft.Peer{{ID: "m1", Address: "127.0.0.1:0"}},
+		DataDir:     badDir,
+		ServiceCIDR: "invalid-cidr",
+	}); err == nil {
+		t.Fatal("expected OpenRaft to reject invalid ServiceCIDR")
+	}
+
+	var listeners []net.Listener
+	var peers []raft.Peer
+	var dirs []string
+	for i := 1; i <= 3; i++ {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen node %d: %v", i, err)
+		}
+		listeners = append(listeners, lis)
+		id := fmt.Sprintf("m%d", i)
+		peers = append(peers, raft.Peer{ID: id, Address: lis.Addr().String()})
+		dirs = append(dirs, t.TempDir())
+	}
+
+	openNode := func(id, dir string, lis net.Listener) *raftStoreClusterNode {
+		rs, err := OpenRaft(RaftStoreConfig{
+			NodeID:            id,
+			Peers:             peers,
+			DataDir:           dir,
+			MaxEvents:         100,
+			ElectionTimeout:   300 * time.Millisecond,
+			HeartbeatInterval: 75 * time.Millisecond,
+			SnapshotThreshold: 4,
+			ServiceCIDR:       "10.96.0.0/29",
+			PeerDialOpts:      []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
+		})
+		if err != nil {
+			t.Fatalf("OpenRaft(%s) failed: %v", id, err)
+		}
+		gs := apiv1.NewServer()
+		rs.RegisterOnGRPC(gs)
+		go func() { _ = gs.Serve(lis) }()
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := rs.Start(ctx); err != nil {
+			cancel()
+			gs.Stop()
+			_ = rs.Close()
+			t.Fatalf("RaftStore.Start(%s) failed: %v", id, err)
+		}
+		return &raftStoreClusterNode{id: id, addr: lis.Addr().String(), dataDir: dir, lis: lis, gs: gs, store: rs, cancel: cancel}
+	}
+
+	nodes := make([]*raftStoreClusterNode, 3)
+	for i := range peers {
+		nodes[i] = openNode(peers[i].ID, dirs[i], listeners[i])
+	}
+	defer func() {
+		for _, n := range nodes {
+			if n != nil {
+				n.stop()
+			}
+		}
+	}()
+
+	leader := waitRaftStoreLeader(t, nodes, 5*time.Second)
+	var followerIdx int
+	for i, n := range nodes {
+		if n.id != leader.id {
+			followerIdx = i
+			break
+		}
+	}
+	follower := nodes[followerIdx]
+
+	// 2. 在 Leader 上创建 namespace、跨命名空间同名 Service、headless 与 Endpoints。
+	nsA, _, err := leader.store.CreateNamespace(domain.NamespaceRecord{Name: "team-a"}, "")
+	if err != nil {
+		t.Fatalf("CreateNamespace team-a: %v", err)
+	}
+	svcDef, _, err := leader.store.CreateService(domain.ServiceRecord{
+		ID:    "svc-def",
+		Name:  "web",
+		Ports: []domain.ServicePort{{Name: "http", Port: 80}},
+	}, "k-web", "h-def")
+	if err != nil || svcDef.ClusterIP != "10.96.0.2" {
+		t.Fatalf("CreateService svc-def: svc=%+v err=%v", svcDef, err)
+	}
+	svcA, _, err := leader.store.CreateService(domain.ServiceRecord{
+		ID:        "svc-a",
+		Namespace: "team-a",
+		Name:      "web",
+		Ports:     []domain.ServicePort{{Name: "http", Port: 80}},
+	}, "k-web", "h-a")
+	if err != nil || svcA.ClusterIP != "10.96.0.3" {
+		t.Fatalf("CreateService svc-a: svc=%+v err=%v", svcA, err)
+	}
+	if _, _, err := leader.store.CreateService(domain.ServiceRecord{
+		ID:        "svc-hl",
+		Namespace: "team-a",
+		Name:      "hl",
+		ClusterIP: domain.ClusterIPNone,
+		Ports:     []domain.ServicePort{{Port: 90}},
+	}, "", ""); err != nil {
+		t.Fatalf("CreateService svc-hl: %v", err)
+	}
+
+	// Follower 上 UpdateService 必须先返回 NotLeaderError 且不调用 mutate。
+	mutatedOnFollower := false
+	var nl *raft.NotLeaderError
+	if _, err := follower.store.UpdateService(svcA.ID, svcA.Version, func(s *domain.ServiceRecord) error {
+		mutatedOnFollower = true
+		return nil
+	}); !errors.As(err, &nl) {
+		t.Fatalf("expected NotLeaderError on follower UpdateService, got %v", err)
+	}
+	if mutatedOnFollower {
+		t.Fatal("follower UpdateService must not invoke mutate")
+	}
+
+	// UpdateService 直接查 services map，传 Name 不得误命中记录。
+	if _, err := leader.store.UpdateService("web", svcDef.Version, func(s *domain.ServiceRecord) error {
+		return nil
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound when passing service name to UpdateService, got %v", err)
+	}
+
+	// 不可变字段拒绝修改。
+	if _, err := leader.store.UpdateService(svcA.ID, svcA.Version, func(s *domain.ServiceRecord) error {
+		s.ClusterIP = "10.96.0.5"
+		return nil
+	}); err == nil {
+		t.Fatal("expected error when mutating Service ClusterIP")
+	}
+
+	epA, err := leader.store.UpsertEndpoints(domain.EndpointsRecord{
+		ServiceID: svcA.ID,
+		ReadyAddresses: []domain.EndpointAddress{
+			{ContainerID: "c1", NodeID: "n1", PodIP: "10.244.1.2", TargetPort: 80},
+		},
+	}, 0)
+	if err != nil || epA.Version != 1 || epA.Namespace != "team-a" {
+		t.Fatalf("UpsertEndpoints svc-a: ep=%+v err=%v", epA, err)
+	}
+
+	// 3. 触发快照与 Follower 重启恢复，验证三节点 Service/Endpoints 字节级一致。
+	fID, fAddr, fDir := follower.id, follower.addr, follower.dataDir
+	follower.stop()
+	reLis, err := net.Listen("tcp", fAddr)
+	if err != nil {
+		t.Fatalf("re-listen follower %s: %v", fID, err)
+	}
+	nodes[followerIdx] = openNode(fID, fDir, reLis)
+	if err := leader.store.ReadBarrier(context.Background()); err != nil {
+		t.Fatalf("ReadBarrier failed: %v", err)
+	}
+
+	wantSvcs, _ := json.Marshal(leader.store.ListServices(ServiceFilter{}))
+	wantEPs, _ := json.Marshal(leader.store.ListEndpoints(ServiceFilter{}))
+	waitUntilStore(t, 10*time.Second, "all nodes byte-consistent services and endpoints", func() bool {
+		for _, n := range nodes {
+			sJSON, _ := json.Marshal(n.store.ListServices(ServiceFilter{}))
+			eJSON, _ := json.Marshal(n.store.ListEndpoints(ServiceFilter{}))
+			if string(sJSON) != string(wantSvcs) || string(eJSON) != string(wantEPs) {
+				return false
+			}
+			if got, err := n.store.GetServiceInNamespace("team-a", "web"); err != nil || got.ClusterIP != "10.96.0.3" {
+				return false
+			}
+			if got, err := n.store.GetEndpointsInNamespace("team-a", "web"); err != nil || len(got.ReadyAddresses) != 1 {
+				return false
+			}
+		}
+		return true
+	})
+
+	// 4. 非空命名空间被 Service 阻止删除；删除 Service 后级联删除 Endpoints、释放并复用 ClusterIP、复制墓碑。
+	if err := leader.store.FinalizeDeleteNamespace("team-a", nsA.Version); !errors.Is(err, ErrNamespaceNotEmpty) {
+		t.Fatalf("expected ErrNamespaceNotEmpty while service exists, got %v", err)
+	}
+	if err := leader.store.FinalizeDeleteService(svcA.ID, svcA.Version); err != nil {
+		t.Fatalf("FinalizeDeleteService svc-a: %v", err)
+	}
+	if _, _, err := leader.store.CreateService(domain.ServiceRecord{
+		ID: "svc-a-retry", Namespace: "team-a", Name: "web", Ports: []domain.ServicePort{{Port: 80}},
+	}, "k-web", "h-a"); !errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected ErrIdempotencyDeleted for svc-a retry, got %v", err)
+	}
+	reused, _, err := leader.store.CreateService(domain.ServiceRecord{
+		ID: "svc-reuse", Name: "reuse", Ports: []domain.ServicePort{{Port: 80}},
+	}, "", "")
+	if err != nil || reused.ClusterIP != "10.96.0.3" {
+		t.Fatalf("expected ClusterIP 10.96.0.3 reused, got %+v err=%v", reused, err)
+	}
+	waitUntilStore(t, 10*time.Second, "all nodes replicate delete and ip reuse", func() bool {
+		for _, n := range nodes {
+			if _, err := n.store.GetService(svcA.ID); !errors.Is(err, ErrNotFound) {
+				return false
+			}
+			if _, err := n.store.GetEndpoints(svcA.ID); !errors.Is(err, ErrNotFound) {
+				return false
+			}
+			if got, err := n.store.GetService("svc-reuse"); err != nil || got.ClusterIP != "10.96.0.3" {
+				return false
+			}
+		}
+		return true
+	})
+}

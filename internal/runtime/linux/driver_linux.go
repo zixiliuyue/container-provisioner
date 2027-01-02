@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,6 +57,12 @@ type Config struct {
 	OCIInsecureRegistries []string
 	OCITLSCAFile          string
 	OCIAuthFile           string
+	// DNSServerIP 指定容器 /etc/resolv.conf 的首选 Cluster DNS IP；为空时回退至网桥网关 IP。
+	DNSServerIP string
+	// DNSUpstream 指定可选的备用上游 DNS IP 列表（支持 ip 或 ip:port，写入时剥离端口并去重）。
+	DNSUpstream []string
+	// DNSClusterDomain 指定容器 /etc/resolv.conf search 域使用的集群根域名后缀（为空时默认 domain.ClusterDomain）。
+	DNSClusterDomain string
 }
 
 type linuxContainer struct {
@@ -91,6 +98,9 @@ type Driver struct {
 	ociStore              *oci.Store
 	cgroup                CgroupManager
 	network               *NetworkManager
+	dnsServerIP           string
+	dnsUpstream           []string
+	dnsClusterDomain      string
 	pidsMax               int64
 	initExe               string
 	logCap                int
@@ -169,6 +179,20 @@ func NewDriver(cfg Config) (*Driver, error) {
 		return nil, fmt.Errorf("init network manager: %w", err)
 	}
 
+	dnsServerIP := strings.TrimSpace(cfg.DNSServerIP)
+	if dnsServerIP != "" && net.ParseIP(dnsServerIP) == nil {
+		return nil, domain.MarkPermanent(fmt.Errorf("invalid DNSServerIP %q", cfg.DNSServerIP))
+	}
+	dnsClusterDomain, err := validateAndNormalizeClusterDomain(cfg.DNSClusterDomain)
+	if err != nil {
+		return nil, domain.MarkPermanent(err)
+	}
+	var dnsUpstream []string
+	if len(cfg.DNSUpstream) > 0 {
+		dnsUpstream = make([]string, len(cfg.DNSUpstream))
+		copy(dnsUpstream, cfg.DNSUpstream)
+	}
+
 	var allowedPrefixes []string
 	if len(cfg.VolumeAllowedPrefixes) > 0 {
 		allowedPrefixes = make([]string, len(cfg.VolumeAllowedPrefixes))
@@ -184,6 +208,9 @@ func NewDriver(cfg Config) (*Driver, error) {
 		ociStore:              ociStore,
 		cgroup:                cgMgr,
 		network:               netMgr,
+		dnsServerIP:           dnsServerIP,
+		dnsUpstream:           dnsUpstream,
+		dnsClusterDomain:      dnsClusterDomain,
 		pidsMax:               pidsMax,
 		initExe:               initExe,
 		logCap:                logCap,
@@ -245,14 +272,18 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	if pidsMax == 0 {
 		pidsMax = d.pidsMax
 	}
-	// 在检查权限、拉取镜像、复制 rootfs 与 fork 子进程之前前置校验资源与显式安全规格，
-	// 使非法用户/能力/配额立即以确定性错误收敛，避免无谓的磁盘/网络开销。
+	// 在检查权限、拉取镜像、复制 rootfs 与 fork 子进程之前前置校验资源、显式安全规格与 Namespace，
+	// 使非法用户/能力/配额/换行注入立即以确定性错误收敛，避免无谓的磁盘/网络开销。
 	if _, _, err := validateApplyArgs(0, spec.Resources, pidsMax); err != nil {
 		return runtime.RuntimeStatus{}, fmt.Errorf("container %s has invalid resources: %w", spec.ID, err)
 	}
 	secCfg, err := ResolveProcessSecurity(spec.Security, "")
 	if err != nil {
 		return runtime.RuntimeStatus{}, fmt.Errorf("container %s invalid security spec: %w", spec.ID, err)
+	}
+	resolvConfContent, err := d.buildResolvConfForSpec(spec)
+	if err != nil {
+		return runtime.RuntimeStatus{}, fmt.Errorf("container %s invalid resolv.conf config: %w", spec.ID, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return runtime.RuntimeStatus{}, err
@@ -362,18 +393,19 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	}
 
 	cfgBytes, err := json.Marshal(initConfig{
-		Hostname:       spec.ID,
-		RootfsDir:      rootfsDir,
-		DiskMB:         spec.Resources.DiskMB,
-		Command:        launch.Command,
-		Args:           launch.Args,
-		Env:            launch.Env,
-		WorkDir:        launch.WorkDir,
-		Mounts:         preparedMounts,
-		OverlayOpts:    overlayOpts,
-		MergedDir:      mergedDir,
-		ReadOnlyRootfs: secCfg.ReadOnlyRootfs,
-		Security:       cloneProcessSecurity(&secCfg),
+		Hostname:          spec.ID,
+		RootfsDir:         rootfsDir,
+		DiskMB:            spec.Resources.DiskMB,
+		Command:           launch.Command,
+		Args:              launch.Args,
+		Env:               launch.Env,
+		WorkDir:           launch.WorkDir,
+		Mounts:            preparedMounts,
+		OverlayOpts:       overlayOpts,
+		MergedDir:         mergedDir,
+		ReadOnlyRootfs:    secCfg.ReadOnlyRootfs,
+		ResolvConfContent: resolvConfContent,
+		Security:          cloneProcessSecurity(&secCfg),
 	})
 	if err != nil {
 		_ = CleanupRootfs(containerDir)
@@ -892,6 +924,90 @@ func isReservedStateDirName(id string) bool {
 	default:
 		return false
 	}
+}
+
+// buildResolvConfForSpec 解析当前驱动的 Cluster DNS 地址（显式 DNSServerIP 优先，否则回退网桥网关），
+// 生成容器专属 /etc/resolv.conf 文本。
+func (d *Driver) buildResolvConfForSpec(spec runtime.ContainerSpec) (string, error) {
+	dnsIP := d.dnsServerIP
+	if dnsIP == "" && d.network != nil {
+		dnsIP = d.network.GatewayIP()
+	}
+	return buildContainerResolvConf(spec.Namespace, dnsIP, d.dnsUpstream, d.dnsClusterDomain)
+}
+
+// buildContainerResolvConf 构造容器 /etc/resolv.conf 内容。
+// 对非空 Namespace 与自定义 clusterDomain 直接执行 DNS-1123 标签校验（不做 TrimSpace 以防首尾换行绕过），
+// 仅接收合法 IP（过滤换行/非法字符串以防配置注入），并对可选上游地址剥离端口及去重，
+// search 域按 <ns>.svc.<clusterDomain> svc.<clusterDomain> <clusterDomain> 顺序排列以支持短名服务发现。
+func buildContainerResolvConf(namespace, dnsIP string, upstreams []string, clusterDomain string) (string, error) {
+	ns := domain.DefaultNamespace
+	if namespace != "" {
+		if err := domain.ValidateNamespaceName(namespace); err != nil {
+			return "", domain.MarkPermanent(fmt.Errorf("invalid container namespace: %w", err))
+		}
+		ns = namespace
+	}
+	cd, err := validateAndNormalizeClusterDomain(clusterDomain)
+	if err != nil {
+		return "", domain.MarkPermanent(err)
+	}
+	primary := strings.TrimSpace(dnsIP)
+	if primary == "" || net.ParseIP(primary) == nil {
+		return "", nil
+	}
+	seen := map[string]struct{}{primary: {}}
+	var b strings.Builder
+	b.WriteString("nameserver ")
+	b.WriteString(primary)
+	b.WriteByte('\n')
+	for _, raw := range upstreams {
+		candidate := strings.TrimSpace(raw)
+		if candidate == "" {
+			continue
+		}
+		if host, _, err := net.SplitHostPort(candidate); err == nil {
+			candidate = host
+		}
+		if net.ParseIP(candidate) == nil {
+			continue
+		}
+		if _, dup := seen[candidate]; dup {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		b.WriteString("nameserver ")
+		b.WriteString(candidate)
+		b.WriteByte('\n')
+	}
+	b.WriteString("search ")
+	b.WriteString(ns)
+	b.WriteString(".svc.")
+	b.WriteString(cd)
+	b.WriteString(" svc.")
+	b.WriteString(cd)
+	b.WriteByte(' ')
+	b.WriteString(cd)
+	b.WriteString("\noptions ndots:5\n")
+	return b.String(), nil
+}
+
+// validateAndNormalizeClusterDomain 校验集群根域名各标签均为合法小写 DNS-1123 标签（允许单个可选尾点），
+// 空串默认回退至 domain.ClusterDomain；拒绝空标签、空白、控制字符、下划线与大写字母。
+func validateAndNormalizeClusterDomain(raw string) (string, error) {
+	if raw == "" {
+		return domain.ClusterDomain, nil
+	}
+	trimmed := strings.TrimSuffix(raw, ".")
+	if trimmed == "" {
+		return "", fmt.Errorf("invalid DNSClusterDomain %q: must not be empty", raw)
+	}
+	for _, label := range strings.Split(trimmed, ".") {
+		if err := domain.ValidateNamespaceName(label); err != nil {
+			return "", fmt.Errorf("invalid DNSClusterDomain %q: %w", raw, err)
+		}
+	}
+	return trimmed, nil
 }
 
 func (d *Driver) hasContainerPrivileges() bool {

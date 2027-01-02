@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestBuildMinimalRootfsLayout(t *testing.T) {
@@ -503,7 +504,7 @@ func TestPivotRootAndMountPrivileged(t *testing.T) {
 	// 特权环境下通过独立 mount namespace 子进程验证，避免 pivot_root 切换测试进程自身根目录。
 	if os.Getenv("TEST_PIVOT_CHILD") == "1" {
 		rootfsDir := os.Getenv("TEST_PIVOT_ROOTFS")
-		if err := PivotRootAndMount(rootfsDir, 8, nil, nil, false); err != nil {
+		if err := PivotRootAndMount(rootfsDir, 8, nil, nil, false, ""); err != nil {
 			t.Fatalf("PivotRootAndMount failed: %v", err)
 		}
 		entries, err := os.ReadDir("/")
@@ -543,4 +544,182 @@ func TestPivotRootAndMountPrivileged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pivot_root child failed: %v, output=%s", err, string(out))
 	}
+}
+
+func TestWriteContainerResolvConf(t *testing.T) {
+	t.Run("empty content is no-op", func(t *testing.T) {
+		root := t.TempDir()
+		if err := writeContainerResolvConf(root, "   \n\t "); err != nil {
+			t.Fatalf("expected nil for blank content, got: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "etc", "resolv.conf")); !os.IsNotExist(err) {
+			t.Fatalf("expected no /etc/resolv.conf created, got err=%v", err)
+		}
+	})
+
+	t.Run("creates etc and writes 0644 regular file", func(t *testing.T) {
+		root := t.TempDir()
+		want := "nameserver 10.88.0.1\nsearch default.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n"
+		if err := writeContainerResolvConf(root, want); err != nil {
+			t.Fatalf("writeContainerResolvConf failed: %v", err)
+		}
+		p := filepath.Join(root, "etc", "resolv.conf")
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatalf("lstat resolv.conf: %v", err)
+		}
+		if !info.Mode().IsRegular() {
+			t.Fatalf("expected regular file, got mode %v", info.Mode())
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("expected mode 0644, got %o", info.Mode().Perm())
+		}
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read resolv.conf: %v", err)
+		}
+		if string(got) != want {
+			t.Fatalf("content mismatch: got %q want %q", string(got), want)
+		}
+	})
+
+	t.Run("removes dangling systemd-resolved symlink without writing outside root", func(t *testing.T) {
+		root := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "outside-resolv.conf")
+		etcDir := filepath.Join(root, "etc")
+		if err := os.MkdirAll(etcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(etcDir, "resolv.conf")
+		if err := os.Symlink(outside, p); err != nil {
+			t.Fatal(err)
+		}
+
+		want := "nameserver 10.88.0.1\nsearch team-a.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n"
+		if err := writeContainerResolvConf(root, want); err != nil {
+			t.Fatalf("writeContainerResolvConf over symlink failed: %v", err)
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatalf("lstat resolv.conf: %v", err)
+		}
+		if !info.Mode().IsRegular() {
+			t.Fatalf("expected symlink replaced by regular file, got %v", info.Mode())
+		}
+		if _, err := os.Stat(outside); !os.IsNotExist(err) {
+			t.Fatalf("must not follow dangling symlink outside rootfs, got err=%v", err)
+		}
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Fatalf("content mismatch: got %q want %q", string(got), want)
+		}
+	})
+
+	t.Run("rejects etc symlink escaping rootfs", func(t *testing.T) {
+		root := t.TempDir()
+		outsideEtc := t.TempDir()
+		if err := os.Symlink(outsideEtc, filepath.Join(root, "etc")); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeContainerResolvConf(root, "nameserver 10.88.0.1\n"); err == nil {
+			t.Fatal("expected error when /etc is a symlink")
+		}
+		if _, err := os.Lstat(filepath.Join(outsideEtc, "resolv.conf")); !os.IsNotExist(err) {
+			t.Fatalf("must not write into symlinked /etc target, got err=%v", err)
+		}
+	})
+
+	t.Run("rejects directory at resolv.conf path", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "etc", "resolv.conf"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeContainerResolvConf(root, "nameserver 10.88.0.1\n"); err == nil {
+			t.Fatal("expected error when /etc/resolv.conf is a directory")
+		}
+	})
+
+	t.Run("rejects FIFO at resolv.conf path without blocking", func(t *testing.T) {
+		root := t.TempDir()
+		etcDir := filepath.Join(root, "etc")
+		if err := os.MkdirAll(etcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fifoPath := filepath.Join(etcDir, "resolv.conf")
+		if err := syscall.Mkfifo(fifoPath, 0o644); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- writeContainerResolvConf(root, "nameserver 10.88.0.1\n")
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected error when /etc/resolv.conf is a FIFO")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("writeContainerResolvConf blocked on FIFO")
+		}
+	})
+
+	t.Run("overwrites longer existing content with shorter content without trailing bytes", func(t *testing.T) {
+		root := t.TempDir()
+		etcDir := filepath.Join(root, "etc")
+		if err := os.MkdirAll(etcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(etcDir, "resolv.conf")
+		longOrig := "nameserver 9.9.9.9\nsearch very-long-previous-namespace.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5 timeout:2 attempts:3\n"
+		if err := os.WriteFile(p, []byte(longOrig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		want := "nameserver 10.88.0.1\n"
+		if err := writeContainerResolvConf(root, want); err != nil {
+			t.Fatalf("writeContainerResolvConf shorter overwrite failed: %v", err)
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatalf("lstat resolv.conf: %v", err)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("expected mode 0644, got %o", info.Mode().Perm())
+		}
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Fatalf("content mismatch after shorter overwrite: got %q want %q", string(got), want)
+		}
+	})
+
+	t.Run("rejects multi-hardlink resolv.conf without truncating shared inode", func(t *testing.T) {
+		root := t.TempDir()
+		etcDir := filepath.Join(root, "etc")
+		if err := os.MkdirAll(etcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		shared := filepath.Join(t.TempDir(), "host-resolv.conf")
+		const origContent = "nameserver 9.9.9.9\n"
+		if err := os.WriteFile(shared, []byte(origContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(shared, filepath.Join(etcDir, "resolv.conf")); err != nil {
+			t.Fatalf("link shared inode: %v", err)
+		}
+		if err := writeContainerResolvConf(root, "nameserver 10.88.0.1\n"); err == nil {
+			t.Fatal("expected error when /etc/resolv.conf has multiple hardlinks")
+		}
+		got, err := os.ReadFile(shared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != origContent {
+			t.Fatalf("shared inode was mutated: got %q want %q", string(got), origContent)
+		}
+	})
 }

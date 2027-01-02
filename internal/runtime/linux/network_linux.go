@@ -480,6 +480,19 @@ func NewNetworkManager(bridgeName, cidr string, portAlloc *appruntime.PortAlloca
 	}, nil
 }
 
+// GatewayIP 返回网桥网关 IPv4 字符串，供 LinuxDriver 在未显式指定 DNSServerIP 时
+// 默认将容器 /etc/resolv.conf 指向节点本机网桥上的 Cluster DNS 服务。
+func (m *NetworkManager) GatewayIP() string {
+	if m == nil || m.ipam == nil {
+		return ""
+	}
+	gw := m.ipam.Gateway()
+	if gw == nil {
+		return ""
+	}
+	return gw.String()
+}
+
 // Setup 为已创建独立 network namespace 的容器进程（pid）完成网络初始化：
 // 1. 确保宿主机网桥存在、配置网关 IP 并置 UP；
 // 2. 通过 IPAM 分配容器 IPv4；

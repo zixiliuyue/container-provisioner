@@ -38,6 +38,16 @@ type Backend interface {
 	DeleteRoleBinding(id string) error
 	GetRoleBinding(id string) (domain.RoleBindingRecord, error)
 	ListRoleBindings() []domain.RoleBindingRecord
+	CreateService(rec domain.ServiceRecord, idempotencyKey, specHash string) (domain.ServiceRecord, bool, error)
+	UpdateService(id string, expectedVersion uint64, mutate func(*domain.ServiceRecord) error) (domain.ServiceRecord, error)
+	FinalizeDeleteService(id string, expectedVersion uint64) error
+	GetService(idOrName string) (domain.ServiceRecord, error)
+	GetServiceInNamespace(namespace, idOrName string) (domain.ServiceRecord, error)
+	ListServices(filter ServiceFilter) []domain.ServiceRecord
+	UpsertEndpoints(ep domain.EndpointsRecord, expectedVersion uint64) (domain.EndpointsRecord, error)
+	GetEndpoints(serviceIDOrName string) (domain.EndpointsRecord, error)
+	GetEndpointsInNamespace(namespace, serviceIDOrName string) (domain.EndpointsRecord, error)
+	ListEndpoints(filter ServiceFilter) []domain.EndpointsRecord
 	GetContainer(id string) (domain.ContainerRecord, error)
 	ListContainers(filter ContainerFilter) []domain.ContainerRecord
 	GetNode(id string) (domain.NodeRecord, error)

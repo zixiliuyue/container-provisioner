@@ -282,3 +282,41 @@ func TestParseMasterRBACFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestParseMasterServiceCIDRFlag(t *testing.T) {
+	// 默认值必须与领域常量 DefaultServiceCIDR("10.96.0.0/16") 保持一致。
+	defCfg, err := parseMasterFlags(nil)
+	if err != nil {
+		t.Fatalf("parseMasterFlags(default): %v", err)
+	}
+	if defCfg.ServiceCIDR != domain.DefaultServiceCIDR {
+		t.Fatalf("default ServiceCIDR = %q, want %q", defCfg.ServiceCIDR, domain.DefaultServiceCIDR)
+	}
+
+	// 自定义合法 IPv4 CIDR 应原样裁剪并透传。
+	customCfg, err := parseMasterFlags([]string{"-service-cidr", " 10.97.0.0/24 "})
+	if err != nil {
+		t.Fatalf("parseMasterFlags(custom service-cidr): %v", err)
+	}
+	if customCfg.ServiceCIDR != "10.97.0.0/24" {
+		t.Fatalf("custom ServiceCIDR = %q, want %q", customCfg.ServiceCIDR, "10.97.0.0/24")
+	}
+
+	// 非法网段（过小前缀、IPv6、空串与格式错误）必须在参数解析阶段 fail-closed 拦截。
+	invalidCases := []struct {
+		name string
+		val  string
+	}{
+		{name: "too small prefix /30", val: "10.96.0.0/30"},
+		{name: "ipv6 cidr", val: "fd00::/112"},
+		{name: "empty string", val: ""},
+		{name: "malformed cidr", val: "not-a-cidr"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseMasterFlags([]string{"-service-cidr", tc.val}); err == nil {
+				t.Fatalf("expected parseMasterFlags to reject -service-cidr=%q", tc.val)
+			}
+		})
+	}
+}
