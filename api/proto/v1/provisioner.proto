@@ -62,6 +62,138 @@ enum VolumeType {
   VOLUME_TYPE_BIND = 2;
 }
 
+enum TaintEffect {
+  TAINT_EFFECT_UNSPECIFIED = 0;
+  TAINT_EFFECT_NO_SCHEDULE = 1;
+  TAINT_EFFECT_PREFER_NO_SCHEDULE = 2;
+  TAINT_EFFECT_NO_EXECUTE = 3;
+}
+
+enum TolerationOperator {
+  TOLERATION_OPERATOR_UNSPECIFIED = 0;
+  TOLERATION_OPERATOR_EQUAL = 1;
+  TOLERATION_OPERATOR_EXISTS = 2;
+}
+
+enum LabelSelectorOperator {
+  LABEL_SELECTOR_OPERATOR_UNSPECIFIED = 0;
+  LABEL_SELECTOR_OPERATOR_IN = 1;
+  LABEL_SELECTOR_OPERATOR_NOT_IN = 2;
+  LABEL_SELECTOR_OPERATOR_EXISTS = 3;
+  LABEL_SELECTOR_OPERATOR_DOES_NOT_EXIST = 4;
+}
+
+enum DeploymentStrategyType {
+  DEPLOYMENT_STRATEGY_TYPE_UNSPECIFIED = 0;
+  DEPLOYMENT_STRATEGY_TYPE_ROLLING_UPDATE = 1;
+  DEPLOYMENT_STRATEGY_TYPE_RECREATE = 2;
+}
+
+message Taint {
+  string key = 1;
+  string value = 2;
+  TaintEffect effect = 3;
+}
+
+message Toleration {
+  string key = 1;
+  TolerationOperator operator = 2;
+  string value = 3;
+  TaintEffect effect = 4;
+  optional int64 toleration_seconds = 5;
+}
+
+message LabelSelectorRequirement {
+  string key = 1;
+  LabelSelectorOperator operator = 2;
+  repeated string values = 3;
+}
+
+message NodeSelectorTerm {
+  repeated LabelSelectorRequirement match_expressions = 1;
+}
+
+message PreferredSchedulingTerm {
+  int32 weight = 1;
+  NodeSelectorTerm preference = 2;
+}
+
+message NodeAffinitySpec {
+  repeated NodeSelectorTerm required_during_scheduling = 1;
+  repeated PreferredSchedulingTerm preferred_during_scheduling = 2;
+}
+
+message LabelSelector {
+  map<string, string> match_labels = 1;
+  repeated LabelSelectorRequirement match_expressions = 2;
+}
+
+message ContainerAffinityTerm {
+  LabelSelector label_selector = 1;
+  string topology_key = 2;
+}
+
+message WeightedContainerAffinityTerm {
+  int32 weight = 1;
+  ContainerAffinityTerm term = 2;
+}
+
+message ContainerAffinityRule {
+  repeated ContainerAffinityTerm required_during_scheduling = 1;
+  repeated WeightedContainerAffinityTerm preferred_during_scheduling = 2;
+}
+
+message AffinitySpec {
+  NodeAffinitySpec node_affinity = 1;
+  ContainerAffinityRule container_affinity = 2;
+  ContainerAffinityRule container_anti_affinity = 3;
+}
+
+message RollingUpdateStrategy {
+  optional int32 max_unavailable = 1;
+  optional int32 max_surge = 2;
+}
+
+message DeploymentStrategy {
+  DeploymentStrategyType type = 1;
+  RollingUpdateStrategy rolling_update = 2;
+}
+
+message DeploymentRevision {
+  uint64 revision = 1;
+  string spec_hash = 2;
+  ContainerSpec template = 3;
+  string change_reason = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+message DeploymentStatus {
+  uint64 observed_revision = 1;
+  int32 replicas = 2;
+  int32 updated_replicas = 3;
+  int32 ready_replicas = 4;
+  int32 available_replicas = 5;
+  int32 unavailable_replicas = 6;
+}
+
+message DeploymentRecord {
+  string id = 1;
+  string name = 2;
+  int32 replicas = 3;
+  bool paused = 4;
+  bool deleting = 5;
+  DeploymentStrategy strategy = 6;
+  ContainerSpec template = 7;
+  int32 revision_history_limit = 8;
+  uint64 current_revision = 9;
+  string spec_hash = 10;
+  repeated DeploymentRevision revisions = 11;
+  DeploymentStatus status = 12;
+  uint64 version = 13;
+  google.protobuf.Timestamp created_at = 14;
+  google.protobuf.Timestamp updated_at = 15;
+}
+
 message VolumeMount {
   VolumeType type = 1;
   string name = 2;
@@ -117,6 +249,9 @@ message ContainerSpec {
   ProbeSpec readiness_probe = 11;
   repeated VolumeMount volumes = 12;
   SecuritySpec security = 13;
+  map<string, string> labels = 14;
+  AffinitySpec affinity = 15;
+  repeated Toleration tolerations = 16;
 }
 
 message NodeRecord {
@@ -134,6 +269,7 @@ message NodeRecord {
   google.protobuf.Timestamp last_heartbeat = 12;
   google.protobuf.Timestamp lease_expires_at = 13;
   uint64 version = 14;
+  repeated Taint taints = 15;
 }
 
 message ContainerRecord {
@@ -155,6 +291,10 @@ message ContainerRecord {
   bool ready = 16;
   string probe_message = 17;
   string pinned_node_id = 18;
+  string deployment_id = 19;
+  uint64 deployment_revision = 20;
+  string deployment_spec_hash = 21;
+  google.protobuf.Timestamp taint_evict_after = 22;
 }
 
 message EventRecord {
@@ -300,6 +440,71 @@ message UncordonNodeReq {
 
 message NodeResp {
   NodeRecord node = 1;
+}
+
+// SetNodeTaintsReq 原子更新节点污点集合：服务端按“先 Remove 后 Upsert”语义 CAS 执行。
+// Remove 条目的 effect 为空时表示移除该 key 的全部污点，否则精确匹配 (key, effect)。
+message SetNodeTaintsReq {
+  string node_id = 1;
+  repeated Taint upsert = 2;
+  repeated Taint remove = 3;
+  uint64 expected_version = 4;
+}
+
+message CreateDeploymentReq {
+  string idempotency_key = 1;
+  string name = 2;
+  int32 replicas = 3;
+  DeploymentStrategy strategy = 4;
+  int32 revision_history_limit = 5;
+  ContainerSpec template = 6;
+}
+
+message DeploymentResp {
+  DeploymentRecord deployment = 1;
+  bool replayed = 2;
+}
+
+message GetDeploymentReq {
+  string id = 1;
+}
+
+message ListDeploymentsReq {}
+
+message ListDeploymentsResp {
+  repeated DeploymentRecord deployments = 1;
+}
+
+message UpdateDeploymentReq {
+  string id = 1;
+  ContainerSpec template = 2;
+  DeploymentStrategy strategy = 3;
+  int32 revision_history_limit = 4;
+  string change_reason = 5;
+  uint64 expected_version = 6;
+}
+
+message ScaleDeploymentReq {
+  string id = 1;
+  int32 replicas = 2;
+}
+
+message RollbackDeploymentReq {
+  string id = 1;
+  uint64 revision = 2;
+  uint64 expected_version = 3;
+}
+
+message PauseDeploymentReq {
+  string id = 1;
+}
+
+message ResumeDeploymentReq {
+  string id = 1;
+}
+
+message DeleteDeploymentReq {
+  string id = 1;
 }
 
 message RegisterNodeReq {
@@ -504,6 +709,16 @@ service ControlPlaneService {
   rpc GetContainerStats(GetContainerStatsReq) returns (GetContainerStatsResp);
   rpc ExecContainer(stream ExecFrame) returns (stream ExecFrame);
   rpc GetClusterStatus(ClusterStatusReq) returns (ClusterStatusResp);
+  rpc SetNodeTaints(SetNodeTaintsReq) returns (NodeResp);
+  rpc CreateDeployment(CreateDeploymentReq) returns (DeploymentResp);
+  rpc GetDeployment(GetDeploymentReq) returns (DeploymentResp);
+  rpc ListDeployments(ListDeploymentsReq) returns (ListDeploymentsResp);
+  rpc UpdateDeployment(UpdateDeploymentReq) returns (DeploymentResp);
+  rpc ScaleDeployment(ScaleDeploymentReq) returns (DeploymentResp);
+  rpc RollbackDeployment(RollbackDeploymentReq) returns (DeploymentResp);
+  rpc PauseDeployment(PauseDeploymentReq) returns (DeploymentResp);
+  rpc ResumeDeployment(ResumeDeploymentReq) returns (DeploymentResp);
+  rpc DeleteDeployment(DeleteDeploymentReq) returns (DeploymentResp);
 }
 
 // RaftService 由控制面节点间内部调用，开启 mTLS 时仅放行持有 OU=master 证书的对端。

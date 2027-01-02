@@ -458,6 +458,122 @@ func (p *LeaderPool) CallControlPlane(
 	})
 }
 
+// SetNodeTaints 原子更新节点污点集合；服务端按 CAS/幂等合并语义执行，允许在 Unavailable 下重试切主。
+func (p *LeaderPool) SetNodeTaints(ctx context.Context, req *SetNodeTaintsReq) (*NodeResp, error) {
+	var resp *NodeResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.SetNodeTaints(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// CreateDeployment 创建多副本 Deployment；仅当携带非空白 IdempotencyKey 时才在 Unavailable 下重试，
+// 防止未带幂等键的请求因旧 Leader 已提交而产生重复对象。
+func (p *LeaderPool) CreateDeployment(ctx context.Context, req *CreateDeploymentReq) (*DeploymentResp, error) {
+	retry := req != nil && strings.TrimSpace(req.IdempotencyKey) != ""
+	var resp *DeploymentResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.CreateDeployment(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// GetDeployment 查询单个 Deployment 详情；只读操作始终允许在 Unavailable 下故障转移重试。
+func (p *LeaderPool) GetDeployment(ctx context.Context, req *GetDeploymentReq) (*DeploymentResp, error) {
+	var resp *DeploymentResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.GetDeployment(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// ListDeployments 查询全部 Deployment 列表；只读操作始终允许在 Unavailable 下故障转移重试。
+func (p *LeaderPool) ListDeployments(ctx context.Context, req *ListDeploymentsReq) (*ListDeploymentsResp, error) {
+	var resp *ListDeploymentsResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ListDeployments(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// UpdateDeployment 更新 Deployment 模板或策略；仅当携带 ExpectedVersion > 0（CAS 版本锁）时才允许在
+// Unavailable 下重试，防止无版本锁请求在网络超时后重复递增 Revision。
+func (p *LeaderPool) UpdateDeployment(ctx context.Context, req *UpdateDeploymentReq) (*DeploymentResp, error) {
+	retry := req != nil && req.ExpectedVersion > 0
+	var resp *DeploymentResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.UpdateDeployment(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// ScaleDeployment 调整期望副本数；目标值为幂等绝对量，允许在 Unavailable 下安全重试。
+func (p *LeaderPool) ScaleDeployment(ctx context.Context, req *ScaleDeploymentReq) (*DeploymentResp, error) {
+	var resp *DeploymentResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ScaleDeployment(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// RollbackDeployment 回滚至指定或上一历史版本；仅当携带 ExpectedVersion > 0（CAS 版本锁）时才允许在
+// Unavailable 下重试，防止无版本锁请求在网络超时后触发连续回滚。
+func (p *LeaderPool) RollbackDeployment(ctx context.Context, req *RollbackDeploymentReq) (*DeploymentResp, error) {
+	retry := req != nil && req.ExpectedVersion > 0
+	var resp *DeploymentResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.RollbackDeployment(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// PauseDeployment 暂停 Deployment 对账；幂等状态置位，允许在 Unavailable 下安全重试。
+func (p *LeaderPool) PauseDeployment(ctx context.Context, req *PauseDeploymentReq) (*DeploymentResp, error) {
+	var resp *DeploymentResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.PauseDeployment(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// ResumeDeployment 恢复 Deployment 对账；幂等状态清除，允许在 Unavailable 下安全重试。
+func (p *LeaderPool) ResumeDeployment(ctx context.Context, req *ResumeDeploymentReq) (*DeploymentResp, error) {
+	var resp *DeploymentResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ResumeDeployment(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// DeleteDeployment 标记 Deployment 级联删除；幂等删除置位，允许在 Unavailable 下安全重试。
+func (p *LeaderPool) DeleteDeployment(ctx context.Context, req *DeleteDeploymentReq) (*DeploymentResp, error) {
+	var resp *DeploymentResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.DeleteDeployment(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
 // waitLeaderBackoff 执行受 ctx 取消控制的指数抖动退避（严格收敛在 [30ms, 300ms]），避免切主瞬间全量 Agent 同步惊群。
 func waitLeaderBackoff(ctx context.Context, attempt int) error {
 	limit := leaderRetryBaseBackoff

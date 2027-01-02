@@ -512,6 +512,38 @@ func (f *fakeExecControlPlane) GetClusterStatus(context.Context, *apiv1.ClusterS
 	return nil, errors.New("unused")
 }
 
+// Phase 6 新增 ControlPlaneService 方法占位桩；待后续任务扩展 railctl deploy/taint 后由专项测试覆盖。
+func (f *fakeExecControlPlane) SetNodeTaints(context.Context, *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) CreateDeployment(context.Context, *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) GetDeployment(context.Context, *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ListDeployments(context.Context, *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) UpdateDeployment(context.Context, *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ScaleDeployment(context.Context, *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) RollbackDeployment(context.Context, *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) PauseDeployment(context.Context, *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ResumeDeployment(context.Context, *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) DeleteDeployment(context.Context, *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error) {
+	return nil, errors.New("unused")
+}
+
 func (f *fakeExecControlPlane) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
 	first, err := stream.Recv()
 	if err != nil {

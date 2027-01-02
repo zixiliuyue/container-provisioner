@@ -24,6 +24,16 @@ const (
 	ControlPlaneService_GetContainerStats_FullMethodName   = "/provisioner.v1.ControlPlaneService/GetContainerStats"
 	ControlPlaneService_ExecContainer_FullMethodName       = "/provisioner.v1.ControlPlaneService/ExecContainer"
 	ControlPlaneService_GetClusterStatus_FullMethodName    = "/provisioner.v1.ControlPlaneService/GetClusterStatus"
+	ControlPlaneService_SetNodeTaints_FullMethodName       = "/provisioner.v1.ControlPlaneService/SetNodeTaints"
+	ControlPlaneService_CreateDeployment_FullMethodName    = "/provisioner.v1.ControlPlaneService/CreateDeployment"
+	ControlPlaneService_GetDeployment_FullMethodName       = "/provisioner.v1.ControlPlaneService/GetDeployment"
+	ControlPlaneService_ListDeployments_FullMethodName     = "/provisioner.v1.ControlPlaneService/ListDeployments"
+	ControlPlaneService_UpdateDeployment_FullMethodName    = "/provisioner.v1.ControlPlaneService/UpdateDeployment"
+	ControlPlaneService_ScaleDeployment_FullMethodName     = "/provisioner.v1.ControlPlaneService/ScaleDeployment"
+	ControlPlaneService_RollbackDeployment_FullMethodName  = "/provisioner.v1.ControlPlaneService/RollbackDeployment"
+	ControlPlaneService_PauseDeployment_FullMethodName     = "/provisioner.v1.ControlPlaneService/PauseDeployment"
+	ControlPlaneService_ResumeDeployment_FullMethodName    = "/provisioner.v1.ControlPlaneService/ResumeDeployment"
+	ControlPlaneService_DeleteDeployment_FullMethodName    = "/provisioner.v1.ControlPlaneService/DeleteDeployment"
 
 	RaftService_RequestVote_FullMethodName     = "/provisioner.v1.RaftService/RequestVote"
 	RaftService_AppendEntries_FullMethodName   = "/provisioner.v1.RaftService/AppendEntries"
@@ -57,6 +67,16 @@ type ControlPlaneServiceClient interface {
 	GetContainerStats(ctx context.Context, in *GetContainerStatsReq, opts ...grpc.CallOption) (*GetContainerStatsResp, error)
 	ExecContainer(ctx context.Context, opts ...grpc.CallOption) (ControlPlaneService_ExecContainerClient, error)
 	GetClusterStatus(ctx context.Context, in *ClusterStatusReq, opts ...grpc.CallOption) (*ClusterStatusResp, error)
+	SetNodeTaints(ctx context.Context, in *SetNodeTaintsReq, opts ...grpc.CallOption) (*NodeResp, error)
+	CreateDeployment(ctx context.Context, in *CreateDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error)
+	GetDeployment(ctx context.Context, in *GetDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error)
+	ListDeployments(ctx context.Context, in *ListDeploymentsReq, opts ...grpc.CallOption) (*ListDeploymentsResp, error)
+	UpdateDeployment(ctx context.Context, in *UpdateDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error)
+	ScaleDeployment(ctx context.Context, in *ScaleDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error)
+	RollbackDeployment(ctx context.Context, in *RollbackDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error)
+	PauseDeployment(ctx context.Context, in *PauseDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error)
+	ResumeDeployment(ctx context.Context, in *ResumeDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error)
+	DeleteDeployment(ctx context.Context, in *DeleteDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error)
 }
 
 type controlPlaneServiceClient struct {
@@ -241,6 +261,86 @@ func (c *controlPlaneServiceClient) GetClusterStatus(ctx context.Context, in *Cl
 	return out, nil
 }
 
+func (c *controlPlaneServiceClient) SetNodeTaints(ctx context.Context, in *SetNodeTaintsReq, opts ...grpc.CallOption) (*NodeResp, error) {
+	out := new(NodeResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_SetNodeTaints_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) CreateDeployment(ctx context.Context, in *CreateDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error) {
+	out := new(DeploymentResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_CreateDeployment_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) GetDeployment(ctx context.Context, in *GetDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error) {
+	out := new(DeploymentResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetDeployment_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ListDeployments(ctx context.Context, in *ListDeploymentsReq, opts ...grpc.CallOption) (*ListDeploymentsResp, error) {
+	out := new(ListDeploymentsResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListDeployments_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) UpdateDeployment(ctx context.Context, in *UpdateDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error) {
+	out := new(DeploymentResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_UpdateDeployment_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ScaleDeployment(ctx context.Context, in *ScaleDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error) {
+	out := new(DeploymentResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ScaleDeployment_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) RollbackDeployment(ctx context.Context, in *RollbackDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error) {
+	out := new(DeploymentResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_RollbackDeployment_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) PauseDeployment(ctx context.Context, in *PauseDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error) {
+	out := new(DeploymentResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_PauseDeployment_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ResumeDeployment(ctx context.Context, in *ResumeDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error) {
+	out := new(DeploymentResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ResumeDeployment_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) DeleteDeployment(ctx context.Context, in *DeleteDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error) {
+	out := new(DeploymentResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_DeleteDeployment_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ControlPlaneService_ExecContainerClient 封装控制面双向流式 Exec 客户端读写通道。
 type ControlPlaneService_ExecContainerClient interface {
 	Send(*ExecFrame) error
@@ -281,6 +381,16 @@ type ControlPlaneServiceServer interface {
 	GetContainerStats(context.Context, *GetContainerStatsReq) (*GetContainerStatsResp, error)
 	ExecContainer(ControlPlaneService_ExecContainerServer) error
 	GetClusterStatus(context.Context, *ClusterStatusReq) (*ClusterStatusResp, error)
+	SetNodeTaints(context.Context, *SetNodeTaintsReq) (*NodeResp, error)
+	CreateDeployment(context.Context, *CreateDeploymentReq) (*DeploymentResp, error)
+	GetDeployment(context.Context, *GetDeploymentReq) (*DeploymentResp, error)
+	ListDeployments(context.Context, *ListDeploymentsReq) (*ListDeploymentsResp, error)
+	UpdateDeployment(context.Context, *UpdateDeploymentReq) (*DeploymentResp, error)
+	ScaleDeployment(context.Context, *ScaleDeploymentReq) (*DeploymentResp, error)
+	RollbackDeployment(context.Context, *RollbackDeploymentReq) (*DeploymentResp, error)
+	PauseDeployment(context.Context, *PauseDeploymentReq) (*DeploymentResp, error)
+	ResumeDeployment(context.Context, *ResumeDeploymentReq) (*DeploymentResp, error)
+	DeleteDeployment(context.Context, *DeleteDeploymentReq) (*DeploymentResp, error)
 }
 
 // RegisterControlPlaneServiceServer 将 ControlPlaneService 实现注册到 gRPC Server。
@@ -576,6 +686,186 @@ func _ControlPlaneService_GetClusterStatus_Handler(srv interface{}, ctx context.
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ControlPlaneService_SetNodeTaints_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetNodeTaintsReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).SetNodeTaints(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_SetNodeTaints_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).SetNodeTaints(ctx, req.(*SetNodeTaintsReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_CreateDeployment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateDeploymentReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).CreateDeployment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_CreateDeployment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).CreateDeployment(ctx, req.(*CreateDeploymentReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_GetDeployment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetDeploymentReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).GetDeployment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_GetDeployment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).GetDeployment(ctx, req.(*GetDeploymentReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_ListDeployments_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListDeploymentsReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).ListDeployments(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_ListDeployments_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).ListDeployments(ctx, req.(*ListDeploymentsReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_UpdateDeployment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateDeploymentReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).UpdateDeployment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_UpdateDeployment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).UpdateDeployment(ctx, req.(*UpdateDeploymentReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_ScaleDeployment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ScaleDeploymentReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).ScaleDeployment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_ScaleDeployment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).ScaleDeployment(ctx, req.(*ScaleDeploymentReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_RollbackDeployment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RollbackDeploymentReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).RollbackDeployment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_RollbackDeployment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).RollbackDeployment(ctx, req.(*RollbackDeploymentReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_PauseDeployment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PauseDeploymentReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).PauseDeployment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_PauseDeployment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).PauseDeployment(ctx, req.(*PauseDeploymentReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_ResumeDeployment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResumeDeploymentReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).ResumeDeployment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_ResumeDeployment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).ResumeDeployment(ctx, req.(*ResumeDeploymentReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_DeleteDeployment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteDeploymentReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).DeleteDeployment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_DeleteDeployment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).DeleteDeployment(ctx, req.(*DeleteDeploymentReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ControlPlaneService_ServiceDesc 是 ControlPlaneService 的 gRPC 路由描述表。
 // ServiceName 与方法名同 api/proto/v1/provisioner.proto 保持一致。
 var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
@@ -629,6 +919,46 @@ var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetClusterStatus",
 			Handler:    _ControlPlaneService_GetClusterStatus_Handler,
+		},
+		{
+			MethodName: "SetNodeTaints",
+			Handler:    _ControlPlaneService_SetNodeTaints_Handler,
+		},
+		{
+			MethodName: "CreateDeployment",
+			Handler:    _ControlPlaneService_CreateDeployment_Handler,
+		},
+		{
+			MethodName: "GetDeployment",
+			Handler:    _ControlPlaneService_GetDeployment_Handler,
+		},
+		{
+			MethodName: "ListDeployments",
+			Handler:    _ControlPlaneService_ListDeployments_Handler,
+		},
+		{
+			MethodName: "UpdateDeployment",
+			Handler:    _ControlPlaneService_UpdateDeployment_Handler,
+		},
+		{
+			MethodName: "ScaleDeployment",
+			Handler:    _ControlPlaneService_ScaleDeployment_Handler,
+		},
+		{
+			MethodName: "RollbackDeployment",
+			Handler:    _ControlPlaneService_RollbackDeployment_Handler,
+		},
+		{
+			MethodName: "PauseDeployment",
+			Handler:    _ControlPlaneService_PauseDeployment_Handler,
+		},
+		{
+			MethodName: "ResumeDeployment",
+			Handler:    _ControlPlaneService_ResumeDeployment_Handler,
+		},
+		{
+			MethodName: "DeleteDeployment",
+			Handler:    _ControlPlaneService_DeleteDeployment_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

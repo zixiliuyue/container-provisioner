@@ -354,3 +354,82 @@ type ClusterStatusResp struct {
 	SnapshotIndex uint64           `json:"snapshot_index"`
 	Peers         []RaftPeerStatus `json:"peers,omitempty"`
 }
+
+// SetNodeTaintsReq 原子更新节点污点集合；服务端按“先 Remove 后 Upsert”语义执行。
+// Remove 中 Effect 为空表示清除该 Key 下的全部污点，否则精确匹配 (Key, Effect)。
+type SetNodeTaintsReq struct {
+	NodeID          string         `json:"node_id"`
+	Upsert          []domain.Taint `json:"upsert,omitempty"`
+	Remove          []domain.Taint `json:"remove,omitempty"`
+	ExpectedVersion uint64         `json:"expected_version,omitempty"`
+}
+
+// CreateDeploymentReq 创建多副本 Deployment 请求；IdempotencyKey 非空时允许 LeaderPool 在 Unavailable 下安全重试。
+// Replicas 不带 omitempty，确保显式传入 0 也能完整上送服务端校验。
+type CreateDeploymentReq struct {
+	IdempotencyKey       string                    `json:"idempotency_key,omitempty"`
+	Name                 string                    `json:"name"`
+	Replicas             int32                     `json:"replicas"`
+	Strategy             domain.DeploymentStrategy `json:"strategy"`
+	RevisionHistoryLimit int32                     `json:"revision_history_limit,omitempty"`
+	Template             domain.ContainerSpec      `json:"template"`
+}
+
+// DeploymentResp 返回单个 Deployment 记录；Replayed 不带 omitempty 以对齐 CreateContainerResp 显式表达 false 语义。
+type DeploymentResp struct {
+	Deployment domain.DeploymentRecord `json:"deployment"`
+	Replayed   bool                    `json:"replayed"`
+}
+
+// GetDeploymentReq 查询单个 Deployment 详情；服务端优先按 ID 匹配，未命中时支持回退按 Name 查找。
+type GetDeploymentReq struct {
+	ID string `json:"id"`
+}
+
+// ListDeploymentsReq 查询集群全部 Deployment 列表请求。
+type ListDeploymentsReq struct{}
+
+// ListDeploymentsResp 返回集群 Deployment 列表。
+type ListDeploymentsResp struct {
+	Deployments []domain.DeploymentRecord `json:"deployments,omitempty"`
+}
+
+// UpdateDeploymentReq 更新 Deployment 模板或发布策略；Strategy 为 nil 表示保留现有策略不变。
+// ExpectedVersion > 0 时启用 CAS 版本锁，此时 LeaderPool 可在 Unavailable 后安全重试而不会重复递增 Revision。
+type UpdateDeploymentReq struct {
+	ID                   string                     `json:"id"`
+	Template             domain.ContainerSpec       `json:"template"`
+	Strategy             *domain.DeploymentStrategy `json:"strategy,omitempty"`
+	RevisionHistoryLimit int32                      `json:"revision_history_limit,omitempty"`
+	ChangeReason         string                     `json:"change_reason,omitempty"`
+	ExpectedVersion      uint64                     `json:"expected_version,omitempty"`
+}
+
+// ScaleDeploymentReq 调整 Deployment 期望副本数；Replicas 不带 omitempty 以支持缩容到 0。
+type ScaleDeploymentReq struct {
+	ID       string `json:"id"`
+	Replicas int32  `json:"replicas"`
+}
+
+// RollbackDeploymentReq 将 Deployment 回滚至指定历史 Revision（为 0 时由服务端回退至上一修订）。
+// ExpectedVersion > 0 时启用 CAS 版本锁，避免重试导致连环回滚。
+type RollbackDeploymentReq struct {
+	ID              string `json:"id"`
+	Revision        uint64 `json:"revision,omitempty"`
+	ExpectedVersion uint64 `json:"expected_version,omitempty"`
+}
+
+// PauseDeploymentReq 暂停 Deployment 滚动替换与扩缩容对账。
+type PauseDeploymentReq struct {
+	ID string `json:"id"`
+}
+
+// ResumeDeploymentReq 恢复 Deployment 继续对账收敛。
+type ResumeDeploymentReq struct {
+	ID string `json:"id"`
+}
+
+// DeleteDeploymentReq 标记 Deployment 进入级联删除收敛流程。
+type DeleteDeploymentReq struct {
+	ID string `json:"id"`
+}

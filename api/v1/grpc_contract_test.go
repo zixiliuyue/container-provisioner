@@ -36,8 +36,18 @@ import (
 const testBufSize = 1024 * 1024
 
 type stubControlPlaneServer struct {
-	createFn func(context.Context, *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
-	streamFn func(*apiv1.StreamLogsReq, apiv1.ControlPlaneService_StreamContainerLogsServer) error
+	createFn           func(context.Context, *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
+	streamFn           func(*apiv1.StreamLogsReq, apiv1.ControlPlaneService_StreamContainerLogsServer) error
+	setNodeTaintsFn    func(context.Context, *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error)
+	createDeploymentFn func(context.Context, *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error)
+	getDeploymentFn    func(context.Context, *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error)
+	listDeploymentsFn  func(context.Context, *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error)
+	updateDeploymentFn func(context.Context, *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error)
+	scaleDeploymentFn  func(context.Context, *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error)
+	rollbackDeployFn   func(context.Context, *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error)
+	pauseDeploymentFn  func(context.Context, *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error)
+	resumeDeploymentFn func(context.Context, *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error)
+	deleteDeploymentFn func(context.Context, *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error)
 }
 
 func (s *stubControlPlaneServer) CreateContainer(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
@@ -176,6 +186,76 @@ func (s *stubControlPlaneServer) GetClusterStatus(context.Context, *apiv1.Cluste
 			},
 		},
 	}, nil
+}
+
+func (s *stubControlPlaneServer) SetNodeTaints(ctx context.Context, req *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error) {
+	if s.setNodeTaintsFn != nil {
+		return s.setNodeTaintsFn(ctx, req)
+	}
+	return &apiv1.NodeResp{Node: domain.NodeRecord{ID: req.NodeID, Taints: req.Upsert}}, nil
+}
+
+func (s *stubControlPlaneServer) CreateDeployment(ctx context.Context, req *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if s.createDeploymentFn != nil {
+		return s.createDeploymentFn(ctx, req)
+	}
+	return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: "dep-1", Name: req.Name, Replicas: req.Replicas}}, nil
+}
+
+func (s *stubControlPlaneServer) GetDeployment(ctx context.Context, req *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if s.getDeploymentFn != nil {
+		return s.getDeploymentFn(ctx, req)
+	}
+	return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: req.ID}}, nil
+}
+
+func (s *stubControlPlaneServer) ListDeployments(ctx context.Context, req *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error) {
+	if s.listDeploymentsFn != nil {
+		return s.listDeploymentsFn(ctx, req)
+	}
+	return &apiv1.ListDeploymentsResp{Deployments: []domain.DeploymentRecord{{ID: "dep-1"}}}, nil
+}
+
+func (s *stubControlPlaneServer) UpdateDeployment(ctx context.Context, req *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if s.updateDeploymentFn != nil {
+		return s.updateDeploymentFn(ctx, req)
+	}
+	return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: req.ID, Version: req.ExpectedVersion + 1}}, nil
+}
+
+func (s *stubControlPlaneServer) ScaleDeployment(ctx context.Context, req *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if s.scaleDeploymentFn != nil {
+		return s.scaleDeploymentFn(ctx, req)
+	}
+	return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: req.ID, Replicas: req.Replicas}}, nil
+}
+
+func (s *stubControlPlaneServer) RollbackDeployment(ctx context.Context, req *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if s.rollbackDeployFn != nil {
+		return s.rollbackDeployFn(ctx, req)
+	}
+	return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: req.ID, CurrentRevision: req.Revision}}, nil
+}
+
+func (s *stubControlPlaneServer) PauseDeployment(ctx context.Context, req *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if s.pauseDeploymentFn != nil {
+		return s.pauseDeploymentFn(ctx, req)
+	}
+	return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: req.ID, Paused: true}}, nil
+}
+
+func (s *stubControlPlaneServer) ResumeDeployment(ctx context.Context, req *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if s.resumeDeploymentFn != nil {
+		return s.resumeDeploymentFn(ctx, req)
+	}
+	return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: req.ID, Paused: false}}, nil
+}
+
+func (s *stubControlPlaneServer) DeleteDeployment(ctx context.Context, req *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if s.deleteDeploymentFn != nil {
+		return s.deleteDeploymentFn(ctx, req)
+	}
+	return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: req.ID, Deleting: true}}, nil
 }
 
 type stubRaftServer struct {
@@ -1658,5 +1738,720 @@ func TestLeaderPoolPerTargetTLSAndFailClosedConfig(t *testing.T) {
 	})
 	if err != nil || customID != "tls-m2" {
 		t.Fatalf("custom creds in dialOpts should override default insecure: id=%q err=%v", customID, err)
+	}
+}
+
+// generatePhase6RolePKI 生成单 CA 签发的指定 OU 角色客户端/服务端证书，用于校验新 RPC 自动继承 mTLS ACL。
+func generatePhase6RolePKI(t *testing.T) (caPath string, master, cli, agent tlsx.CertKeyPair) {
+	t.Helper()
+	dir := t.TempDir()
+	now := time.Now()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "phase6-test-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	caPath = filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o644); err != nil {
+		t.Fatalf("write CA cert: %v", err)
+	}
+
+	issue := func(name, role string, serial int64) tlsx.CertKeyPair {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate %s key: %v", name, err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject: pkix.Name{
+				CommonName:         name,
+				OrganizationalUnit: []string{role},
+			},
+			NotBefore:   now.Add(-time.Hour),
+			NotAfter:    now.Add(24 * time.Hour),
+			KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+			IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatalf("create %s cert: %v", name, err)
+		}
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatalf("marshal %s key: %v", name, err)
+		}
+		certPath := filepath.Join(dir, name+".crt")
+		keyPath := filepath.Join(dir, name+".key")
+		if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+			t.Fatalf("write %s cert: %v", name, err)
+		}
+		if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+			t.Fatalf("write %s key: %v", name, err)
+		}
+		return tlsx.CertKeyPair{CertPath: certPath, KeyPath: keyPath}
+	}
+
+	return caPath, issue("m1", tlsx.RoleMaster, 2), issue("cli", tlsx.RoleCLI, 3), issue("node-1", tlsx.RoleAgent, 4)
+}
+
+// TestGRPCContractsPhase6DeploymentAndTaints 验证 Phase 6 新增的 10 个 ControlPlaneService RPC：
+// 1) 方法全限定路径与 provisioner.proto 完全一致；
+// 2) Taint/Toleration/Affinity/Deployment 复杂嵌套与指针零值（MaxUnavailable=0、TolerationSeconds=0、Replicas=0）完整往返；
+// 3) 既存 ControlPlaneService 前缀 mTLS ACL 自动放行 OU=cli/OU=master 并拒绝 OU=agent；
+// 4) Phase 6 扩展字段保持零值 omitempty 兼容。
+func TestGRPCContractsPhase6DeploymentAndTaints(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	tolZero := int64(0)
+	maxUnavail := int32(0)
+	maxSurge := int32(1)
+	var seenMethods []string
+	var mu sync.Mutex
+	methodRecorder := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+		mu.Lock()
+		seenMethods = append(seenMethods, info.FullMethod)
+		mu.Unlock()
+		return handler(ctx, req)
+	}
+
+	var gotScaleReplicas int32 = -1
+	var gotUpdateStrategyNil bool
+	var gotRollbackVer uint64
+	stub := &stubControlPlaneServer{
+		setNodeTaintsFn: func(_ context.Context, req *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error) {
+			return &apiv1.NodeResp{Node: domain.NodeRecord{
+				ID:      req.NodeID,
+				Taints:  req.Upsert,
+				Version: req.ExpectedVersion + 1,
+			}}, nil
+		},
+		createDeploymentFn: func(_ context.Context, req *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error) {
+			return &apiv1.DeploymentResp{
+				Deployment: domain.DeploymentRecord{
+					ID:                   "dep-web",
+					Name:                 req.Name,
+					Replicas:             req.Replicas,
+					Strategy:             req.Strategy,
+					Template:             req.Template,
+					RevisionHistoryLimit: req.RevisionHistoryLimit,
+					CurrentRevision:      1,
+					SpecHash:             "hash-v1",
+					Revisions: []domain.DeploymentRevision{
+						{Revision: 1, SpecHash: "hash-v1", Template: req.Template, ChangeReason: "init", CreatedAt: now},
+					},
+					Status:    domain.DeploymentStatus{ObservedRevision: 1, Replicas: req.Replicas},
+					Version:   1,
+					CreatedAt: now,
+					UpdatedAt: now,
+				},
+				Replayed: req.IdempotencyKey == "replay",
+			}, nil
+		},
+		updateDeploymentFn: func(_ context.Context, req *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error) {
+			gotUpdateStrategyNil = req.Strategy == nil
+			return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{
+				ID:              req.ID,
+				Template:        req.Template,
+				CurrentRevision: 2,
+				Version:         req.ExpectedVersion + 1,
+			}}, nil
+		},
+		scaleDeploymentFn: func(_ context.Context, req *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error) {
+			gotScaleReplicas = req.Replicas
+			return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: req.ID, Replicas: req.Replicas}}, nil
+		},
+		rollbackDeployFn: func(_ context.Context, req *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error) {
+			gotRollbackVer = req.ExpectedVersion
+			return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: req.ID, CurrentRevision: 3}}, nil
+		},
+	}
+
+	lis := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, stub)
+	}, grpc.UnaryInterceptor(methodRecorder))
+	conn := dialBufconn(t, lis, true)
+	cp := apiv1.NewControlPlaneServiceClient(conn)
+
+	// 1. SetNodeTaints 往返（包含 Upsert/Remove 与 ExpectedVersion）。
+	taintResp, err := cp.SetNodeTaints(context.Background(), &apiv1.SetNodeTaintsReq{
+		NodeID:          "node-1",
+		Upsert:          []domain.Taint{{Key: "gpu", Value: "true", Effect: domain.TaintEffectNoSchedule}},
+		Remove:          []domain.Taint{{Key: "old", Effect: ""}},
+		ExpectedVersion: 5,
+	})
+	if err != nil || taintResp.Node.Version != 6 || len(taintResp.Node.Taints) != 1 || taintResp.Node.Taints[0].Key != "gpu" {
+		t.Fatalf("SetNodeTaints roundtrip mismatch: resp=%+v err=%v", taintResp, err)
+	}
+
+	// 2. CreateDeployment 往返（覆盖 Labels/Affinity/Tolerations 与 RollingUpdate 0/1 指针语义）。
+	tmpl := domain.ContainerSpec{
+		Image:  "nginx:1.25",
+		Labels: map[string]string{"app": "web"},
+		Affinity: &domain.AffinitySpec{
+			NodeAffinity: &domain.NodeAffinitySpec{
+				RequiredDuringScheduling: []domain.NodeSelectorTerm{
+					{MatchExpressions: []domain.LabelSelectorRequirement{
+						{Key: "zone", Operator: domain.LabelOpIn, Values: []string{"a", "b"}},
+					}},
+				},
+				PreferredDuringScheduling: []domain.PreferredSchedulingTerm{
+					{Weight: 80, Preference: domain.NodeSelectorTerm{
+						MatchExpressions: []domain.LabelSelectorRequirement{
+							{Key: "ssd", Operator: domain.LabelOpExists},
+						},
+					}},
+				},
+			},
+			ContainerAntiAffinity: &domain.ContainerAffinityRule{
+				RequiredDuringScheduling: []domain.ContainerAffinityTerm{
+					{LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"app": "web"}}, TopologyKey: "hostname"},
+				},
+			},
+		},
+		Tolerations: []domain.Toleration{
+			{Key: "gpu", Operator: domain.TolerationOpEqual, Value: "true", Effect: domain.TaintEffectNoExecute, TolerationSeconds: &tolZero},
+		},
+	}
+	createResp, err := cp.CreateDeployment(context.Background(), &apiv1.CreateDeploymentReq{
+		IdempotencyKey: "dep-k1",
+		Name:           "web",
+		Replicas:       3,
+		Strategy: domain.DeploymentStrategy{
+			Type: domain.StrategyRollingUpdate,
+			RollingUpdate: &domain.RollingUpdateStrategy{
+				MaxUnavailable: &maxUnavail,
+				MaxSurge:       &maxSurge,
+			},
+		},
+		RevisionHistoryLimit: 10,
+		Template:             tmpl,
+	})
+	if err != nil {
+		t.Fatalf("CreateDeployment failed: %v", err)
+	}
+	if createResp.Replayed || createResp.Deployment.ID != "dep-web" || createResp.Deployment.Replicas != 3 {
+		t.Fatalf("CreateDeployment response mismatch: %+v", createResp)
+	}
+	gotRU := createResp.Deployment.Strategy.RollingUpdate
+	if gotRU == nil || gotRU.MaxUnavailable == nil || *gotRU.MaxUnavailable != 0 || gotRU.MaxSurge == nil || *gotRU.MaxSurge != 1 {
+		t.Fatalf("RollingUpdate pointer zero value lost: %+v", gotRU)
+	}
+	gotTol := createResp.Deployment.Template.Tolerations
+	if len(gotTol) != 1 || gotTol[0].TolerationSeconds == nil || *gotTol[0].TolerationSeconds != 0 {
+		t.Fatalf("TolerationSeconds=0 lost on wire: %+v", gotTol)
+	}
+	if createResp.Deployment.Template.Affinity == nil || createResp.Deployment.Template.Affinity.NodeAffinity == nil ||
+		createResp.Deployment.Template.Affinity.ContainerAntiAffinity == nil {
+		t.Fatalf("Affinity lost on wire: %+v", createResp.Deployment.Template.Affinity)
+	}
+
+	// 3. 其余 Deployment Unary RPC 往返。
+	if resp, err := cp.GetDeployment(context.Background(), &apiv1.GetDeploymentReq{ID: "dep-web"}); err != nil || resp.Deployment.ID != "dep-web" {
+		t.Fatalf("GetDeployment mismatch: resp=%+v err=%v", resp, err)
+	}
+	if resp, err := cp.ListDeployments(context.Background(), &apiv1.ListDeploymentsReq{}); err != nil || len(resp.Deployments) != 1 {
+		t.Fatalf("ListDeployments mismatch: resp=%+v err=%v", resp, err)
+	}
+	if resp, err := cp.UpdateDeployment(context.Background(), &apiv1.UpdateDeploymentReq{
+		ID:                   "dep-web",
+		Template:             tmpl,
+		Strategy:             nil,
+		RevisionHistoryLimit: 5,
+		ChangeReason:         "bump",
+		ExpectedVersion:      2,
+	}); err != nil || !gotUpdateStrategyNil || resp.Deployment.Version != 3 {
+		t.Fatalf("UpdateDeployment mismatch: resp=%+v strategyNil=%v err=%v", resp, gotUpdateStrategyNil, err)
+	}
+	if resp, err := cp.ScaleDeployment(context.Background(), &apiv1.ScaleDeploymentReq{ID: "dep-web", Replicas: 0}); err != nil || gotScaleReplicas != 0 || resp.Deployment.Replicas != 0 {
+		t.Fatalf("ScaleDeployment(0) mismatch: resp=%+v got=%d err=%v", resp, gotScaleReplicas, err)
+	}
+	if resp, err := cp.RollbackDeployment(context.Background(), &apiv1.RollbackDeploymentReq{ID: "dep-web", Revision: 1, ExpectedVersion: 4}); err != nil || gotRollbackVer != 4 || resp.Deployment.CurrentRevision != 3 {
+		t.Fatalf("RollbackDeployment mismatch: resp=%+v gotVer=%d err=%v", resp, gotRollbackVer, err)
+	}
+	if resp, err := cp.PauseDeployment(context.Background(), &apiv1.PauseDeploymentReq{ID: "dep-web"}); err != nil || !resp.Deployment.Paused {
+		t.Fatalf("PauseDeployment mismatch: resp=%+v err=%v", resp, err)
+	}
+	if resp, err := cp.ResumeDeployment(context.Background(), &apiv1.ResumeDeploymentReq{ID: "dep-web"}); err != nil || resp.Deployment.Paused {
+		t.Fatalf("ResumeDeployment mismatch: resp=%+v err=%v", resp, err)
+	}
+	if resp, err := cp.DeleteDeployment(context.Background(), &apiv1.DeleteDeploymentReq{ID: "dep-web"}); err != nil || !resp.Deployment.Deleting {
+		t.Fatalf("DeleteDeployment mismatch: resp=%+v err=%v", resp, err)
+	}
+
+	wantMethods := []string{
+		apiv1.ControlPlaneService_SetNodeTaints_FullMethodName,
+		apiv1.ControlPlaneService_CreateDeployment_FullMethodName,
+		apiv1.ControlPlaneService_GetDeployment_FullMethodName,
+		apiv1.ControlPlaneService_ListDeployments_FullMethodName,
+		apiv1.ControlPlaneService_UpdateDeployment_FullMethodName,
+		apiv1.ControlPlaneService_ScaleDeployment_FullMethodName,
+		apiv1.ControlPlaneService_RollbackDeployment_FullMethodName,
+		apiv1.ControlPlaneService_PauseDeployment_FullMethodName,
+		apiv1.ControlPlaneService_ResumeDeployment_FullMethodName,
+		apiv1.ControlPlaneService_DeleteDeployment_FullMethodName,
+	}
+	wantProtoPaths := []string{
+		"/provisioner.v1.ControlPlaneService/SetNodeTaints",
+		"/provisioner.v1.ControlPlaneService/CreateDeployment",
+		"/provisioner.v1.ControlPlaneService/GetDeployment",
+		"/provisioner.v1.ControlPlaneService/ListDeployments",
+		"/provisioner.v1.ControlPlaneService/UpdateDeployment",
+		"/provisioner.v1.ControlPlaneService/ScaleDeployment",
+		"/provisioner.v1.ControlPlaneService/RollbackDeployment",
+		"/provisioner.v1.ControlPlaneService/PauseDeployment",
+		"/provisioner.v1.ControlPlaneService/ResumeDeployment",
+		"/provisioner.v1.ControlPlaneService/DeleteDeployment",
+	}
+	if !reflect.DeepEqual(wantMethods, wantProtoPaths) {
+		t.Fatalf("method constants mismatch: got %v want %v", wantMethods, wantProtoPaths)
+	}
+	if !reflect.DeepEqual(seenMethods, wantProtoPaths) {
+		t.Fatalf("interceptor observed methods %v, want %v", seenMethods, wantProtoPaths)
+	}
+
+	// 4. 验证 Replayed=false 在 JSON 线上契约中显式保留（不被 omitempty 吞没）。
+	codec := encoding.GetCodec(apiv1.CodecName)
+	rawResp, err := codec.Marshal(&apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: "d1"}, Replayed: false})
+	if err != nil {
+		t.Fatalf("marshal DeploymentResp failed: %v", err)
+	}
+	if !bytes.Contains(rawResp, []byte(`"replayed":false`)) {
+		t.Fatalf("expected explicit replayed:false in DeploymentResp JSON, got %s", string(rawResp))
+	}
+
+	// 5. 验证既有 ControlPlaneService 前缀 mTLS ACL：OU=agent 被拒，OU=cli 与 OU=master 放行。
+	caPath, masterKP, cliKP, agentKP := generatePhase6RolePKI(t)
+	srvOpt, err := tlsx.NewGRPCServerOption(tlsx.Config{
+		CAFile:            caPath,
+		CertFile:          masterKP.CertPath,
+		KeyFile:           masterKP.KeyPath,
+		RequireClientCert: true,
+		AllowedClientOUs:  []string{tlsx.RoleMaster, tlsx.RoleCLI, tlsx.RoleAgent},
+	})
+	if err != nil {
+		t.Fatalf("NewGRPCServerOption: %v", err)
+	}
+	unaryAuth, streamAuth := tlsx.NewAuthInterceptors([]tlsx.MethodAuthRule{
+		{Prefix: "/provisioner.v1.ControlPlaneService/", AllowedOUs: []string{tlsx.RoleCLI, tlsx.RoleMaster}},
+		{Prefix: "/", AllowedOUs: []string{tlsx.RoleMaster}},
+	})
+	tlsLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mTLS: %v", err)
+	}
+	tlsSrv := apiv1.NewServer(srvOpt, grpc.ChainUnaryInterceptor(unaryAuth), grpc.ChainStreamInterceptor(streamAuth))
+	apiv1.RegisterControlPlaneServiceServer(tlsSrv, stub)
+	go func() { _ = tlsSrv.Serve(tlsLis) }()
+	t.Cleanup(func() {
+		tlsSrv.Stop()
+		_ = tlsLis.Close()
+	})
+
+	dialAsRole := func(kp tlsx.CertKeyPair) apiv1.ControlPlaneServiceClient {
+		t.Helper()
+		opt, err := tlsx.NewGRPCDialOption(tlsx.Config{
+			CAFile:   caPath,
+			CertFile: kp.CertPath,
+			KeyFile:  kp.KeyPath,
+		}, tlsLis.Addr().String())
+		if err != nil {
+			t.Fatalf("NewGRPCDialOption: %v", err)
+		}
+		cc, err := apiv1.Dial(context.Background(), tlsLis.Addr().String(), opt)
+		if err != nil {
+			t.Fatalf("dial mTLS: %v", err)
+		}
+		t.Cleanup(func() { _ = cc.Close() })
+		return apiv1.NewControlPlaneServiceClient(cc)
+	}
+
+	agentCP := dialAsRole(agentKP)
+	if _, err := agentCP.CreateDeployment(context.Background(), &apiv1.CreateDeploymentReq{Name: "denied"}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected OU=agent CreateDeployment PermissionDenied, got %v", err)
+	}
+	if _, err := agentCP.SetNodeTaints(context.Background(), &apiv1.SetNodeTaintsReq{NodeID: "n1"}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected OU=agent SetNodeTaints PermissionDenied, got %v", err)
+	}
+
+	for name, roleCP := range map[string]apiv1.ControlPlaneServiceClient{
+		"cli":    dialAsRole(cliKP),
+		"master": dialAsRole(masterKP),
+	} {
+		if _, err := roleCP.CreateDeployment(context.Background(), &apiv1.CreateDeploymentReq{Name: "ok-" + name}); err != nil {
+			t.Fatalf("expected OU=%s CreateDeployment allowed, got %v", name, err)
+		}
+		if _, err := roleCP.SetNodeTaints(context.Background(), &apiv1.SetNodeTaintsReq{NodeID: "n1"}); err != nil {
+			t.Fatalf("expected OU=%s SetNodeTaints allowed, got %v", name, err)
+		}
+	}
+
+	// 6. 验证 Phase 1-5 零值对象序列化不泄露 Phase 6 字段（omitempty 兼容性）。
+	zeroSpec, err := codec.Marshal(&domain.ContainerSpec{Image: "alpine:3.20"})
+	if err != nil {
+		t.Fatalf("marshal zero ContainerSpec: %v", err)
+	}
+	for _, field := range []string{`"labels"`, `"affinity"`, `"tolerations"`} {
+		if bytes.Contains(zeroSpec, []byte(field)) {
+			t.Fatalf("zero ContainerSpec leaked field %s: %s", field, string(zeroSpec))
+		}
+	}
+	zeroNode, err := codec.Marshal(&domain.NodeRecord{ID: "n1"})
+	if err != nil {
+		t.Fatalf("marshal zero NodeRecord: %v", err)
+	}
+	if bytes.Contains(zeroNode, []byte(`"taints"`)) {
+		t.Fatalf("zero NodeRecord leaked taints: %s", string(zeroNode))
+	}
+	zeroCtr, err := codec.Marshal(&domain.ContainerRecord{ID: "c1"})
+	if err != nil {
+		t.Fatalf("marshal zero ContainerRecord: %v", err)
+	}
+	for _, field := range []string{`"deployment_id"`, `"deployment_revision"`, `"deployment_spec_hash"`, `"taint_evict_after"`} {
+		if bytes.Contains(zeroCtr, []byte(field)) {
+			t.Fatalf("zero ContainerRecord leaked field %s: %s", field, string(zeroCtr))
+		}
+	}
+}
+
+// TestLeaderPoolDeploymentWriteRetryMatrix 严格验证 Phase 6 全部 10 个 LeaderPool 包装方法的重定向与重试矩阵：
+//   - 未带 ExpectedVersion（==0）的 UpdateDeployment/RollbackDeployment 与未带幂等键的 CreateDeployment
+//     在遇 Unavailable 时必须仅调用 1 次且不重试（防止重复递增 Revision 或重复创建）；
+//   - 携带 ExpectedVersion > 0 或非空 IdempotencyKey，以及其余 7 个幂等/只读 RPC 必须同时支持 LeaderHint 重定向与 Unavailable 故障切换。
+func TestLeaderPoolDeploymentWriteRetryMatrix(t *testing.T) {
+	newPairPool := func(t *testing.T, node1Stub, node2Stub *stubControlPlaneServer) *apiv1.LeaderPool {
+		t.Helper()
+		lis1 := startBufconnServer(t, false, func(srv *grpc.Server) {
+			apiv1.RegisterControlPlaneServiceServer(srv, node1Stub)
+		})
+		lis2 := startBufconnServer(t, false, func(srv *grpc.Server) {
+			apiv1.RegisterControlPlaneServiceServer(srv, node2Stub)
+		})
+		listeners := map[string]*bufconn.Listener{"n1": lis1, "n2": lis2}
+		pool, err := apiv1.NewLeaderPool([]string{"n1", "n2"}, nil, nil, func(ctx context.Context, addr string) (*grpc.ClientConn, error) {
+			lis := listeners[addr]
+			return apiv1.Dial(ctx, addr,
+				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			)
+		})
+		if err != nil {
+			t.Fatalf("NewLeaderPool failed: %v", err)
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+		return pool
+	}
+
+	// A. 不可重试矩阵：Unavailable 必须仅调用 1 次（node2 零命中）。
+	t.Run("non_retryable_on_unavailable", func(t *testing.T) {
+		cases := []struct {
+			name string
+			call func(*apiv1.LeaderPool) error
+		}{
+			{
+				name: "CreateDeployment_unkeyed",
+				call: func(p *apiv1.LeaderPool) error {
+					_, err := p.CreateDeployment(context.Background(), &apiv1.CreateDeploymentReq{Name: "unkeyed"})
+					return err
+				},
+			},
+			{
+				name: "CreateDeployment_whitespace_key",
+				call: func(p *apiv1.LeaderPool) error {
+					_, err := p.CreateDeployment(context.Background(), &apiv1.CreateDeploymentReq{IdempotencyKey: "   ", Name: "ws"})
+					return err
+				},
+			},
+			{
+				name: "CreateDeployment_nil_req",
+				call: func(p *apiv1.LeaderPool) error {
+					_, err := p.CreateDeployment(context.Background(), nil)
+					return err
+				},
+			},
+			{
+				name: "UpdateDeployment_zero_expected_version",
+				call: func(p *apiv1.LeaderPool) error {
+					_, err := p.UpdateDeployment(context.Background(), &apiv1.UpdateDeploymentReq{ID: "dep-1", ExpectedVersion: 0})
+					return err
+				},
+			},
+			{
+				name: "UpdateDeployment_nil_req",
+				call: func(p *apiv1.LeaderPool) error {
+					_, err := p.UpdateDeployment(context.Background(), nil)
+					return err
+				},
+			},
+			{
+				name: "RollbackDeployment_zero_expected_version",
+				call: func(p *apiv1.LeaderPool) error {
+					_, err := p.RollbackDeployment(context.Background(), &apiv1.RollbackDeploymentReq{ID: "dep-1", Revision: 1, ExpectedVersion: 0})
+					return err
+				},
+			},
+			{
+				name: "RollbackDeployment_nil_req",
+				call: func(p *apiv1.LeaderPool) error {
+					_, err := p.RollbackDeployment(context.Background(), nil)
+					return err
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var n1Hits, n2Hits atomic.Int32
+				unavail := func() error {
+					n1Hits.Add(1)
+					return status.Error(codes.Unavailable, "leader crashed")
+				}
+				hit2 := func() {
+					n2Hits.Add(1)
+				}
+				pool := newPairPool(t, &stubControlPlaneServer{
+					createDeploymentFn: func(context.Context, *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error) {
+						return nil, unavail()
+					},
+					updateDeploymentFn: func(context.Context, *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error) {
+						return nil, unavail()
+					},
+					rollbackDeployFn: func(context.Context, *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error) {
+						return nil, unavail()
+					},
+				}, &stubControlPlaneServer{
+					createDeploymentFn: func(context.Context, *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error) {
+						hit2()
+						return &apiv1.DeploymentResp{}, nil
+					},
+					updateDeploymentFn: func(context.Context, *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error) {
+						hit2()
+						return &apiv1.DeploymentResp{}, nil
+					},
+					rollbackDeployFn: func(context.Context, *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error) {
+						hit2()
+						return &apiv1.DeploymentResp{}, nil
+					},
+				})
+				err := tc.call(pool)
+				if status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+					t.Fatalf("%s must invoke n1 once and never retry n2: err=%v n1=%d n2=%d",
+						tc.name, err, n1Hits.Load(), n2Hits.Load())
+				}
+			})
+		}
+	})
+
+	// B. 可重试矩阵：先测 Unavailable 故障转移到 n2 成功，再测 FailedPrecondition+LeaderHint 定向跳转。
+	retryCases := []struct {
+		name string
+		call func(*apiv1.LeaderPool) error
+	}{
+		{
+			name: "CreateDeployment_keyed",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.CreateDeployment(context.Background(), &apiv1.CreateDeploymentReq{IdempotencyKey: "k-dep", Name: "web"})
+				if err == nil && resp.Deployment.ID != "dep-n2" {
+					return errors.New("unexpected deployment id")
+				}
+				return err
+			},
+		},
+		{
+			name: "UpdateDeployment_cas",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.UpdateDeployment(context.Background(), &apiv1.UpdateDeploymentReq{ID: "dep-1", ExpectedVersion: 3})
+				if err == nil && resp.Deployment.ID != "dep-n2" {
+					return errors.New("unexpected deployment id")
+				}
+				return err
+			},
+		},
+		{
+			name: "RollbackDeployment_cas",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.RollbackDeployment(context.Background(), &apiv1.RollbackDeploymentReq{ID: "dep-1", Revision: 1, ExpectedVersion: 4})
+				if err == nil && resp.Deployment.ID != "dep-n2" {
+					return errors.New("unexpected deployment id")
+				}
+				return err
+			},
+		},
+		{
+			name: "GetDeployment",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.GetDeployment(context.Background(), &apiv1.GetDeploymentReq{ID: "dep-1"})
+				if err == nil && resp.Deployment.ID != "dep-n2" {
+					return errors.New("unexpected deployment id")
+				}
+				return err
+			},
+		},
+		{
+			name: "ListDeployments",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.ListDeployments(context.Background(), &apiv1.ListDeploymentsReq{})
+				if err == nil && (len(resp.Deployments) != 1 || resp.Deployments[0].ID != "dep-n2") {
+					return errors.New("unexpected deployments list")
+				}
+				return err
+			},
+		},
+		{
+			name: "ScaleDeployment",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.ScaleDeployment(context.Background(), &apiv1.ScaleDeploymentReq{ID: "dep-1", Replicas: 5})
+				if err == nil && resp.Deployment.ID != "dep-n2" {
+					return errors.New("unexpected deployment id")
+				}
+				return err
+			},
+		},
+		{
+			name: "PauseDeployment",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.PauseDeployment(context.Background(), &apiv1.PauseDeploymentReq{ID: "dep-1"})
+				if err == nil && resp.Deployment.ID != "dep-n2" {
+					return errors.New("unexpected deployment id")
+				}
+				return err
+			},
+		},
+		{
+			name: "ResumeDeployment",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.ResumeDeployment(context.Background(), &apiv1.ResumeDeploymentReq{ID: "dep-1"})
+				if err == nil && resp.Deployment.ID != "dep-n2" {
+					return errors.New("unexpected deployment id")
+				}
+				return err
+			},
+		},
+		{
+			name: "DeleteDeployment",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.DeleteDeployment(context.Background(), &apiv1.DeleteDeploymentReq{ID: "dep-1"})
+				if err == nil && resp.Deployment.ID != "dep-n2" {
+					return errors.New("unexpected deployment id")
+				}
+				return err
+			},
+		},
+		{
+			name: "SetNodeTaints",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.SetNodeTaints(context.Background(), &apiv1.SetNodeTaintsReq{NodeID: "node-1"})
+				if err == nil && resp.Node.ID != "node-n2" {
+					return errors.New("unexpected node id")
+				}
+				return err
+			},
+		},
+	}
+
+	makeStubs := func(n1Hits, n2Hits *atomic.Int32, redirect bool) (*stubControlPlaneServer, *stubControlPlaneServer) {
+		n1Err := func(ctx context.Context) error {
+			n1Hits.Add(1)
+			if redirect {
+				apiv1.AttachLeaderHint(ctx, "m2", "n2")
+				return apiv1.NewNotLeaderError("m2", "n2")
+			}
+			return status.Error(codes.Unavailable, "n1 unavailable")
+		}
+		depOK := func() (*apiv1.DeploymentResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: "dep-n2"}}, nil
+		}
+		s1 := &stubControlPlaneServer{
+			setNodeTaintsFn: func(ctx context.Context, _ *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error) { return nil, n1Err(ctx) },
+			createDeploymentFn: func(ctx context.Context, _ *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error) {
+				return nil, n1Err(ctx)
+			},
+			getDeploymentFn: func(ctx context.Context, _ *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error) {
+				return nil, n1Err(ctx)
+			},
+			listDeploymentsFn: func(ctx context.Context, _ *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error) {
+				return nil, n1Err(ctx)
+			},
+			updateDeploymentFn: func(ctx context.Context, _ *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error) {
+				return nil, n1Err(ctx)
+			},
+			scaleDeploymentFn: func(ctx context.Context, _ *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error) {
+				return nil, n1Err(ctx)
+			},
+			rollbackDeployFn: func(ctx context.Context, _ *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error) {
+				return nil, n1Err(ctx)
+			},
+			pauseDeploymentFn: func(ctx context.Context, _ *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error) {
+				return nil, n1Err(ctx)
+			},
+			resumeDeploymentFn: func(ctx context.Context, _ *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error) {
+				return nil, n1Err(ctx)
+			},
+			deleteDeploymentFn: func(ctx context.Context, _ *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error) {
+				return nil, n1Err(ctx)
+			},
+		}
+		s2 := &stubControlPlaneServer{
+			setNodeTaintsFn: func(context.Context, *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error) {
+				n2Hits.Add(1)
+				return &apiv1.NodeResp{Node: domain.NodeRecord{ID: "node-n2"}}, nil
+			},
+			createDeploymentFn: func(context.Context, *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error) { return depOK() },
+			getDeploymentFn:    func(context.Context, *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error) { return depOK() },
+			listDeploymentsFn: func(context.Context, *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error) {
+				n2Hits.Add(1)
+				return &apiv1.ListDeploymentsResp{Deployments: []domain.DeploymentRecord{{ID: "dep-n2"}}}, nil
+			},
+			updateDeploymentFn: func(context.Context, *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error) { return depOK() },
+			scaleDeploymentFn:  func(context.Context, *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error) { return depOK() },
+			rollbackDeployFn:   func(context.Context, *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error) { return depOK() },
+			pauseDeploymentFn:  func(context.Context, *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error) { return depOK() },
+			resumeDeploymentFn: func(context.Context, *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error) { return depOK() },
+			deleteDeploymentFn: func(context.Context, *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error) { return depOK() },
+		}
+		return s1, s2
+	}
+
+	for _, mode := range []struct {
+		name     string
+		redirect bool
+	}{
+		{name: "retry_on_unavailable", redirect: false},
+		{name: "redirect_on_leader_hint", redirect: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, tc := range retryCases {
+				t.Run(tc.name, func(t *testing.T) {
+					var n1Hits, n2Hits atomic.Int32
+					s1, s2 := makeStubs(&n1Hits, &n2Hits, mode.redirect)
+					pool := newPairPool(t, s1, s2)
+					if err := tc.call(pool); err != nil {
+						t.Fatalf("%s (%s) failed: %v", tc.name, mode.name, err)
+					}
+					if n1Hits.Load() != 1 || n2Hits.Load() != 1 || pool.PreferredLeader() != "n2" {
+						t.Fatalf("%s (%s) unexpected stats: n1=%d n2=%d preferred=%q",
+							tc.name, mode.name, n1Hits.Load(), n2Hits.Load(), pool.PreferredLeader())
+					}
+				})
+			}
+		})
 	}
 }
