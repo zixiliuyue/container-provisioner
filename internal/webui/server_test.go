@@ -3,9 +3,11 @@ package webui_test
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,7 +18,9 @@ import (
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
 	"github.com/zixiliuyue/container-provisioner/internal/controlplane"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/raft"
 	"github.com/zixiliuyue/container-provisioner/internal/store"
+	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 	"github.com/zixiliuyue/container-provisioner/internal/webui"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -1021,4 +1025,479 @@ func readNextSSEEvent(t *testing.T, reader *bufio.Reader) domain.EventRecord {
 		t.Fatalf("read SSE event: %v", err)
 	}
 	return ev
+}
+
+type raftMockInspector struct {
+	*mockInspector
+	status raft.Status
+}
+
+func (r *raftMockInspector) RaftStatus() raft.Status {
+	return r.status
+}
+
+func TestWebUIFollowerLogsReturns409WithLeaderHint(t *testing.T) {
+	now := time.Date(2027, 1, 2, 3, 0, 0, 0, time.UTC)
+	base := newMockInspector()
+	base.logEntries = []apiv1.LogEntry{
+		{Timestamp: now, Stream: "stdout", Line: "leader log line"},
+	}
+	mock := &raftMockInspector{
+		mockInspector: base,
+		status: raft.Status{
+			NodeID:        "m2",
+			Role:          raft.RoleFollower,
+			Term:          3,
+			LeaderID:      "m1",
+			LeaderAddr:    "127.0.0.1:9090",
+			CommitIndex:   12,
+			AppliedIndex:  11,
+			LastLogIndex:  12,
+			SnapshotIndex: 4,
+			Peers: []raft.PeerHealth{
+				{ID: "m1", Address: "127.0.0.1:9090", MatchIndex: 12, NextIndex: 13, LastAckAt: now, Healthy: true},
+				{ID: "m3", Address: "127.0.0.1:9092", MatchIndex: 10, NextIndex: 11, Healthy: false},
+			},
+		},
+	}
+
+	// 编译期断言 ControlPlaneAdapter 实现可选 RaftInspector 接口。
+	var _ webui.RaftInspector = (*webui.ControlPlaneAdapter)(nil)
+
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	// 1. /api/v1/overview 在 Follower 上保持 200 OK 并返回完整 raft 摘要。
+	overviewResp, err := http.Get(ts.URL + "/api/v1/overview")
+	if err != nil {
+		t.Fatalf("GET /api/v1/overview: %v", err)
+	}
+	defer overviewResp.Body.Close()
+	if overviewResp.StatusCode != http.StatusOK {
+		t.Fatalf("overview status = %d, want 200", overviewResp.StatusCode)
+	}
+	var overview struct {
+		Raft *struct {
+			NodeID       string `json:"node_id"`
+			Role         string `json:"role"`
+			IsLeader     bool   `json:"is_leader"`
+			Term         uint64 `json:"term"`
+			LeaderID     string `json:"leader_id"`
+			LeaderAddr   string `json:"leader_addr"`
+			CommitIndex  uint64 `json:"commit_index"`
+			AppliedIndex uint64 `json:"applied_index"`
+			Peers        []struct {
+				ID      string `json:"id"`
+				Address string `json:"address"`
+				Healthy bool   `json:"healthy"`
+			} `json:"peers"`
+		} `json:"raft"`
+	}
+	if err := json.NewDecoder(overviewResp.Body).Decode(&overview); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if overview.Raft == nil {
+		t.Fatalf("overview missing raft summary")
+	}
+	if overview.Raft.Role != "follower" || overview.Raft.IsLeader || overview.Raft.Term != 3 ||
+		overview.Raft.LeaderID != "m1" || overview.Raft.LeaderAddr != "127.0.0.1:9090" ||
+		overview.Raft.CommitIndex != 12 || overview.Raft.AppliedIndex != 11 || len(overview.Raft.Peers) != 2 {
+		t.Fatalf("unexpected overview raft summary: %+v", overview.Raft)
+	}
+
+	// 2. /metrics 在 Follower 上保持 200 OK 并导出 Raft 指标。
+	metricsResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer metricsResp.Body.Close()
+	if metricsResp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200", metricsResp.StatusCode)
+	}
+	rawMetrics, err := io.ReadAll(metricsResp.Body)
+	if err != nil {
+		t.Fatalf("read metrics: %v", err)
+	}
+	metricsBody := string(rawMetrics)
+	for _, want := range []string{
+		`rail_raft_role{node_id="m2",role="follower"} 1`,
+		`rail_raft_role{node_id="m2",role="leader"} 0`,
+		`rail_raft_term{node_id="m2"} 3`,
+		`rail_raft_commit_index{node_id="m2"} 12`,
+		`rail_raft_applied_index{node_id="m2"} 11`,
+	} {
+		if !strings.Contains(metricsBody, want) {
+			t.Fatalf("metrics missing %q\nfull output:\n%s", want, metricsBody)
+		}
+	}
+
+	// 3. Follower 上普通与 follow=1 日志查询均必须返回 409 Conflict JSON 且携带 Leader 提示，不能透传调用 Agent。
+	for _, path := range []string{"/api/v1/containers/c1/logs", "/api/v1/containers/c1/logs?follow=1"} {
+		logResp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		var payload struct {
+			Error      string `json:"error"`
+			LeaderAddr string `json:"leader_addr"`
+			LeaderID   string `json:"leader_id"`
+		}
+		decodeErr := json.NewDecoder(logResp.Body).Decode(&payload)
+		logResp.Body.Close()
+		if logResp.StatusCode != http.StatusConflict {
+			t.Fatalf("GET %s status = %d, want 409", path, logResp.StatusCode)
+		}
+		if decodeErr != nil {
+			t.Fatalf("GET %s decode 409 json: %v", path, decodeErr)
+		}
+		if payload.LeaderAddr != "127.0.0.1:9090" || payload.LeaderID != "m1" || payload.Error == "" {
+			t.Fatalf("GET %s unexpected 409 payload: %+v", path, payload)
+		}
+	}
+	base.mu.Lock()
+	calledAgent := base.lastLogReq != nil
+	base.mu.Unlock()
+	if calledAgent {
+		t.Fatalf("follower must not invoke StreamContainerLogs")
+	}
+
+	// 4. 校验首页包含 Raft 状态与 Follower 提示元素。
+	idxResp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	rawHTML, err := io.ReadAll(idxResp.Body)
+	idxResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /: %v", err)
+	}
+	html := string(rawHTML)
+	for _, want := range []string{`id="raft-status"`, `id="follower-banner"`, "renderRaft", "409"} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("dashboard HTML missing raft marker %q", want)
+		}
+	}
+
+	// 5. 切换为 Leader 后应正常返回 200 OK 日志。
+	mock.status.Role = raft.RoleLeader
+	leaderLogResp, err := http.Get(ts.URL + "/api/v1/containers/c1/logs")
+	if err != nil {
+		t.Fatalf("GET leader logs: %v", err)
+	}
+	defer leaderLogResp.Body.Close()
+	if leaderLogResp.StatusCode != http.StatusOK {
+		t.Fatalf("leader logs status = %d, want 200", leaderLogResp.StatusCode)
+	}
+}
+
+func TestWebUIHTTPClientCAEnforcesAllowedOUs(t *testing.T) {
+	pki := tlsx.GenerateTestPKI(t, []string{"m1"}, []string{"a1"}, []string{"127.0.0.1"})
+	otherPKI := tlsx.GenerateTestPKI(t, []string{"m-untrusted"}, nil, []string{"127.0.0.1"})
+
+	// 不向 NewHTTPServerTLSConfig 传入 allowedOUs，使合法 CA 签发的 agent 证书可完成 TLS 握手并由 HTTP 中间件返回 403。
+	httpTLSCfg, err := tlsx.NewHTTPServerTLSConfig(
+		pki.MasterCerts["m1"].CertPath,
+		pki.MasterCerts["m1"].KeyPath,
+		pki.CACertPath,
+	)
+	if err != nil {
+		t.Fatalf("NewHTTPServerTLSConfig: %v", err)
+	}
+
+	mock := newMockInspector()
+	handler := webui.RequireClientCertOU(webui.NewHandler(mock), tlsx.RoleCLI, tlsx.RoleMaster)
+
+	ts := httptest.NewUnstartedServer(handler)
+	ts.TLS = httpTLSCfg
+	ts.StartTLS()
+	defer ts.Close()
+
+	makeClient := func(caPath string, kp *tlsx.CertKeyPair) *http.Client {
+		t.Helper()
+		cfg := tlsx.Config{
+			CAFile:     caPath,
+			ServerName: "127.0.0.1",
+		}
+		if kp != nil {
+			cfg.CertFile = kp.CertPath
+			cfg.KeyFile = kp.KeyPath
+		}
+		clientTLS, err := tlsx.NewClientTLSConfig(cfg, "")
+		if err != nil {
+			t.Fatalf("NewClientTLSConfig: %v", err)
+		}
+		return &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: clientTLS,
+			},
+			Timeout: 3 * time.Second,
+		}
+	}
+
+	cliPair := pki.CLICert
+	masterPair := pki.MasterCerts["m1"]
+	agentPair := pki.AgentCerts["a1"]
+	untrustedPair := otherPKI.CLICert
+
+	cases := []struct {
+		name       string
+		pair       *tlsx.CertKeyPair
+		wantStatus int
+		wantTLSErr bool
+	}{
+		{name: "cli cert allowed", pair: &cliPair, wantStatus: http.StatusOK},
+		{name: "master cert allowed", pair: &masterPair, wantStatus: http.StatusOK},
+		{name: "agent cert forbidden", pair: &agentPair, wantStatus: http.StatusForbidden},
+		{name: "missing client cert fails handshake", pair: nil, wantTLSErr: true},
+		{name: "untrusted CA cert fails handshake", pair: &untrustedPair, wantTLSErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := makeClient(pki.CACertPath, tc.pair)
+			defer client.CloseIdleConnections()
+			resp, err := client.Get(ts.URL + "/api/v1/overview")
+			if tc.wantTLSErr {
+				if err == nil {
+					resp.Body.Close()
+					t.Fatalf("expected TLS handshake error, got HTTP %d", resp.StatusCode)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GET /api/v1/overview: %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+
+	// 直接调用中间件且无 r.TLS/VerifiedChains 时应 fail-closed 返回 401 Unauthorized。
+	t.Run("missing verified cert returns 401", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+		req.TLS = &tls.ConnectionState{}
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rec.Code)
+		}
+	})
+}
+
+func TestControlPlaneAdapterRaftFollowerLocalRead(t *testing.T) {
+	ids := []string{"m1", "m2", "m3"}
+	listeners := make([]net.Listener, len(ids))
+	peers := make([]raft.Peer, len(ids))
+	for i, id := range ids {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen %s: %v", id, err)
+		}
+		listeners[i] = lis
+		peers[i] = raft.Peer{ID: id, Address: lis.Addr().String()}
+	}
+
+	type node struct {
+		id     string
+		addr   string
+		srv    *controlplane.Server
+		cancel context.CancelFunc
+		done   chan error
+	}
+	nodes := make([]*node, len(ids))
+	t.Cleanup(func() {
+		for _, n := range nodes {
+			if n == nil {
+				continue
+			}
+			n.cancel()
+			n.srv.Stop()
+			select {
+			case <-n.done:
+			case <-time.After(5 * time.Second):
+			}
+		}
+	})
+
+	for i, id := range ids {
+		srv, err := controlplane.New(controlplane.Config{
+			NodeID:                id,
+			Peers:                 peers,
+			ListenAddr:            listeners[i].Addr().String(),
+			DataDir:               t.TempDir(),
+			Strategy:              domain.StrategyBinPack,
+			HeartbeatInterval:     100 * time.Millisecond,
+			LeaseTTL:              5 * time.Second,
+			ReconcileInterval:     100 * time.Millisecond,
+			SnapshotThreshold:     64,
+			RaftElectionTimeout:   300 * time.Millisecond,
+			RaftHeartbeatInterval: 75 * time.Millisecond,
+		})
+		if err != nil {
+			for j := i; j < len(listeners); j++ {
+				_ = listeners[j].Close()
+			}
+			t.Fatalf("controlplane.New(%s): %v", id, err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func(s *controlplane.Server, l net.Listener) {
+			done <- s.ServeListener(ctx, l)
+		}(srv, listeners[i])
+		nodes[i] = &node{
+			id:     id,
+			addr:   listeners[i].Addr().String(),
+			srv:    srv,
+			cancel: cancel,
+			done:   done,
+		}
+	}
+
+	// 等待集群选出唯一 Leader、完成 NoOp 屏障激活（可受理线性一致读）且至少有一个 Follower 知晓 Leader 地址。
+	var leader, follower *node
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		var candLeader, candFollower *node
+		for _, n := range nodes {
+			st := n.srv.RaftStatus()
+			if st.Role == raft.RoleLeader {
+				candLeader = n
+			} else if st.LeaderAddr != "" && st.LeaderID != "" {
+				candFollower = n
+			}
+		}
+		if candLeader != nil && candFollower != nil && candLeader.id == candFollower.srv.RaftStatus().LeaderID {
+			if _, err := candLeader.srv.ListNodes(context.Background(), &apiv1.ListNodesReq{}); err == nil {
+				leader, follower = candLeader, candFollower
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if leader == nil || follower == nil {
+		t.Fatalf("cluster did not elect activated leader + follower in time")
+	}
+
+	// 在 Leader 上写入节点与容器记录。
+	_, err := leader.srv.RegisterNode(context.Background(), &apiv1.RegisterNodeReq{
+		NodeID:         "worker-1",
+		Address:        "127.0.0.1:29091",
+		Capacity:       domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 8192, DiskMB: 40960},
+		PortRangeStart: 20000,
+		PortRangeEnd:   20099,
+	})
+	if err != nil {
+		t.Fatalf("leader RegisterNode: %v", err)
+	}
+	createResp, err := leader.srv.CreateContainer(context.Background(), &apiv1.CreateContainerReq{
+		Name: "web-ha",
+		Spec: domain.ContainerSpec{
+			Image:     "busybox:latest",
+			Resources: domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 1024},
+		},
+	})
+	if err != nil {
+		t.Fatalf("leader CreateContainer: %v", err)
+	}
+
+	// 对外 gRPC ListNodes/ListContainers 在 Follower 上必须继续受 requireLeaderRead 拦截。
+	if _, err := follower.srv.ListNodes(context.Background(), &apiv1.ListNodesReq{}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("follower gRPC ListNodes err = %v, want FailedPrecondition", err)
+	}
+	if _, err := follower.srv.ListContainers(context.Background(), &apiv1.ListContainersReq{}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("follower gRPC ListContainers err = %v, want FailedPrecondition", err)
+	}
+
+	ts := httptest.NewServer(webui.NewHandler(webui.NewControlPlaneAdapter(follower.srv)))
+	defer ts.Close()
+
+	// 轮询 Follower /api/v1/overview 直至日志复制应用完成。
+	var overview struct {
+		Summary struct {
+			NodesTotal      int `json:"nodes_total"`
+			ContainersTotal int `json:"containers_total"`
+		} `json:"summary"`
+		Nodes      []domain.NodeRecord      `json:"nodes"`
+		Containers []domain.ContainerRecord `json:"containers"`
+		Raft       *struct {
+			NodeID     string `json:"node_id"`
+			Role       string `json:"role"`
+			IsLeader   bool   `json:"is_leader"`
+			LeaderID   string `json:"leader_id"`
+			LeaderAddr string `json:"leader_addr"`
+		} `json:"raft"`
+	}
+	syncDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(syncDeadline) {
+		resp, err := http.Get(ts.URL + "/api/v1/overview")
+		if err != nil {
+			t.Fatalf("GET follower /api/v1/overview: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			t.Fatalf("follower overview status = %d, want 200", resp.StatusCode)
+		}
+		err = json.NewDecoder(resp.Body).Decode(&overview)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("decode follower overview: %v", err)
+		}
+		if len(overview.Nodes) == 1 && len(overview.Containers) == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if overview.Summary.NodesTotal != 1 || overview.Summary.ContainersTotal != 1 ||
+		len(overview.Containers) != 1 || overview.Containers[0].ID != createResp.Container.ID {
+		t.Fatalf("follower overview did not return replicated local state: %+v", overview)
+	}
+	if overview.Raft == nil || overview.Raft.Role != "follower" || overview.Raft.IsLeader ||
+		overview.Raft.LeaderID != leader.id || overview.Raft.LeaderAddr != leader.addr {
+		t.Fatalf("unexpected follower overview raft status: %+v (want leader=%s addr=%s)", overview.Raft, leader.id, leader.addr)
+	}
+
+	// Follower /metrics 同样应反映已复制节点/容器与 Raft 角色。
+	metricsResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET follower /metrics: %v", err)
+	}
+	rawMetrics, err := io.ReadAll(metricsResp.Body)
+	metricsResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read follower /metrics: %v", err)
+	}
+	metricsBody := string(rawMetrics)
+	for _, want := range []string{
+		fmt.Sprintf(`rail_raft_role{node_id="%s",role="follower"} 1`, follower.id),
+		`rail_node_cpu_capacity_millis{node_id="worker-1"} 4000`,
+		fmt.Sprintf(`rail_container_restarts_total{container_id="%s",name="web-ha"`, createResp.Container.ID),
+	} {
+		if !strings.Contains(metricsBody, want) {
+			t.Fatalf("follower metrics missing %q\nfull output:\n%s", want, metricsBody)
+		}
+	}
+
+	// Follower 日志查询必须返回 409 Conflict JSON 并附带 leader_addr。
+	logResp, err := http.Get(ts.URL + "/api/v1/containers/" + createResp.Container.ID + "/logs")
+	if err != nil {
+		t.Fatalf("GET follower logs: %v", err)
+	}
+	var notLeader struct {
+		Error      string `json:"error"`
+		LeaderID   string `json:"leader_id"`
+		LeaderAddr string `json:"leader_addr"`
+	}
+	decodeErr := json.NewDecoder(logResp.Body).Decode(&notLeader)
+	logResp.Body.Close()
+	if logResp.StatusCode != http.StatusConflict {
+		t.Fatalf("follower logs status = %d, want 409", logResp.StatusCode)
+	}
+	if decodeErr != nil {
+		t.Fatalf("decode follower 409 json: %v", decodeErr)
+	}
+	if notLeader.LeaderID != leader.id || notLeader.LeaderAddr != leader.addr || notLeader.Error == "" {
+		t.Fatalf("unexpected follower 409 payload: %+v (want leader=%s addr=%s)", notLeader, leader.id, leader.addr)
+	}
 }

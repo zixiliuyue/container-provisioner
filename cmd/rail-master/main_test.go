@@ -4,10 +4,12 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 )
 
 func TestParseMasterFlags(t *testing.T) {
@@ -101,5 +103,106 @@ func TestServeHTTPGracefulShutdown(t *testing.T) {
 	}
 	if elapsed := time.Since(shutdownStart); elapsed > time.Second {
 		t.Fatalf("graceful shutdown took %s, expected < 1s", elapsed)
+	}
+}
+
+func TestParseMasterClusterAndTLSFlags(t *testing.T) {
+	pki := tlsx.GenerateTestPKI(t, []string{"m1"}, nil, []string{"127.0.0.1"})
+	m1 := pki.MasterCerts["m1"]
+
+	// 默认 Raft 参数应与计划契约一致。
+	defCfg, err := parseMasterFlags(nil)
+	if err != nil {
+		t.Fatalf("parseMasterFlags(default): %v", err)
+	}
+	if defCfg.RaftSnapshotThreshold != 512 ||
+		defCfg.RaftHeartbeatInterval != 100*time.Millisecond ||
+		defCfg.RaftElectionTimeout != 1000*time.Millisecond {
+		t.Fatalf("unexpected default raft config: %+v", defCfg)
+	}
+	if defCfg.TLS != nil || defCfg.HTTPTLSConfig != nil || defCfg.HTTPTLSClientCA != "" {
+		t.Fatalf("expected plaintext defaults, got tls=%+v httpTLS=%v clientCA=%q",
+			defCfg.TLS, defCfg.HTTPTLSConfig != nil, defCfg.HTTPTLSClientCA)
+	}
+
+	// 单机模式允许单独设置 -node-id 而不提供 -peers。
+	standaloneCfg, err := parseMasterFlags([]string{"-node-id", "solo-1"})
+	if err != nil {
+		t.Fatalf("parseMasterFlags(standalone node-id): %v", err)
+	}
+	if standaloneCfg.NodeID != "solo-1" || len(standaloneCfg.Peers) != 0 {
+		t.Fatalf("unexpected standalone config: %+v", standaloneCfg)
+	}
+
+	// 完整集群与双端 mTLS 参数解析。
+	fullCfg, err := parseMasterFlags([]string{
+		"-node-id", "m1",
+		"-peers", "m1=127.0.0.1:19090, m2=127.0.0.1:19091, m3=127.0.0.1:19092",
+		"-raft-snapshot-threshold", "256",
+		"-raft-heartbeat-interval", "80ms",
+		"-raft-election-timeout", "800ms",
+		"-tls-ca", pki.CACertPath,
+		"-tls-cert", m1.CertPath,
+		"-tls-key", m1.KeyPath,
+		"-tls-server-name", "master-peer.local",
+		"-tls-agent-server-name", "agent-node.local",
+		"-http-tls-cert", m1.CertPath,
+		"-http-tls-key", m1.KeyPath,
+		"-http-tls-client-ca", pki.CACertPath,
+	})
+	if err != nil {
+		t.Fatalf("parseMasterFlags(full): %v", err)
+	}
+	if fullCfg.NodeID != "m1" || len(fullCfg.Peers) != 3 ||
+		fullCfg.Peers[0].ID != "m1" || fullCfg.Peers[0].Address != "127.0.0.1:19090" ||
+		fullCfg.Peers[2].ID != "m3" || fullCfg.Peers[2].Address != "127.0.0.1:19092" {
+		t.Fatalf("unexpected parsed peers: node=%q peers=%+v", fullCfg.NodeID, fullCfg.Peers)
+	}
+	if fullCfg.RaftSnapshotThreshold != 256 ||
+		fullCfg.RaftHeartbeatInterval != 80*time.Millisecond ||
+		fullCfg.RaftElectionTimeout != 800*time.Millisecond {
+		t.Fatalf("unexpected parsed raft params: %+v", fullCfg)
+	}
+	if fullCfg.TLS == nil || !fullCfg.TLS.RequireClientCert || len(fullCfg.TLS.AllowedClientOUs) != 0 ||
+		fullCfg.TLS.ServerName != "master-peer.local" || fullCfg.AgentServerName != "agent-node.local" {
+		t.Fatalf("unexpected gRPC TLS config: %+v agentServerName=%q", fullCfg.TLS, fullCfg.AgentServerName)
+	}
+	if fullCfg.HTTPTLSConfig == nil || fullCfg.HTTPTLSClientCA != pki.CACertPath {
+		t.Fatalf("expected HTTP mTLS config populated, got cfg=%v clientCA=%q", fullCfg.HTTPTLSConfig != nil, fullCfg.HTTPTLSClientCA)
+	}
+
+	missingFile := filepath.Join(t.TempDir(), "missing.pem")
+	invalidCases := []struct {
+		name string
+		args []string
+	}{
+		{name: "peers without node-id", args: []string{"-peers", "m1=127.0.0.1:9090"}},
+		{name: "peers missing local node-id", args: []string{"-node-id", "m9", "-peers", "m1=127.0.0.1:9090,m2=127.0.0.1:9091"}},
+		{name: "peers malformed entry", args: []string{"-node-id", "m1", "-peers", "m1-no-equals"}},
+		{name: "peers empty id", args: []string{"-node-id", "m1", "-peers", "=127.0.0.1:9090"}},
+		{name: "peers empty addr", args: []string{"-node-id", "m1", "-peers", "m1="}},
+		{name: "peers duplicate id", args: []string{"-node-id", "m1", "-peers", "m1=127.0.0.1:9090,m1=127.0.0.1:9091"}},
+		{name: "peers trailing comma empty item", args: []string{"-node-id", "m1", "-peers", "m1=127.0.0.1:9090,"}},
+		{name: "raft snapshot threshold zero", args: []string{"-raft-snapshot-threshold", "0"}},
+		{name: "raft snapshot threshold negative", args: []string{"-raft-snapshot-threshold", "-1"}},
+		{name: "raft heartbeat zero", args: []string{"-raft-heartbeat-interval", "0s"}},
+		{name: "raft election zero", args: []string{"-raft-election-timeout", "0s"}},
+		{name: "raft election not greater than heartbeat", args: []string{"-raft-heartbeat-interval", "200ms", "-raft-election-timeout", "200ms"}},
+		{name: "grpc tls only ca", args: []string{"-tls-ca", pki.CACertPath}},
+		{name: "grpc tls cert key without ca", args: []string{"-tls-cert", m1.CertPath, "-tls-key", m1.KeyPath}},
+		{name: "grpc tls only server name", args: []string{"-tls-server-name", "master.local"}},
+		{name: "grpc tls only agent server name", args: []string{"-tls-agent-server-name", "agent.local"}},
+		{name: "grpc tls missing file fail-closed", args: []string{"-tls-ca", missingFile, "-tls-cert", m1.CertPath, "-tls-key", m1.KeyPath}},
+		{name: "http tls only cert", args: []string{"-http-tls-cert", m1.CertPath}},
+		{name: "http tls only key", args: []string{"-http-tls-key", m1.KeyPath}},
+		{name: "http tls only client ca", args: []string{"-http-tls-client-ca", pki.CACertPath}},
+		{name: "http tls missing file fail-closed", args: []string{"-http-tls-cert", missingFile, "-http-tls-key", m1.KeyPath}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseMasterFlags(tc.args); err == nil {
+				t.Fatalf("expected error for args %v, got nil", tc.args)
+			}
+		})
 	}
 }

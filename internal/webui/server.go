@@ -10,11 +10,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
 	"github.com/zixiliuyue/container-provisioner/internal/controlplane"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/raft"
 	"github.com/zixiliuyue/container-provisioner/internal/store"
+	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -42,8 +45,15 @@ type ClusterInspector interface {
 	StreamContainerLogs(ctx context.Context, req *apiv1.StreamLogsReq, send func(*apiv1.LogEntry) error) error
 }
 
-// ControlPlaneAdapter 将 *controlplane.Server 适配为 ClusterInspector。
-// 直接复用控制面内存态方法与日志代理流，避免在进程内额外建立本地 gRPC loopback 连接。
+// RaftInspector 为可选接口，供支持 Raft 的控制面适配器向监控看板与指标暴露本地共识状态。
+// 通过类型断言接入以保持既有 ClusterInspector 实现与只读单测夹具向后兼容。
+type RaftInspector interface {
+	RaftStatus() raft.Status
+}
+
+// ControlPlaneAdapter 将 *controlplane.Server 适配为 ClusterInspector 与 RaftInspector。
+// 直接复用控制面本地只读快照方法与日志代理流，避免在进程内额外建立本地 gRPC loopback 连接，
+// 同时确保 Follower 节点上的 /api/v1/overview 与 /metrics 仍能展示已复制的集群状态。
 type ControlPlaneAdapter struct {
 	srv *controlplane.Server
 }
@@ -53,28 +63,28 @@ func NewControlPlaneAdapter(srv *controlplane.Server) *ControlPlaneAdapter {
 	return &ControlPlaneAdapter{srv: srv}
 }
 
-// ListNodes 返回当前控制面视图下的全部节点记录。
+// ListNodes 读取控制面本地状态机视图下的全部节点记录，避免 Follower 上因 requireLeaderRead 返回空列表。
 func (a *ControlPlaneAdapter) ListNodes() []domain.NodeRecord {
 	if a == nil || a.srv == nil {
 		return nil
 	}
-	resp, err := a.srv.ListNodes(context.Background(), &apiv1.ListNodesReq{})
-	if err != nil || resp == nil {
-		return nil
-	}
-	return resp.Nodes
+	return a.srv.SnapshotNodes()
 }
 
-// ListContainers 返回当前控制面视图下的全部容器记录。
+// ListContainers 读取控制面本地状态机视图下的全部容器记录，避免 Follower 上因 requireLeaderRead 返回空列表。
 func (a *ControlPlaneAdapter) ListContainers() []domain.ContainerRecord {
 	if a == nil || a.srv == nil {
 		return nil
 	}
-	resp, err := a.srv.ListContainers(context.Background(), &apiv1.ListContainersReq{})
-	if err != nil || resp == nil {
-		return nil
+	return a.srv.SnapshotContainers()
+}
+
+// RaftStatus 返回控制面当前的 Raft 共识状态快照；未注入控制面实例时返回零值状态。
+func (a *ControlPlaneAdapter) RaftStatus() raft.Status {
+	if a == nil || a.srv == nil {
+		return raft.Status{}
 	}
-	return resp.Containers
+	return a.srv.RaftStatus()
 }
 
 // SnapshotStats 返回控制面内存态容器资源指标快照副本。
@@ -149,6 +159,31 @@ type OverviewSummary struct {
 	TotalRestarts      int   `json:"total_restarts"`
 }
 
+// RaftPeerSummary 汇总单个 Raft 成员的复制进度与健康态，供监控看板展示。
+type RaftPeerSummary struct {
+	ID         string `json:"id"`
+	Address    string `json:"address"`
+	MatchIndex uint64 `json:"match_index"`
+	NextIndex  uint64 `json:"next_index"`
+	LastAckAt  string `json:"last_ack_at,omitempty"`
+	Healthy    bool   `json:"healthy"`
+}
+
+// RaftSummary 汇总当前节点视角的 Raft 共识运行态；is_leader 严格由 role == "leader" 推导。
+type RaftSummary struct {
+	NodeID       string            `json:"node_id,omitempty"`
+	Role         string            `json:"role"`
+	IsLeader     bool              `json:"is_leader"`
+	Term         uint64            `json:"term"`
+	LeaderID     string            `json:"leader_id"`
+	LeaderAddr   string            `json:"leader_addr"`
+	CommitIndex  uint64            `json:"commit_index"`
+	AppliedIndex uint64            `json:"applied_index"`
+	LastLogIndex uint64            `json:"last_log_index,omitempty"`
+	SnapshotIdx  uint64            `json:"snapshot_index,omitempty"`
+	Peers        []RaftPeerSummary `json:"peers"`
+}
+
 // OverviewResponse 封装 /api/v1/overview 一次拉取所需的全部只读集群状态。
 type OverviewResponse struct {
 	Summary    OverviewSummary                  `json:"summary"`
@@ -157,6 +192,7 @@ type OverviewResponse struct {
 	Stats      map[string]domain.ContainerStats `json:"stats"`
 	Events     []domain.EventRecord             `json:"events"`
 	LatestSeq  uint64                           `json:"latest_seq"`
+	Raft       *RaftSummary                     `json:"raft,omitempty"`
 }
 
 type eventsResponse struct {
@@ -167,6 +203,32 @@ type eventsResponse struct {
 type containerLogsResponse struct {
 	ContainerID string           `json:"container_id"`
 	Lines       []apiv1.LogEntry `json:"lines"`
+}
+
+type notLeaderResponse struct {
+	Error      string `json:"error"`
+	LeaderAddr string `json:"leader_addr"`
+	LeaderID   string `json:"leader_id"`
+}
+
+// RequireClientCertOU 对经 HTTPS mTLS 终止的请求校验已通过 CA 链验证的客户端证书 OU。
+// 仅检查 r.TLS.VerifiedChains（绝不读取未验签 PeerCertificates）；
+// 缺少已验证客户端证书返回 401，OU 不在白名单（含空白名单）时 fail-closed 返回 403。
+func RequireClientCertOU(next http.Handler, allowedOUs ...string) http.Handler {
+	allowed := append([]string(nil), allowedOUs...)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
+			http.Error(w, "client certificate required", http.StatusUnauthorized)
+			return
+		}
+		if !tlsx.CertHasAnyOU(r.TLS.VerifiedChains[0][0], allowed...) {
+			http.Error(w, "client certificate OU is not allowed", http.StatusForbidden)
+			return
+		}
+		if next != nil {
+			next.ServeHTTP(w, r)
+		}
+	})
 }
 
 type server struct {
@@ -241,6 +303,11 @@ func (s *server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		latestSeq = events[len(events)-1].Seq
 	}
 
+	var raftSummary *RaftSummary
+	if st, ok := s.raftStatus(); ok {
+		raftSummary = buildRaftSummary(st)
+	}
+
 	writeJSON(w, http.StatusOK, OverviewResponse{
 		Summary:    summary,
 		Nodes:      nodes,
@@ -248,6 +315,7 @@ func (s *server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		Stats:      stats,
 		Events:     events,
 		LatestSeq:  latestSeq,
+		Raft:       raftSummary,
 	})
 }
 
@@ -421,6 +489,21 @@ func (s *server) handleContainerLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	follow := parseBoolFlag(q.Get("follow"))
+	// 在访问日志代理流或写入 SSE 响应头前统一拦截非 Leader 节点，返回带 Leader 地址提示的 409 JSON，
+	// 避免 Follower 上因缺乏权威节点路由或流式建连而返回空白流或误导性错误。
+	if st, ok := s.raftStatus(); ok && st.Role != raft.RoleLeader {
+		msg := fmt.Sprintf("not leader (role=%s)", st.Role)
+		if st.LeaderID != "" || st.LeaderAddr != "" {
+			msg = fmt.Sprintf("not leader (role=%s, leader=%s, leader_addr=%s)", st.Role, st.LeaderID, st.LeaderAddr)
+		}
+		writeJSON(w, http.StatusConflict, notLeaderResponse{
+			Error:      msg,
+			LeaderAddr: st.LeaderAddr,
+			LeaderID:   st.LeaderID,
+		})
+		return
+	}
+
 	req := &apiv1.StreamLogsReq{
 		ContainerID: id,
 		Tail:        tail,
@@ -659,10 +742,87 @@ func (s *server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			escapePromLabel(k.reason), escapePromLabel(k.evType), eventGroups[k])
 	}
 
+	if st, ok := s.raftStatus(); ok {
+		nodeLabel := escapePromLabel(st.NodeID)
+		writeMetricHeader(&b, "rail_raft_role", "Current Raft role of this master node (1 for active role).", "gauge")
+		roles := []string{
+			string(raft.RoleCandidate),
+			string(raft.RoleFollower),
+			string(raft.RoleLeader),
+			string(raft.RolePreCandidate),
+		}
+		matched := false
+		activeRole := string(st.Role)
+		for _, role := range roles {
+			val := 0
+			if activeRole == role {
+				val = 1
+				matched = true
+			}
+			fmt.Fprintf(&b, "rail_raft_role{node_id=\"%s\",role=\"%s\"} %d\n",
+				nodeLabel, escapePromLabel(role), val)
+		}
+		if !matched && activeRole != "" {
+			fmt.Fprintf(&b, "rail_raft_role{node_id=\"%s\",role=\"%s\"} 1\n",
+				nodeLabel, escapePromLabel(activeRole))
+		}
+
+		writeMetricHeader(&b, "rail_raft_term", "Current Raft term of this master node.", "gauge")
+		fmt.Fprintf(&b, "rail_raft_term{node_id=\"%s\"} %d\n", nodeLabel, st.Term)
+
+		writeMetricHeader(&b, "rail_raft_commit_index", "Highest Raft log index known to be committed.", "gauge")
+		fmt.Fprintf(&b, "rail_raft_commit_index{node_id=\"%s\"} %d\n", nodeLabel, st.CommitIndex)
+
+		writeMetricHeader(&b, "rail_raft_applied_index", "Highest Raft log index applied to the state machine.", "gauge")
+		fmt.Fprintf(&b, "rail_raft_applied_index{node_id=\"%s\"} %d\n", nodeLabel, st.AppliedIndex)
+	}
+
 	w.Header().Set("Content-Type", prometheusContentType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(b.String()))
+}
+
+func (s *server) raftStatus() (raft.Status, bool) {
+	ri, ok := s.inspector.(RaftInspector)
+	if !ok || ri == nil {
+		return raft.Status{}, false
+	}
+	return ri.RaftStatus(), true
+}
+
+func buildRaftSummary(st raft.Status) *RaftSummary {
+	peers := make([]RaftPeerSummary, 0, len(st.Peers))
+	for _, p := range st.Peers {
+		var lastAck string
+		if !p.LastAckAt.IsZero() {
+			lastAck = p.LastAckAt.UTC().Format(time.RFC3339Nano)
+		}
+		peers = append(peers, RaftPeerSummary{
+			ID:         p.ID,
+			Address:    p.Address,
+			MatchIndex: p.MatchIndex,
+			NextIndex:  p.NextIndex,
+			LastAckAt:  lastAck,
+			Healthy:    p.Healthy,
+		})
+	}
+	sort.Slice(peers, func(i, j int) bool {
+		return peers[i].ID < peers[j].ID
+	})
+	return &RaftSummary{
+		NodeID:       st.NodeID,
+		Role:         string(st.Role),
+		IsLeader:     st.Role == raft.RoleLeader,
+		Term:         st.Term,
+		LeaderID:     st.LeaderID,
+		LeaderAddr:   st.LeaderAddr,
+		CommitIndex:  st.CommitIndex,
+		AppliedIndex: st.AppliedIndex,
+		LastLogIndex: st.LastLogIndex,
+		SnapshotIdx:  st.SnapshotIndex,
+		Peers:        peers,
+	}
 }
 
 func (s *server) sortedNodes() []domain.NodeRecord {

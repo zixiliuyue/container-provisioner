@@ -386,6 +386,20 @@
       display: block;
     }
 
+    .warn-banner {
+      display: none;
+      padding: 7px 12px;
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn);
+      border-radius: 3px;
+      font-size: 12px;
+    }
+
+    .warn-banner.visible {
+      display: block;
+    }
+
     @media (max-width: 1120px) {
       .kpi-grid {
         grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -403,6 +417,7 @@
   <header class="topbar">
     <div class="topbar-left">
       <span class="brand">Rail Provisioner</span>
+      <span id="raft-status" class="badge" style="display: none;"></span>
       <span id="sse-status" class="badge">SSE 连接中</span>
       <span id="last-updated" class="meta-text">等待数据</span>
     </div>
@@ -414,6 +429,7 @@
 
   <main class="main">
     <div id="error-banner" class="error-banner"></div>
+    <div id="follower-banner" class="warn-banner"></div>
 
     <section class="kpi-grid" aria-label="集群概览">
       <div class="kpi-card">
@@ -573,14 +589,17 @@
         activeLogContainerID: "",
         activeLogSource: null,
         activeLogController: null,
-        logLineCount: 0
+        logLineCount: 0,
+        raft: null
       };
 
       const el = {
+        raftStatus: document.getElementById("raft-status"),
         sseStatus: document.getElementById("sse-status"),
         lastUpdated: document.getElementById("last-updated"),
         refreshBtn: document.getElementById("refresh-btn"),
         errorBanner: document.getElementById("error-banner"),
+        followerBanner: document.getElementById("follower-banner"),
         kpiNodes: document.getElementById("kpi-nodes"),
         kpiNodesSub: document.getElementById("kpi-nodes-sub"),
         kpiContainers: document.getElementById("kpi-containers"),
@@ -698,6 +717,54 @@
       function setSSEBadge(text, variant) {
         el.sseStatus.textContent = text;
         el.sseStatus.className = variant ? "badge " + variant : "badge";
+      }
+
+      // 仅在顶栏保留一处紧凑 Raft 角色/任期/Leader 徽章，并在非 Leader 节点展示单行只读提示条。
+      function renderRaft(raft) {
+        state.raft = raft || null;
+        if (!raft || !raft.role) {
+          el.raftStatus.style.display = "none";
+          el.raftStatus.textContent = "";
+          el.followerBanner.textContent = "";
+          el.followerBanner.className = "warn-banner";
+          return;
+        }
+        const role = String(raft.role);
+        const roleLabel =
+          role === "leader" ? "Leader" :
+          role === "follower" ? "Follower" :
+          role === "pre_candidate" ? "PreCandidate" :
+          role === "candidate" ? "Candidate" : role;
+        const term = typeof raft.term === "number" ? raft.term : 0;
+        const leaderID = raft.leader_id || "";
+        const leaderAddr = raft.leader_addr || "";
+
+        let badgeText = roleLabel + " · T" + term;
+        if (!raft.is_leader && leaderID) {
+          badgeText += " · Leader " + leaderID;
+        }
+        el.raftStatus.style.display = "inline-block";
+        el.raftStatus.textContent = badgeText;
+        el.raftStatus.className = raft.is_leader ? "badge badge-ok" : "badge badge-warn";
+        el.raftStatus.title =
+          "node=" + (raft.node_id || "-") +
+          " leader=" + (leaderID || "-") +
+          (leaderAddr ? " (" + leaderAddr + ")" : "") +
+          " commit=" + (raft.commit_index || 0) +
+          " applied=" + (raft.applied_index || 0);
+
+        if (raft.is_leader) {
+          el.followerBanner.textContent = "";
+          el.followerBanner.className = "warn-banner";
+          return;
+        }
+        const target = leaderAddr
+          ? (leaderID ? leaderID + " (" + leaderAddr + ")" : leaderAddr)
+          : "";
+        el.followerBanner.textContent = target
+          ? "当前节点为 " + roleLabel + "（只读视图），容器日志请访问 Leader：" + target
+          : "当前节点为 " + roleLabel + "（只读视图），暂无可用 Leader，日志查看不可用";
+        el.followerBanner.className = "warn-banner visible";
       }
 
       function renderSummary(summary, latestSeq) {
@@ -988,6 +1055,7 @@
 
           // overview 的 latest_seq 仅更新 KPI 展示游标，绝不提前抬高 SSE 去重游标 state.sseCursorSeq。
           state.overviewSeq = latestSeq;
+          renderRaft(data.raft);
           renderSummary(summary, displaySeq());
           renderNodes(nodes);
           renderContainers(containers, stats);
@@ -1074,7 +1142,14 @@
           };
           src.onerror = function () {
             if (state.logLineCount === 0) {
-              showLogMessage("日志流已断开或容器不可读");
+              if (state.raft && !state.raft.is_leader) {
+                const hint = state.raft.leader_addr
+                  ? "（Leader: " + (state.raft.leader_id ? state.raft.leader_id + " / " : "") + state.raft.leader_addr + "）"
+                  : "";
+                showLogMessage("当前节点不是 Leader，无法跟踪日志流" + hint);
+              } else {
+                showLogMessage("日志流已断开或容器不可读");
+              }
             }
             src.close();
             if (state.activeLogSource === src) {
@@ -1091,6 +1166,18 @@
           const resp = await fetch(url, { cache: "no-store", signal: controller.signal });
           if (!resp.ok) {
             const errText = await resp.text();
+            if (resp.status === 409) {
+              try {
+                const payload = JSON.parse(errText);
+                const hint = payload.leader_addr
+                  ? "（Leader: " + (payload.leader_id ? payload.leader_id + " / " : "") + payload.leader_addr + "）"
+                  : "";
+                showLogMessage("当前节点不是 Leader，无法查看日志" + hint + (payload.error ? "：" + payload.error : ""));
+                return;
+              } catch (_) {
+                // 非 JSON 409（如容器未调度前置条件失败）回落至通用错误文本展示。
+              }
+            }
             showLogMessage("加载失败 (HTTP " + resp.status + "): " + errText.trim());
             return;
           }

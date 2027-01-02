@@ -1286,6 +1286,18 @@ func (s *Server) UncordonNode(ctx context.Context, req *apiv1.UncordonNodeReq) (
 	return &apiv1.NodeResp{Node: node}, nil
 }
 
+// SnapshotNodes 返回本地状态机视图下的全部节点记录副本，不触发 Raft 线性一致读屏障。
+// 供进程内只读 Web UI 与 Prometheus 指标在 Follower 节点上展示已复制状态；对外 gRPC ListNodes 仍严格走 requireLeaderRead。
+func (s *Server) SnapshotNodes() []domain.NodeRecord {
+	return s.store.ListNodes()
+}
+
+// SnapshotContainers 返回本地状态机视图下的全部容器记录副本，不触发 Raft 线性一致读屏障。
+// 供进程内只读 Web UI 与 Prometheus 指标在 Follower 节点上展示已复制状态；对外 gRPC ListContainers 仍严格走 requireLeaderRead。
+func (s *Server) SnapshotContainers() []domain.ContainerRecord {
+	return s.store.ListContainers(store.ContainerFilter{})
+}
+
 // SnapshotEvents 按过滤条件与游标窗口返回集群事件快照副本（默认尾部最新窗口，SinceSeq>0 时为前向游标）。
 // 因 *Server 直接实现 gRPC ControlPlaneServiceServer.ListEvents，进程内只读辅助方法命名为 SnapshotEvents，
 // 与 SnapshotStats 保持对称命名避免 Go 方法名冲突。

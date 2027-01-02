@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,20 +17,36 @@ import (
 
 	"github.com/zixiliuyue/container-provisioner/internal/controlplane"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/raft"
+	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 	"github.com/zixiliuyue/container-provisioner/internal/webui"
 )
 
-const defaultHTTPShutdownTimeout = 5 * time.Second
+const (
+	defaultHTTPShutdownTimeout   = 5 * time.Second
+	defaultRaftSnapshotThreshold = 512
+	defaultRaftHeartbeatInterval = 100 * time.Millisecond
+	defaultRaftElectionTimeout   = 1000 * time.Millisecond
+)
 
 type masterConfig struct {
-	ListenAddr        string
-	HTTPListenAddr    string
-	DataDir           string
-	Strategy          domain.ScheduleStrategy
-	HeartbeatInterval time.Duration
-	LeaseTTL          time.Duration
-	ReconcileInterval time.Duration
-	CompactThreshold  int
+	ListenAddr            string
+	HTTPListenAddr        string
+	DataDir               string
+	Strategy              domain.ScheduleStrategy
+	HeartbeatInterval     time.Duration
+	LeaseTTL              time.Duration
+	ReconcileInterval     time.Duration
+	CompactThreshold      int
+	NodeID                string
+	Peers                 []raft.Peer
+	RaftSnapshotThreshold int
+	RaftHeartbeatInterval time.Duration
+	RaftElectionTimeout   time.Duration
+	TLS                   *tlsx.Config
+	AgentServerName       string
+	HTTPTLSConfig         *tls.Config
+	HTTPTLSClientCA       string
 }
 
 func main() {
@@ -39,13 +56,20 @@ func main() {
 	}
 
 	srv, err := controlplane.New(controlplane.Config{
-		ListenAddr:        cfg.ListenAddr,
-		DataDir:           cfg.DataDir,
-		Strategy:          cfg.Strategy,
-		HeartbeatInterval: cfg.HeartbeatInterval,
-		LeaseTTL:          cfg.LeaseTTL,
-		ReconcileInterval: cfg.ReconcileInterval,
-		CompactThreshold:  cfg.CompactThreshold,
+		ListenAddr:            cfg.ListenAddr,
+		DataDir:               cfg.DataDir,
+		Strategy:              cfg.Strategy,
+		HeartbeatInterval:     cfg.HeartbeatInterval,
+		LeaseTTL:              cfg.LeaseTTL,
+		ReconcileInterval:     cfg.ReconcileInterval,
+		CompactThreshold:      cfg.CompactThreshold,
+		NodeID:                cfg.NodeID,
+		Peers:                 cfg.Peers,
+		SnapshotThreshold:     cfg.RaftSnapshotThreshold,
+		RaftHeartbeatInterval: cfg.RaftHeartbeatInterval,
+		RaftElectionTimeout:   cfg.RaftElectionTimeout,
+		TLS:                   cfg.TLS,
+		AgentServerName:       cfg.AgentServerName,
 	})
 	if err != nil {
 		log.Fatalf("rail-master: init failed: %v", err)
@@ -58,6 +82,10 @@ func main() {
 	httpCtx, cancelHTTP := context.WithCancel(ctx)
 	defer cancelHTTP()
 
+	if cfg.HTTPTLSConfig != nil && cfg.HTTPListenAddr == "" {
+		log.Printf("rail-master: WARNING HTTP TLS flags configured but -http-listen is empty; HTTPS server disabled")
+	}
+
 	var httpDone chan error
 	if cfg.HTTPListenAddr != "" {
 		httpLis, err := net.Listen("tcp", cfg.HTTPListenAddr)
@@ -65,16 +93,27 @@ func main() {
 			srv.Stop()
 			log.Fatalf("rail-master: listen http %s failed: %v", cfg.HTTPListenAddr, err)
 		}
+		if cfg.HTTPTLSConfig != nil {
+			httpLis = tls.NewListener(httpLis, cfg.HTTPTLSConfig)
+		}
 		handler := webui.NewHandler(webui.NewControlPlaneAdapter(srv))
+		if cfg.HTTPTLSClientCA != "" {
+			// 与无 allowedOUs 的 NewHTTPServerTLSConfig 配合，确保合法 CA 签发的 agent 证书在应用层收到明确的 403 Forbidden。
+			handler = webui.RequireClientCertOU(handler, tlsx.RoleCLI, tlsx.RoleMaster)
+		}
 		httpDone = make(chan error, 1)
 		go func() {
 			httpDone <- serveHTTP(httpCtx, httpLis, handler, defaultHTTPShutdownTimeout)
 		}()
-		log.Printf("rail-master: http dashboard & metrics listening on %s", httpLis.Addr().String())
+		log.Printf("rail-master: http dashboard & metrics listening on %s (tls=%v, mtls=%v)",
+			httpLis.Addr().String(), cfg.HTTPTLSConfig != nil, cfg.HTTPTLSClientCA != "")
 	}
 
-	log.Printf("rail-master: starting (listen=%s, http_listen=%s, data_dir=%s, strategy=%s, heartbeat=%s, lease_ttl=%s, reconcile=%s, compact_threshold=%d)",
-		cfg.ListenAddr, cfg.HTTPListenAddr, cfg.DataDir, cfg.Strategy, cfg.HeartbeatInterval, cfg.LeaseTTL, cfg.ReconcileInterval, cfg.CompactThreshold)
+	log.Printf("rail-master: starting (node_id=%s, peers=%d, listen=%s, http_listen=%s, data_dir=%s, strategy=%s, heartbeat=%s, lease_ttl=%s, reconcile=%s, compact_threshold=%d, raft_snapshot=%d, raft_hb=%s, raft_election=%s, tls=%v, http_tls=%v, http_mtls=%v)",
+		cfg.NodeID, len(cfg.Peers), cfg.ListenAddr, cfg.HTTPListenAddr, cfg.DataDir, cfg.Strategy,
+		cfg.HeartbeatInterval, cfg.LeaseTTL, cfg.ReconcileInterval, cfg.CompactThreshold,
+		cfg.RaftSnapshotThreshold, cfg.RaftHeartbeatInterval, cfg.RaftElectionTimeout,
+		cfg.TLS != nil, cfg.HTTPTLSConfig != nil, cfg.HTTPTLSClientCA != "")
 
 	serveErr := srv.Start(ctx)
 	// 先取消并等待 HTTP/SSE 全部退出，再关闭底层 Store，避免在途监控请求访问已关闭的 WAL。
@@ -93,7 +132,8 @@ func main() {
 	log.Printf("rail-master: stopped gracefully")
 }
 
-// parseMasterFlags 使用独立 FlagSet 解析启动参数，方便单测校验默认值与策略合法性。
+// parseMasterFlags 使用独立 FlagSet 解析启动参数并执行 Raft 集群与 TLS/mTLS fail-closed 校验，
+// 方便单测直接验证默认值、半配置拒绝与参数边界。
 func parseMasterFlags(args []string) (masterConfig, error) {
 	fs := flag.NewFlagSet("rail-master", flag.ContinueOnError)
 	listenAddr := fs.String("listen", ":9090", "gRPC 监听地址")
@@ -104,6 +144,19 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 	leaseTTL := fs.Duration("lease-ttl", 5*time.Second, "节点租约过期时间")
 	reconcileInterval := fs.Duration("reconcile-interval", 500*time.Millisecond, "控制面对账扫描周期")
 	compactThreshold := fs.Int("compact-threshold", 128, "触发自动 WAL 快照压缩的追加阈值")
+	nodeIDFlag := fs.String("node-id", "", "本地节点 ID（启用 -peers 时必填且必须存在于 -peers 列表中）")
+	peersFlag := fs.String("peers", "", "可选的 Raft 集群成员列表，格式 id1=addr1,id2=addr2")
+	raftSnapshotThreshold := fs.Int("raft-snapshot-threshold", defaultRaftSnapshotThreshold, "触发自动 Raft 快照压缩的日志条数阈值")
+	raftHeartbeatInterval := fs.Duration("raft-heartbeat-interval", defaultRaftHeartbeatInterval, "Raft 心跳间隔")
+	raftElectionTimeout := fs.Duration("raft-election-timeout", defaultRaftElectionTimeout, "Raft 选举超时时间（必须大于 -raft-heartbeat-interval）")
+	tlsCAFlag := fs.String("tls-ca", "", "gRPC 与 Raft mTLS 根 CA 证书文件路径")
+	tlsCertFlag := fs.String("tls-cert", "", "gRPC 与 Raft mTLS 证书文件路径")
+	tlsKeyFlag := fs.String("tls-key", "", "gRPC 与 Raft mTLS 私钥文件路径")
+	tlsServerNameFlag := fs.String("tls-server-name", "", "可选覆盖 Raft Peer 连接的证书 SAN 校验名")
+	tlsAgentServerNameFlag := fs.String("tls-agent-server-name", "", "可选覆盖回连 Agent NodeAgentService 的证书 SAN 校验名")
+	httpTLSCertFlag := fs.String("http-tls-cert", "", "HTTPS 监控看板服务端证书文件路径")
+	httpTLSKeyFlag := fs.String("http-tls-key", "", "HTTPS 监控看板服务端私钥文件路径")
+	httpTLSClientCAFlag := fs.String("http-tls-client-ca", "", "HTTP mTLS 客户端 CA 证书文件路径（配置后仅放行 cli/master OU）")
 	if err := fs.Parse(args); err != nil {
 		return masterConfig{}, err
 	}
@@ -113,16 +166,128 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 		return masterConfig{}, err
 	}
 
+	nodeID := strings.TrimSpace(*nodeIDFlag)
+	var peers []raft.Peer
+	if strings.TrimSpace(*peersFlag) != "" {
+		peers, err = parsePeers(*peersFlag)
+		if err != nil {
+			return masterConfig{}, err
+		}
+		if nodeID == "" {
+			return masterConfig{}, errors.New("-node-id is required when -peers is set")
+		}
+		foundLocal := false
+		for _, p := range peers {
+			if p.ID == nodeID {
+				foundLocal = true
+				break
+			}
+		}
+		if !foundLocal {
+			return masterConfig{}, fmt.Errorf("local -node-id %q not found in -peers", nodeID)
+		}
+	}
+
+	if *raftSnapshotThreshold <= 0 {
+		return masterConfig{}, fmt.Errorf("invalid -raft-snapshot-threshold %d (must be > 0)", *raftSnapshotThreshold)
+	}
+	if *raftHeartbeatInterval <= 0 {
+		return masterConfig{}, fmt.Errorf("invalid -raft-heartbeat-interval %s (must be > 0)", *raftHeartbeatInterval)
+	}
+	if *raftElectionTimeout <= 0 {
+		return masterConfig{}, fmt.Errorf("invalid -raft-election-timeout %s (must be > 0)", *raftElectionTimeout)
+	}
+	if *raftElectionTimeout <= *raftHeartbeatInterval {
+		return masterConfig{}, fmt.Errorf("invalid raft timing: -raft-election-timeout (%s) must be greater than -raft-heartbeat-interval (%s)",
+			*raftElectionTimeout, *raftHeartbeatInterval)
+	}
+
+	tlsCA := strings.TrimSpace(*tlsCAFlag)
+	tlsCert := strings.TrimSpace(*tlsCertFlag)
+	tlsKey := strings.TrimSpace(*tlsKeyFlag)
+	tlsServerName := strings.TrimSpace(*tlsServerNameFlag)
+	agentServerName := strings.TrimSpace(*tlsAgentServerNameFlag)
+	var tlsCfg *tlsx.Config
+	if tlsCA != "" || tlsCert != "" || tlsKey != "" || tlsServerName != "" || agentServerName != "" {
+		// 任意 gRPC/Raft TLS 参数启用后必须同时提供 CA/证书/私钥，防止半配置启动或静默退化为明文；
+		// 不在此处设置全局 AllowedClientOUs，由 controlplane 按服务前缀分别校验 master/agent/cli 最小权限。
+		if tlsCA == "" || tlsCert == "" || tlsKey == "" {
+			return masterConfig{}, errors.New("TLS enabled: -tls-ca, -tls-cert and -tls-key must all be provided")
+		}
+		tlsCfg = &tlsx.Config{
+			CAFile:            tlsCA,
+			CertFile:          tlsCert,
+			KeyFile:           tlsKey,
+			ServerName:        tlsServerName,
+			RequireClientCert: true,
+		}
+		if err := tlsCfg.Validate(); err != nil {
+			return masterConfig{}, fmt.Errorf("invalid tls config: %w", err)
+		}
+	}
+
+	httpTLSCert := strings.TrimSpace(*httpTLSCertFlag)
+	httpTLSKey := strings.TrimSpace(*httpTLSKeyFlag)
+	httpTLSClientCA := strings.TrimSpace(*httpTLSClientCAFlag)
+	var httpTLSCfg *tls.Config
+	if httpTLSCert != "" || httpTLSKey != "" || httpTLSClientCA != "" {
+		if httpTLSCert == "" || httpTLSKey == "" {
+			return masterConfig{}, errors.New("HTTP TLS enabled: -http-tls-cert and -http-tls-key must both be provided")
+		}
+		// 仅传入 CA 而省略 allowedOUs，让合法 CA 签发的 agent 证书通过握手并由 HTTP 中间件返回 403 Forbidden。
+		httpTLSCfg, err = tlsx.NewHTTPServerTLSConfig(httpTLSCert, httpTLSKey, httpTLSClientCA)
+		if err != nil {
+			return masterConfig{}, fmt.Errorf("invalid http tls config: %w", err)
+		}
+	}
+
 	return masterConfig{
-		ListenAddr:        *listenAddr,
-		HTTPListenAddr:    strings.TrimSpace(*httpListenAddr),
-		DataDir:           *dataDir,
-		Strategy:          strategy,
-		HeartbeatInterval: *heartbeatInterval,
-		LeaseTTL:          *leaseTTL,
-		ReconcileInterval: *reconcileInterval,
-		CompactThreshold:  *compactThreshold,
+		ListenAddr:            *listenAddr,
+		HTTPListenAddr:        strings.TrimSpace(*httpListenAddr),
+		DataDir:               *dataDir,
+		Strategy:              strategy,
+		HeartbeatInterval:     *heartbeatInterval,
+		LeaseTTL:              *leaseTTL,
+		ReconcileInterval:     *reconcileInterval,
+		CompactThreshold:      *compactThreshold,
+		NodeID:                nodeID,
+		Peers:                 peers,
+		RaftSnapshotThreshold: *raftSnapshotThreshold,
+		RaftHeartbeatInterval: *raftHeartbeatInterval,
+		RaftElectionTimeout:   *raftElectionTimeout,
+		TLS:                   tlsCfg,
+		AgentServerName:       agentServerName,
+		HTTPTLSConfig:         httpTLSCfg,
+		HTTPTLSClientCA:       httpTLSClientCA,
 	}, nil
+}
+
+// parsePeers 解析逗号分隔的 id=addr Raft 成员列表，拒绝空片段、缺失 '='、空 ID/地址或重复节点 ID。
+func parsePeers(raw string) ([]raft.Peer, error) {
+	items := strings.Split(raw, ",")
+	peers := make([]raft.Peer, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		part := strings.TrimSpace(item)
+		if part == "" {
+			return nil, fmt.Errorf("invalid -peers %q: empty peer entry", raw)
+		}
+		id, addr, ok := strings.Cut(part, "=")
+		id = strings.TrimSpace(id)
+		addr = strings.TrimSpace(addr)
+		if !ok || id == "" || addr == "" {
+			return nil, fmt.Errorf("invalid peer entry %q (expected id=addr)", part)
+		}
+		if _, dup := seen[id]; dup {
+			return nil, fmt.Errorf("duplicate peer id %q in -peers", id)
+		}
+		seen[id] = struct{}{}
+		peers = append(peers, raft.Peer{ID: id, Address: addr})
+	}
+	if len(peers) == 0 {
+		return nil, fmt.Errorf("invalid -peers %q: no peers specified", raw)
+	}
+	return peers, nil
 }
 
 // serveHTTP 在已绑定 listener 上托管看板与指标接口，并在 ctx 取消后优雅排空退出。
