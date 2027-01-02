@@ -572,7 +572,7 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 | 包路径 | 源文件 | 测试函数 | 能力要求 / 核心验收范围 |
 | --- | --- | --- | --- |
 | `internal/runtime/linux` | `driver_linux_test.go` | `TestLinuxDriverPrivilegedIsolation` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：真实 Namespace、`pivot_root`、cgroup 限额/stats 与端口转发 |
-| `internal/runtime/linux` | `driver_linux_test.go` | `TestLinuxDriverExecValidationAndPrivileged` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：原生容器命名空间 `Exec` 校验与流式交互 |
+| `internal/runtime/linux` | `driver_linux_test.go` | `TestLinuxDriverExecValidationAndPrivileged` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：当前验证容器 `Exec` 参数/状态校验、cgroup 附着失败回滚、环境变量隔离与严格门禁入口 fail-closed（实际特权 CGO `nsexec` 继承由 `TestLinuxDriverPrivilegedCGOExecInheritsSecurity` 覆盖，本用例内的特权断言待后续补齐） |
 | `internal/runtime/linux` | `driver_linux_test.go` | `TestLinuxDriverPrivilegedOCIWhiteoutOverlayVolumesAndSeccomp` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：OCI whiteout、OverlayFS、持久卷、降权与 Seccomp EPERM |
 | `internal/runtime/linux` | `exec_cgo_linux_test.go` | `TestLinuxDriverPrivilegedCGOExecInheritsSecurity` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：CGO `nsexec` 继承 UID/GID、只读根与默认 Seccomp |
 | `internal/runtime/linux` | `network_linux_test.go` | `TestNetworkSetupPrivileged` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：网桥、`veth`、netns 迁入与路由清理 |

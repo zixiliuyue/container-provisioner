@@ -444,8 +444,9 @@ make test-linux-priv
 make test-linux-priv-strict
 
 # Direct script usage: flags --strict | --allow-skip | --skip-build | --dry-run | -run <regex> | -h/--help
+# Note: make build-linux-e2e rebuilds bin/testworkload after changes to cmd/testworkload.
 ./scripts/run-privileged-e2e.sh --dry-run
-sudo -E env "PATH=$PATH" BIN_DIR="$PWD/bin" ./scripts/run-privileged-e2e.sh --strict --skip-build -run 'ProdCluster'
+make build-linux-e2e && sudo -E env "PATH=$PATH" BIN_DIR="$PWD/bin" ./scripts/run-privileged-e2e.sh --strict --skip-build -run 'ProdCluster'
 ```
 
 All **9** privileged tests guarded by `RAIL_REQUIRE_PRIVILEGED=1`:

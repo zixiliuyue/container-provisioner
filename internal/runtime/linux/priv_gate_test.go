@@ -5,10 +5,12 @@ package linux
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeTestingFatalSkipper 记录 RequirePrivilegedOrSkip 的调用轨迹，
@@ -264,6 +266,61 @@ func TestResolveTestWorkloadBinary(t *testing.T) {
 		}
 		if got != prebuilt {
 			t.Fatalf("got %q, want %q", got, prebuilt)
+		}
+	})
+
+	t.Run("falls back to go build when repo bin/testworkload is stale", func(t *testing.T) {
+		// 构造临时 Go 模块与旧版 bin/testworkload，用显式 mtime（避免 time.Sleep）模拟源码更新但未重编场景，
+		// 验证未设置 RAIL_TESTWORKLOAD_BIN 且提供 fallbackDir 时跳过过期产物并重编出最新源码。
+		fakeRepo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(fakeRepo, "go.mod"), []byte("module example.com/fakeworkload\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatalf("write fake go.mod: %v", err)
+		}
+		staleBin := filepath.Join(fakeRepo, "bin", "testworkload")
+		if err := os.MkdirAll(filepath.Dir(staleBin), 0o755); err != nil {
+			t.Fatalf("mkdir fake bin: %v", err)
+		}
+		if err := os.WriteFile(staleBin, []byte("#!/bin/sh\necho stale-workload\n"), 0o755); err != nil {
+			t.Fatalf("write stale bin: %v", err)
+		}
+		mainDir := filepath.Join(fakeRepo, "cmd", "testworkload")
+		if err := os.MkdirAll(mainDir, 0o755); err != nil {
+			t.Fatalf("mkdir fake cmd/testworkload: %v", err)
+		}
+		mainSrc := filepath.Join(mainDir, "main.go")
+		if err := os.WriteFile(mainSrc, []byte("package main\nimport \"fmt\"\nfunc main() { fmt.Println(\"fresh-workload\") }\n"), 0o644); err != nil {
+			t.Fatalf("write fake main.go: %v", err)
+		}
+		staleTime := time.Now().Add(-2 * time.Minute)
+		freshTime := time.Now().Add(-1 * time.Minute)
+		if err := os.Chtimes(staleBin, staleTime, staleTime); err != nil {
+			t.Fatalf("chtimes stale bin: %v", err)
+		}
+		if err := os.Chtimes(mainSrc, freshTime, freshTime); err != nil {
+			t.Fatalf("chtimes fresh main.go: %v", err)
+		}
+
+		t.Setenv(TestWorkloadBinEnv, "")
+		// fallbackDir 为空时仍保留离线复用语义，不因源码较新而失败。
+		if gotOffline, err := ResolveTestWorkloadBinary(fakeRepo, ""); err != nil || gotOffline != staleBin {
+			t.Fatalf("empty fallbackDir: got (%q, %v), want (%q, nil)", gotOffline, err, staleBin)
+		}
+
+		fallbackDir := t.TempDir()
+		got, err := ResolveTestWorkloadBinary(fakeRepo, fallbackDir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := filepath.Join(fallbackDir, "testworkload")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		out, runErr := exec.Command(got).CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("run rebuilt workload %q: %v (%s)", got, runErr, string(out))
+		}
+		if strings.TrimSpace(string(out)) != "fresh-workload" {
+			t.Fatalf("rebuilt workload output = %q, want %q", strings.TrimSpace(string(out)), "fresh-workload")
 		}
 	})
 

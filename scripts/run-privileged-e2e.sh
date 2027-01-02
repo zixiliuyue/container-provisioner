@@ -134,6 +134,12 @@ check_preflight() {
 	if ! command -v ps >/dev/null 2>&1; then
 		preflight_issues+=("missing required command: ps (procps)")
 	fi
+	# overlay 内核模块可能按需动态加载，因此仅做非阻塞诊断提示；若宿主机确实不支持，运行时 StorageDriverOverlay 仍会 fail-closed。
+	if [[ -r /proc/filesystems ]] && grep -qw overlay /proc/filesystems; then
+		log "Preflight info: overlay filesystem present in /proc/filesystems"
+	else
+		log "Preflight warning: overlay not listed in /proc/filesystems (non-blocking; module may load on demand and StorageDriverOverlay fails closed if unsupported)"
+	fi
 }
 
 check_preflight

@@ -550,8 +550,9 @@ make test-linux-priv
 make test-linux-priv-strict
 
 # 直接调用脚本：支持 --strict | --allow-skip | --skip-build | --dry-run | -run <regex> | -h/--help
+# 说明：修改 cmd/testworkload 后需重新执行 make build-linux-e2e 以更新 bin/testworkload。
 ./scripts/run-privileged-e2e.sh --dry-run
-sudo -E env "PATH=$PATH" BIN_DIR="$PWD/bin" ./scripts/run-privileged-e2e.sh --strict --skip-build -run 'ProdCluster'
+make build-linux-e2e && sudo -E env "PATH=$PATH" BIN_DIR="$PWD/bin" ./scripts/run-privileged-e2e.sh --strict --skip-build -run 'ProdCluster'
 ```
 
 受 `RAIL_REQUIRE_PRIVILEGED=1` 管控的全部 **9** 个特权 Linux 测试入口如下：

@@ -553,9 +553,11 @@ func TestPrivilegedProdClusterEndToEndChaos(t *testing.T) {
 	}
 	webTemplate := domain.ContainerSpec{
 		Image: imgRef,
-		// 配置 800ms 优雅摘流宽限期（对齐 phase9_service_ha_test.go 的 drainBeforeStop 契约），
-		// 覆盖心跳(120ms)+对账(50ms)+Raft 切主(~300ms)摘除窗口，同时远小于默认 defaultGracePeriod(2s)。
-		Args:      []string{"-mode=serve", "-addr=:8080", "-drain-delay=800ms"},
+		// 配置 1400ms 优雅摘流宽限期：当旧副本落在远端节点（prod-n2/prod-n3）时，prod-n1 的 ServiceProxy
+		// 会先拨号本地 tcpProxy，一旦 DialContext 建立连接即跳出故障转移循环；若 :8080 过早关闭将直接返回 EOF。
+		// 切主期间 Raft 选主（RaftElectionTimeout=300ms，约 300–600ms）+ Agent 重连退避（defaultRetryInterval=200ms）
+		// + 心跳周期（HeartbeatInterval=120ms）叠加可达 620–920ms+，1400ms 可留足摘除裕度且仍安全低于 defaultGracePeriod（2s）。
+		Args:      []string{"-mode=serve", "-addr=:8080", "-drain-delay=1400ms"},
 		Env:       map[string]string{"APP_REV": "v1"},
 		Labels:    map[string]string{"app": "prod-web"},
 		Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 64, DiskMB: 32},
@@ -743,8 +745,21 @@ func TestPrivilegedProdClusterEndToEndChaos(t *testing.T) {
 	}
 	v2Hash := updatedDep.Deployment.SpecHash
 
-	// 滚动更新途中主动终止当前 Raft Leader，验证 LeaderPool 透明重定向与零断流收敛。
-	time.Sleep(120 * time.Millisecond)
+	// 先等待至少 1 个 v2 副本被控制面创建/下发，再终止当前 Raft Leader，
+	// 确保切主稳定落在滚动升级途中而非 UpdateDeployment 尚未对账之前，验证 LeaderPool 透明重定向与零断流收敛。
+	waitUntil(t, 10*time.Second, "at least one prod-web v2 container created before leader failover", func() (bool, string) {
+		lResp, lErr := listContainersViaLeaderPool(ctx, adminPool, "default")
+		if lErr != nil {
+			return false, fmt.Sprintf("ListContainers err=%v", lErr)
+		}
+		trackRecs(lResp.Containers)
+		for _, c := range lResp.Containers {
+			if c.DeploymentID == depID && c.DeploymentSpecHash == v2Hash {
+				return true, ""
+			}
+		}
+		return false, fmt.Sprintf("no container with deployment=%s specHash=%s yet", depID, v2Hash)
+	})
 	oldLeaderID := leader.id
 	leader.stop()
 	newLeader := cluster.waitLeader(oldLeaderID, 10*time.Second)

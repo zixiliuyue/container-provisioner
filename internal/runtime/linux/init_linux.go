@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -260,8 +262,9 @@ func RequireContainerPrivilegesOrSkip(tb TestingFatalSkipper, reason string) {
 }
 
 // ResolveTestWorkloadBinary 按优先级解析静态测试靶程序 testworkload：
-//  1. 环境变量 RAIL_TESTWORKLOAD_BIN（若显式非空则必须指向可执行普通文件，否则立即报错不静默回退）；
-//  2. 仓库 <repoRoot>/bin/testworkload 或当前测试二进制同目录 testworkload（存在且可执行时复用）；
+//  1. 环境变量 RAIL_TESTWORKLOAD_BIN（若显式非空则必须指向可执行普通文件，否则立即报错不静默回退，也不做过期跳过）；
+//  2. 仓库 <repoRoot>/bin/testworkload 或当前测试二进制同目录 testworkload（存在且可执行时复用；
+//     若未显式指定环境变量、存在 fallbackDir 且 <repoRoot>/cmd/testworkload/*.go 新于 <repoRoot>/bin/testworkload，则告警并跳过过期产物）；
 //  3. 回退到 CGO_ENABLED=0 go build -o <fallbackDir>/testworkload ./cmd/testworkload。
 func ResolveTestWorkloadBinary(repoRoot, fallbackDir string) (string, error) {
 	if raw, ok := os.LookupEnv(TestWorkloadBinEnv); ok && raw != "" {
@@ -269,22 +272,38 @@ func ResolveTestWorkloadBinary(repoRoot, fallbackDir string) (string, error) {
 		if trimmed == "" {
 			return "", fmt.Errorf("invalid %s: blank value", TestWorkloadBinEnv)
 		}
-		if err := checkRegularExecutableFile(trimmed); err != nil {
+		if _, err := checkRegularExecutableFile(trimmed); err != nil {
 			return "", fmt.Errorf("invalid %s=%q: %w", TestWorkloadBinEnv, raw, err)
 		}
 		return filepath.Abs(trimmed)
 	}
 
-	candidates := make([]string, 0, 2)
+	var repoBinInfo os.FileInfo
 	if strings.TrimSpace(repoRoot) != "" {
-		candidates = append(candidates, filepath.Join(repoRoot, "bin", "testworkload"))
+		repoBin := filepath.Join(repoRoot, "bin", "testworkload")
+		if info, err := checkRegularExecutableFile(repoBin); err == nil {
+			repoBinInfo = info
+			// 仅在允许回退编译（fallbackDir 非空）且本地源码较新时跳过旧产物，
+			// 防止误复用过期 bin/testworkload 触发难以排查的旗标不匹配报错（如 flag provided but not defined: -drain-delay）。
+			if strings.TrimSpace(fallbackDir) != "" {
+				if newerSrc, stale := findNewerTestWorkloadSource(repoRoot, info.ModTime()); stale {
+					log.Printf("[WARN] skipping stale testworkload %s (mtime=%s) because %s is newer; falling back to go build", repoBin, info.ModTime().Format(time.RFC3339Nano), newerSrc)
+				} else {
+					return filepath.Abs(repoBin)
+				}
+			} else {
+				return filepath.Abs(repoBin)
+			}
+		}
 	}
 	if selfExe, err := os.Executable(); err == nil {
-		candidates = append(candidates, filepath.Join(filepath.Dir(selfExe), "testworkload"))
-	}
-	for _, candidate := range candidates {
-		if err := checkRegularExecutableFile(candidate); err == nil {
-			return filepath.Abs(candidate)
+		selfCandidate := filepath.Join(filepath.Dir(selfExe), "testworkload")
+		if info, err := checkRegularExecutableFile(selfCandidate); err == nil {
+			// 若测试二进制自身位于 <repoRoot>/bin 下（如 ./bin/linux_e2e.test），selfCandidate 与已判定过期的 repoBin
+			// 为同一文件，必须一并跳过，避免绕过过期检测静默复用旧产物；独立的同级离线 testworkload 仍正常复用。
+			if repoBinInfo == nil || !os.SameFile(info, repoBinInfo) {
+				return filepath.Abs(selfCandidate)
+			}
 		}
 	}
 
@@ -310,20 +329,43 @@ func ResolveTestWorkloadBinary(repoRoot, fallbackDir string) (string, error) {
 	return workloadBin, nil
 }
 
+// findNewerTestWorkloadSource 检查 <repoRoot>/cmd/testworkload 下是否存在 mtime 晚于 binTime 的 .go 源文件；
+// 源码目录不存在（如纯离线发布目录）时返回 false，以保留预编译二进制的复用能力。
+func findNewerTestWorkloadSource(repoRoot string, binTime time.Time) (string, bool) {
+	srcDir := filepath.Join(repoRoot, "cmd", "testworkload")
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return "", false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		info, statErr := entry.Info()
+		if statErr != nil {
+			continue
+		}
+		if info.ModTime().After(binTime) {
+			return filepath.Join(srcDir, entry.Name()), true
+		}
+	}
+	return "", false
+}
+
 // checkRegularExecutableFile 校验路径为可执行普通文件（os.Stat 会跟随符号链接），
-// 拒绝目录、FIFO、设备节点等不可直接拷贝进最小 rootfs 的对象。
-func checkRegularExecutableFile(path string) error {
+// 拒绝目录、FIFO、设备节点等不可直接拷贝进最小 rootfs 的对象，并返回文件元信息供过期判定复用。
+func checkRegularExecutableFile(path string) (os.FileInfo, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("not a regular file")
+		return nil, fmt.Errorf("not a regular file")
 	}
 	if info.Mode()&0o111 == 0 {
-		return fmt.Errorf("permission denied (not executable)")
+		return nil, fmt.Errorf("permission denied (not executable)")
 	}
-	return nil
+	return info, nil
 }
 
 // RunContainerInit 接管处于新建命名空间（UTS/PID/Mount/IPC/Net）中的子进程自举流程，永不返回：
