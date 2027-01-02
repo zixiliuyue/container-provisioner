@@ -20,10 +20,28 @@ import (
 )
 
 const (
-	reservedDepIdemPrefix = "dep:"
-	reservedNSIdemPrefix  = "ns:"
-	defaultEventListCap   = 200
+	reservedDepIdemPrefix    = "dep:"
+	reservedNSIdemPrefix     = "ns:"
+	defaultEventListCap      = 200
+	rbacDeniedThrottleWindow = 10 * time.Second
+	maxRBACDeniedThrottleKey = 1024
 )
+
+type rbacDeniedThrottleKey struct {
+	principal string
+	verb      string
+	resource  string
+	namespace string
+}
+
+type rbacDeniedInfo struct {
+	principal    domain.Principal
+	verb         string
+	resource     string
+	namespace    string
+	resourceName string
+	reason       string
+}
 
 // isReservedIdempotencyPrefix 拦截保留的内部幂等分桶前缀，避免跨资源或跨命名空间冲突。
 func isReservedIdempotencyPrefix(key string) bool {
@@ -37,24 +55,20 @@ func (s *Server) isLeader() bool {
 	return s.raftBackend.IsLeader()
 }
 
-// authorizeRequest 对 ControlPlaneService 请求执行默认拒绝（fail-closed）的 RBAC 鉴权：
-//   - RBAC 未启用时直接放行，兼容存量 Phase 1~7 部署与单测；
-//   - 仅从经 CA 校验的客户端证书链提取 Principal，缺失时返回 Unauthenticated；
-//   - master 角色证书与 BootstrapClusterAdmins 名单直接放行；
-//   - 拒绝时仅在当前节点为 Leader 且未停机时尽力写入 RBACDenied 告警事件（忽略 NotLeader/写失败），不阻塞鉴权返回。
-func (s *Server) authorizeRequest(ctx context.Context, verb, resource, namespace, resourceName string) (domain.Principal, error) {
+// checkAuthorized 执行纯鉴权判定而不触发事件写入，便于调用方在释放互斥锁（如 rbacMu）后再记录审计事件。
+func (s *Server) checkAuthorized(ctx context.Context, verb, resource, namespace, resourceName string) (domain.Principal, *rbacDeniedInfo, error) {
 	if !s.cfg.RBAC.Enabled {
-		return domain.Principal{}, nil
+		return domain.Principal{}, nil, nil
 	}
 	p, ok := tlsx.ExtractPrincipal(ctx)
 	if !ok {
-		return domain.Principal{}, status.Error(codes.Unauthenticated, "client certificate principal required")
+		return domain.Principal{}, nil, status.Error(codes.Unauthenticated, "client certificate principal required")
 	}
 	if slices.Contains(p.OUs, tlsx.RoleMaster) {
-		return p, nil
+		return p, nil, nil
 	}
 	if p.Name != "" && slices.Contains(s.cfg.RBAC.BootstrapClusterAdmins, p.Name) {
-		return p, nil
+		return p, nil, nil
 	}
 	allowed, reason := domain.Authorize(
 		p,
@@ -66,13 +80,60 @@ func (s *Server) authorizeRequest(ctx context.Context, verb, resource, namespace
 		resourceName,
 	)
 	if !allowed {
-		s.emitRBACDenied(p, verb, resource, namespace, resourceName, reason)
-		return domain.Principal{}, status.Errorf(codes.PermissionDenied, "permission denied: %s", reason)
+		return domain.Principal{}, &rbacDeniedInfo{
+			principal:    p,
+			verb:         verb,
+			resource:     resource,
+			namespace:    namespace,
+			resourceName: resourceName,
+			reason:       reason,
+		}, status.Errorf(codes.PermissionDenied, "permission denied: %s", reason)
 	}
-	return p, nil
+	return p, nil, nil
 }
 
-// emitRBACDenied 尽力将越权拒绝事件写入事件账本；非 Leader 节点跳过写入以避免无意义的 Raft 提议报错。
+// authorizeRequest 对 ControlPlaneService 请求执行默认拒绝（fail-closed）的 RBAC 鉴权：
+//   - RBAC 未启用时直接放行，兼容存量 Phase 1~7 部署与单测；
+//   - 仅从经 CA 校验的客户端证书链提取 Principal，缺失时返回 Unauthenticated；
+//   - master 角色证书与 BootstrapClusterAdmins 名单直接放行；
+//   - 拒绝时仅在当前节点为 Leader 且未停机时经时间窗口节流尽力写入集群级 RBACDenied 告警事件。
+func (s *Server) authorizeRequest(ctx context.Context, verb, resource, namespace, resourceName string) (domain.Principal, error) {
+	p, denied, err := s.checkAuthorized(ctx, verb, resource, namespace, resourceName)
+	if denied != nil {
+		s.emitRBACDenied(denied.principal, denied.verb, denied.resource, denied.namespace, denied.resourceName, denied.reason)
+	}
+	return p, err
+}
+
+func (s *Server) shouldEmitRBACDenied(key rbacDeniedThrottleKey) bool {
+	now := s.now()
+	s.rbacDenyMu.Lock()
+	defer s.rbacDenyMu.Unlock()
+	if s.rbacDeniedLastAt == nil {
+		s.rbacDeniedLastAt = make(map[rbacDeniedThrottleKey]time.Time)
+	}
+	if last, ok := s.rbacDeniedLastAt[key]; ok && now.Sub(last) < rbacDeniedThrottleWindow {
+		return false
+	}
+	if len(s.rbacDeniedLastAt) >= maxRBACDeniedThrottleKey {
+		for k, ts := range s.rbacDeniedLastAt {
+			if now.Sub(ts) >= rbacDeniedThrottleWindow {
+				delete(s.rbacDeniedLastAt, k)
+			}
+		}
+		// 窗口内不同键已达上限时放弃记录新键，防止恶意随机输入引发内存无界增长。
+		if len(s.rbacDeniedLastAt) >= maxRBACDeniedThrottleKey {
+			return false
+		}
+	}
+	s.rbacDeniedLastAt[key] = now
+	return true
+}
+
+// emitRBACDenied 尽力将越权拒绝事件写入事件账本：
+//   - 非 Leader 或已停机跳过写入以避免无效 Raft 提议；
+//   - 按 (principal, verb, resource, namespace) 10s 窗口节流，防止重复越权探测刷爆 WAL/Raft；
+//   - Namespace 固定留空（集群级审计作用域），目标命名空间仅写入 Message，防止受害租户在自身事件流看到他人探测身份。
 func (s *Server) emitRBACDenied(p domain.Principal, verb, resource, namespace, resourceName, reason string) {
 	if !s.isLeader() {
 		return
@@ -83,6 +144,15 @@ func (s *Server) emitRBACDenied(p domain.Principal, verb, resource, namespace, r
 	if stopped {
 		return
 	}
+	key := rbacDeniedThrottleKey{
+		principal: p.Name,
+		verb:      verb,
+		resource:  resource,
+		namespace: namespace,
+	}
+	if !s.shouldEmitRBACDenied(key) {
+		return
+	}
 	msg := fmt.Sprintf("principal=%q denied verb=%q resource=%q namespace=%q resource_name=%q: %s",
 		p.Name, verb, resource, namespace, resourceName, reason)
 	if _, err := s.store.AppendEvent(domain.EventRecord{
@@ -90,7 +160,7 @@ func (s *Server) emitRBACDenied(p domain.Principal, verb, resource, namespace, r
 		Reason:       "RBACDenied",
 		ResourceKind: resource,
 		ResourceID:   resourceName,
-		Namespace:    namespace,
+		Namespace:    "",
 		Message:      msg,
 	}); err != nil && !errors.Is(err, raft.ErrNotLeader) && !errors.Is(err, store.ErrCompactFailed) {
 		log.Printf("controlplane: append RBACDenied event failed: %v", err)
@@ -320,8 +390,9 @@ func (s *Server) SnapshotNamespaces() []domain.NamespaceRecord {
 }
 
 // CreateNamespace 创建多租户命名空间及可选硬配额。
-// 注意：store.Backend 当前未持久化命名空间幂等键；当携带非空 IdempotencyKey 且命中 ErrDuplicateName 时，
-// 仅在既有记录未进入删除中且 Labels/HardQuota 完全一致时作为幂等重放返回，参数冲突仍返回 AlreadyExists。
+// 限制说明：store.Backend 当前未持久化命名空间幂等键，本层显式排除预置 default 命名空间（确保其始终返回 AlreadyExists），
+// 非 default 命名空间在携带非空 IdempotencyKey 且命中 ErrDuplicateName 时仅按 !Deleting 与 Labels/HardQuota 一致性判定有限重放；
+// 不同非空 IdempotencyKey 创建同配已存在非 default 命名空间仍会被视为重放，且删除后用原 key 重试会重新创建而非触发墓碑拒绝。
 func (s *Server) CreateNamespace(ctx context.Context, req *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error) {
 	if err := s.requireLeader(ctx); err != nil {
 		return nil, err
@@ -348,7 +419,7 @@ func (s *Server) CreateNamespace(ctx context.Context, req *apiv1.CreateNamespace
 	if err != nil {
 		if errors.Is(err, store.ErrCompactFailed) {
 			log.Printf("controlplane: auto compact failed after create namespace %s: %v", created.Name, err)
-		} else if errors.Is(err, store.ErrDuplicateName) && req.IdempotencyKey != "" {
+		} else if errors.Is(err, store.ErrDuplicateName) && req.IdempotencyKey != "" && req.Name != domain.DefaultNamespace {
 			if existing, getErr := s.store.GetNamespace(req.Name); getErr == nil &&
 				!existing.Deleting &&
 				stringMapsEqual(existing.Labels, nsRec.Labels) &&
@@ -556,43 +627,60 @@ func (s *Server) ApplyRole(ctx context.Context, req *apiv1.ApplyRoleReq) (*apiv1
 		}
 	}
 
-	s.rbacMu.Lock()
-	defer s.rbacMu.Unlock()
+	var (
+		applied domain.RoleRecord
+		denied  *rbacDeniedInfo
+	)
+	// 先在锁内执行纯鉴权判定 checkAuthorized，确保同步写 Raft 的 emitRBACDenied 始终在释放 rbacMu 之后调用。
+	err := func() error {
+		s.rbacMu.Lock()
+		defer s.rbacMu.Unlock()
 
-	existing, exists := s.findExistingRole(role)
-	verb := domain.VerbCreate
-	if exists {
-		verb = domain.VerbUpdate
-		existingNS := "*"
-		if !existing.IsClusterRole {
-			existingNS = domain.NormalizeNamespace(existing.Namespace)
-		}
-		// 若传入 ID 指向其他作用域的角色，先对真实归属作用域鉴权以防跨租户探测。
-		if existingNS != authNS || existing.IsClusterRole != role.IsClusterRole {
-			if _, err := s.authorizeRequest(ctx, verb, domain.ResourceRoles, existingNS, existing.ID); err != nil {
-				return nil, err
+		existing, exists := s.findExistingRole(role)
+		verb := domain.VerbCreate
+		if exists {
+			verb = domain.VerbUpdate
+			existingNS := "*"
+			if !existing.IsClusterRole {
+				existingNS = domain.NormalizeNamespace(existing.Namespace)
+			}
+			// 若传入 ID 指向其他作用域的角色，先对真实归属作用域鉴权以防跨租户探测。
+			if existingNS != authNS || existing.IsClusterRole != role.IsClusterRole {
+				if _, d, authErr := s.checkAuthorized(ctx, verb, domain.ResourceRoles, existingNS, existing.ID); authErr != nil {
+					denied = d
+					return authErr
+				}
 			}
 		}
-	}
-	if _, err := s.authorizeRequest(ctx, verb, domain.ResourceRoles, authNS, role.Name); err != nil {
-		return nil, err
-	}
-	if err := domain.ValidateRoleRecord(role); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	if req.ExpectedVersion > 0 {
-		if !exists || existing.Version != req.ExpectedVersion {
-			return nil, status.Errorf(codes.Aborted, "apply role %s: %v", role.Name, store.ErrVersionConflict)
+		if _, d, authErr := s.checkAuthorized(ctx, verb, domain.ResourceRoles, authNS, role.Name); authErr != nil {
+			denied = d
+			return authErr
 		}
-	}
+		if err := domain.ValidateRoleRecord(role); err != nil {
+			return status.Error(codes.InvalidArgument, err.Error())
+		}
+		if req.ExpectedVersion > 0 {
+			if !exists || existing.Version != req.ExpectedVersion {
+				return status.Errorf(codes.Aborted, "apply role %s: %v", role.Name, store.ErrVersionConflict)
+			}
+		}
 
-	applied, err := s.store.ApplyRole(role)
-	if err != nil {
-		if errors.Is(err, store.ErrCompactFailed) {
-			log.Printf("controlplane: auto compact failed after apply role %s: %v", applied.ID, err)
-		} else {
-			return nil, s.mapRBACErr(ctx, err, "apply role", role.Name)
+		var applyErr error
+		applied, applyErr = s.store.ApplyRole(role)
+		if applyErr != nil {
+			if errors.Is(applyErr, store.ErrCompactFailed) {
+				log.Printf("controlplane: auto compact failed after apply role %s: %v", applied.ID, applyErr)
+			} else {
+				return s.mapRBACErr(ctx, applyErr, "apply role", role.Name)
+			}
 		}
+		return nil
+	}()
+	if denied != nil {
+		s.emitRBACDenied(denied.principal, denied.verb, denied.resource, denied.namespace, denied.resourceName, denied.reason)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return &apiv1.RoleResp{Role: applied}, nil
 }
@@ -743,8 +831,12 @@ func (s *Server) DeleteRole(ctx context.Context, req *apiv1.DeleteRoleReq) (*api
 		}
 		return nil, status.Errorf(codes.NotFound, "role %s not found in requested scope", req.ID)
 	}
-	if err := s.store.DeleteRole(r.ID); err != nil && !errors.Is(err, store.ErrCompactFailed) {
-		return nil, s.mapMutationErr(ctx, err, "delete role", req.ID)
+	if err := s.store.DeleteRole(r.ID); err != nil {
+		if errors.Is(err, store.ErrCompactFailed) {
+			log.Printf("controlplane: auto compact failed after delete role %s: %v", r.ID, err)
+		} else {
+			return nil, s.mapMutationErr(ctx, err, "delete role", req.ID)
+		}
 	}
 	return &apiv1.AckResp{Accepted: true, Message: "deleted"}, nil
 }
@@ -767,42 +859,59 @@ func (s *Server) ApplyRoleBinding(ctx context.Context, req *apiv1.ApplyRoleBindi
 		}
 	}
 
-	s.rbacMu.Lock()
-	defer s.rbacMu.Unlock()
+	var (
+		applied domain.RoleBindingRecord
+		denied  *rbacDeniedInfo
+	)
+	// 先在锁内执行纯鉴权判定 checkAuthorized，确保同步写 Raft 的 emitRBACDenied 始终在释放 rbacMu 之后调用。
+	err := func() error {
+		s.rbacMu.Lock()
+		defer s.rbacMu.Unlock()
 
-	existing, exists := s.findExistingRoleBinding(rb)
-	verb := domain.VerbCreate
-	if exists {
-		verb = domain.VerbUpdate
-		existingNS := "*"
-		if !existing.IsClusterBinding {
-			existingNS = domain.NormalizeNamespace(existing.Namespace)
-		}
-		if existingNS != authNS || existing.IsClusterBinding != rb.IsClusterBinding {
-			if _, err := s.authorizeRequest(ctx, verb, domain.ResourceRoleBindings, existingNS, existing.ID); err != nil {
-				return nil, err
+		existing, exists := s.findExistingRoleBinding(rb)
+		verb := domain.VerbCreate
+		if exists {
+			verb = domain.VerbUpdate
+			existingNS := "*"
+			if !existing.IsClusterBinding {
+				existingNS = domain.NormalizeNamespace(existing.Namespace)
+			}
+			if existingNS != authNS || existing.IsClusterBinding != rb.IsClusterBinding {
+				if _, d, authErr := s.checkAuthorized(ctx, verb, domain.ResourceRoleBindings, existingNS, existing.ID); authErr != nil {
+					denied = d
+					return authErr
+				}
 			}
 		}
-	}
-	if _, err := s.authorizeRequest(ctx, verb, domain.ResourceRoleBindings, authNS, rb.Name); err != nil {
-		return nil, err
-	}
-	if err := domain.ValidateRoleBindingRecord(rb); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	if req.ExpectedVersion > 0 {
-		if !exists || existing.Version != req.ExpectedVersion {
-			return nil, status.Errorf(codes.Aborted, "apply role binding %s: %v", rb.Name, store.ErrVersionConflict)
+		if _, d, authErr := s.checkAuthorized(ctx, verb, domain.ResourceRoleBindings, authNS, rb.Name); authErr != nil {
+			denied = d
+			return authErr
 		}
-	}
+		if err := domain.ValidateRoleBindingRecord(rb); err != nil {
+			return status.Error(codes.InvalidArgument, err.Error())
+		}
+		if req.ExpectedVersion > 0 {
+			if !exists || existing.Version != req.ExpectedVersion {
+				return status.Errorf(codes.Aborted, "apply role binding %s: %v", rb.Name, store.ErrVersionConflict)
+			}
+		}
 
-	applied, err := s.store.ApplyRoleBinding(rb)
-	if err != nil {
-		if errors.Is(err, store.ErrCompactFailed) {
-			log.Printf("controlplane: auto compact failed after apply role binding %s: %v", applied.ID, err)
-		} else {
-			return nil, s.mapRBACErr(ctx, err, "apply role binding", rb.Name)
+		var applyErr error
+		applied, applyErr = s.store.ApplyRoleBinding(rb)
+		if applyErr != nil {
+			if errors.Is(applyErr, store.ErrCompactFailed) {
+				log.Printf("controlplane: auto compact failed after apply role binding %s: %v", applied.ID, applyErr)
+			} else {
+				return s.mapRBACErr(ctx, applyErr, "apply role binding", rb.Name)
+			}
 		}
+		return nil
+	}()
+	if denied != nil {
+		s.emitRBACDenied(denied.principal, denied.verb, denied.resource, denied.namespace, denied.resourceName, denied.reason)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return &apiv1.RoleBindingResp{RoleBinding: applied}, nil
 }
@@ -953,8 +1062,12 @@ func (s *Server) DeleteRoleBinding(ctx context.Context, req *apiv1.DeleteRoleBin
 		}
 		return nil, status.Errorf(codes.NotFound, "role binding %s not found in requested scope", req.ID)
 	}
-	if err := s.store.DeleteRoleBinding(rb.ID); err != nil && !errors.Is(err, store.ErrCompactFailed) {
-		return nil, s.mapMutationErr(ctx, err, "delete role binding", req.ID)
+	if err := s.store.DeleteRoleBinding(rb.ID); err != nil {
+		if errors.Is(err, store.ErrCompactFailed) {
+			log.Printf("controlplane: auto compact failed after delete role binding %s: %v", rb.ID, err)
+		} else {
+			return nil, s.mapMutationErr(ctx, err, "delete role binding", req.ID)
+		}
 	}
 	return &apiv1.AckResp{Accepted: true, Message: "deleted"}, nil
 }

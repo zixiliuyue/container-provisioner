@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -673,10 +674,43 @@ func TestControlPlaneCrossTenantRBACDenied(t *testing.T) {
 	_, err = adminClient.GetContainer(ctx, &apiv1.GetContainerReq{Namespace: "team-a", ID: bobCtrID})
 	assertGRPCCode(t, err, codes.NotFound, "admin GetContainer mismatched namespace")
 
-	// 验证控制面记录了 RBACDenied 审计告警事件。
+	// I1：预置 default 命名空间携带任意非空 IdempotencyKey 创建仍须严格返回 AlreadyExists。
+	_, err = adminClient.CreateNamespace(ctx, &apiv1.CreateNamespaceReq{
+		IdempotencyKey: "k-default-should-conflict",
+		Name:           "default",
+	})
+	assertGRPCCode(t, err, codes.AlreadyExists, "CreateNamespace default with idempotency key")
+
+	// I3.5 + I2 节流验证：连续 8 次相同越权调用应全部返回 PermissionDenied，但仅写入 1 条集群级 RBACDenied 事件。
+	for i := 0; i < 8; i++ {
+		_, err = aliceClient.GetContainerStats(ctx, &apiv1.GetContainerStatsReq{Namespace: "team-b"})
+		assertGRPCCode(t, err, codes.PermissionDenied, "alice GetContainerStats team-b")
+	}
+
+	// I2 隐私边界：bob 在自身租户事件流中绝不应看到 alice 的越权探测 RBACDenied 事件。
+	bobDeniedEv, err := bobClient.ListEvents(ctx, &apiv1.ListEventsReq{Namespace: "team-b", Reason: "RBACDenied"})
+	if err != nil || len(bobDeniedEv.Events) != 0 {
+		t.Fatalf("bob team-b event stream leaked RBACDenied events: resp=%v err=%v", bobDeniedEv, err)
+	}
+
+	// 验证控制面记录了集群级 RBACDenied 审计告警事件（Namespace==""），且重复越权已被时间窗口节流。
 	adminEv, err := adminClient.ListEvents(ctx, &apiv1.ListEventsReq{Reason: "RBACDenied"})
 	if err != nil || len(adminEv.Events) == 0 {
 		t.Fatalf("expected RBACDenied warning events, got resp=%v err=%v", adminEv, err)
+	}
+	statsDeniedCount := 0
+	for _, ev := range adminEv.Events {
+		if ev.Namespace != "" {
+			t.Fatalf("expected RBACDenied event namespace to be empty cluster scope, got %q (msg=%s)", ev.Namespace, ev.Message)
+		}
+		if ev.ResourceKind == domain.ResourceStats &&
+			strings.Contains(ev.Message, `principal="alice"`) &&
+			strings.Contains(ev.Message, `namespace="team-b"`) {
+			statsDeniedCount++
+		}
+	}
+	if statsDeniedCount != 1 {
+		t.Fatalf("expected throttled RBACDenied count=1 for repeated GetContainerStats(team-b), got %d", statsDeniedCount)
 	}
 
 	// 验证 DeleteNamespace 保护 default 与非空命名空间，并允许清理空命名空间。
@@ -800,5 +834,311 @@ func TestRBACDisabledLegacyCompatibilityAndDeploymentHash(t *testing.T) {
 	}
 	if gotTeamHash == gotDefaultHash {
 		t.Fatal("non-default namespace deployment hash must differ from default namespace")
+	}
+}
+
+func TestRBACRoleScopeIsolationEventsAndStreamPagination(t *testing.T) {
+	pki := tlsx.GenerateTestPKI(t, []string{"m1"}, []string{"node-1"}, []string{"127.0.0.1"})
+	srv, cpAddr := startRBACTestServer(t, pki, RBACConfig{
+		Enabled:                true,
+		BootstrapClusterAdmins: []string{"cluster-admin"},
+	})
+
+	adminCert, adminKey := tlsx.IssueTenantTestCert(t, pki, "cluster-admin", []string{"platform"}, []string{tlsx.RoleCLI})
+	multiCert, multiKey := tlsx.IssueTenantTestCert(t, pki, "diana", []string{"multi-ac"}, []string{tlsx.RoleCLI})
+	roleAdminACert, roleAdminAKey := tlsx.IssueTenantTestCert(t, pki, "role-admin-a", []string{"roles-a"}, []string{tlsx.RoleCLI})
+
+	_, adminClient := dialMTLSClient(t, cpAddr, pki.CACertPath, adminCert, adminKey)
+	_, multiClient := dialMTLSClient(t, cpAddr, pki.CACertPath, multiCert, multiKey)
+	_, roleAdminAClient := dialMTLSClient(t, cpAddr, pki.CACertPath, roleAdminACert, roleAdminAKey)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	for _, ns := range []string{"team-a", "team-b", "team-c"} {
+		if _, err := adminClient.CreateNamespace(ctx, &apiv1.CreateNamespaceReq{Name: ns}); err != nil {
+			t.Fatalf("CreateNamespace(%s): %v", ns, err)
+		}
+	}
+
+	// 准备跨作用域 Role/RoleBinding 与集群级 Role/RoleBinding。
+	clusterRoleResp, err := adminClient.ApplyRole(ctx, &apiv1.ApplyRoleReq{
+		Role: domain.RoleRecord{
+			Name:          "global-auditor",
+			IsClusterRole: true,
+			Rules:         []domain.PolicyRule{{Resources: []string{domain.ResourceNodes}, Verbs: []string{domain.VerbGet}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyRole cluster: %v", err)
+	}
+	clusterBindingResp, err := adminClient.ApplyRoleBinding(ctx, &apiv1.ApplyRoleBindingReq{
+		RoleBinding: domain.RoleBindingRecord{
+			Name:             "global-auditor-rb",
+			RoleRef:          clusterRoleResp.Role.ID,
+			RoleIsCluster:    true,
+			IsClusterBinding: true,
+			Subjects:         []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "auditor"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyRoleBinding cluster: %v", err)
+	}
+	teamBRoleResp, err := adminClient.ApplyRole(ctx, &apiv1.ApplyRoleReq{
+		Role: domain.RoleRecord{
+			Namespace: "team-b",
+			Name:      "team-b-role",
+			Rules:     []domain.PolicyRule{{Resources: []string{domain.ResourceContainers}, Verbs: []string{domain.VerbGet}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyRole team-b: %v", err)
+	}
+	teamBBindingResp, err := adminClient.ApplyRoleBinding(ctx, &apiv1.ApplyRoleBindingReq{
+		RoleBinding: domain.RoleBindingRecord{
+			Namespace: "team-b",
+			Name:      "team-b-rb",
+			RoleRef:   teamBRoleResp.Role.ID,
+			Subjects:  []domain.SubjectRef{{Kind: domain.SubjectGroup, Name: "team-b"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyRoleBinding team-b: %v", err)
+	}
+
+	// 赋予 role-admin-a 仅在 team-a 内的 roles 与 rolebindings 全权限（无 *、无 team-b）。
+	roleAdminARole, err := adminClient.ApplyRole(ctx, &apiv1.ApplyRoleReq{
+		Role: domain.RoleRecord{
+			Namespace: "team-a",
+			Name:      "team-a-rbac-admin",
+			Rules: []domain.PolicyRule{
+				{Resources: []string{domain.ResourceRoles, domain.ResourceRoleBindings}, Verbs: []string{domain.VerbWildcard}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyRole team-a rbac admin: %v", err)
+	}
+	if _, err := adminClient.ApplyRoleBinding(ctx, &apiv1.ApplyRoleBindingReq{
+		RoleBinding: domain.RoleBindingRecord{
+			Namespace: "team-a",
+			Name:      "team-a-rbac-admin-rb",
+			RoleRef:   roleAdminARole.Role.ID,
+			Subjects:  []domain.SubjectRef{{Kind: domain.SubjectGroup, Name: "roles-a"}},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyRoleBinding team-a rbac admin: %v", err)
+	}
+
+	// 赋予 diana（multi-ac）仅在 team-a 与 team-c 的 events list 权限（无 team-b、无 *）。
+	for _, ns := range []string{"team-a", "team-c"} {
+		evRole, err := adminClient.ApplyRole(ctx, &apiv1.ApplyRoleReq{
+			Role: domain.RoleRecord{
+				Namespace: ns,
+				Name:      "ev-reader",
+				Rules:     []domain.PolicyRule{{Resources: []string{domain.ResourceEvents}, Verbs: []string{domain.VerbList}}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("ApplyRole ev-reader(%s): %v", ns, err)
+		}
+		if _, err := adminClient.ApplyRoleBinding(ctx, &apiv1.ApplyRoleBindingReq{
+			RoleBinding: domain.RoleBindingRecord{
+				Namespace: ns,
+				Name:      "ev-reader-rb",
+				RoleRef:   evRole.Role.ID,
+				Subjects:  []domain.SubjectRef{{Kind: domain.SubjectGroup, Name: "multi-ac"}},
+			},
+		}); err != nil {
+			t.Fatalf("ApplyRoleBinding ev-reader(%s): %v", ns, err)
+		}
+	}
+
+	// I3.3：拥有命名空间级 list 权限且传 IncludeCluster=true 时，应静默剔除集群级与他租户角色/绑定，不报 PermissionDenied。
+	for _, ns := range []string{"team-a", ""} {
+		gotRoles, err := roleAdminAClient.ListRoles(ctx, &apiv1.ListRolesReq{Namespace: ns, IncludeCluster: true})
+		if err != nil {
+			t.Fatalf("role-admin-a ListRoles(ns=%q, include_cluster=true) failed: %v", ns, err)
+		}
+		if len(gotRoles.Roles) == 0 {
+			t.Fatalf("role-admin-a ListRoles(ns=%q) expected team-a roles", ns)
+		}
+		for _, r := range gotRoles.Roles {
+			if r.IsClusterRole || r.Namespace != "team-a" {
+				t.Fatalf("role-admin-a ListRoles leaked role: %+v", r)
+			}
+		}
+		gotRBs, err := roleAdminAClient.ListRoleBindings(ctx, &apiv1.ListRoleBindingsReq{Namespace: ns, IncludeCluster: true})
+		if err != nil {
+			t.Fatalf("role-admin-a ListRoleBindings(ns=%q, include_cluster=true) failed: %v", ns, err)
+		}
+		if len(gotRBs.RoleBindings) == 0 {
+			t.Fatalf("role-admin-a ListRoleBindings(ns=%q) expected team-a bindings", ns)
+		}
+		for _, rb := range gotRBs.RoleBindings {
+			if rb.IsClusterBinding || rb.Namespace != "team-a" {
+				t.Fatalf("role-admin-a ListRoleBindings leaked binding: %+v", rb)
+			}
+		}
+	}
+
+	// I3.4：ApplyRole/ApplyRoleBinding 携带跨作用域已有 ID 及跨作用域 DeleteRole/DeleteRoleBinding 必须返回 PermissionDenied。
+	_, err = roleAdminAClient.ApplyRole(ctx, &apiv1.ApplyRoleReq{
+		Role: domain.RoleRecord{
+			ID:        clusterRoleResp.Role.ID,
+			Namespace: "team-a",
+			Name:      "hijack-cluster",
+			Rules:     []domain.PolicyRule{{Resources: []string{domain.ResourceContainers}, Verbs: []string{domain.VerbGet}}},
+		},
+	})
+	assertGRPCCode(t, err, codes.PermissionDenied, "ApplyRole cross-scope cluster ID")
+	_, err = roleAdminAClient.ApplyRole(ctx, &apiv1.ApplyRoleReq{
+		Role: domain.RoleRecord{
+			ID:        teamBRoleResp.Role.ID,
+			Namespace: "team-a",
+			Name:      "hijack-team-b",
+			Rules:     []domain.PolicyRule{{Resources: []string{domain.ResourceContainers}, Verbs: []string{domain.VerbGet}}},
+		},
+	})
+	assertGRPCCode(t, err, codes.PermissionDenied, "ApplyRole cross-scope team-b ID")
+	_, err = roleAdminAClient.ApplyRoleBinding(ctx, &apiv1.ApplyRoleBindingReq{
+		RoleBinding: domain.RoleBindingRecord{
+			ID:        clusterBindingResp.RoleBinding.ID,
+			Namespace: "team-a",
+			Name:      "hijack-cluster-rb",
+			RoleRef:   roleAdminARole.Role.ID,
+			Subjects:  []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "evil"}},
+		},
+	})
+	assertGRPCCode(t, err, codes.PermissionDenied, "ApplyRoleBinding cross-scope cluster ID")
+	_, err = roleAdminAClient.ApplyRoleBinding(ctx, &apiv1.ApplyRoleBindingReq{
+		RoleBinding: domain.RoleBindingRecord{
+			ID:        teamBBindingResp.RoleBinding.ID,
+			Namespace: "team-a",
+			Name:      "hijack-team-b-rb",
+			RoleRef:   roleAdminARole.Role.ID,
+			Subjects:  []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "evil"}},
+		},
+	})
+	assertGRPCCode(t, err, codes.PermissionDenied, "ApplyRoleBinding cross-scope team-b ID")
+
+	_, err = roleAdminAClient.DeleteRole(ctx, &apiv1.DeleteRoleReq{ID: teamBRoleResp.Role.ID, Namespace: "team-a"})
+	assertGRPCCode(t, err, codes.PermissionDenied, "DeleteRole team-b ID via team-a")
+	_, err = roleAdminAClient.DeleteRole(ctx, &apiv1.DeleteRoleReq{ID: teamBRoleResp.Role.ID, Namespace: "team-b"})
+	assertGRPCCode(t, err, codes.PermissionDenied, "DeleteRole team-b")
+	_, err = roleAdminAClient.DeleteRole(ctx, &apiv1.DeleteRoleReq{ID: clusterRoleResp.Role.ID, IsClusterRole: true})
+	assertGRPCCode(t, err, codes.PermissionDenied, "DeleteRole cluster")
+	_, err = roleAdminAClient.DeleteRoleBinding(ctx, &apiv1.DeleteRoleBindingReq{ID: teamBBindingResp.RoleBinding.ID, Namespace: "team-a"})
+	assertGRPCCode(t, err, codes.PermissionDenied, "DeleteRoleBinding team-b ID via team-a")
+	_, err = roleAdminAClient.DeleteRoleBinding(ctx, &apiv1.DeleteRoleBindingReq{ID: teamBBindingResp.RoleBinding.ID, Namespace: "team-b"})
+	assertGRPCCode(t, err, codes.PermissionDenied, "DeleteRoleBinding team-b")
+	_, err = roleAdminAClient.DeleteRoleBinding(ctx, &apiv1.DeleteRoleBindingReq{ID: clusterBindingResp.RoleBinding.ID, IsClusterBinding: true})
+	assertGRPCCode(t, err, codes.PermissionDenied, "DeleteRoleBinding cluster")
+
+	// I2 复核：ApplyRole 释放 rbacMu 后仍正确记录了集群作用域 RBACDenied 审计事件。
+	roleDeniedEvs, err := adminClient.ListEvents(ctx, &apiv1.ListEventsReq{Reason: "RBACDenied", ResourceKind: domain.ResourceRoles})
+	if err != nil || len(roleDeniedEvs.Events) == 0 {
+		t.Fatalf("expected RBACDenied event for cross-scope ApplyRole/DeleteRole, got resp=%v err=%v", roleDeniedEvs, err)
+	}
+	for _, ev := range roleDeniedEvs.Events {
+		if ev.Namespace != "" {
+			t.Fatalf("expected cluster-scoped RBACDenied event, got namespace=%q", ev.Namespace)
+		}
+	}
+
+	// I3.1 & I3.2：构造跨租户与空命名空间集群事件，验证多命名空间 ListEvents / StreamEvents(Limit) 与 SinceSeq 跳过推进。
+	baseEv, err := srv.store.AppendEvent(domain.EventRecord{
+		Type:         domain.EventNormal,
+		Reason:       "Marker",
+		ResourceKind: "Cluster",
+		ResourceID:   "base",
+		Namespace:    "",
+		Message:      "cursor baseline",
+	})
+	if err != nil {
+		t.Fatalf("AppendEvent baseline: %v", err)
+	}
+	appendEv := func(ns, id string) domain.EventRecord {
+		t.Helper()
+		ev, appendErr := srv.store.AppendEvent(domain.EventRecord{
+			Type:         domain.EventNormal,
+			Reason:       "TenantProbe",
+			ResourceKind: "Container",
+			ResourceID:   id,
+			Namespace:    ns,
+			Message:      id,
+		})
+		if appendErr != nil {
+			t.Fatalf("AppendEvent(%s/%s): %v", ns, id, appendErr)
+		}
+		return ev
+	}
+	// 先写入 team-b 与集群事件（排在游标最前），再写入 team-a、team-c、team-b、空命名空间、team-c。
+	appendEv("team-b", "b-1")
+	appendEv("", "cluster-1")
+	evA1 := appendEv("team-a", "a-1")
+	evC1 := appendEv("team-c", "c-1")
+	appendEv("team-b", "b-2")
+	appendEv("", "cluster-2")
+	evC2 := appendEv("team-c", "c-2")
+
+	// I3.2：多授权命名空间租户 ListEvents(ns="", Limit=2) 仅返回最新的 2 条 {team-a, team-c} 事件（c-1, c-2）。
+	multiList, err := multiClient.ListEvents(ctx, &apiv1.ListEventsReq{Reason: "TenantProbe", Limit: 2})
+	if err != nil {
+		t.Fatalf("diana ListEvents failed: %v", err)
+	}
+	if len(multiList.Events) != 2 || multiList.Events[0].ResourceID != evC1.ResourceID || multiList.Events[1].ResourceID != evC2.ResourceID {
+		t.Fatalf("diana ListEvents(limit=2) expected [c-1 c-2], got %+v", multiList.Events)
+	}
+
+	// I3.2：StreamEvents(SinceSeq=0, Limit=2) 初始尾部窗口同样严格裁剪为 [c-1, c-2]。
+	tailCtx, tailCancel := context.WithCancel(ctx)
+	tailStream, err := multiClient.StreamEvents(tailCtx, &apiv1.ListEventsReq{Reason: "TenantProbe", Limit: 2})
+	if err != nil {
+		tailCancel()
+		t.Fatalf("diana StreamEvents(limit=2): %v", err)
+	}
+	var tailIDs []string
+	for i := 0; i < 2; i++ {
+		ev, recvErr := tailStream.Recv()
+		if recvErr != nil {
+			tailCancel()
+			t.Fatalf("diana StreamEvents(limit=2) recv[%d]: %v", i, recvErr)
+		}
+		tailIDs = append(tailIDs, ev.ResourceID)
+	}
+	tailCancel()
+	if tailIDs[0] != evC1.ResourceID || tailIDs[1] != evC2.ResourceID {
+		t.Fatalf("diana StreamEvents(limit=2) expected [c-1 c-2], got %v", tailIDs)
+	}
+
+	// I3.1：StreamEvents(SinceSeq=baseEv.Seq) 跳过前导 team-b 与集群事件，无重复精确回放 [a-1, c-1, c-2] 并继续接收实时增量。
+	sinceCtx, sinceCancel := context.WithCancel(ctx)
+	sinceStream, err := multiClient.StreamEvents(sinceCtx, &apiv1.ListEventsReq{Reason: "TenantProbe", SinceSeq: baseEv.Seq})
+	if err != nil {
+		sinceCancel()
+		t.Fatalf("diana StreamEvents(since_seq): %v", err)
+	}
+	var replayedIDs []string
+	for i := 0; i < 3; i++ {
+		ev, recvErr := sinceStream.Recv()
+		if recvErr != nil {
+			sinceCancel()
+			t.Fatalf("diana StreamEvents(since_seq) recv[%d]: %v", i, recvErr)
+		}
+		replayedIDs = append(replayedIDs, ev.ResourceID)
+	}
+	if replayedIDs[0] != evA1.ResourceID || replayedIDs[1] != evC1.ResourceID || replayedIDs[2] != evC2.ResourceID {
+		sinceCancel()
+		t.Fatalf("diana StreamEvents(since_seq) expected [a-1 c-1 c-2], got %v", replayedIDs)
+	}
+	// 追加 team-b 与 team-a 实时事件，确认只收到 team-a 且无旧事件重复。
+	appendEv("team-b", "b-live")
+	appendEv("", "cluster-live")
+	evALive := appendEv("team-a", "a-live")
+	liveEv, err := sinceStream.Recv()
+	sinceCancel()
+	if err != nil || liveEv.ResourceID != evALive.ResourceID {
+		t.Fatalf("diana StreamEvents live expected a-live, got ev=%v err=%v", liveEv, err)
 	}
 }

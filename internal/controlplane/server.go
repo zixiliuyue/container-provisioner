@@ -141,6 +141,10 @@ type Server struct {
 	schedFailMu         sync.Mutex
 	schedFailedNotified map[string]struct{}
 
+	// rbacDenyMu 保护 RBACDenied 审计事件的时间窗口节流表，避免租户连续越权探测刷爆 Raft/WAL。
+	rbacDenyMu       sync.Mutex
+	rbacDeniedLastAt map[rbacDeniedThrottleKey]time.Time
+
 	// scheduleOneFn 仅用于包内白盒单测确定性注入 ScheduleOne 并发冲突；生产路径为 nil 并走 s.scheduler.ScheduleOne。
 	scheduleOneFn func(containerID string) (domain.ContainerRecord, bool, error)
 	// nowFn 仅用于包内白盒单测注入可控时钟验证 NoExecute 宽限驱逐；生产路径为 nil 并走 time.Now().UTC()。
@@ -738,6 +742,10 @@ func (s *Server) clearVolatileCaches() {
 	s.schedFailMu.Lock()
 	s.schedFailedNotified = make(map[string]struct{})
 	s.schedFailMu.Unlock()
+
+	s.rbacDenyMu.Lock()
+	s.rbacDeniedLastAt = make(map[rbacDeniedThrottleKey]time.Time)
+	s.rbacDenyMu.Unlock()
 }
 
 // CreateContainer 规范化并校验容器规格，按幂等键防重入库后立即触发单容器调度；
