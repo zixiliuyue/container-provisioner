@@ -948,9 +948,10 @@ func (s *Server) SuspendCronJob(ctx context.Context, req *apiv1.SuspendCronJobRe
 }
 
 // TriggerCronJob 手工立即派生一个归属 CronJob 的子 Job（不推进周期调度锚点 LastScheduleTime）：
-//   - 当携带 IdempotencyKey 且目标 Job 已存在时，直接放行至 CreateJob 执行权威重放/冲突校验，
-//     避免 ConcurrencyForbid 误拦同一请求的重试；
-//   - ConcurrencyReplace 下将现有活跃子 Job 原子标为 Deleting/Completed/Replaced。
+//   - 当携带 IdempotencyKey 且目标 Job 仍存在时，跳过 ConcurrencyForbid 预检直接放行至 CreateJob 执行重放/冲突校验；
+//   - ConcurrencyReplace 下采用“先创后替”多步非原子顺序：先快照旧活跃子 Job ID 列表并完成 CreateJob 校验与落盘，
+//     仅当 CreateJob 成功且 !replayed 时再将快照内的旧活跃 Job 逐个标为 Deleting/Completed/Replaced，
+//     防止墓碑重放、幂等冲突、CronJob 删除中、重名、配额不足或切主失败时误杀既有活跃 Job。
 func (s *Server) TriggerCronJob(ctx context.Context, req *apiv1.TriggerCronJobReq) (*apiv1.JobResp, error) {
 	if err := s.requireLeader(ctx); err != nil {
 		return nil, err
@@ -1002,34 +1003,15 @@ func (s *Server) TriggerCronJob(ctx context.Context, req *apiv1.TriggerCronJobRe
 		jobName = trimDNS1123WithSuffix(cj.Name, "-m-"+strconv.FormatInt(now.Unix(), 10)+"-"+short)
 	}
 
+	var activeJobIDs []string
 	if !alreadyExists {
-		childJobs := s.store.ListJobs(store.JobFilter{CronJobID: cj.ID})
-		var activeJobs []domain.JobRecord
-		for _, j := range childJobs {
+		for _, j := range s.store.ListJobs(store.JobFilter{CronJobID: cj.ID}) {
 			if !j.Completed && !j.Deleting {
-				activeJobs = append(activeJobs, j)
+				activeJobIDs = append(activeJobIDs, j.ID)
 			}
 		}
-		switch cj.ConcurrencyPolicy {
-		case domain.ConcurrencyForbid:
-			if len(activeJobs) > 0 {
-				return nil, status.Errorf(codes.FailedPrecondition, "cronjob %s has %d active job(s) and concurrency_policy is Forbid", cj.ID, len(activeJobs))
-			}
-		case domain.ConcurrencyReplace:
-			for _, aj := range activeJobs {
-				_, _, rErr := s.updateJobCAS(aj.ID, func(cur *domain.JobRecord) error {
-					if cur.Completed || cur.Deleting {
-						return errNoOp
-					}
-					cur.Deleting = true
-					cur.Completed = true
-					cur.CompletionReason = "Replaced"
-					return nil
-				})
-				if rErr != nil && !errors.Is(rErr, store.ErrNotFound) {
-					return nil, s.mapWorkloadErr(ctx, rErr, "replace active job", aj.ID)
-				}
-			}
+		if cj.ConcurrencyPolicy == domain.ConcurrencyForbid && len(activeJobIDs) > 0 {
+			return nil, status.Errorf(codes.FailedPrecondition, "cronjob %s has %d active job(s) and concurrency_policy is Forbid", cj.ID, len(activeJobIDs))
 		}
 	}
 
@@ -1049,6 +1031,8 @@ func (s *Server) TriggerCronJob(ctx context.Context, req *apiv1.TriggerCronJobRe
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
+	// 手工触发刻意复用按命名空间隔离的 "job:" 幂等分桶（而非周期调度专用的 "cjslot:" 分桶），
+	// 调用方应避免在同一命名空间内让 CreateJob 与 TriggerCronJob 共用相同的 IdempotencyKey。
 	created, replayed, err := s.store.CreateJob(jobRec, req.IdempotencyKey, triggerHash)
 	if err != nil {
 		if errors.Is(err, store.ErrCompactFailed) {
@@ -1059,6 +1043,25 @@ func (s *Server) TriggerCronJob(ctx context.Context, req *apiv1.TriggerCronJobRe
 	}
 	if replayed {
 		return &apiv1.JobResp{Job: created, Replayed: true}, nil
+	}
+	if cj.ConcurrencyPolicy == domain.ConcurrencyReplace {
+		for _, oldID := range activeJobIDs {
+			if oldID == created.ID {
+				continue
+			}
+			_, _, rErr := s.updateJobCAS(oldID, func(cur *domain.JobRecord) error {
+				if cur.Completed || cur.Deleting {
+					return errNoOp
+				}
+				cur.Deleting = true
+				cur.Completed = true
+				cur.CompletionReason = "Replaced"
+				return nil
+			})
+			if rErr != nil && !errors.Is(rErr, store.ErrNotFound) {
+				return nil, s.mapWorkloadErr(ctx, rErr, "replace active job", oldID)
+			}
+		}
 	}
 	s.emitEvent(domain.EventRecord{
 		Type:         domain.EventNormal,
@@ -1418,6 +1421,9 @@ func (s *Server) ForceDeleteStatefulSetPod(ctx context.Context, req *apiv1.Force
 		}
 		return nil, status.Errorf(codes.Internal, "finalize force deleted statefulset pod %s: %v", updated.ID, err)
 	}
+	updated.ActualState = domain.ActualStopped
+	updated.AssignedPorts = nil
+	updated.IPAddress = ""
 	s.emitEvent(domain.EventRecord{
 		Type:         domain.EventWarning,
 		Reason:       "StatefulSetPodForceDeleted",

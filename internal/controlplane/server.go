@@ -3203,6 +3203,10 @@ func (s *Server) isStatefulSetFenced(c domain.ContainerRecord) bool {
 		return false
 	}
 	node, err := s.store.GetNode(c.NodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		// 节点记录缺失时按 fail-closed 维持围栏，避免未收到退出确认或显式 ForceDelete 前误放行重调度。
+		return true
+	}
 	if err != nil {
 		return false
 	}

@@ -1241,3 +1241,162 @@ func TestWorkloadsRPCsRBACValidationAndSnapshots(t *testing.T) {
 		t.Fatalf("expected AlreadyExists on idempotency conflict, got %v", err)
 	}
 }
+
+// TestTriggerCronJobReplaceAndFenceMinorFixes 回归验证：
+//  1. ConcurrencyReplace 下重放已墓碑化或冲突的 IdempotencyKey 时，CreateJob 校验失败绝不得提前误杀活跃子 Job；
+//  2. ForceDeleteStatefulSetPod 返回的容器快照已同步置为 ActualStopped 且清空端口与 IP；
+//  3. isStatefulSetFenced 在节点记录缺失（ErrNotFound）时按 fail-closed 返回 true。
+func TestTriggerCronJobReplaceAndFenceMinorFixes(t *testing.T) {
+	ctx := context.Background()
+	srv, _, _ := newWorkloadTestServer(t, RBACConfig{})
+	registerWorkloadNode(t, srv, "n1", nil, nil, false)
+
+	farHour := (time.Now().UTC().Hour() + 12) % 24
+	cjResp, err := srv.CreateCronJob(ctx, &apiv1.CreateCronJobReq{
+		Namespace:         "default",
+		Name:              "rep-cj",
+		Schedule:          fmt.Sprintf("37 %d * * *", farHour),
+		ConcurrencyPolicy: domain.ConcurrencyReplace,
+		JobTemplate: domain.JobSpec{
+			Completions: 1,
+			Parallelism: 1,
+			Template: domain.ContainerSpec{
+				Image:         "cj:v1",
+				RestartPolicy: domain.RestartNever,
+				Resources:     domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 64},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCronJob: %v", err)
+	}
+	cjID := cjResp.CronJob.ID
+
+	// 1a. 创建并终结删除一个带 IdempotencyKey="tomb-key" 的子 Job，留下 "job:" 幂等墓碑。
+	jTomb, err := srv.TriggerCronJob(ctx, &apiv1.TriggerCronJobReq{
+		IdempotencyKey: "tomb-key",
+		Namespace:      "default",
+		ID:             cjID,
+	})
+	if err != nil {
+		t.Fatalf("TriggerCronJob(tomb-key): %v", err)
+	}
+	if err := srv.store.FinalizeDeleteJob(jTomb.Job.ID, jTomb.Job.Version); err != nil {
+		t.Fatalf("FinalizeDeleteJob(tomb): %v", err)
+	}
+
+	// 1b. 创建一个当前正在活跃运行的子 Job（live）。
+	jLive, err := srv.TriggerCronJob(ctx, &apiv1.TriggerCronJobReq{
+		IdempotencyKey: "live-key",
+		Namespace:      "default",
+		ID:             cjID,
+	})
+	if err != nil {
+		t.Fatalf("TriggerCronJob(live-key): %v", err)
+	}
+
+	// 1c. 重放已墓碑化的 tomb-key：必须返回 FailedPrecondition，且 jLive 绝不得被误标 Deleting/Replaced。
+	if _, err := srv.TriggerCronJob(ctx, &apiv1.TriggerCronJobReq{
+		IdempotencyKey: "tomb-key",
+		Namespace:      "default",
+		ID:             cjID,
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition for tombstoned key, got %v", err)
+	}
+	liveAfterTomb, err := srv.store.GetJob(jLive.Job.ID)
+	if err != nil || liveAfterTomb.Deleting || liveAfterTomb.Completed || liveAfterTomb.CompletionReason != "" {
+		t.Fatalf("live job must remain untouched after tombstoned TriggerCronJob, got %+v err=%v", liveAfterTomb, err)
+	}
+
+	// 1d. 复用与已有普通 Job 冲突的 IdempotencyKey（specHash 不同）：返回 AlreadyExists 且 jLive 仍不受影响。
+	if _, err := srv.CreateJob(ctx, &apiv1.CreateJobReq{
+		IdempotencyKey: "conflict-key",
+		Namespace:      "default",
+		Name:           "standalone-job",
+		Template: domain.ContainerSpec{
+			Image:         "other:v1",
+			RestartPolicy: domain.RestartNever,
+			Resources:     domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 64},
+		},
+	}); err != nil {
+		t.Fatalf("CreateJob conflict-key: %v", err)
+	}
+	if _, err := srv.TriggerCronJob(ctx, &apiv1.TriggerCronJobReq{
+		IdempotencyKey: "conflict-key",
+		Namespace:      "default",
+		ID:             cjID,
+	}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("expected AlreadyExists for conflicting key, got %v", err)
+	}
+	liveAfterConflict, err := srv.store.GetJob(jLive.Job.ID)
+	if err != nil || liveAfterConflict.Deleting || liveAfterConflict.Completed || liveAfterConflict.CompletionReason != "" {
+		t.Fatalf("live job must remain untouched after conflicting TriggerCronJob, got %+v err=%v", liveAfterConflict, err)
+	}
+
+	// 1e. 正常新 key 触发 Replace：新 Job 创建成功后，jLive 才被标为 Deleting/Completed/Replaced。
+	jNew, err := srv.TriggerCronJob(ctx, &apiv1.TriggerCronJobReq{
+		IdempotencyKey: "fresh-key",
+		Namespace:      "default",
+		ID:             cjID,
+	})
+	if err != nil || jNew.Replayed || jNew.Job.ID == jLive.Job.ID {
+		t.Fatalf("expected fresh Replace trigger success, got resp=%+v err=%v", jNew, err)
+	}
+	liveReplaced, _ := srv.store.GetJob(jLive.Job.ID)
+	if !liveReplaced.Deleting || !liveReplaced.Completed || liveReplaced.CompletionReason != "Replaced" {
+		t.Fatalf("expected jLive marked Deleting+Completed+Replaced after fresh TriggerCronJob, got %+v", liveReplaced)
+	}
+
+	// 2. isStatefulSetFenced 对缺失节点（ErrNotFound）按 fail-closed 返回 true。
+	if !srv.isStatefulSetFenced(domain.ContainerRecord{
+		OwnerKind: domain.OwnerKindStatefulSet,
+		NodeID:    "node-missing",
+	}) {
+		t.Fatalf("expected isStatefulSetFenced=true when node record is missing (fail-closed)")
+	}
+	if srv.isStatefulSetFenced(domain.ContainerRecord{
+		OwnerKind:    domain.OwnerKindStatefulSet,
+		NodeID:       "node-missing",
+		ForceDeleted: true,
+	}) {
+		t.Fatalf("expected isStatefulSetFenced=false once ForceDeleted=true")
+	}
+
+	// 3. ForceDeleteStatefulSetPod 返回的容器快照同步为 ActualStopped 并清空 AssignedPorts/IPAddress。
+	stsResp, err := srv.CreateStatefulSet(ctx, &apiv1.CreateStatefulSetReq{
+		Namespace: "default",
+		Name:      "fd-sts",
+		Replicas:  1,
+		Template: domain.ContainerSpec{
+			Image:     "db:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 64},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateStatefulSet: %v", err)
+	}
+	srv.reconcileOnce()
+	stsPods := srv.store.ListContainers(store.ContainerFilter{OwnerKind: domain.OwnerKindStatefulSet, OwnerID: stsResp.StatefulSet.ID})
+	if len(stsPods) != 1 {
+		t.Fatalf("expected 1 sts pod, got %d", len(stsPods))
+	}
+	cur := markContainerRunningReady(t, srv, stsPods[0].ID, true)
+	if _, err := srv.store.UpdateContainerState(cur.ID, cur.Version, func(c *domain.ContainerRecord) error {
+		c.AssignedPorts = []domain.PortMapping{{ContainerPort: 80, HostPort: 18080, Protocol: "tcp"}}
+		return nil
+	}); err != nil {
+		t.Fatalf("set AssignedPorts: %v", err)
+	}
+	fdResp, err := srv.ForceDeleteStatefulSetPod(ctx, &apiv1.ForceDeleteStatefulSetPodReq{
+		Namespace: "default",
+		ID:        stsResp.StatefulSet.ID,
+		Ordinal:   0,
+	})
+	if err != nil {
+		t.Fatalf("ForceDeleteStatefulSetPod: %v", err)
+	}
+	if !fdResp.Container.ForceDeleted || fdResp.Container.ActualState != domain.ActualStopped ||
+		len(fdResp.Container.AssignedPorts) != 0 || fdResp.Container.IPAddress != "" {
+		t.Fatalf("unexpected ForceDeleteStatefulSetPod response container: %+v", fdResp.Container)
+	}
+}
