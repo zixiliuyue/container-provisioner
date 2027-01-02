@@ -488,7 +488,10 @@ func (n *Node) ProposeConfChange(ctx context.Context, cc ConfChange) error {
 		n.persistMu.Unlock()
 		return ErrStopped
 	}
-	if n.role != RoleLeader || !n.leaderActive || n.removed {
+	// 自移除移出 activePeers 后（含 Remove(self) 已提交但 drainCommitted 尚未置 removed=true 的竞态窗口），
+	// 必须立即拒绝新的拓扑变更提议（普通 Propose/ReadIndex 仍按 Raft §4.2.2 语义收口），
+	// 防止后续追加 Add(self) 绕过 drainCommitted 中的自移除退位检查。
+	if n.role != RoleLeader || !n.leaderActive || n.removed || !n.isSelfMemberLocked() {
 		err := &NotLeaderError{LeaderID: n.leaderID, LeaderAddr: n.leaderAddr}
 		n.mu.Unlock()
 		n.persistMu.Unlock()

@@ -697,6 +697,88 @@ func TestRaftUncommittedRemoveSelfKeepsRemovedFalseAndRejectsNonMemberVotes(t *t
 	}
 }
 
+func TestRaftProposeConfChangeRejectsCommittedUnappliedRemoveSelf(t *testing.T) {
+	c := newTestCluster(t, []string{"n1", "n2", "n3"}, clusterOpts{
+		electionTimeout:   500 * time.Millisecond,
+		heartbeatInterval: 50 * time.Millisecond,
+	})
+	for _, id := range []string{"n1", "n2", "n3"} {
+		c.startNode(id)
+	}
+	leader := c.waitLeader(8*time.Second, "")
+	leaderID := leader.id
+	leaderAddr := leader.addr
+	if _, err := leader.node.Propose(context.Background(), []byte("put:seed=1")); err != nil {
+		t.Fatalf("Propose seed=1: %v", err)
+	}
+
+	leader.node.mu.Lock()
+	initialLastConf := leader.node.lastConfIndex
+	leader.node.mu.Unlock()
+
+	// 持锁阻塞 drainCommitted，精准复现 Remove(self) 已提交（commitIndex >= lastConfIndex）
+	// 但尚未执行 apply 置 removed=true 与退位的微秒级竞态窗口。
+	var applyUnlocked atomic.Bool
+	leader.node.applyMu.Lock()
+	unlockApply := func() {
+		if applyUnlocked.CompareAndSwap(false, true) {
+			leader.node.applyMu.Unlock()
+		}
+	}
+	defer unlockApply()
+
+	rmCtx, rmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer rmCancel()
+	rmErrCh := make(chan error, 1)
+	go func() {
+		rmErrCh <- leader.node.ProposeConfChange(rmCtx, ConfChange{
+			Type:   ConfChangeRemoveNode,
+			NodeID: leaderID,
+		})
+	}()
+
+	waitUntil(t, 5*time.Second, "Remove(self) commits while drainCommitted is blocked", func() bool {
+		leader.node.mu.Lock()
+		defer leader.node.mu.Unlock()
+		return leader.node.lastConfIndex > initialLastConf && leader.node.commitIndex >= leader.node.lastConfIndex
+	})
+
+	leader.node.mu.Lock()
+	role := leader.node.role
+	active := leader.node.leaderActive
+	removed := leader.node.removed
+	selfMember := leader.node.isSelfMemberLocked()
+	leader.node.mu.Unlock()
+	if role != RoleLeader || !active || removed || selfMember {
+		t.Fatalf("unexpected window state: role=%s active=%v removed=%v selfMember=%v", role, active, removed, selfMember)
+	}
+
+	// 窗口期内再次提议 Add(self) 必须立即返回 ErrNotLeader，绝不能绕过后续自移除退位。
+	addCtx, addCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer addCancel()
+	err := leader.node.ProposeConfChange(addCtx, ConfChange{
+		Type:    ConfChangeAddNode,
+		NodeID:  leaderID,
+		Address: leaderAddr,
+	})
+	if !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("expected ErrNotLeader during committed-but-unapplied Remove(self) window, got %v", err)
+	}
+
+	unlockApply()
+	select {
+	case rmErr := <-rmErrCh:
+		if rmErr != nil {
+			t.Fatalf("expected original Remove(self) to succeed, got %v", rmErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Remove(self) completion")
+	}
+	if leader.node.IsLeader() {
+		t.Fatalf("expected leader %s to step down after Remove(self) applied", leaderID)
+	}
+}
+
 func TestGRPCTransportEvictResetAndAddressChange(t *testing.T) {
 	// 启动两个独立 RaftService 测试桩以区分同 ID 重加入前后的实际目标地址。
 	var hits1, hits2 atomic.Int64

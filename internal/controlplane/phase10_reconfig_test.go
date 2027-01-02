@@ -236,6 +236,147 @@ func TestControlPlaneCertReloaderOwnedAndExternal(t *testing.T) {
 	}
 }
 
+// TestControlPlaneServeListenerScopesCertReloaderWatch 验证内部 CertReloader 监听严格绑定单次 ServeListener 生命周期：
+// 1) listener 关闭导致 ServeListener 退出后，即使调用方 ctx 未取消且未调用 Stop()，后台 watcher 也已停止（磁盘轮换触发 0 次回调）；
+// 2) 同一 Server 再次调用 ServeListener 时可重新启动 watcher 并自动感知新凭据。
+func TestControlPlaneServeListenerScopesCertReloaderWatch(t *testing.T) {
+	pki1 := tlsx.GenerateTestPKI(t, []string{"m1"}, nil, []string{"127.0.0.1"})
+	pki2 := tlsx.GenerateTestPKI(t, []string{"m1"}, nil, []string{"127.0.0.1"})
+	m1 := pki1.MasterCerts["m1"]
+
+	dir := t.TempDir()
+	caFile := filepath.Join(dir, "ca.crt")
+	certFile := filepath.Join(dir, "server.crt")
+	keyFile := filepath.Join(dir, "server.key")
+	copyTestFile(t, pki1.CACertPath, caFile)
+	copyTestFile(t, m1.CertPath, certFile)
+	copyTestFile(t, m1.KeyPath, keyFile)
+
+	serial1 := readCertSerial(t, certFile)
+	serial2 := readCertSerial(t, pki2.MasterCerts["m1"].CertPath)
+	if serial1 == serial2 {
+		t.Fatal("expected distinct cert serials for rotation test")
+	}
+
+	lis1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen 1: %v", err)
+	}
+	srv, err := New(Config{
+		ListenAddr: lis1.Addr().String(),
+		DataDir:    t.TempDir(),
+		TLS: &tlsx.Config{
+			CAFile:            caFile,
+			CertFile:          certFile,
+			KeyFile:           keyFile,
+			RequireClientCert: true,
+		},
+		TLSReloadInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		_ = lis1.Close()
+		t.Fatalf("New: %v", err)
+	}
+	var changes atomic.Int32
+	unreg := srv.tlsReloader.AddOnChange(func() { changes.Add(1) })
+	defer unreg()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var lis2 net.Listener
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	var started2 atomic.Bool
+	t.Cleanup(func() {
+		cancel()
+		srv.Stop()
+		_ = lis1.Close()
+		if lis2 != nil {
+			_ = lis2.Close()
+		}
+		select {
+		case <-done1:
+		case <-time.After(3 * time.Second):
+		}
+		if started2.Load() {
+			select {
+			case <-done2:
+			case <-time.After(3 * time.Second):
+			}
+		}
+	})
+
+	go func() {
+		done1 <- srv.ServeListener(ctx, lis1)
+	}()
+
+	cliCert1, err := tls.LoadX509KeyPair(pki1.CLICert.CertPath, pki1.CLICert.KeyPath)
+	if err != nil {
+		t.Fatalf("load cli cert1: %v", err)
+	}
+	pool1 := loadTestPool(t, pki1.CACertPath)
+	if got := dialPeerCertSerial(t, lis1.Addr().String(), &tls.Config{
+		Certificates: []tls.Certificate{cliCert1},
+		RootCAs:      pool1,
+		ServerName:   "127.0.0.1",
+	}); got != serial1 {
+		t.Fatalf("initial server cert serial = %s, want %s", got, serial1)
+	}
+
+	// 仅关闭 listener 使 ServeListener 返回，保持 ctx 存活且不调用 srv.Stop()。
+	_ = lis1.Close()
+	select {
+	case <-done1:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first ServeListener to exit")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("expected caller ctx still alive, got %v", ctx.Err())
+	}
+
+	// 等待已取消的 watcher 协程收敛后再原地轮换凭据，验证退出后不再触发后台重载。
+	time.Sleep(50 * time.Millisecond)
+	copyTestFile(t, pki2.CACertPath, caFile)
+	copyTestFile(t, pki2.MasterCerts["m1"].CertPath, certFile)
+	copyTestFile(t, pki2.MasterCerts["m1"].KeyPath, keyFile)
+
+	time.Sleep(150 * time.Millisecond)
+	if got := changes.Load(); got != 0 {
+		t.Fatalf("expected 0 reloads after ServeListener returned (before ctx cancel/Stop), got %d", got)
+	}
+
+	// 再次调用 ServeListener 必须可重新启动 watcher 并自动加载新凭据。
+	lis2, err = net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen 2: %v", err)
+	}
+	started2.Store(true)
+	go func() {
+		done2 <- srv.ServeListener(ctx, lis2)
+	}()
+
+	cliCert2, err := tls.LoadX509KeyPair(pki2.CLICert.CertPath, pki2.CLICert.KeyPath)
+	if err != nil {
+		t.Fatalf("load cli cert2: %v", err)
+	}
+	pool2 := loadTestPool(t, pki2.CACertPath)
+	waitUntilHA(t, 3*time.Second, "restarted ServeListener resumes CertReloader watch and serves rotated cert", func() bool {
+		if changes.Load() != 1 {
+			return false
+		}
+		conn, dialErr := tls.DialWithDialer(&net.Dialer{Timeout: 300 * time.Millisecond}, "tcp", lis2.Addr().String(), &tls.Config{
+			Certificates: []tls.Certificate{cliCert2},
+			RootCAs:      pool2,
+			ServerName:   "127.0.0.1",
+		})
+		if dialErr != nil {
+			return false
+		}
+		defer conn.Close()
+		state := conn.ConnectionState()
+		return len(state.PeerCertificates) > 0 && state.PeerCertificates[0].SerialNumber.String() == serial2
+	})
+}
+
 // TestControlPlaneClusterReconfigRPCsAndRBAC 验证：
 // 1) 单机模式调用 AddClusterMember/RemoveClusterMember fail-closed 返回 FailedPrecondition；
 // 2) 3 节点 mTLS Raft 集群在线扩容至 4 节点再缩回 3 节点，参数校验、重复添加、未找到、Follower 重定向与审计事件完整；

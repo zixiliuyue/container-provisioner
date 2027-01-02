@@ -476,9 +476,13 @@ func (s *Server) ServeListener(ctx context.Context, lis net.Listener) error {
 	} else {
 		s.StartReconciler(ctx)
 	}
-	// 仅在真正运行服务监听时启动内部 CertReloader 监听（New+Stop 测试不泄露后台 goroutine）。
+	// 仅在真正运行服务监听时启动内部 CertReloader 监听（New+Stop 测试不泄露后台 goroutine），
+	// 并将其生命周期绑定至本次 ServeListener（与下方 stopReconciler() 对称），
+	// 避免监听退出后后台轮询与 SIGHUP 订阅滞留至调用方取消 ctx 或调用 Stop()。
 	if s.tlsReloaderOwned && s.tlsReloader != nil {
-		s.tlsReloader.StartWatch(ctx, s.cfg.TLSReloadInterval, true)
+		watchCtx, cancelWatch := context.WithCancel(ctx)
+		defer cancelWatch()
+		s.tlsReloader.StartWatch(watchCtx, s.cfg.TLSReloadInterval, true)
 	}
 
 	serveDone := make(chan struct{})
