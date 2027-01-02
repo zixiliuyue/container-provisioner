@@ -396,7 +396,7 @@ func TestControlPlaneRaftLeaderGatingAndHint(t *testing.T) {
 // [leaderElectedAt, leaderElectedAt + LeaseTTL] 租约宽限窗口，避免切主瞬间误判 NodeUnreachable。
 func TestControlPlaneNewLeaderGraceWindowNoFalseEviction(t *testing.T) {
 	const (
-		leaseTTL        = 1500 * time.Millisecond
+		leaseTTL        = 2500 * time.Millisecond
 		reconcileTick   = 50 * time.Millisecond
 		electionTimeout = 300 * time.Millisecond
 	)
@@ -423,14 +423,31 @@ func TestControlPlaneNewLeaderGraceWindowNoFalseEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register node-2 failed: %v", err)
 	}
-	origLeaseExp := reg1.Node.LeaseExpiresAt
-	if reg2.Node.LeaseExpiresAt.After(origLeaseExp) {
-		origLeaseExp = reg2.Node.LeaseExpiresAt
+	exp1 := reg1.Node.LeaseExpiresAt
+	exp2 := reg2.Node.LeaseExpiresAt
+	// 若全包并发 -race 下注册耗时较长导致 node-1 与 node-2 租约差拉开，先刷新 node-1 租约，
+	// 避免旧 Leader 在 leader.stop() 完成前因更早的 exp1 到期而提前将 node-1 标为 Unreachable。
+	if exp2.Sub(exp1) > 400*time.Millisecond {
+		hb1, err := agent1.Heartbeat(ctx, &apiv1.HeartbeatReq{NodeID: "node-1"})
+		if err != nil {
+			t.Fatalf("refresh node-1 lease failed: %v", err)
+		}
+		exp1 = hb1.LeaseExpiresAt
+	}
+	minLeaseExp := exp1
+	origLeaseExp := exp2
+	if exp2.Before(exp1) {
+		minLeaseExp = exp2
+		origLeaseExp = exp1
 	}
 
-	// 先等待 450ms 再停止旧 Leader，在 1500ms 宽限期下即便高并发 -race 磁盘争用导致选举偏快或偏慢，
-	// 也能保证 assertion 时刻稳定落在 (origLeaseExp, graceEnd) 区间内。
-	time.Sleep(450 * time.Millisecond)
+	// 短暂等待但必须严格早于 minLeaseExp - 1s，确保旧 Leader 在任期内绝不会先触发超时驱逐；
+	// 同时 2500ms leaseTTL 足够保证新 Leader 选出后的 checkAt 稳定落在 (origLeaseExp, graceEnd) 内。
+	time.Sleep(250 * time.Millisecond)
+	if !time.Now().UTC().Before(minLeaseExp.Add(-500 * time.Millisecond)) {
+		t.Fatalf("old leader approaching earliest lease expiry before stop: now=%s min_exp=%s",
+			time.Now().UTC(), minLeaseExp)
+	}
 
 	oldLeaderID := leader.id
 	leader.stop()
