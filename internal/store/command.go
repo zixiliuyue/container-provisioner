@@ -34,17 +34,17 @@ const (
 	OpUpdateDeployment CommandOp = "update_deployment"
 	// OpFinalizeDeleteDeployment 在确认无残留引用容器后物理移除 Deployment 并墓碑化 "dep:" 幂等键。
 	OpFinalizeDeleteDeployment CommandOp = "finalize_delete_deployment"
-	// OpUpsertNamespace 创建新的租户命名空间（名称已存在时返回 ErrDuplicateName，避免误覆写配额或删除标记）。
+	// OpUpsertNamespace 创建新的租户命名空间并按 "ns::" 前缀校验/登记持久化幂等键（名称已存在时返回 ErrDuplicateName）。
 	OpUpsertNamespace CommandOp = "upsert_namespace"
 	// OpUpdateNamespace 在 CAS 乐观锁下更新既有命名空间的标签、配额或删除状态。
 	OpUpdateNamespace CommandOp = "update_namespace"
-	// OpFinalizeDeleteNamespace 在确认无残留容器与 Deployment 后物理移除非 default 命名空间及其局部 RBAC。
+	// OpFinalizeDeleteNamespace 在确认无残留容器与 Deployment 后物理移除非 default 命名空间、局部 RBAC 并墓碑化 "ns::" 幂等键。
 	OpFinalizeDeleteNamespace CommandOp = "finalize_delete_namespace"
-	// OpApplyRole 按 (isCluster, namespace, name) 或 ID 幂等新增/更新 Role 或 ClusterRole。
+	// OpApplyRole 按 (isCluster, namespace, name) 或 ID 幂等新增/更新 Role 或 ClusterRole（ExpectedVersion > 0 时原子校验版本）。
 	OpApplyRole CommandOp = "apply_role"
 	// OpDeleteRole 按 ID 删除指定 Role 或 ClusterRole。
 	OpDeleteRole CommandOp = "delete_role"
-	// OpApplyRoleBinding 按 (isCluster, namespace, name) 或 ID 幂等新增/更新 RoleBinding 或 ClusterRoleBinding。
+	// OpApplyRoleBinding 按 (isCluster, namespace, name) 或 ID 幂等新增/更新 RoleBinding 或 ClusterRoleBinding（ExpectedVersion > 0 时原子校验版本）。
 	OpApplyRoleBinding CommandOp = "apply_role_binding"
 	// OpDeleteRoleBinding 按 ID 删除指定 RoleBinding 或 ClusterRoleBinding。
 	OpDeleteRoleBinding CommandOp = "delete_role_binding"

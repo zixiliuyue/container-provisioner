@@ -587,31 +587,44 @@ func assertAliceDeniedCrossTenantAndCluster(
 	t.Helper()
 	execBefore, logBefore := cluster.totalAgentCalls()
 
-	for _, ns := range []string{"team-b", "team-a", ""} {
-		_, err := alicePool.GetDeployment(ctx, &apiv1.GetDeploymentReq{Namespace: ns, ID: bobDepID})
-		assertPhase8GRPCCode(t, err, codes.PermissionDenied, "alice GetDeployment bobDepID ns="+ns)
+	for _, tc := range []struct {
+		ns   string
+		want codes.Code
+	}{
+		{"team-b", codes.PermissionDenied},
+		{"team-a", codes.NotFound},
+		{"", codes.PermissionDenied},
+	} {
+		_, err := alicePool.GetDeployment(ctx, &apiv1.GetDeploymentReq{Namespace: tc.ns, ID: bobDepID})
+		assertPhase8GRPCCode(t, err, tc.want, "alice GetDeployment bobDepID ns="+tc.ns)
 
 		err = alicePool.CallControlPlane(ctx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-			_, e := client.GetContainer(callCtx, &apiv1.GetContainerReq{Namespace: ns, ID: bobCtrID}, opts...)
+			_, e := client.GetContainer(callCtx, &apiv1.GetContainerReq{Namespace: tc.ns, ID: bobCtrID}, opts...)
 			return e
 		})
-		assertPhase8GRPCCode(t, err, codes.PermissionDenied, "alice GetContainer bobCtrID ns="+ns)
+		assertPhase8GRPCCode(t, err, tc.want, "alice GetContainer bobCtrID ns="+tc.ns)
 	}
 	_, err := alicePool.GetDeployment(ctx, &apiv1.GetDeploymentReq{Namespace: "team-b", ID: "web"})
 	assertPhase8GRPCCode(t, err, codes.PermissionDenied, "alice GetDeployment team-b/web")
 	_, err = alicePool.DeleteDeployment(ctx, &apiv1.DeleteDeploymentReq{Namespace: "team-b", ID: bobDepID})
 	assertPhase8GRPCCode(t, err, codes.PermissionDenied, "alice DeleteDeployment bobDepID")
 
-	for _, ns := range []string{"team-b", "team-a"} {
+	for _, tc := range []struct {
+		ns   string
+		want codes.Code
+	}{
+		{"team-b", codes.PermissionDenied},
+		{"team-a", codes.NotFound},
+	} {
 		err = alicePool.CallControlPlane(ctx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-			stream, e := client.StreamContainerLogs(callCtx, &apiv1.StreamLogsReq{ContainerID: bobCtrID, Namespace: ns}, opts...)
+			stream, e := client.StreamContainerLogs(callCtx, &apiv1.StreamLogsReq{ContainerID: bobCtrID, Namespace: tc.ns}, opts...)
 			if e != nil {
 				return e
 			}
 			_, e = stream.Recv()
 			return e
 		})
-		assertPhase8GRPCCode(t, err, codes.PermissionDenied, "alice StreamContainerLogs bobCtrID ns="+ns)
+		assertPhase8GRPCCode(t, err, tc.want, "alice StreamContainerLogs bobCtrID ns="+tc.ns)
 
 		err = alicePool.CallControlPlane(ctx, false, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
 			stream, e := client.ExecContainer(callCtx, opts...)
@@ -619,7 +632,7 @@ func assertAliceDeniedCrossTenantAndCluster(
 				return e
 			}
 			if se := stream.Send(&apiv1.ExecFrame{
-				Init:       &apiv1.ExecInit{ContainerID: bobCtrID, Namespace: ns, Command: []string{"id"}},
+				Init:       &apiv1.ExecInit{ContainerID: bobCtrID, Namespace: tc.ns, Command: []string{"id"}},
 				CloseStdin: true,
 			}); se != nil && !errors.Is(se, io.EOF) {
 				return se
@@ -627,7 +640,7 @@ func assertAliceDeniedCrossTenantAndCluster(
 			_, e = stream.Recv()
 			return e
 		})
-		assertPhase8GRPCCode(t, err, codes.PermissionDenied, "alice ExecContainer bobCtrID ns="+ns)
+		assertPhase8GRPCCode(t, err, tc.want, "alice ExecContainer bobCtrID ns="+tc.ns)
 	}
 
 	err = alicePool.CallControlPlane(ctx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {

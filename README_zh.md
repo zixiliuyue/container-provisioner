@@ -343,7 +343,7 @@ curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_namespace'
 
 核心参数与语义：
 - `rail-master`：`-rbac-enabled`（默认 `false`；启用后 fail-closed 要求同时配置 `-tls-ca`、`-tls-cert`、`-tls-key`）与 `-rbac-admins`（逗号分隔初始集群管理员证书 `CN` 白名单，拒绝空片段）。
-- `railctl`：新增 `-n`/`-namespace` 作用域参数，以及 `ns`（`create`、`get`、`list`、`update-quota`、`delete`）、`role`（`apply`、`get`、`list`、`delete`、`-cluster`、`-include-cluster`）、`rolebinding`（`apply`、`get`、`list`、`delete`、`-cluster`、`-role-cluster`）。
+- `railctl`：新增 `-n`/`-namespace` 作用域参数，以及 `ns`（`create`、`get`、`list`、`update-quota`、`delete`）、`role`（`apply`、`get`、`list`、`delete`、`-cluster`、`-include-cluster`）、`rolebinding`（`apply`、`get`、`list`、`delete`、`-n`、`-cluster`、`-role`、`-role-cluster`、`-subject`、`-include-cluster`）。
 - 鉴权语义：`Principal` 严格取自已验签证书链 `VerifiedChains[0][0]`（`CN` 为用户、`O` 为组、`OU` 为角色）；启用 RBAC 后 `ControlPlaneService` 全部 38 个 RPC 默认拒绝；`DeleteNamespace` 拒绝删除 `default` 或非空命名空间（`FailedPrecondition`）；拒绝事件按 10s 窗口节流并以空 `Namespace`（集群级审计作用域）写入 `RBACDenied`。完整规范见 [docs/architecture.md](docs/architecture.md) §12。
 
 ### 5.3 混沌验收测试套件

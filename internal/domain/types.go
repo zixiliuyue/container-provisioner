@@ -143,7 +143,7 @@ const (
 // EventRecord 表示控制面事件账本中的单条持久化事件，Seq 在集群维度单调递增用于游标分页与流式补发。
 type EventRecord struct {
 	ID string `json:"id"`
-	// Namespace 标记事件所属租户命名空间；omitempty 保持历史事件 JSON 兼容，空值语义上等价于 default。
+	// Namespace 标记事件所属租户命名空间；omitempty 保持历史事件 JSON 兼容，空值表示集群/节点/跨租户审计等非命名空间作用域事件，按租户或 default 精确过滤时会被显式排除。
 	Namespace    string    `json:"namespace,omitempty"`
 	Seq          uint64    `json:"seq"`
 	Timestamp    time.Time `json:"timestamp"`

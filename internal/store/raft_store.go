@@ -565,18 +565,28 @@ func (r *RaftStore) ListDeploymentsFiltered(filter DeploymentFilter) []domain.De
 	return r.engine.ListDeploymentsFiltered(filter)
 }
 
-// CreateNamespace 通过 Raft 提交创建新的多租户命名空间记录；名称已存在时返回 ErrDuplicateName。
-func (r *RaftStore) CreateNamespace(ns domain.NamespaceRecord) (domain.NamespaceRecord, error) {
+// CreateNamespace 通过 Raft 提交创建新的多租户命名空间记录并持久化可选幂等键；名称已存在时返回 ErrDuplicateName。
+func (r *RaftStore) CreateNamespace(ns domain.NamespaceRecord, idempotencyKey string) (domain.NamespaceRecord, bool, error) {
 	nsCopy := domain.CloneNamespaceRecord(ns)
+	var specHash string
+	if idempotencyKey != "" {
+		var err error
+		specHash, err = computeNamespaceCreateHash(nsCopy)
+		if err != nil {
+			return domain.NamespaceRecord{}, false, err
+		}
+	}
 	res, _, err := r.propose(Command{
-		Op:        OpUpsertNamespace,
-		Now:       time.Now().UTC(),
-		Namespace: &nsCopy,
+		Op:             OpUpsertNamespace,
+		Now:            time.Now().UTC(),
+		Namespace:      &nsCopy,
+		IdempotencyKey: idempotencyKey,
+		SpecHash:       specHash,
 	})
 	if err != nil {
-		return domain.NamespaceRecord{}, err
+		return domain.NamespaceRecord{}, false, err
 	}
-	return res.Namespace, nil
+	return res.Namespace, res.Replayed, nil
 }
 
 // UpdateNamespace 先在锁外检查领导权再读取本地状态执行 mutate，随后经 Raft 复制 OpUpdateNamespace。
@@ -652,13 +662,14 @@ func (r *RaftStore) ListNamespaces() []domain.NamespaceRecord {
 	return r.engine.ListNamespaces()
 }
 
-// ApplyRole 通过 Raft 幂等提交 Role/ClusterRole 创建或更新。
-func (r *RaftStore) ApplyRole(role domain.RoleRecord) (domain.RoleRecord, error) {
+// ApplyRole 通过 Raft 幂等提交 Role/ClusterRole 创建或更新；expectedVersion > 0 时在 StateEngine 内原子校验版本。
+func (r *RaftStore) ApplyRole(role domain.RoleRecord, expectedVersion uint64) (domain.RoleRecord, error) {
 	roleCopy := domain.CloneRoleRecord(role)
 	res, _, err := r.propose(Command{
-		Op:   OpApplyRole,
-		Now:  time.Now().UTC(),
-		Role: &roleCopy,
+		Op:              OpApplyRole,
+		Now:             time.Now().UTC(),
+		Role:            &roleCopy,
+		ExpectedVersion: expectedVersion,
 	})
 	if err != nil {
 		return domain.RoleRecord{}, err
@@ -690,13 +701,14 @@ func (r *RaftStore) ListRoles() []domain.RoleRecord {
 	return r.engine.ListRoles()
 }
 
-// ApplyRoleBinding 通过 Raft 幂等提交 RoleBinding/ClusterRoleBinding 创建或更新。
-func (r *RaftStore) ApplyRoleBinding(binding domain.RoleBindingRecord) (domain.RoleBindingRecord, error) {
+// ApplyRoleBinding 通过 Raft 幂等提交 RoleBinding/ClusterRoleBinding 创建或更新；expectedVersion > 0 时在 StateEngine 内原子校验版本。
+func (r *RaftStore) ApplyRoleBinding(binding domain.RoleBindingRecord, expectedVersion uint64) (domain.RoleBindingRecord, error) {
 	rbCopy := domain.CloneRoleBindingRecord(binding)
 	res, _, err := r.propose(Command{
-		Op:          OpApplyRoleBinding,
-		Now:         time.Now().UTC(),
-		RoleBinding: &rbCopy,
+		Op:              OpApplyRoleBinding,
+		Now:             time.Now().UTC(),
+		RoleBinding:     &rbCopy,
+		ExpectedVersion: expectedVersion,
 	})
 	if err != nil {
 		return domain.RoleBindingRecord{}, err

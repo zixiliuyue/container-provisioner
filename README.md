@@ -283,7 +283,7 @@ curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_namespace'
 
 Key flags & semantics:
 - `rail-master`: `-rbac-enabled` (default `false`; requires `-tls-ca`, `-tls-cert`, `-tls-key` fail-closed) and `-rbac-admins` (comma-separated bootstrap cluster-admin certificate `CN` list; empty entries rejected).
-- `railctl`: `-n`/`-namespace` scoping, plus `ns` (`create`, `get`, `list`, `update-quota`, `delete`), `role` (`apply`, `get`, `list`, `delete`, `-cluster`, `-include-cluster`), and `rolebinding` (`apply`, `get`, `list`, `delete`, `-cluster`, `-role-cluster`).
+- `railctl`: `-n`/`-namespace` scoping, plus `ns` (`create`, `get`, `list`, `update-quota`, `delete`), `role` (`apply`, `get`, `list`, `delete`, `-cluster`, `-include-cluster`), and `rolebinding` (`apply`, `get`, `list`, `delete`, `-n`, `-cluster`, `-role`, `-role-cluster`, `-subject`, `-include-cluster`).
 - Enforcement: `Principal` is extracted strictly from `VerifiedChains[0][0]` (`CN` -> user, `O` -> groups, `OU` -> roles); all 38 `ControlPlaneService` RPCs fail closed when RBAC is enabled; `DeleteNamespace` rejects `default` and non-empty namespaces (`FailedPrecondition`); denied requests emit throttled cluster-scoped `RBACDenied` events (`Namespace=""`). See [`docs/architecture.md`](docs/architecture.md) §12.
 
 ---

@@ -580,3 +580,76 @@ func TestRecordNamespaceOmitEmptyLegacyJSONCompat(t *testing.T) {
 		t.Fatalf("EventRecord.Namespace = %q, want team-c", gotEvent.Namespace)
 	}
 }
+
+func TestAuthorizeDeniesMalformedClusterScopeWithNamespace(t *testing.T) {
+	p := Principal{Name: "alice", Groups: []string{"team-a"}}
+	validClusterRole := RoleRecord{
+		ID:            "crole:admin",
+		Name:          "admin",
+		IsClusterRole: true,
+		Rules:         []PolicyRule{{Resources: []string{"*"}, Verbs: []string{"*"}}},
+	}
+	malformedClusterRole := RoleRecord{
+		ID:            "crole:bad",
+		Name:          "bad-admin",
+		Namespace:     "team-a",
+		IsClusterRole: true,
+		Rules:         []PolicyRule{{Resources: []string{"*"}, Verbs: []string{"*"}}},
+	}
+	validClusterBinding := RoleBindingRecord{
+		ID:               "crb:admin",
+		Name:             "admin-binding",
+		RoleRef:          validClusterRole.ID,
+		RoleIsCluster:    true,
+		IsClusterBinding: true,
+		Subjects:         []SubjectRef{{Kind: SubjectUser, Name: "alice"}},
+	}
+	malformedClusterBinding := RoleBindingRecord{
+		ID:               "crb:bad",
+		Name:             "bad-binding",
+		Namespace:        "team-a",
+		RoleRef:          validClusterRole.ID,
+		RoleIsCluster:    true,
+		IsClusterBinding: true,
+		Subjects:         []SubjectRef{{Kind: SubjectUser, Name: "alice"}},
+	}
+	bindingToMalformedClusterRole := RoleBindingRecord{
+		ID:               "crb:to-bad-role",
+		Name:             "to-bad-role",
+		RoleRef:          malformedClusterRole.ID,
+		RoleIsCluster:    true,
+		IsClusterBinding: true,
+		Subjects:         []SubjectRef{{Kind: SubjectUser, Name: "alice"}},
+	}
+	nsBindingToMalformedClusterRole := RoleBindingRecord{
+		ID:            "rb:team-a:to-bad-role",
+		Name:          "ns-to-bad-role",
+		Namespace:     "team-a",
+		RoleRef:       malformedClusterRole.ID,
+		RoleIsCluster: true,
+		Subjects:      []SubjectRef{{Kind: SubjectUser, Name: "alice"}},
+	}
+
+	// 畸形 ClusterRoleBinding（带非空 Namespace）在任何作用域都必须 fail-closed 拒绝。
+	for _, targetNS := range []string{"*", "team-a", "team-b"} {
+		if ok, _ := Authorize(p, []RoleRecord{validClusterRole}, []RoleBindingRecord{malformedClusterBinding}, VerbGet, ResourceContainers, targetNS, ""); ok {
+			t.Fatalf("expected malformed ClusterRoleBinding denied for namespace=%q", targetNS)
+		}
+	}
+	if bindingMatchesRole(malformedClusterBinding, validClusterRole) {
+		t.Fatal("bindingMatchesRole must reject ClusterRoleBinding with non-empty Namespace")
+	}
+
+	// 畸形 ClusterRole（带非空 Namespace）即使被合法 ClusterRoleBinding 或命名空间级 RoleBinding 引用也必须拒绝。
+	for _, targetNS := range []string{"*", "team-a"} {
+		if ok, _ := Authorize(p, []RoleRecord{malformedClusterRole}, []RoleBindingRecord{bindingToMalformedClusterRole}, VerbGet, ResourceContainers, targetNS, ""); ok {
+			t.Fatalf("expected malformed ClusterRole denied via ClusterRoleBinding for namespace=%q", targetNS)
+		}
+	}
+	if ok, _ := Authorize(p, []RoleRecord{malformedClusterRole}, []RoleBindingRecord{nsBindingToMalformedClusterRole}, VerbGet, ResourceContainers, "team-a", ""); ok {
+		t.Fatal("expected malformed ClusterRole denied via namespaced RoleBinding")
+	}
+	if bindingMatchesRole(validClusterBinding, malformedClusterRole) {
+		t.Fatal("bindingMatchesRole must reject ClusterRole with non-empty Namespace")
+	}
+}

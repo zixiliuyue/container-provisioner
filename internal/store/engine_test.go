@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -2204,5 +2206,305 @@ func TestStateEngineNamespaceIsolationAndQuota(t *testing.T) {
 	}
 	if evs := migrated.ListEvents(EventFilter{SinceSeq: 1}); len(evs) != 1 || evs[0].Namespace != "" {
 		t.Fatalf("expected legacy WAL cluster event namespace kept empty, got %+v", evs)
+	}
+}
+
+func TestStateEngineQuotaSaturatingAddNoWraparound(t *testing.T) {
+	base := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	dims := []struct {
+		name string
+		huge domain.ResourceSpec
+		q    domain.ResourceQuotaSpec
+		req  domain.ResourceSpec
+	}{
+		{
+			name: "cpu",
+			huge: domain.ResourceSpec{CPUMillis: math.MaxInt64/2 + 100},
+			q:    domain.ResourceQuotaSpec{CPUMillis: 1000},
+			req:  domain.ResourceSpec{CPUMillis: 1},
+		},
+		{
+			name: "memory",
+			huge: domain.ResourceSpec{MemoryMB: math.MaxInt64/2 + 100},
+			q:    domain.ResourceQuotaSpec{MemoryMB: 1000},
+			req:  domain.ResourceSpec{MemoryMB: 1},
+		},
+		{
+			name: "disk",
+			huge: domain.ResourceSpec{DiskMB: math.MaxInt64/2 + 100},
+			q:    domain.ResourceQuotaSpec{DiskMB: 1000},
+			req:  domain.ResourceSpec{DiskMB: 1},
+		},
+	}
+	for _, tc := range dims {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := NewStateEngine(16)
+			var seq uint64
+			nextSeq := func() uint64 { seq++; return seq }
+
+			nsRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+				Op:        OpUpsertNamespace,
+				Now:       base,
+				Namespace: &domain.NamespaceRecord{Name: "team-big"},
+			})
+			if err != nil {
+				t.Fatalf("create team-big: %v", err)
+			}
+			// 在未启用配额时写入两个合计超过 math.MaxInt64 的容器。
+			for _, id := range []string{"c-huge-1", "c-huge-2"} {
+				c := makeTestContainer(id, tc.huge.CPUMillis, tc.huge.MemoryMB, tc.huge.DiskMB)
+				c.Namespace = "team-big"
+				if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+					Op:        OpCreateContainer,
+					Now:       base,
+					Container: &c,
+				}); err != nil {
+					t.Fatalf("seed %s: %v", id, err)
+				}
+			}
+			// 后置收紧为有限硬配额，再创建极小容器必须命中 ErrQuotaExceeded 而非因 int64 溢出回绕放行。
+			upd := domain.CloneNamespaceRecord(nsRes.Namespace)
+			quota := tc.q
+			upd.HardQuota = &quota
+			if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+				Op:              OpUpdateNamespace,
+				Now:             base,
+				ExpectedVersion: nsRes.Namespace.Version,
+				Namespace:       &upd,
+			}); err != nil {
+				t.Fatalf("update quota: %v", err)
+			}
+			small := makeTestContainer("c-small", tc.req.CPUMillis, tc.req.MemoryMB, tc.req.DiskMB)
+			small.Namespace = "team-big"
+			if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+				Op:        OpCreateContainer,
+				Now:       base,
+				Container: &small,
+			}); !errors.Is(err, ErrQuotaExceeded) {
+				t.Fatalf("expected ErrQuotaExceeded on %s overflow, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestStateEngineRestoreSnapshotDeterministicNamespaces(t *testing.T) {
+	// 异常快照中 "" 与 "default" 均归一化至 default；排序后 "default" 必然晚于 "" 写入，保证所有副本一致。
+	snap := StateSnapshot{
+		LastSeq: 5,
+		Namespaces: map[string]domain.NamespaceRecord{
+			"":        {Name: "", Labels: map[string]string{"src": "empty"}, Version: 1},
+			"default": {Name: "default", Labels: map[string]string{"src": "explicit"}, Version: 2},
+		},
+	}
+	for i := 0; i < 32; i++ {
+		eng := NewStateEngine(8)
+		eng.RestoreSnapshot(snap)
+		got, err := eng.GetNamespace(domain.DefaultNamespace)
+		if err != nil {
+			t.Fatalf("iter %d: GetNamespace(default): %v", i, err)
+		}
+		if got.Labels["src"] != "explicit" || got.Version != 2 {
+			t.Fatalf("iter %d: non-deterministic default namespace restore: %+v", i, got)
+		}
+	}
+}
+
+func TestStateEngineNamespaceIdempotencyAndRBACAtomicCAS(t *testing.T) {
+	base := time.Date(2027, 1, 2, 13, 0, 0, 0, time.UTC)
+	eng := NewStateEngine(16)
+	var seq uint64
+	nextSeq := func() uint64 { seq++; return seq }
+
+	// 1. CreateNamespace 拒绝保留前缀，并持久化 "ns::<key>" 幂等键。
+	for _, badKey := range []string{"ns:forged", "dep:forged"} {
+		if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op:             OpUpsertNamespace,
+			Now:            base,
+			IdempotencyKey: badKey,
+			SpecHash:       "h-bad",
+			Namespace:      &domain.NamespaceRecord{Name: "team-x"},
+		}); err == nil {
+			t.Fatalf("expected reserved prefix %q rejected", badKey)
+		}
+	}
+	nsX := domain.NamespaceRecord{Name: "team-x", Labels: map[string]string{"owner": "alice"}}
+	res1, wal1, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:             OpUpsertNamespace,
+		Now:            base,
+		IdempotencyKey: "k1",
+		SpecHash:       "hash-x-1",
+		Namespace:      &nsX,
+	})
+	if err != nil || noOp || res1.Replayed {
+		t.Fatalf("create team-x: res=%+v noOp=%v err=%v", res1, noOp, err)
+	}
+	if len(wal1.Idempotencies) != 1 || wal1.Idempotencies[0].Key != "ns::k1" || wal1.Idempotencies[0].ContainerID != "team-x" {
+		t.Fatalf("expected ns::k1 persisted in WAL record, got %+v", wal1.Idempotencies)
+	}
+	// 确认 "ns::k1" 不与 default 或非 default 的容器/部署分桶冲突。
+	if idempotencyKeyInScope("ns::k1", "default", false) || idempotencyKeyInScope("ns::k1", "default", true) ||
+		idempotencyKeyInScope("ns::k1", "team-x", false) || idempotencyKeyInScope("ns::k1", "team-x", true) {
+		t.Fatal("ns::k1 must not collide with any container/deployment idempotency bucket")
+	}
+
+	// 同 key 同 spec 重放返回 Replayed=true 且 noOp=true。
+	replay, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:             OpUpsertNamespace,
+		Now:            base,
+		IdempotencyKey: "k1",
+		SpecHash:       "hash-x-1",
+		Namespace:      &nsX,
+	})
+	if err != nil || !noOp || !replay.Replayed || replay.Namespace.Name != "team-x" {
+		t.Fatalf("expected replay for team-x/k1, got res=%+v noOp=%v err=%v", replay, noOp, err)
+	}
+	// 同 key 不同 spec 返回 ErrIdempotencyConflict。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:             OpUpsertNamespace,
+		Now:            base,
+		IdempotencyKey: "k1",
+		SpecHash:       "hash-x-2",
+		Namespace:      &nsX,
+	}); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
+	}
+	// 不同 key 同名返回 ErrDuplicateName。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:             OpUpsertNamespace,
+		Now:            base,
+		IdempotencyKey: "k2",
+		SpecHash:       "hash-x-1",
+		Namespace:      &nsX,
+	}); !errors.Is(err, ErrDuplicateName) {
+		t.Fatalf("expected ErrDuplicateName for k2 on existing team-x, got %v", err)
+	}
+	// 删除 team-x 时同步墓碑化 "ns::k1"，随后用 k1 重试必须返回 ErrIdempotencyDeleted 防复活。
+	_, delWAL, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:                  OpFinalizeDeleteNamespace,
+		Now:                 base,
+		DeleteNamespaceName: "team-x",
+		ExpectedVersion:     res1.Namespace.Version,
+	})
+	if err != nil {
+		t.Fatalf("delete team-x: %v", err)
+	}
+	if len(delWAL.Idempotencies) != 1 || delWAL.Idempotencies[0].Key != "ns::k1" || !delWAL.Idempotencies[0].Deleted {
+		t.Fatalf("expected ns::k1 tombstoned in delete WAL record, got %+v", delWAL.Idempotencies)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:             OpUpsertNamespace,
+		Now:            base,
+		IdempotencyKey: "k1",
+		SpecHash:       "hash-x-1",
+		Namespace:      &nsX,
+	}); !errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected ErrIdempotencyDeleted after deleting team-x, got %v", err)
+	}
+	if _, err := eng.GetNamespace("team-x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("team-x must not resurrect after deleted-key retry, got %v", err)
+	}
+	// 确认容器删除不误伤其他命名空间元数据幂等键前缀。
+	if !strings.HasPrefix(namespaceMetaIdempotencyPrefix, namespaceIdempotencyPrefix) {
+		t.Fatal("namespaceMetaIdempotencyPrefix must reuse reserved ns: prefix")
+	}
+
+	// 2. ApplyRole / ApplyRoleBinding 在 StateEngine 层原子校验 ExpectedVersion。
+	roleRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpApplyRole,
+		Now: base,
+		Role: &domain.RoleRecord{
+			Namespace: "default",
+			Name:      "atomic-role",
+			Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"get"}}},
+		},
+	})
+	if err != nil || roleRes.Role.Version != 1 {
+		t.Fatalf("create atomic-role: res=%+v err=%v", roleRes.Role, err)
+	}
+	roleV2, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpApplyRole,
+		Now:             base,
+		ExpectedVersion: 1,
+		Role: &domain.RoleRecord{
+			Namespace: "default",
+			Name:      "atomic-role",
+			Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"get", "list"}}},
+		},
+	})
+	if err != nil || roleV2.Role.Version != 2 {
+		t.Fatalf("update atomic-role v2: res=%+v err=%v", roleV2.Role, err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:           OpDeleteRole,
+		Now:          base,
+		DeleteRoleID: roleV2.Role.ID,
+	}); err != nil {
+		t.Fatalf("delete atomic-role: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpApplyRole,
+		Now:             base,
+		ExpectedVersion: 2,
+		Role: &domain.RoleRecord{
+			Namespace: "default",
+			Name:      "atomic-role",
+			Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"*"}}},
+		},
+	}); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("expected ErrVersionConflict when updating deleted role with expectedVersion=2, got %v", err)
+	}
+	if _, err := eng.GetRole(roleV2.Role.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted role must not resurrect at version 1, got %v", err)
+	}
+
+	rbRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpApplyRoleBinding,
+		Now: base,
+		RoleBinding: &domain.RoleBindingRecord{
+			Namespace: "default",
+			Name:      "atomic-rb",
+			RoleRef:   "atomic-role",
+			Subjects:  []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "alice"}},
+		},
+	})
+	if err != nil || rbRes.RoleBinding.Version != 1 {
+		t.Fatalf("create atomic-rb: res=%+v err=%v", rbRes.RoleBinding, err)
+	}
+	rbV2, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpApplyRoleBinding,
+		Now:             base,
+		ExpectedVersion: 1,
+		RoleBinding: &domain.RoleBindingRecord{
+			Namespace: "default",
+			Name:      "atomic-rb",
+			RoleRef:   "atomic-role",
+			Subjects:  []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "bob"}},
+		},
+	})
+	if err != nil || rbV2.RoleBinding.Version != 2 {
+		t.Fatalf("update atomic-rb v2: res=%+v err=%v", rbV2.RoleBinding, err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:                  OpDeleteRoleBinding,
+		Now:                 base,
+		DeleteRoleBindingID: rbV2.RoleBinding.ID,
+	}); err != nil {
+		t.Fatalf("delete atomic-rb: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpApplyRoleBinding,
+		Now:             base,
+		ExpectedVersion: 2,
+		RoleBinding: &domain.RoleBindingRecord{
+			Namespace: "default",
+			Name:      "atomic-rb",
+			RoleRef:   "atomic-role",
+			Subjects:  []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "eve"}},
+		},
+	}); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("expected ErrVersionConflict when updating deleted role binding with expectedVersion=2, got %v", err)
+	}
+	if _, err := eng.GetRoleBinding(rbV2.RoleBinding.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted role binding must not resurrect at version 1, got %v", err)
 	}
 }

@@ -1,8 +1,12 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -17,6 +21,9 @@ const (
 	// namespaceIdempotencyPrefix 隔离非 default 命名空间的幂等键（容器: "ns:<ns>:<key>"，部署: "ns:<ns>:dep:<key>"），
 	// 保持存量 default 命名空间键布局 100% 向后兼容。
 	namespaceIdempotencyPrefix = "ns:"
+	// namespaceMetaIdempotencyPrefix 复用已保留的 "ns:" 前缀隔离命名空间自身创建的幂等键（"ns::<key>"）。
+	// 因 DNS-1123 禁止空命名空间名，不会与 "ns:<ns>:<key>" 容器/部署分桶碰撞，同时继续拦截调用方伪造 "ns:" 前缀。
+	namespaceMetaIdempotencyPrefix = "ns::"
 )
 
 // rbacScopedKey 以结构化三元组作为 RBAC 名称唯一索引键，彻底杜绝分隔符碰撞注入。
@@ -329,8 +336,14 @@ func (e *StateEngine) RestoreSnapshot(snap StateSnapshot) {
 		}
 	}
 	namespaces := make(map[string]domain.NamespaceRecord, len(snap.Namespaces)+1)
-	for k, v := range snap.Namespaces {
-		ns := domain.CloneNamespaceRecord(v)
+	// 按快照键字典序恢复，避免异常快照中不同 key 归一化到同一 Name 时各 Raft 副本出现非确定覆盖。
+	nsKeys := make([]string, 0, len(snap.Namespaces))
+	for k := range snap.Namespaces {
+		nsKeys = append(nsKeys, k)
+	}
+	sort.Strings(nsKeys)
+	for _, k := range nsKeys {
+		ns := domain.CloneNamespaceRecord(snap.Namespaces[k])
 		if ns.Name == "" {
 			ns.Name = domain.NormalizeNamespace(k)
 		}
@@ -752,7 +765,7 @@ func (e *StateEngine) prepareCreateContainer(seq uint64, cmd Command) (ApplyResu
 				continue
 			}
 			count++
-			used = used.Add(c.Spec.Resources)
+			used = saturatingAddResourceSpec(used, c.Spec.Resources)
 		}
 		if nsRec.HardQuota.MaxContainers > 0 && count+1 > int64(nsRec.HardQuota.MaxContainers) {
 			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace=%s containers %d/%d",
@@ -1407,6 +1420,9 @@ func (e *StateEngine) prepareFinalizeDeleteDeployment(seq uint64, cmd Command) (
 }
 
 func (e *StateEngine) prepareUpsertNamespace(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if err := validateIdempotencyKey(cmd.IdempotencyKey); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
 	if cmd.Namespace == nil {
 		return ApplyResult{}, walRecord{}, false, errors.New("upsert namespace command requires namespace")
 	}
@@ -1414,12 +1430,32 @@ func (e *StateEngine) prepareUpsertNamespace(seq uint64, cmd Command) (ApplyResu
 	if err := domain.ValidateNamespaceRecord(next); err != nil {
 		return ApplyResult{}, walRecord{}, false, err
 	}
-	// 创建入口拒绝覆盖已存在命名空间，防止并发创建静默重置配额或 Deleting 标记。
-	if _, exists := e.namespaces[next.Name]; exists {
-		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace %q already exists", ErrDuplicateName, next.Name)
-	}
 	if next.Name == domain.DefaultNamespace && next.Deleting {
 		return ApplyResult{}, walRecord{}, false, ErrCannotDeleteDefaultNamespace
+	}
+
+	scopedKey := ""
+	if cmd.IdempotencyKey != "" {
+		scopedKey = namespaceMetaIdempotencyPrefix + cmd.IdempotencyKey
+		if idem, ok := e.idempotency[scopedKey]; ok {
+			if idem.Deleted {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			if idem.SpecHash != cmd.SpecHash {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
+			}
+			existing, exists := e.namespaces[idem.ContainerID]
+			if !exists {
+				// 索引指向已清除命名空间时视同墓碑，防止重试意外复活。
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			return ApplyResult{Namespace: domain.CloneNamespaceRecord(existing), Replayed: true}, walRecord{}, true, nil
+		}
+	}
+
+	// 创建入口拒绝覆盖已存在命名空间，防止并发创建或不同幂等键静默重置配额或 Deleting 标记。
+	if _, exists := e.namespaces[next.Name]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace %q already exists", ErrDuplicateName, next.Name)
 	}
 
 	now := cmd.Now.UTC()
@@ -1437,6 +1473,15 @@ func (e *StateEngine) prepareUpsertNamespace(seq uint64, cmd Command) (ApplyResu
 		Seq:       seq,
 		Type:      walOpUpsertNamespace,
 		Namespace: ptrNamespace(domain.CloneNamespaceRecord(next)),
+	}
+	if scopedKey != "" {
+		walRec.Idempotencies = []domain.IdempotencyRecord{{
+			Key:         scopedKey,
+			SpecHash:    cmd.SpecHash,
+			ContainerID: next.Name,
+			Deleted:     false,
+			CreatedAt:   now,
+		}}
 	}
 	return ApplyResult{Namespace: domain.CloneNamespaceRecord(next)}, walRec, false, nil
 }
@@ -1506,7 +1551,7 @@ func (e *StateEngine) prepareFinalizeDeleteNamespace(seq uint64, cmd Command) (A
 			ErrNamespaceNotEmpty, name, remainContainers, remainDeployments)
 	}
 
-	// 按排序 ID 收集本命名空间内残留的局部角色与绑定一并清理，保持 WAL 在多副本间字节一致。
+	// 按排序 ID 收集本命名空间内残留的局部角色、绑定及 "ns::" 创建幂等键墓碑，保持 WAL 在多副本间字节一致。
 	var delRoleIDs []string
 	for id, r := range e.roles {
 		if !r.IsClusterRole && domain.NormalizeNamespace(r.Namespace) == name {
@@ -1523,12 +1568,24 @@ func (e *StateEngine) prepareFinalizeDeleteNamespace(seq uint64, cmd Command) (A
 	}
 	sort.Strings(delBindingIDs)
 
+	var tombstones []domain.IdempotencyRecord
+	for k, idem := range e.idempotency {
+		if !idem.Deleted && strings.HasPrefix(k, namespaceMetaIdempotencyPrefix) && idem.ContainerID == name {
+			idem.Deleted = true
+			tombstones = append(tombstones, idem)
+		}
+	}
+	sort.Slice(tombstones, func(i, j int) bool {
+		return tombstones[i].Key < tombstones[j].Key
+	})
+
 	walRec := walRecord{
 		Seq:                  seq,
 		Type:                 walOpDeleteNamespace,
 		DeleteNamespaceName:  name,
 		DeleteRoleIDs:        delRoleIDs,
 		DeleteRoleBindingIDs: delBindingIDs,
+		Idempotencies:        tombstones,
 	}
 	return ApplyResult{Namespace: domain.CloneNamespaceRecord(oldNS)}, walRec, false, nil
 }
@@ -1572,6 +1629,11 @@ func (e *StateEngine) prepareApplyRole(seq uint64, cmd Command) (ApplyResult, wa
 	} else if hasKey {
 		existing = e.roles[keyID]
 		found = true
+	}
+	// 原子 CAS 校验：ExpectedVersion > 0 时要求目标存在且版本严格一致，
+	// 防止并发删除后更新静默按 Version=1 复活角色或 Raft 切主期间绕过控制面预校验。
+	if cmd.ExpectedVersion > 0 && (!found || existing.Version != cmd.ExpectedVersion) {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: role %q", ErrVersionConflict, next.Name)
 	}
 
 	now := cmd.Now.UTC()
@@ -1658,6 +1720,11 @@ func (e *StateEngine) prepareApplyRoleBinding(seq uint64, cmd Command) (ApplyRes
 	} else if hasKey {
 		existing = e.roleBindings[keyID]
 		found = true
+	}
+	// 原子 CAS 校验：ExpectedVersion > 0 时要求目标存在且版本严格一致，
+	// 防止并发删除后更新静默按 Version=1 复活绑定或 Raft 切主期间绕过控制面预校验。
+	if cmd.ExpectedVersion > 0 && (!found || existing.Version != cmd.ExpectedVersion) {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: role binding %q", ErrVersionConflict, next.Name)
 	}
 
 	now := cmd.Now.UTC()
@@ -2030,6 +2097,61 @@ func idempotencyKeyInScope(key, ns string, isDeployment bool) bool {
 		return strings.HasPrefix(key, depPrefix)
 	}
 	return strings.HasPrefix(key, ctrPrefix) && !strings.HasPrefix(key, depPrefix)
+}
+
+// saturatingAddInt64 执行防溢出饱和加法，避免多个超大容器累计资源回绕为负数而绕过配额校验。
+func saturatingAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func saturatingAddResourceSpec(a, b domain.ResourceSpec) domain.ResourceSpec {
+	return domain.ResourceSpec{
+		CPUMillis: saturatingAddInt64(a.CPUMillis, b.CPUMillis),
+		MemoryMB:  saturatingAddInt64(a.MemoryMB, b.MemoryMB),
+		DiskMB:    saturatingAddInt64(a.DiskMB, b.DiskMB),
+	}
+}
+
+// computeNamespaceCreateHash 计算命名空间创建规格的确定性 SHA256 哈希，
+// 显式按字典序排序 Labels 键并将空 map 与 nil 视为等价，确保幂等重试跨副本一致。
+func computeNamespaceCreateHash(ns domain.NamespaceRecord) (string, error) {
+	type labelKV struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	}
+	var labels []labelKV
+	if len(ns.Labels) > 0 {
+		keys := make([]string, 0, len(ns.Labels))
+		for k := range ns.Labels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		labels = make([]labelKV, len(keys))
+		for i, k := range keys {
+			labels[i] = labelKV{Key: k, Value: ns.Labels[k]}
+		}
+	}
+	payload := struct {
+		Name      string                    `json:"name"`
+		Labels    []labelKV                 `json:"labels,omitempty"`
+		HardQuota *domain.ResourceQuotaSpec `json:"hard_quota,omitempty"`
+	}{
+		Name:      ns.Name,
+		Labels:    labels,
+		HardQuota: ns.HardQuota,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal namespace hash payload: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // exceedsResourceQuota 以防溢出减法校验新增容器资源是否突破硬配额；quota 维度为 0 表示不限制。

@@ -212,8 +212,10 @@ func validateExplicitNamespace(raw string) (string, error) {
 	return ns, nil
 }
 
-// resolveAuthorizedContainer 先校验显式命名空间（如传入）再查记录并校验实际归属命名空间，
-// 确保越权调用方无论是否猜中或伪造 Namespace 参数始终收到 PermissionDenied 而非 NotFound。
+// resolveAuthorizedContainer 校验容器访问权限：
+//   - 显式传入 reqNS 时先对调用方指定的命名空间鉴权；获授权后仅匹配该命名空间内记录，
+//     不存在或归属他租户均统一返回相同的 NotFound 文案（零存在性预言机，防跨租户 ID 枚举）；
+//   - 未传 reqNS 时按记录真实归属命名空间鉴权（未命中按 default 鉴权），越权统一返回 PermissionDenied。
 func (s *Server) resolveAuthorizedContainer(ctx context.Context, verb, resource, reqNS, ctrID string) (domain.ContainerRecord, error) {
 	explicitNS := ""
 	if reqNS != "" {
@@ -229,8 +231,12 @@ func (s *Server) resolveAuthorizedContainer(ctx context.Context, verb, resource,
 	c, err := s.store.GetContainer(ctrID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
+			if explicitNS != "" {
+				// 与跨命名空间命中返回完全相同的 NotFound 文案，避免通过错误文本区分 ID 是否存在。
+				return domain.ContainerRecord{}, status.Errorf(codes.NotFound, "container %s not found in namespace %s", ctrID, explicitNS)
+			}
 			// 未指定命名空间时仍按 default 鉴权，防止无权限调用方通过 NotFound 探测容器 ID 是否存在。
-			if explicitNS == "" && s.cfg.RBAC.Enabled {
+			if s.cfg.RBAC.Enabled {
 				if _, authErr := s.authorizeRequest(ctx, verb, resource, domain.DefaultNamespace, ctrID); authErr != nil {
 					return domain.ContainerRecord{}, authErr
 				}
@@ -240,18 +246,23 @@ func (s *Server) resolveAuthorizedContainer(ctx context.Context, verb, resource,
 		return domain.ContainerRecord{}, status.Errorf(codes.Internal, "get container %s: %v", ctrID, err)
 	}
 	actualNS := domain.NormalizeNamespace(c.Namespace)
+	if explicitNS != "" {
+		// 零存在性预言机：已在显式命名空间获授权时不再对真实归属命名空间做二次鉴权。
+		if actualNS != explicitNS {
+			return domain.ContainerRecord{}, status.Errorf(codes.NotFound, "container %s not found in namespace %s", ctrID, explicitNS)
+		}
+		return c, nil
+	}
 	if _, err := s.authorizeRequest(ctx, verb, resource, actualNS, c.ID); err != nil {
 		return domain.ContainerRecord{}, err
-	}
-	if explicitNS != "" && actualNS != explicitNS {
-		return domain.ContainerRecord{}, status.Errorf(codes.NotFound, "container %s not found in namespace %s", ctrID, explicitNS)
 	}
 	return c, nil
 }
 
 // resolveAuthorizedDeployment 解析并鉴权目标 Deployment：
-// 显式指定 reqNS 时优先调用 GetDeploymentInNamespace，避免其他命名空间（如 default）同名 Deployment 误抢名称解析；
-// 若命名空间内未命中但全局存在精确 ID 匹配，则必须先对真实归属命名空间鉴权，越权返回 PermissionDenied。
+//   - 显式指定 reqNS 时仅调用 GetDeploymentInNamespace，未命中直接返回 NotFound（不再回退全局 ID 查询），
+//     防止已获授权的租户借由 PermissionDenied/NotFound 差异枚举他租户 Deployment ID；
+//   - 未传 reqNS 时按真实归属命名空间鉴权（未命中按 default 鉴权），越权统一返回 PermissionDenied。
 func (s *Server) resolveAuthorizedDeployment(ctx context.Context, verb, reqNS, idOrName string) (domain.DeploymentRecord, error) {
 	if reqNS != "" {
 		explicitNS, err := validateExplicitNamespace(reqNS)
@@ -268,15 +279,7 @@ func (s *Server) resolveAuthorizedDeployment(ctx context.Context, verb, reqNS, i
 		if !errors.Is(err, store.ErrNotFound) {
 			return domain.DeploymentRecord{}, status.Errorf(codes.Internal, "get deployment %s: %v", idOrName, err)
 		}
-		// 仅在存在跨命名空间精确 ID 命中时做二次鉴权，避免同名 default 回退索引误拦合法的 NotFound。
-		if other, otherErr := s.store.GetDeployment(idOrName); otherErr == nil && other.ID == idOrName {
-			otherNS := domain.NormalizeNamespace(other.Namespace)
-			if _, authErr := s.authorizeRequest(ctx, verb, domain.ResourceDeployments, otherNS, other.ID); authErr != nil {
-				return domain.DeploymentRecord{}, authErr
-			}
-			return domain.DeploymentRecord{}, status.Errorf(codes.NotFound, "deployment %s not found in namespace %s", idOrName, explicitNS)
-		}
-		return domain.DeploymentRecord{}, status.Errorf(codes.NotFound, "deployment %s not found", idOrName)
+		return domain.DeploymentRecord{}, status.Errorf(codes.NotFound, "deployment %s not found in namespace %s", idOrName, explicitNS)
 	}
 
 	dep, err := s.store.GetDeployment(idOrName)
@@ -389,10 +392,8 @@ func (s *Server) SnapshotNamespaces() []domain.NamespaceRecord {
 	return s.store.ListNamespaces()
 }
 
-// CreateNamespace 创建多租户命名空间及可选硬配额。
-// 限制说明：store.Backend 当前未持久化命名空间幂等键，本层显式排除预置 default 命名空间（确保其始终返回 AlreadyExists），
-// 非 default 命名空间在携带非空 IdempotencyKey 且命中 ErrDuplicateName 时仅按 !Deleting 与 Labels/HardQuota 一致性判定有限重放；
-// 不同非空 IdempotencyKey 创建同配已存在非 default 命名空间仍会被视为重放，且删除后用原 key 重试会重新创建而非触发墓碑拒绝。
+// CreateNamespace 创建多租户命名空间及可选硬配额；
+// 幂等语义由存储层 "ns::<key>" 持久化与删除墓碑保证（同键同参重放、同键异参 AlreadyExists、删后同键重试 FailedPrecondition）。
 func (s *Server) CreateNamespace(ctx context.Context, req *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error) {
 	if err := s.requireLeader(ctx); err != nil {
 		return nil, err
@@ -415,21 +416,16 @@ func (s *Server) CreateNamespace(ctx context.Context, req *apiv1.CreateNamespace
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	created, err := s.store.CreateNamespace(nsRec)
+	created, replayed, err := s.store.CreateNamespace(nsRec, req.IdempotencyKey)
 	if err != nil {
 		if errors.Is(err, store.ErrCompactFailed) {
 			log.Printf("controlplane: auto compact failed after create namespace %s: %v", created.Name, err)
-		} else if errors.Is(err, store.ErrDuplicateName) && req.IdempotencyKey != "" && req.Name != domain.DefaultNamespace {
-			if existing, getErr := s.store.GetNamespace(req.Name); getErr == nil &&
-				!existing.Deleting &&
-				stringMapsEqual(existing.Labels, nsRec.Labels) &&
-				quotaPtrEqual(existing.HardQuota, nsRec.HardQuota) {
-				return &apiv1.NamespaceResp{Namespace: existing, Replayed: true}, nil
-			}
-			return nil, status.Error(codes.AlreadyExists, err.Error())
 		} else {
-			return nil, s.mapMutationErr(ctx, err, "create namespace", req.Name)
+			return nil, s.mapRBACErr(ctx, err, "create namespace", req.Name)
 		}
+	}
+	if replayed {
+		return &apiv1.NamespaceResp{Namespace: created, Replayed: true}, nil
 	}
 	s.emitEvent(domain.EventRecord{
 		Type:         domain.EventNormal,
@@ -610,7 +606,7 @@ func (s *Server) DeleteNamespace(ctx context.Context, req *apiv1.DeleteNamespace
 
 // ApplyRole 幂等创建或更新 Role/ClusterRole。
 // ID 留空时由 StateEngine 确定性生成跨 Raft 副本一致的主键（crole:/role:），保证重复提交幂等更新；
-// 持 rbacMu 串行化以使 ExpectedVersion 预校验在单 Leader 内无竞态（store.Backend 当前无原子 CAS 参数）。
+// 持 rbacMu 串行化跨作用域存在性鉴权，ExpectedVersion CAS 由 StateEngine 原子校验以消除切主或并发删除竞态。
 func (s *Server) ApplyRole(ctx context.Context, req *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error) {
 	if err := s.requireLeader(ctx); err != nil {
 		return nil, err
@@ -644,7 +640,7 @@ func (s *Server) ApplyRole(ctx context.Context, req *apiv1.ApplyRoleReq) (*apiv1
 			if !existing.IsClusterRole {
 				existingNS = domain.NormalizeNamespace(existing.Namespace)
 			}
-			// 若传入 ID 指向其他作用域的角色，先对真实归属作用域鉴权以防跨租户探测。
+			// 若传入 ID 指向其他作用域的角色，先对真实归属作用域鉴权以防跨租户覆盖写。
 			if existingNS != authNS || existing.IsClusterRole != role.IsClusterRole {
 				if _, d, authErr := s.checkAuthorized(ctx, verb, domain.ResourceRoles, existingNS, existing.ID); authErr != nil {
 					denied = d
@@ -659,14 +655,9 @@ func (s *Server) ApplyRole(ctx context.Context, req *apiv1.ApplyRoleReq) (*apiv1
 		if err := domain.ValidateRoleRecord(role); err != nil {
 			return status.Error(codes.InvalidArgument, err.Error())
 		}
-		if req.ExpectedVersion > 0 {
-			if !exists || existing.Version != req.ExpectedVersion {
-				return status.Errorf(codes.Aborted, "apply role %s: %v", role.Name, store.ErrVersionConflict)
-			}
-		}
 
 		var applyErr error
-		applied, applyErr = s.store.ApplyRole(role)
+		applied, applyErr = s.store.ApplyRole(role, req.ExpectedVersion)
 		if applyErr != nil {
 			if errors.Is(applyErr, store.ErrCompactFailed) {
 				log.Printf("controlplane: auto compact failed after apply role %s: %v", applied.ID, applyErr)
@@ -685,7 +676,9 @@ func (s *Server) ApplyRole(ctx context.Context, req *apiv1.ApplyRoleReq) (*apiv1
 	return &apiv1.RoleResp{Role: applied}, nil
 }
 
-// GetRole 查询指定 Role 或 ClusterRole；跨作用域传入他人 ID 时先对真实作用域鉴权返回 PermissionDenied。
+// GetRole 查询指定 Role 或 ClusterRole：
+// 显式命名空间作用域内越界 ID 统一返回与未命中相同的 NotFound（零存在性预言机）；
+// ClusterRole 作用域（IsClusterRole=true）保留真实作用域二次鉴权。
 func (s *Server) GetRole(ctx context.Context, req *apiv1.GetRoleReq) (*apiv1.RoleResp, error) {
 	if err := s.requireLeaderRead(ctx); err != nil {
 		return nil, err
@@ -707,6 +700,9 @@ func (s *Server) GetRole(ctx context.Context, req *apiv1.GetRoleReq) (*apiv1.Rol
 	r, err := s.store.GetRole(req.ID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
+			if !req.IsClusterRole {
+				return nil, status.Errorf(codes.NotFound, "role %s not found in requested scope", req.ID)
+			}
 			return nil, status.Errorf(codes.NotFound, "role %s not found", req.ID)
 		}
 		return nil, status.Errorf(codes.Internal, "get role %s: %v", req.ID, err)
@@ -716,6 +712,9 @@ func (s *Server) GetRole(ctx context.Context, req *apiv1.GetRoleReq) (*apiv1.Rol
 		actualNS = domain.NormalizeNamespace(r.Namespace)
 	}
 	if r.IsClusterRole != req.IsClusterRole || actualNS != authNS {
+		if !req.IsClusterRole {
+			return nil, status.Errorf(codes.NotFound, "role %s not found in requested scope", req.ID)
+		}
 		if _, authErr := s.authorizeRequest(ctx, domain.VerbGet, domain.ResourceRoles, actualNS, r.ID); authErr != nil {
 			return nil, authErr
 		}
@@ -795,7 +794,8 @@ func (s *Server) ListRoles(ctx context.Context, req *apiv1.ListRolesReq) (*apiv1
 	return &apiv1.ListRolesResp{Roles: out}, nil
 }
 
-// DeleteRole 删除指定 Role 或 ClusterRole。
+// DeleteRole 删除指定 Role 或 ClusterRole；持 rbacMu 串行化存在性校验与删除，并在释放锁后再写入审计事件。
+// 显式命名空间作用域内越界 ID 统一返回与未命中相同的 NotFound（零存在性预言机）。
 func (s *Server) DeleteRole(ctx context.Context, req *apiv1.DeleteRoleReq) (*apiv1.AckResp, error) {
 	if err := s.requireLeader(ctx); err != nil {
 		return nil, err
@@ -811,38 +811,60 @@ func (s *Server) DeleteRole(ctx context.Context, req *apiv1.DeleteRoleReq) (*api
 			return nil, err
 		}
 	}
-	if _, err := s.authorizeRequest(ctx, domain.VerbDelete, domain.ResourceRoles, authNS, req.ID); err != nil {
-		return nil, err
+
+	var denied *rbacDeniedInfo
+	err := func() error {
+		s.rbacMu.Lock()
+		defer s.rbacMu.Unlock()
+
+		if _, d, authErr := s.checkAuthorized(ctx, domain.VerbDelete, domain.ResourceRoles, authNS, req.ID); authErr != nil {
+			denied = d
+			return authErr
+		}
+		r, err := s.store.GetRole(req.ID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				if !req.IsClusterRole {
+					return status.Errorf(codes.NotFound, "role %s not found in requested scope", req.ID)
+				}
+				return status.Errorf(codes.NotFound, "role %s not found", req.ID)
+			}
+			return status.Errorf(codes.Internal, "get role %s: %v", req.ID, err)
+		}
+		actualNS := "*"
+		if !r.IsClusterRole {
+			actualNS = domain.NormalizeNamespace(r.Namespace)
+		}
+		if r.IsClusterRole != req.IsClusterRole || actualNS != authNS {
+			if !req.IsClusterRole {
+				return status.Errorf(codes.NotFound, "role %s not found in requested scope", req.ID)
+			}
+			if _, d, authErr := s.checkAuthorized(ctx, domain.VerbDelete, domain.ResourceRoles, actualNS, r.ID); authErr != nil {
+				denied = d
+				return authErr
+			}
+			return status.Errorf(codes.NotFound, "role %s not found in requested scope", req.ID)
+		}
+		if err := s.store.DeleteRole(r.ID); err != nil {
+			if errors.Is(err, store.ErrCompactFailed) {
+				log.Printf("controlplane: auto compact failed after delete role %s: %v", r.ID, err)
+			} else {
+				return s.mapMutationErr(ctx, err, "delete role", req.ID)
+			}
+		}
+		return nil
+	}()
+	if denied != nil {
+		s.emitRBACDenied(denied.principal, denied.verb, denied.resource, denied.namespace, denied.resourceName, denied.reason)
 	}
-	r, err := s.store.GetRole(req.ID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, status.Errorf(codes.NotFound, "role %s not found", req.ID)
-		}
-		return nil, status.Errorf(codes.Internal, "get role %s: %v", req.ID, err)
-	}
-	actualNS := "*"
-	if !r.IsClusterRole {
-		actualNS = domain.NormalizeNamespace(r.Namespace)
-	}
-	if r.IsClusterRole != req.IsClusterRole || actualNS != authNS {
-		if _, authErr := s.authorizeRequest(ctx, domain.VerbDelete, domain.ResourceRoles, actualNS, r.ID); authErr != nil {
-			return nil, authErr
-		}
-		return nil, status.Errorf(codes.NotFound, "role %s not found in requested scope", req.ID)
-	}
-	if err := s.store.DeleteRole(r.ID); err != nil {
-		if errors.Is(err, store.ErrCompactFailed) {
-			log.Printf("controlplane: auto compact failed after delete role %s: %v", r.ID, err)
-		} else {
-			return nil, s.mapMutationErr(ctx, err, "delete role", req.ID)
-		}
+		return nil, err
 	}
 	return &apiv1.AckResp{Accepted: true, Message: "deleted"}, nil
 }
 
 // ApplyRoleBinding 幂等创建或更新 RoleBinding/ClusterRoleBinding。
-// 持 rbacMu 串行化以保证 ExpectedVersion 预校验在单 Leader 内原子生效。
+// 持 rbacMu 串行化跨作用域存在性鉴权，ExpectedVersion CAS 由 StateEngine 原子校验以消除切主或并发删除竞态。
 func (s *Server) ApplyRoleBinding(ctx context.Context, req *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error) {
 	if err := s.requireLeader(ctx); err != nil {
 		return nil, err
@@ -890,14 +912,9 @@ func (s *Server) ApplyRoleBinding(ctx context.Context, req *apiv1.ApplyRoleBindi
 		if err := domain.ValidateRoleBindingRecord(rb); err != nil {
 			return status.Error(codes.InvalidArgument, err.Error())
 		}
-		if req.ExpectedVersion > 0 {
-			if !exists || existing.Version != req.ExpectedVersion {
-				return status.Errorf(codes.Aborted, "apply role binding %s: %v", rb.Name, store.ErrVersionConflict)
-			}
-		}
 
 		var applyErr error
-		applied, applyErr = s.store.ApplyRoleBinding(rb)
+		applied, applyErr = s.store.ApplyRoleBinding(rb, req.ExpectedVersion)
 		if applyErr != nil {
 			if errors.Is(applyErr, store.ErrCompactFailed) {
 				log.Printf("controlplane: auto compact failed after apply role binding %s: %v", applied.ID, applyErr)
@@ -916,7 +933,9 @@ func (s *Server) ApplyRoleBinding(ctx context.Context, req *apiv1.ApplyRoleBindi
 	return &apiv1.RoleBindingResp{RoleBinding: applied}, nil
 }
 
-// GetRoleBinding 查询指定 RoleBinding 或 ClusterRoleBinding。
+// GetRoleBinding 查询指定 RoleBinding 或 ClusterRoleBinding：
+// 显式命名空间作用域内越界 ID 统一返回与未命中相同的 NotFound（零存在性预言机）；
+// ClusterRoleBinding 作用域（IsClusterBinding=true）保留真实作用域二次鉴权。
 func (s *Server) GetRoleBinding(ctx context.Context, req *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error) {
 	if err := s.requireLeaderRead(ctx); err != nil {
 		return nil, err
@@ -938,6 +957,9 @@ func (s *Server) GetRoleBinding(ctx context.Context, req *apiv1.GetRoleBindingRe
 	rb, err := s.store.GetRoleBinding(req.ID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
+			if !req.IsClusterBinding {
+				return nil, status.Errorf(codes.NotFound, "role binding %s not found in requested scope", req.ID)
+			}
 			return nil, status.Errorf(codes.NotFound, "role binding %s not found", req.ID)
 		}
 		return nil, status.Errorf(codes.Internal, "get role binding %s: %v", req.ID, err)
@@ -947,6 +969,9 @@ func (s *Server) GetRoleBinding(ctx context.Context, req *apiv1.GetRoleBindingRe
 		actualNS = domain.NormalizeNamespace(rb.Namespace)
 	}
 	if rb.IsClusterBinding != req.IsClusterBinding || actualNS != authNS {
+		if !req.IsClusterBinding {
+			return nil, status.Errorf(codes.NotFound, "role binding %s not found in requested scope", req.ID)
+		}
 		if _, authErr := s.authorizeRequest(ctx, domain.VerbGet, domain.ResourceRoleBindings, actualNS, rb.ID); authErr != nil {
 			return nil, authErr
 		}
@@ -1026,7 +1051,8 @@ func (s *Server) ListRoleBindings(ctx context.Context, req *apiv1.ListRoleBindin
 	return &apiv1.ListRoleBindingsResp{RoleBindings: out}, nil
 }
 
-// DeleteRoleBinding 删除指定 RoleBinding 或 ClusterRoleBinding。
+// DeleteRoleBinding 删除指定 RoleBinding 或 ClusterRoleBinding；持 rbacMu 串行化存在性校验与删除，并在释放锁后再写入审计事件。
+// 显式命名空间作用域内越界 ID 统一返回与未命中相同的 NotFound（零存在性预言机）。
 func (s *Server) DeleteRoleBinding(ctx context.Context, req *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error) {
 	if err := s.requireLeader(ctx); err != nil {
 		return nil, err
@@ -1042,32 +1068,54 @@ func (s *Server) DeleteRoleBinding(ctx context.Context, req *apiv1.DeleteRoleBin
 			return nil, err
 		}
 	}
-	if _, err := s.authorizeRequest(ctx, domain.VerbDelete, domain.ResourceRoleBindings, authNS, req.ID); err != nil {
-		return nil, err
+
+	var denied *rbacDeniedInfo
+	err := func() error {
+		s.rbacMu.Lock()
+		defer s.rbacMu.Unlock()
+
+		if _, d, authErr := s.checkAuthorized(ctx, domain.VerbDelete, domain.ResourceRoleBindings, authNS, req.ID); authErr != nil {
+			denied = d
+			return authErr
+		}
+		rb, err := s.store.GetRoleBinding(req.ID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				if !req.IsClusterBinding {
+					return status.Errorf(codes.NotFound, "role binding %s not found in requested scope", req.ID)
+				}
+				return status.Errorf(codes.NotFound, "role binding %s not found", req.ID)
+			}
+			return status.Errorf(codes.Internal, "get role binding %s: %v", req.ID, err)
+		}
+		actualNS := "*"
+		if !rb.IsClusterBinding {
+			actualNS = domain.NormalizeNamespace(rb.Namespace)
+		}
+		if rb.IsClusterBinding != req.IsClusterBinding || actualNS != authNS {
+			if !req.IsClusterBinding {
+				return status.Errorf(codes.NotFound, "role binding %s not found in requested scope", req.ID)
+			}
+			if _, d, authErr := s.checkAuthorized(ctx, domain.VerbDelete, domain.ResourceRoleBindings, actualNS, rb.ID); authErr != nil {
+				denied = d
+				return authErr
+			}
+			return status.Errorf(codes.NotFound, "role binding %s not found in requested scope", req.ID)
+		}
+		if err := s.store.DeleteRoleBinding(rb.ID); err != nil {
+			if errors.Is(err, store.ErrCompactFailed) {
+				log.Printf("controlplane: auto compact failed after delete role binding %s: %v", rb.ID, err)
+			} else {
+				return s.mapMutationErr(ctx, err, "delete role binding", req.ID)
+			}
+		}
+		return nil
+	}()
+	if denied != nil {
+		s.emitRBACDenied(denied.principal, denied.verb, denied.resource, denied.namespace, denied.resourceName, denied.reason)
 	}
-	rb, err := s.store.GetRoleBinding(req.ID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, status.Errorf(codes.NotFound, "role binding %s not found", req.ID)
-		}
-		return nil, status.Errorf(codes.Internal, "get role binding %s: %v", req.ID, err)
-	}
-	actualNS := "*"
-	if !rb.IsClusterBinding {
-		actualNS = domain.NormalizeNamespace(rb.Namespace)
-	}
-	if rb.IsClusterBinding != req.IsClusterBinding || actualNS != authNS {
-		if _, authErr := s.authorizeRequest(ctx, domain.VerbDelete, domain.ResourceRoleBindings, actualNS, rb.ID); authErr != nil {
-			return nil, authErr
-		}
-		return nil, status.Errorf(codes.NotFound, "role binding %s not found in requested scope", req.ID)
-	}
-	if err := s.store.DeleteRoleBinding(rb.ID); err != nil {
-		if errors.Is(err, store.ErrCompactFailed) {
-			log.Printf("controlplane: auto compact failed after delete role binding %s: %v", rb.ID, err)
-		} else {
-			return nil, s.mapMutationErr(ctx, err, "delete role binding", req.ID)
-		}
+		return nil, err
 	}
 	return &apiv1.AckResp{Accepted: true, Message: "deleted"}, nil
 }
@@ -1166,6 +1214,12 @@ func (s *Server) updateNamespaceWithExpectedVersion(name string, expectedVersion
 func (s *Server) mapRBACErr(ctx context.Context, err error, action, target string) error {
 	msg := err.Error()
 	switch {
+	case errors.Is(err, store.ErrIdempotencyDeleted):
+		return status.Error(codes.FailedPrecondition, msg)
+	case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrDuplicateName):
+		return status.Error(codes.AlreadyExists, msg)
+	case errors.Is(err, store.ErrVersionConflict):
+		return status.Errorf(codes.Aborted, "%s %s: %v", action, target, err)
 	case strings.Contains(msg, "is deleting"):
 		return status.Error(codes.FailedPrecondition, msg)
 	case strings.Contains(msg, "immutable"):

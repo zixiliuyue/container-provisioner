@@ -245,6 +245,27 @@ func TestControlPlaneCrossTenantRBACDenied(t *testing.T) {
 	if err != nil || !nsAReplay.Replayed {
 		t.Fatalf("CreateNamespace team-a replay failed: resp=%v err=%v", nsAReplay, err)
 	}
+	// 同键异参必须返回 AlreadyExists（ErrIdempotencyConflict），不得静默重放。
+	_, err = adminClient.CreateNamespace(ctx, &apiv1.CreateNamespaceReq{
+		IdempotencyKey: "idem-team-a",
+		Name:           "team-a",
+		Labels:         map[string]string{"owner": "other"},
+		HardQuota:      &domain.ResourceQuotaSpec{CPUMillis: 2000, MemoryMB: 2048, MaxContainers: 3, MaxDeployments: 2},
+	})
+	assertGRPCCode(t, err, codes.AlreadyExists, "CreateNamespace team-a same key different params")
+	// 不同键同名（即使配置完全相同）必须返回 AlreadyExists，修复旧伪重放缺陷。
+	_, err = adminClient.CreateNamespace(ctx, &apiv1.CreateNamespaceReq{
+		IdempotencyKey: "idem-team-a-other",
+		Name:           "team-a",
+		Labels:         map[string]string{"owner": "alice"},
+		HardQuota:      &domain.ResourceQuotaSpec{CPUMillis: 2000, MemoryMB: 2048, MaxContainers: 3, MaxDeployments: 2},
+	})
+	assertGRPCCode(t, err, codes.AlreadyExists, "CreateNamespace team-a different key same params")
+	// 验证重放未产生重复 NamespaceCreated 事件。
+	nsEvs, err := adminClient.ListEvents(ctx, &apiv1.ListEventsReq{Namespace: "team-a", Reason: "NamespaceCreated"})
+	if err != nil || len(nsEvs.Events) != 1 {
+		t.Fatalf("expected exactly 1 NamespaceCreated event for team-a, got resp=%v err=%v", nsEvs, err)
+	}
 	if _, err := adminClient.CreateNamespace(ctx, &apiv1.CreateNamespaceReq{
 		Name:      "team-b",
 		HardQuota: &domain.ResourceQuotaSpec{MaxContainers: 4, MaxDeployments: 2},
@@ -542,9 +563,24 @@ func TestControlPlaneCrossTenantRBACDenied(t *testing.T) {
 	assertGRPCCode(t, err, codes.PermissionDenied, "alice CreateContainer team-b")
 	_, err = aliceClient.CreateDeployment(ctx, &apiv1.CreateDeploymentReq{Namespace: "team-b", Name: "evil", Replicas: 0, Template: aliceSpec})
 	assertGRPCCode(t, err, codes.PermissionDenied, "alice CreateDeployment team-b")
-	for _, ns := range []string{"", "team-a", "team-b"} {
-		_, err = aliceClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: bobCtrID, Namespace: ns})
-		assertGRPCCode(t, err, codes.PermissionDenied, "alice GetContainer bob ns="+ns)
+
+	// 零存在性预言机：alice 在已获授权的 team-a 显式作用域查询/流式/执行 bob 资源 ID 统一返回 NotFound
+	// （且与随机不存在 ID 的文案完全一致），而未传或传入未授权 team-b 仍返回 PermissionDenied。
+	_, missingCtrErr := aliceClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: "nonexistent-ctr-id", Namespace: "team-a"})
+	assertGRPCCode(t, missingCtrErr, codes.NotFound, "alice GetContainer nonexistent ns=team-a")
+	for _, tc := range []struct {
+		ns   string
+		want codes.Code
+	}{
+		{"", codes.PermissionDenied},
+		{"team-a", codes.NotFound},
+		{"team-b", codes.PermissionDenied},
+	} {
+		_, err = aliceClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: bobCtrID, Namespace: tc.ns})
+		assertGRPCCode(t, err, tc.want, "alice GetContainer bob ns="+tc.ns)
+		if tc.ns == "team-a" && strings.ReplaceAll(err.Error(), bobCtrID, "nonexistent-ctr-id") != missingCtrErr.Error() {
+			t.Fatalf("GetContainer oracle leak: cross=%q missing=%q", err.Error(), missingCtrErr.Error())
+		}
 	}
 	_, err = aliceClient.StopContainer(ctx, &apiv1.StopContainerReq{ID: bobCtrID})
 	assertGRPCCode(t, err, codes.PermissionDenied, "alice StopContainer bob")
@@ -553,34 +589,62 @@ func TestControlPlaneCrossTenantRBACDenied(t *testing.T) {
 	_, err = aliceClient.DeleteContainer(ctx, &apiv1.DeleteContainerReq{ID: bobCtrID})
 	assertGRPCCode(t, err, codes.PermissionDenied, "alice DeleteContainer bob")
 
-	badLogStream, err := aliceClient.StreamContainerLogs(ctx, &apiv1.StreamLogsReq{ContainerID: bobCtrID, Namespace: "team-a"})
-	if err == nil {
-		_, err = badLogStream.Recv()
+	for _, tc := range []struct {
+		ns   string
+		want codes.Code
+	}{
+		{"", codes.PermissionDenied},
+		{"team-a", codes.NotFound},
+		{"team-b", codes.PermissionDenied},
+	} {
+		badLogStream, err := aliceClient.StreamContainerLogs(ctx, &apiv1.StreamLogsReq{ContainerID: bobCtrID, Namespace: tc.ns})
+		if err == nil {
+			_, err = badLogStream.Recv()
+		}
+		assertGRPCCode(t, err, tc.want, "alice StreamContainerLogs bob ns="+tc.ns)
 	}
-	assertGRPCCode(t, err, codes.PermissionDenied, "alice StreamContainerLogs bob")
 
-	for _, ns := range []string{"", "team-a", "team-b"} {
+	for _, tc := range []struct {
+		ns   string
+		want codes.Code
+	}{
+		{"", codes.PermissionDenied},
+		{"team-a", codes.NotFound},
+		{"team-b", codes.PermissionDenied},
+	} {
 		badExec, err := aliceClient.ExecContainer(ctx)
 		if err != nil {
 			t.Fatalf("open bad exec stream: %v", err)
 		}
 		if sendErr := badExec.Send(&apiv1.ExecFrame{
-			Init:       &apiv1.ExecInit{ContainerID: bobCtrID, Namespace: ns, Command: []string{"id"}},
+			Init:       &apiv1.ExecInit{ContainerID: bobCtrID, Namespace: tc.ns, Command: []string{"id"}},
 			CloseStdin: true,
 		}); sendErr != nil && !errors.Is(sendErr, io.EOF) {
 			t.Fatalf("send bad exec init: %v", sendErr)
 		}
 		_, err = badExec.Recv()
-		assertGRPCCode(t, err, codes.PermissionDenied, "alice ExecContainer bob ns="+ns)
+		assertGRPCCode(t, err, tc.want, "alice ExecContainer bob ns="+tc.ns)
 	}
 	if agentStub.execCalls.Load() != execBeforeDenied || agentStub.logCalls.Load() != logsBeforeDenied {
 		t.Fatalf("unauthorized request reached agent! exec=%d->%d logs=%d->%d",
 			execBeforeDenied, agentStub.execCalls.Load(), logsBeforeDenied, agentStub.logCalls.Load())
 	}
 
-	for _, ns := range []string{"", "team-a", "team-b"} {
-		_, err = aliceClient.GetDeployment(ctx, &apiv1.GetDeploymentReq{ID: bobDepID, Namespace: ns})
-		assertGRPCCode(t, err, codes.PermissionDenied, "alice GetDeployment bob ns="+ns)
+	_, missingDepErr := aliceClient.GetDeployment(ctx, &apiv1.GetDeploymentReq{ID: "nonexistent-dep-id", Namespace: "team-a"})
+	assertGRPCCode(t, missingDepErr, codes.NotFound, "alice GetDeployment nonexistent ns=team-a")
+	for _, tc := range []struct {
+		ns   string
+		want codes.Code
+	}{
+		{"", codes.PermissionDenied},
+		{"team-a", codes.NotFound},
+		{"team-b", codes.PermissionDenied},
+	} {
+		_, err = aliceClient.GetDeployment(ctx, &apiv1.GetDeploymentReq{ID: bobDepID, Namespace: tc.ns})
+		assertGRPCCode(t, err, tc.want, "alice GetDeployment bob ns="+tc.ns)
+		if tc.ns == "team-a" && strings.ReplaceAll(err.Error(), bobDepID, "nonexistent-dep-id") != missingDepErr.Error() {
+			t.Fatalf("GetDeployment oracle leak: cross=%q missing=%q", err.Error(), missingDepErr.Error())
+		}
 	}
 	_, err = aliceClient.UpdateDeployment(ctx, &apiv1.UpdateDeploymentReq{ID: bobDepID, Template: aliceSpec})
 	assertGRPCCode(t, err, codes.PermissionDenied, "alice UpdateDeployment bob")
@@ -713,13 +777,13 @@ func TestControlPlaneCrossTenantRBACDenied(t *testing.T) {
 		t.Fatalf("expected throttled RBACDenied count=1 for repeated GetContainerStats(team-b), got %d", statsDeniedCount)
 	}
 
-	// 验证 DeleteNamespace 保护 default 与非空命名空间，并允许清理空命名空间。
+	// 验证 DeleteNamespace 保护 default 与非空命名空间，并允许清理空命名空间及墓碑化幂等键防复活。
 	_, err = adminClient.DeleteNamespace(ctx, &apiv1.DeleteNamespaceReq{Name: "default"})
 	assertGRPCCode(t, err, codes.FailedPrecondition, "DeleteNamespace default")
 	_, err = adminClient.DeleteNamespace(ctx, &apiv1.DeleteNamespaceReq{Name: "team-b"})
 	assertGRPCCode(t, err, codes.FailedPrecondition, "DeleteNamespace non-empty team-b")
 
-	if _, err := adminClient.CreateNamespace(ctx, &apiv1.CreateNamespaceReq{Name: "team-empty"}); err != nil {
+	if _, err := adminClient.CreateNamespace(ctx, &apiv1.CreateNamespaceReq{IdempotencyKey: "k-team-empty", Name: "team-empty"}); err != nil {
 		t.Fatalf("CreateNamespace team-empty: %v", err)
 	}
 	if _, err := adminClient.DeleteNamespace(ctx, &apiv1.DeleteNamespaceReq{Name: "team-empty"}); err != nil {
@@ -727,6 +791,13 @@ func TestControlPlaneCrossTenantRBACDenied(t *testing.T) {
 	}
 	_, err = adminClient.GetNamespace(ctx, &apiv1.GetNamespaceReq{Name: "team-empty"})
 	assertGRPCCode(t, err, codes.NotFound, "GetNamespace deleted team-empty")
+	_, err = adminClient.CreateNamespace(ctx, &apiv1.CreateNamespaceReq{IdempotencyKey: "k-team-empty", Name: "team-empty"})
+	assertGRPCCode(t, err, codes.FailedPrecondition, "CreateNamespace team-empty retry deleted key")
+	_, err = adminClient.GetNamespace(ctx, &apiv1.GetNamespaceReq{Name: "team-empty"})
+	assertGRPCCode(t, err, codes.NotFound, "GetNamespace team-empty must not resurrect")
+	if _, err := adminClient.CreateNamespace(ctx, &apiv1.CreateNamespaceReq{IdempotencyKey: "k-team-empty-new", Name: "team-empty"}); err != nil {
+		t.Fatalf("CreateNamespace team-empty with new key after delete failed: %v", err)
+	}
 
 	// 验证删除 Role 与 RoleBinding，以及 IncludeCluster 租户隔离。
 	aliceRoles, err := aliceClient.ListRoles(ctx, &apiv1.ListRolesReq{Namespace: "team-a", IncludeCluster: true})
@@ -1022,14 +1093,55 @@ func TestRBACRoleScopeIsolationEventsAndStreamPagination(t *testing.T) {
 	})
 	assertGRPCCode(t, err, codes.PermissionDenied, "ApplyRoleBinding cross-scope team-b ID")
 
+	// 零存在性预言机：在已获授权的 team-a 显式作用域查询/删除他人或集群 Role/RoleBinding 统一返回 NotFound，
+	// 且与随机不存在 ID 的文案完全一致；而 team-b / IsClusterRole / IsClusterBinding 及写入劫持仍返回 PermissionDenied。
+	_, missingRoleGetErr := roleAdminAClient.GetRole(ctx, &apiv1.GetRoleReq{ID: "nonexistent-role", Namespace: "team-a"})
+	assertGRPCCode(t, missingRoleGetErr, codes.NotFound, "GetRole nonexistent via team-a")
+	_, err = roleAdminAClient.GetRole(ctx, &apiv1.GetRoleReq{ID: teamBRoleResp.Role.ID, Namespace: "team-a"})
+	assertGRPCCode(t, err, codes.NotFound, "GetRole team-b ID via team-a")
+	if strings.ReplaceAll(err.Error(), teamBRoleResp.Role.ID, "nonexistent-role") != missingRoleGetErr.Error() {
+		t.Fatalf("GetRole oracle leak: cross=%q missing=%q", err.Error(), missingRoleGetErr.Error())
+	}
+	_, err = roleAdminAClient.GetRole(ctx, &apiv1.GetRoleReq{ID: clusterRoleResp.Role.ID, Namespace: "team-a"})
+	assertGRPCCode(t, err, codes.NotFound, "GetRole cluster ID via team-a")
+	_, err = roleAdminAClient.GetRole(ctx, &apiv1.GetRoleReq{ID: teamBRoleResp.Role.ID, Namespace: "team-b"})
+	assertGRPCCode(t, err, codes.PermissionDenied, "GetRole team-b")
+	_, err = roleAdminAClient.GetRole(ctx, &apiv1.GetRoleReq{ID: clusterRoleResp.Role.ID, IsClusterRole: true})
+	assertGRPCCode(t, err, codes.PermissionDenied, "GetRole cluster")
+
+	_, missingRoleDelErr := roleAdminAClient.DeleteRole(ctx, &apiv1.DeleteRoleReq{ID: "nonexistent-role", Namespace: "team-a"})
+	assertGRPCCode(t, missingRoleDelErr, codes.NotFound, "DeleteRole nonexistent via team-a")
 	_, err = roleAdminAClient.DeleteRole(ctx, &apiv1.DeleteRoleReq{ID: teamBRoleResp.Role.ID, Namespace: "team-a"})
-	assertGRPCCode(t, err, codes.PermissionDenied, "DeleteRole team-b ID via team-a")
+	assertGRPCCode(t, err, codes.NotFound, "DeleteRole team-b ID via team-a")
+	if strings.ReplaceAll(err.Error(), teamBRoleResp.Role.ID, "nonexistent-role") != missingRoleDelErr.Error() {
+		t.Fatalf("DeleteRole oracle leak: cross=%q missing=%q", err.Error(), missingRoleDelErr.Error())
+	}
 	_, err = roleAdminAClient.DeleteRole(ctx, &apiv1.DeleteRoleReq{ID: teamBRoleResp.Role.ID, Namespace: "team-b"})
 	assertGRPCCode(t, err, codes.PermissionDenied, "DeleteRole team-b")
 	_, err = roleAdminAClient.DeleteRole(ctx, &apiv1.DeleteRoleReq{ID: clusterRoleResp.Role.ID, IsClusterRole: true})
 	assertGRPCCode(t, err, codes.PermissionDenied, "DeleteRole cluster")
+
+	_, missingRBGetErr := roleAdminAClient.GetRoleBinding(ctx, &apiv1.GetRoleBindingReq{ID: "nonexistent-rb", Namespace: "team-a"})
+	assertGRPCCode(t, missingRBGetErr, codes.NotFound, "GetRoleBinding nonexistent via team-a")
+	_, err = roleAdminAClient.GetRoleBinding(ctx, &apiv1.GetRoleBindingReq{ID: teamBBindingResp.RoleBinding.ID, Namespace: "team-a"})
+	assertGRPCCode(t, err, codes.NotFound, "GetRoleBinding team-b ID via team-a")
+	if strings.ReplaceAll(err.Error(), teamBBindingResp.RoleBinding.ID, "nonexistent-rb") != missingRBGetErr.Error() {
+		t.Fatalf("GetRoleBinding oracle leak: cross=%q missing=%q", err.Error(), missingRBGetErr.Error())
+	}
+	_, err = roleAdminAClient.GetRoleBinding(ctx, &apiv1.GetRoleBindingReq{ID: clusterBindingResp.RoleBinding.ID, Namespace: "team-a"})
+	assertGRPCCode(t, err, codes.NotFound, "GetRoleBinding cluster ID via team-a")
+	_, err = roleAdminAClient.GetRoleBinding(ctx, &apiv1.GetRoleBindingReq{ID: teamBBindingResp.RoleBinding.ID, Namespace: "team-b"})
+	assertGRPCCode(t, err, codes.PermissionDenied, "GetRoleBinding team-b")
+	_, err = roleAdminAClient.GetRoleBinding(ctx, &apiv1.GetRoleBindingReq{ID: clusterBindingResp.RoleBinding.ID, IsClusterBinding: true})
+	assertGRPCCode(t, err, codes.PermissionDenied, "GetRoleBinding cluster")
+
+	_, missingRBDelErr := roleAdminAClient.DeleteRoleBinding(ctx, &apiv1.DeleteRoleBindingReq{ID: "nonexistent-rb", Namespace: "team-a"})
+	assertGRPCCode(t, missingRBDelErr, codes.NotFound, "DeleteRoleBinding nonexistent via team-a")
 	_, err = roleAdminAClient.DeleteRoleBinding(ctx, &apiv1.DeleteRoleBindingReq{ID: teamBBindingResp.RoleBinding.ID, Namespace: "team-a"})
-	assertGRPCCode(t, err, codes.PermissionDenied, "DeleteRoleBinding team-b ID via team-a")
+	assertGRPCCode(t, err, codes.NotFound, "DeleteRoleBinding team-b ID via team-a")
+	if strings.ReplaceAll(err.Error(), teamBBindingResp.RoleBinding.ID, "nonexistent-rb") != missingRBDelErr.Error() {
+		t.Fatalf("DeleteRoleBinding oracle leak: cross=%q missing=%q", err.Error(), missingRBDelErr.Error())
+	}
 	_, err = roleAdminAClient.DeleteRoleBinding(ctx, &apiv1.DeleteRoleBindingReq{ID: teamBBindingResp.RoleBinding.ID, Namespace: "team-b"})
 	assertGRPCCode(t, err, codes.PermissionDenied, "DeleteRoleBinding team-b")
 	_, err = roleAdminAClient.DeleteRoleBinding(ctx, &apiv1.DeleteRoleBindingReq{ID: clusterBindingResp.RoleBinding.ID, IsClusterBinding: true})

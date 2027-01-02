@@ -461,7 +461,12 @@ func Authorize(p Principal, roles []RoleRecord, bindings []RoleBindingRecord, ve
 	targetName := strings.TrimSpace(resourceName)
 
 	for _, b := range bindings {
-		if !b.IsClusterBinding {
+		if b.IsClusterBinding {
+			// 畸形集群绑定不应携带命名空间；fail-closed 跳过以免损坏数据绕过作用域边界。
+			if strings.TrimSpace(b.Namespace) != "" {
+				continue
+			}
+		} else {
 			// 集群通配命名空间 "*" 绝不允许被非 IsClusterBinding 绑定匹配，即便存在畸形 Namespace="*" 记录。
 			if targetNS == "*" || NormalizeNamespace(b.Namespace) != targetNS {
 				continue
@@ -577,6 +582,11 @@ func bindingMatchesPrincipal(b RoleBindingRecord, p Principal) bool {
 func bindingMatchesRole(b RoleBindingRecord, r RoleRecord) bool {
 	ref := strings.TrimSpace(b.RoleRef)
 	if ref == "" {
+		return false
+	}
+	// 畸形的集群级 Role 或 Binding 不应携带非空 Namespace，直接 fail-closed 拒绝匹配。
+	if (b.IsClusterBinding && strings.TrimSpace(b.Namespace) != "") ||
+		(r.IsClusterRole && strings.TrimSpace(r.Namespace) != "") {
 		return false
 	}
 	if b.RoleIsCluster != r.IsClusterRole || (b.IsClusterBinding && !r.IsClusterRole) {

@@ -25,16 +25,16 @@ type Backend interface {
 	GetDeploymentInNamespace(namespace, idOrName string) (domain.DeploymentRecord, error)
 	ListDeployments() []domain.DeploymentRecord
 	ListDeploymentsFiltered(filter DeploymentFilter) []domain.DeploymentRecord
-	CreateNamespace(ns domain.NamespaceRecord) (domain.NamespaceRecord, error)
+	CreateNamespace(ns domain.NamespaceRecord, idempotencyKey string) (domain.NamespaceRecord, bool, error)
 	UpdateNamespace(name string, expectedVersion uint64, mutate func(*domain.NamespaceRecord) error) (domain.NamespaceRecord, error)
 	FinalizeDeleteNamespace(name string, expectedVersion uint64) error
 	GetNamespace(name string) (domain.NamespaceRecord, error)
 	ListNamespaces() []domain.NamespaceRecord
-	ApplyRole(role domain.RoleRecord) (domain.RoleRecord, error)
+	ApplyRole(role domain.RoleRecord, expectedVersion uint64) (domain.RoleRecord, error)
 	DeleteRole(id string) error
 	GetRole(id string) (domain.RoleRecord, error)
 	ListRoles() []domain.RoleRecord
-	ApplyRoleBinding(binding domain.RoleBindingRecord) (domain.RoleBindingRecord, error)
+	ApplyRoleBinding(binding domain.RoleBindingRecord, expectedVersion uint64) (domain.RoleBindingRecord, error)
 	DeleteRoleBinding(id string) error
 	GetRoleBinding(id string) (domain.RoleBindingRecord, error)
 	ListRoleBindings() []domain.RoleBindingRecord

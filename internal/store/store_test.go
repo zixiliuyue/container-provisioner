@@ -1544,15 +1544,15 @@ func TestStoreLegacyNamespaceSnapshotMigration(t *testing.T) {
 		t.Fatalf("expected cluster event namespace kept empty, got %+v", evs)
 	}
 
-	// 新增命名空间、角色与绑定并压缩重开验证完整持久化。
-	if _, err := st.CreateNamespace(domain.NamespaceRecord{Name: "team-b"}); err != nil {
-		t.Fatalf("CreateNamespace team-b: %v", err)
+	// 新增命名空间（含幂等键）、角色与绑定并压缩重开验证完整持久化。
+	if _, replayed, err := st.CreateNamespace(domain.NamespaceRecord{Name: "team-b"}, "ns-team-b-k1"); err != nil || replayed {
+		t.Fatalf("CreateNamespace team-b: replayed=%v err=%v", replayed, err)
 	}
 	role, err := st.ApplyRole(domain.RoleRecord{
 		Namespace: "team-b",
 		Name:      "viewer",
 		Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"get", "list"}}},
-	})
+	}, 0)
 	if err != nil {
 		t.Fatalf("ApplyRole viewer: %v", err)
 	}
@@ -1561,9 +1561,16 @@ func TestStoreLegacyNamespaceSnapshotMigration(t *testing.T) {
 		Name:      "viewer-rb",
 		RoleRef:   "viewer",
 		Subjects:  []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "bob"}},
-	})
+	}, 0)
 	if err != nil {
 		t.Fatalf("ApplyRoleBinding viewer-rb: %v", err)
+	}
+	// 创建并删除临时命名空间，验证幂等墓碑在压缩重开后依然生效。
+	if _, _, err := st.CreateNamespace(domain.NamespaceRecord{Name: "team-temp"}, "ns-temp-k1"); err != nil {
+		t.Fatalf("CreateNamespace team-temp: %v", err)
+	}
+	if err := st.FinalizeDeleteNamespace("team-temp", 1); err != nil {
+		t.Fatalf("FinalizeDeleteNamespace team-temp: %v", err)
 	}
 	if err := st.Compact(); err != nil {
 		t.Fatalf("Compact: %v", err)
@@ -1579,6 +1586,12 @@ func TestStoreLegacyNamespaceSnapshotMigration(t *testing.T) {
 	defer st2.Close()
 	if _, err := st2.GetNamespace("team-b"); err != nil {
 		t.Fatalf("GetNamespace team-b after reopen: %v", err)
+	}
+	if _, replayed, err := st2.CreateNamespace(domain.NamespaceRecord{Name: "team-b"}, "ns-team-b-k1"); err != nil || !replayed {
+		t.Fatalf("CreateNamespace team-b replay after reopen failed: replayed=%v err=%v", replayed, err)
+	}
+	if _, _, err := st2.CreateNamespace(domain.NamespaceRecord{Name: "team-temp"}, "ns-temp-k1"); !errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected ErrIdempotencyDeleted for team-temp after reopen, got %v", err)
 	}
 	if gotR, err := st2.GetRole(role.ID); err != nil || gotR.Version != role.Version {
 		t.Fatalf("GetRole after reopen mismatch: %+v err=%v", gotR, err)

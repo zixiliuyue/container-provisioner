@@ -591,27 +591,41 @@ func (s *Store) ListDeploymentsFiltered(filter DeploymentFilter) []domain.Deploy
 	return s.engine.ListDeploymentsFiltered(filter)
 }
 
-// CreateNamespace 创建新的多租户命名空间记录；若名称已存在则返回 ErrDuplicateName。
-func (s *Store) CreateNamespace(ns domain.NamespaceRecord) (domain.NamespaceRecord, error) {
+// CreateNamespace 创建新的多租户命名空间记录并持久化可选幂等键；若名称已存在则返回 ErrDuplicateName。
+func (s *Store) CreateNamespace(ns domain.NamespaceRecord, idempotencyKey string) (domain.NamespaceRecord, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return domain.NamespaceRecord{}, errStoreClosed
+		return domain.NamespaceRecord{}, false, errStoreClosed
 	}
 
-	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
-		Op:        OpUpsertNamespace,
-		Now:       time.Now().UTC(),
-		Namespace: &ns,
+	var specHash string
+	if idempotencyKey != "" {
+		var err error
+		specHash, err = computeNamespaceCreateHash(ns)
+		if err != nil {
+			return domain.NamespaceRecord{}, false, err
+		}
+	}
+
+	res, walRec, noOp, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:             OpUpsertNamespace,
+		Now:            time.Now().UTC(),
+		Namespace:      &ns,
+		IdempotencyKey: idempotencyKey,
+		SpecHash:       specHash,
 	})
 	if err != nil {
-		return domain.NamespaceRecord{}, err
+		return domain.NamespaceRecord{}, false, err
+	}
+	if noOp {
+		return res.Namespace, res.Replayed, nil
 	}
 	compactErr, err := s.commitWAL(walRec)
 	if err != nil {
-		return domain.NamespaceRecord{}, err
+		return domain.NamespaceRecord{}, false, err
 	}
-	return res.Namespace, compactErr
+	return res.Namespace, false, compactErr
 }
 
 // UpdateNamespace 在 CAS 乐观锁保护下执行 mutate 回调并校验/持久化命名空间变更。
@@ -692,8 +706,9 @@ func (s *Store) ListNamespaces() []domain.NamespaceRecord {
 	return s.engine.ListNamespaces()
 }
 
-// ApplyRole 按 (isCluster, namespace, name) 或 ID 幂等创建/更新 Role 或 ClusterRole。
-func (s *Store) ApplyRole(role domain.RoleRecord) (domain.RoleRecord, error) {
+// ApplyRole 按 (isCluster, namespace, name) 或 ID 幂等创建/更新 Role 或 ClusterRole；
+// expectedVersion > 0 时在 StateEngine 内原子校验版本，防止并发删除后复活。
+func (s *Store) ApplyRole(role domain.RoleRecord, expectedVersion uint64) (domain.RoleRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -701,9 +716,10 @@ func (s *Store) ApplyRole(role domain.RoleRecord) (domain.RoleRecord, error) {
 	}
 
 	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
-		Op:   OpApplyRole,
-		Now:  time.Now().UTC(),
-		Role: &role,
+		Op:              OpApplyRole,
+		Now:             time.Now().UTC(),
+		Role:            &role,
+		ExpectedVersion: expectedVersion,
 	})
 	if err != nil {
 		return domain.RoleRecord{}, err
@@ -752,8 +768,9 @@ func (s *Store) ListRoles() []domain.RoleRecord {
 	return s.engine.ListRoles()
 }
 
-// ApplyRoleBinding 按 (isCluster, namespace, name) 或 ID 幂等创建/更新 RoleBinding 或 ClusterRoleBinding。
-func (s *Store) ApplyRoleBinding(binding domain.RoleBindingRecord) (domain.RoleBindingRecord, error) {
+// ApplyRoleBinding 按 (isCluster, namespace, name) 或 ID 幂等创建/更新 RoleBinding 或 ClusterRoleBinding；
+// expectedVersion > 0 时在 StateEngine 内原子校验版本，防止并发删除后复活。
+func (s *Store) ApplyRoleBinding(binding domain.RoleBindingRecord, expectedVersion uint64) (domain.RoleBindingRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -761,9 +778,10 @@ func (s *Store) ApplyRoleBinding(binding domain.RoleBindingRecord) (domain.RoleB
 	}
 
 	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
-		Op:          OpApplyRoleBinding,
-		Now:         time.Now().UTC(),
-		RoleBinding: &binding,
+		Op:              OpApplyRoleBinding,
+		Now:             time.Now().UTC(),
+		RoleBinding:     &binding,
+		ExpectedVersion: expectedVersion,
 	})
 	if err != nil {
 		return domain.RoleBindingRecord{}, err
