@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -126,38 +127,75 @@ func TestValidateBindSourceRejectsSymlinkAndSiblingPrefixBypass(t *testing.T) {
 func TestParseMountInfoTargetsUnder(t *testing.T) {
 	raw := strings.Join([]string{
 		"100 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw",
-		"101 100 8:2 / /mnt/data rw,relatime - ext4 /dev/sda2 rw",
-		"102 101 8:3 / /mnt/data/sub rw,relatime - ext4 /dev/sda3 rw",
+		"101 100 8:2 / /mnt/data rw,nosuid,nodev,noexec,relatime - ext4 /dev/sda2 rw",
+		"102 101 8:3 / /mnt/data/sub ro,nosuid,noatime,nodiratime - ext4 /dev/sda3 ro",
 		"103 102 8:4 / /mnt/data/sub/deep rw,relatime - ext4 /dev/sda4 rw",
-		// 重复挂载点（叠加挂载）应去重。
-		"104 102 8:5 / /mnt/data/sub/deep rw,relatime - ext4 /dev/sda5 rw",
+		// 重复挂载点（叠加挂载）应去重并保留顶层挂载（后出现行）的 VFS 标志。
+		"104 102 8:5 / /mnt/data/sub/deep rw,strictatime,sync,dirsync,mand - ext4 /dev/sda5 rw",
 		// 兄弟前缀不得误命中。
 		"105 100 8:6 / /mnt/data-evil/sub rw,relatime - ext4 /dev/sda6 rw",
-		// 八进制转义：\040 空格、\011 制表符、\012 换行、\134 反斜杠（\134040 应还原为字面 \040 而非空格）。
-		`106 101 0:50 / /mnt/data/dir\040with\011tab\012nl\134back rw - tmpfs tmpfs rw`,
+		// 八进制转义：\040 空格、\011 制表符、\012 换行、\134 反斜杠（\134040 应还原为字面 \040 而非空格），
+		// 且首位大于 '3' 的 \400 越界序列必须保持原样不发生 uint8 回绕。
+		`106 101 0:50 / /mnt/data/dir\040with\011tab\012nl\134back rw,nodev - tmpfs tmpfs rw`,
 		`107 101 0:51 / /mnt/data/lit\134040esc rw - tmpfs tmpfs rw`,
+		`108 101 0:52 / /mnt/data/bad\400oct rw - tmpfs tmpfs rw`,
 		"malformed short line",
 		"",
 	}, "\n")
 
-	got := parseMountInfoTargetsUnder(raw, "/mnt/data/")
-	want := []string{
-		"/mnt/data/sub/deep",
-		"/mnt/data/dir with\ttab\nnl\\back",
-		"/mnt/data/lit\\040esc",
-		"/mnt/data/sub",
+	parent, foundParent, got := parseMountInfoTargetsUnder(raw, "/mnt/data/")
+	if !foundParent {
+		t.Fatal("expected parent /mnt/data to be matched in mountinfo")
+	}
+	wantParentFlags := uintptr(syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC | syscall.MS_RELATIME)
+	if parent.target != "/mnt/data" || parent.flags != wantParentFlags {
+		t.Fatalf("parent = %+v, want target=/mnt/data flags=%#x", parent, wantParentFlags)
+	}
+
+	want := []mountInfoEntry{
+		{target: "/mnt/data/sub/deep", flags: syscall.MS_STRICTATIME | syscall.MS_SYNCHRONOUS | syscall.MS_DIRSYNC | syscall.MS_MANDLOCK},
+		{target: "/mnt/data/dir with\ttab\nnl\\back", flags: syscall.MS_NODEV},
+		{target: "/mnt/data/bad\\400oct", flags: 0},
+		{target: "/mnt/data/lit\\040esc", flags: 0},
+		{target: "/mnt/data/sub", flags: syscall.MS_NOSUID | syscall.MS_NOATIME | syscall.MS_NODIRATIME},
 	}
 	if len(got) != len(want) {
-		t.Fatalf("parseMountInfoTargetsUnder len=%d got=%q want=%q", len(got), got, want)
+		t.Fatalf("parseMountInfoTargetsUnder len=%d got=%+v want=%+v", len(got), got, want)
 	}
 	for i := range want {
 		if got[i] != want[i] {
-			t.Fatalf("parseMountInfoTargetsUnder[%d] = %q, want %q (all=%q)", i, got[i], want[i], got)
+			t.Fatalf("parseMountInfoTargetsUnder[%d] = %+v, want %+v (all=%+v)", i, got[i], want[i], got)
 		}
 	}
 
-	if none := parseMountInfoTargetsUnder(raw, "/mnt/nonexistent"); len(none) != 0 {
-		t.Fatalf("expected no child mounts under /mnt/nonexistent, got %q", none)
+	if _, found, none := parseMountInfoTargetsUnder(raw, "/mnt/nonexistent"); found || len(none) != 0 {
+		t.Fatalf("expected no match under /mnt/nonexistent, got found=%v subs=%+v", found, none)
+	}
+
+	// 验证经符号链接指向目标挂载点时，先 EvalSymlinks 再匹配 mountinfo 不会漏掉父子项及其 flags。
+	realBase := t.TempDir()
+	realTarget := filepath.Join(realBase, "real-data")
+	linkTarget := filepath.Join(realBase, "link-data")
+	if err := os.MkdirAll(realTarget, 0o755); err != nil {
+		t.Fatalf("mkdir realTarget: %v", err)
+	}
+	if err := os.Symlink(realTarget, linkTarget); err != nil {
+		t.Fatalf("symlink linkTarget: %v", err)
+	}
+	canonicalTarget, err := filepath.EvalSymlinks(linkTarget)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(linkTarget): %v", err)
+	}
+	symRaw := strings.Join([]string{
+		"200 1 8:1 / " + canonicalTarget + " rw,nosuid,noexec - ext4 /dev/sda1 rw",
+		"201 200 8:2 / " + canonicalTarget + "/child rw,nodev - ext4 /dev/sda2 rw",
+	}, "\n")
+	symParent, symFound, symSubs := parseMountInfoTargetsUnder(symRaw, canonicalTarget)
+	if !symFound || symParent.flags != uintptr(syscall.MS_NOSUID|syscall.MS_NOEXEC) {
+		t.Fatalf("symlink canonical parent mismatch: found=%v parent=%+v", symFound, symParent)
+	}
+	if len(symSubs) != 1 || symSubs[0].target != canonicalTarget+"/child" || symSubs[0].flags != syscall.MS_NODEV {
+		t.Fatalf("symlink canonical subs mismatch: %+v", symSubs)
 	}
 }
 

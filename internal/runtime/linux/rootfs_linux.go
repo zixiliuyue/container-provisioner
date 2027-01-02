@@ -243,18 +243,29 @@ func PivotRootAndMount(rootfsDir string, diskMB int64, mounts []PreparedMount, o
 			return fmt.Errorf("bind mount %s -> %s: %w", m.Source, target, err)
 		}
 		if m.ReadOnly {
-			// Linux mount(2) 对 MS_BIND|MS_REMOUNT|MS_RDONLY 会忽略 MS_REC，导致递归 bind 带进来的嵌套子挂载仍保持可写；
-			// 因此先对目标本身非递归 remount，再读取 /proc/self/mountinfo 按最深子挂载优先逐一 remount 为只读。
-			if err := syscall.Mount("", target, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, ""); err != nil {
-				return fmt.Errorf("remount %s read-only: %w", target, err)
+			// Linux mount(2) 对 MS_BIND|MS_REMOUNT|MS_RDONLY 会忽略 MS_REC，且会重置未显式传入的 per-mount VFS 标志
+			// （如 nosuid/nodev/noexec/noatime 等，在 userns 中甚至会因剥离锁定标志触发 EPERM）。
+			// 先对目标执行 EvalSymlinks 以对齐 /proc/self/mountinfo 中的规范路径（兼容 /var/run -> /run 等符号链接），
+			// 再在 remount 前一次性解析 target 自身与全部子挂载点的既有 VFS 标志并逐一保留附加 MS_RDONLY。
+			canonicalTarget, err := filepath.EvalSymlinks(target)
+			if err != nil {
+				return fmt.Errorf("resolve canonical mount target %s for read-only remount: %w", target, err)
 			}
 			mountInfoRaw, err := os.ReadFile("/proc/self/mountinfo")
 			if err != nil {
-				return fmt.Errorf("read /proc/self/mountinfo for read-only remount %s: %w", target, err)
+				return fmt.Errorf("read /proc/self/mountinfo for read-only remount %s: %w", canonicalTarget, err)
 			}
-			for _, subTarget := range parseMountInfoTargetsUnder(string(mountInfoRaw), target) {
-				if err := syscall.Mount("", subTarget, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, ""); err != nil {
-					return fmt.Errorf("remount submount %s read-only: %w", subTarget, err)
+			parentEntry, foundParent, subEntries := parseMountInfoTargetsUnder(string(mountInfoRaw), canonicalTarget)
+			if !foundParent {
+				return fmt.Errorf("mount target %s missing from /proc/self/mountinfo", canonicalTarget)
+			}
+			const roRemountBase = syscall.MS_BIND | syscall.MS_REMOUNT | syscall.MS_RDONLY
+			if err := syscall.Mount("", canonicalTarget, "", roRemountBase|parentEntry.flags, ""); err != nil {
+				return fmt.Errorf("remount %s read-only: %w", canonicalTarget, err)
+			}
+			for _, sub := range subEntries {
+				if err := syscall.Mount("", sub.target, "", roRemountBase|sub.flags, ""); err != nil {
+					return fmt.Errorf("remount submount %s read-only: %w", sub.target, err)
 				}
 			}
 		}
@@ -286,50 +297,95 @@ func PivotRootAndMount(rootfsDir string, diskMB int64, mounts []PreparedMount, o
 	return nil
 }
 
-// parseMountInfoTargetsUnder 解析 /proc/self/mountinfo 文本，提取位于 target 之下的全部去重子挂载点，
-// 并按路径深度由深到浅排序，用于补齐 Linux MS_BIND|MS_REMOUNT|MS_RDONLY 忽略 MS_REC 的内核行为缺口。
-func parseMountInfoTargetsUnder(mountinfoRaw, target string) []string {
+// mountInfoEntry 保存 /proc/self/mountinfo 中挂载点及其对应的 per-mount VFS 标志位掩码。
+type mountInfoEntry struct {
+	target string
+	flags  uintptr
+}
+
+// parseMountInfoTargetsUnder 解析 /proc/self/mountinfo 文本，提取目标挂载点自身及位于其下的全部去重子挂载点
+// （同时从 fields[5] 解析已有 per-mount VFS 标志位），子挂载点按路径深度由深到浅排序；
+// 对叠加挂载的重复路径保留后出现行（当前生效的顶层挂载）。
+func parseMountInfoTargetsUnder(mountinfoRaw, target string) (parent mountInfoEntry, foundParent bool, subs []mountInfoEntry) {
 	targetClean := filepath.Clean(target)
 	prefix := targetClean + "/"
 	if targetClean == "/" {
 		prefix = "/"
 	}
-	seen := make(map[string]struct{})
-	var subs []string
+	subByTarget := make(map[string]mountInfoEntry)
 	for _, line := range strings.Split(mountinfoRaw, "\n") {
 		if line == "" {
 			continue
 		}
 		fields := strings.Split(line, " ")
-		if len(fields) < 5 {
+		if len(fields) < 6 {
 			continue
 		}
 		mp := filepath.Clean(unescapeMountInfoField(fields[4]))
-		if mp == targetClean || !strings.HasPrefix(mp, prefix) {
+		if mp != targetClean && !strings.HasPrefix(mp, prefix) {
 			continue
 		}
-		if _, dup := seen[mp]; dup {
+		entry := mountInfoEntry{
+			target: mp,
+			flags:  parseMountInfoVFSFlags(fields[5]),
+		}
+		if mp == targetClean {
+			parent = entry
+			foundParent = true
 			continue
 		}
-		seen[mp] = struct{}{}
-		subs = append(subs, mp)
+		subByTarget[mp] = entry
+	}
+	subs = make([]mountInfoEntry, 0, len(subByTarget))
+	for _, entry := range subByTarget {
+		subs = append(subs, entry)
 	}
 	sort.Slice(subs, func(i, j int) bool {
-		di := strings.Count(subs[i], "/")
-		dj := strings.Count(subs[j], "/")
+		di := strings.Count(subs[i].target, "/")
+		dj := strings.Count(subs[j].target, "/")
 		if di != dj {
 			return di > dj
 		}
-		if len(subs[i]) != len(subs[j]) {
-			return len(subs[i]) > len(subs[j])
+		if len(subs[i].target) != len(subs[j].target) {
+			return len(subs[i].target) > len(subs[j].target)
 		}
-		return subs[i] < subs[j]
+		return subs[i].target < subs[j].target
 	})
-	return subs
+	return parent, foundParent, subs
 }
 
-// unescapeMountInfoField 按单遍扫描还原 mountinfo 中的八进制转义（如 \040 空格、\011 制表符、\012 换行、\134 反斜杠），
-// 避免多轮替换把字面 \134040 错误二次展开为空格。
+// parseMountInfoVFSFlags 将 /proc/self/mountinfo fields[5] 的逗号分隔选项映射为 MS_BIND|MS_REMOUNT 需保留的 VFS 标志位。
+func parseMountInfoVFSFlags(opts string) uintptr {
+	var flags uintptr
+	for _, opt := range strings.Split(opts, ",") {
+		switch opt {
+		case "nosuid":
+			flags |= syscall.MS_NOSUID
+		case "nodev":
+			flags |= syscall.MS_NODEV
+		case "noexec":
+			flags |= syscall.MS_NOEXEC
+		case "noatime":
+			flags |= syscall.MS_NOATIME
+		case "nodiratime":
+			flags |= syscall.MS_NODIRATIME
+		case "relatime":
+			flags |= syscall.MS_RELATIME
+		case "strictatime":
+			flags |= syscall.MS_STRICTATIME
+		case "sync":
+			flags |= syscall.MS_SYNCHRONOUS
+		case "dirsync":
+			flags |= syscall.MS_DIRSYNC
+		case "mand":
+			flags |= syscall.MS_MANDLOCK
+		}
+	}
+	return flags
+}
+
+// unescapeMountInfoField 按单遍扫描还原 mountinfo 中的单字节八进制转义（如 \040 空格、\011 制表符、\012 换行、\134 反斜杠），
+// 限定首位八进制数字在 '0'..'3' 以杜绝超过 255 的非法序列回绕 uint8，并避免将字面 \134040 错误二次展开为空格。
 func unescapeMountInfoField(s string) string {
 	if !strings.ContainsRune(s, '\\') {
 		return s
@@ -338,7 +394,8 @@ func unescapeMountInfoField(s string) string {
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		if s[i] == '\\' && i+3 < len(s) &&
-			isOctalDigit(s[i+1]) && isOctalDigit(s[i+2]) && isOctalDigit(s[i+3]) {
+			s[i+1] >= '0' && s[i+1] <= '3' &&
+			isOctalDigit(s[i+2]) && isOctalDigit(s[i+3]) {
 			val := ((s[i+1] - '0') << 6) | ((s[i+2] - '0') << 3) | (s[i+3] - '0')
 			b.WriteByte(val)
 			i += 3
