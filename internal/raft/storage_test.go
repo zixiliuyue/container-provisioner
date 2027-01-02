@@ -2,9 +2,12 @@ package raft
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
@@ -391,6 +394,135 @@ func TestRaftStorageReplayDropsConflictingSuffixAfterSnapshotCrash(t *testing.T)
 	if matchReopened.BaseIndex() != 5 || matchReopened.BaseTerm() != 2 || matchReopened.LastIndex() != 8 {
 		t.Fatalf("expected matching suffix 6..8 preserved: base=(%d,%d) last=%d",
 			matchReopened.BaseIndex(), matchReopened.BaseTerm(), matchReopened.LastIndex())
+	}
+}
+
+func TestRaftStorageSnapshotV2WithPeersAndLegacyV1Compat(t *testing.T) {
+	// 1. 构造旧版 v1（0x52414653）快照文件，验证 LoadSnapshot / LoadSnapshotWithPeers 无缝向后兼容且 Peers 为 nil。
+	v1Dir := t.TempDir()
+	v1RaftDir := filepath.Join(v1Dir, raftSubDir)
+	if err := os.MkdirAll(v1RaftDir, 0o755); err != nil {
+		t.Fatalf("mkdir v1 raft dir: %v", err)
+	}
+	v1Payload := []byte(`{"k":"legacy-v1"}`)
+	v1Raw := make([]byte, snapHeaderSize+len(v1Payload))
+	binary.BigEndian.PutUint32(v1Raw[0:4], 0x52414653)
+	binary.BigEndian.PutUint64(v1Raw[4:12], 7)
+	binary.BigEndian.PutUint64(v1Raw[12:20], 3)
+	binary.BigEndian.PutUint32(v1Raw[20:24], uint32(len(v1Payload)))
+	binary.BigEndian.PutUint32(v1Raw[24:28], crc32.ChecksumIEEE(v1Payload))
+	copy(v1Raw[snapHeaderSize:], v1Payload)
+	if err := os.WriteFile(filepath.Join(v1RaftDir, snapFileName), v1Raw, 0o644); err != nil {
+		t.Fatalf("write legacy v1 snapshot: %v", err)
+	}
+
+	v1Storage, err := openRaftStorage(v1Dir)
+	if err != nil {
+		t.Fatalf("openRaftStorage on legacy v1 snapshot: %v", err)
+	}
+	defer v1Storage.Close()
+	idx, term, peers, data, err := v1Storage.LoadSnapshotWithPeers()
+	if err != nil {
+		t.Fatalf("LoadSnapshotWithPeers v1: %v", err)
+	}
+	if idx != 7 || term != 3 || peers != nil || !bytes.Equal(data, v1Payload) {
+		t.Fatalf("unexpected v1 decode: idx=%d term=%d peers=%+v data=%q", idx, term, peers, data)
+	}
+	if idx2, term2, data2, err := v1Storage.LoadSnapshot(); err != nil || idx2 != 7 || term2 != 3 || !bytes.Equal(data2, v1Payload) {
+		t.Fatalf("LoadSnapshot v1 mismatch: idx=%d term=%d data=%q err=%v", idx2, term2, data2, err)
+	}
+
+	// 2. 使用 v2 快照持久化已提交成员配置，验证重启恢复与 CompactWithPeers 正常裁剪旧 WAL。
+	v2Dir := t.TempDir()
+	s, err := openRaftStorage(v2Dir)
+	if err != nil {
+		t.Fatalf("openRaftStorage v2: %v", err)
+	}
+	if err := s.SaveHardState(HardState{CurrentTerm: 4, VotedFor: "n2"}); err != nil {
+		t.Fatalf("SaveHardState: %v", err)
+	}
+	if err := s.AppendEntries([]apiv1.RaftLogEntry{
+		{Index: 1, Term: 4, Type: EntryCommand, Data: []byte("c1")},
+		{Index: 2, Term: 4, Type: EntryCommand, Data: []byte("c2")},
+		{Index: 3, Term: 4, Type: EntryCommand, Data: []byte("c3")},
+	}); err != nil {
+		t.Fatalf("AppendEntries: %v", err)
+	}
+	wantPeers := []Peer{
+		{ID: "n1", Address: "127.0.0.1:1001"},
+		{ID: "n2", Address: "127.0.0.1:1002"},
+		{ID: "n3", Address: "127.0.0.1:1003"},
+	}
+	v2Payload := []byte("v2-snapshot-state")
+	if err := s.CompactWithPeers(2, 4, wantPeers, v2Payload); err != nil {
+		t.Fatalf("CompactWithPeers: %v", err)
+	}
+	_ = s.Close()
+
+	reopened, err := openRaftStorage(v2Dir)
+	if err != nil {
+		t.Fatalf("reopen v2 storage: %v", err)
+	}
+	defer reopened.Close()
+	idx, term, peers, data, err = reopened.LoadSnapshotWithPeers()
+	if err != nil {
+		t.Fatalf("LoadSnapshotWithPeers v2: %v", err)
+	}
+	if idx != 2 || term != 4 || !bytes.Equal(data, v2Payload) || !reflect.DeepEqual(peers, wantPeers) {
+		t.Fatalf("v2 snapshot mismatch: idx=%d term=%d peers=%+v data=%q", idx, term, peers, data)
+	}
+	if reopened.LastIndex() != 3 {
+		t.Fatalf("expected WAL suffix entry 3 preserved, got lastIndex=%d", reopened.LastIndex())
+	}
+
+	// 校验磁盘文件头 Magic 为 snapMagicV2（0x52414632）。
+	rawV2, err := os.ReadFile(filepath.Join(v2Dir, raftSubDir, snapFileName))
+	if err != nil {
+		t.Fatalf("read raw v2 snap: %v", err)
+	}
+	if gotMagic := binary.BigEndian.Uint32(rawV2[0:4]); gotMagic != 0x52414632 {
+		t.Fatalf("expected v2 magic 0x52414632, got 0x%08x", gotMagic)
+	}
+
+	// 3. 篡改 v2 快照 CRC 后必须返回 ErrCorruptedWAL。
+	rawV2[len(rawV2)-1] ^= 0xFF
+	if err := os.WriteFile(filepath.Join(v2Dir, raftSubDir, snapFileName), rawV2, 0o644); err != nil {
+		t.Fatalf("write corrupt v2 snap: %v", err)
+	}
+	if _, _, _, _, err := reopened.LoadSnapshotWithPeers(); !errors.Is(err, ErrCorruptedWAL) {
+		t.Fatalf("expected ErrCorruptedWAL on corrupt v2 snap, got %v", err)
+	}
+
+	// 4. v2 快照落盘后在重写 WAL 前崩溃且存在任期冲突时，应丢弃冲突旧后缀并保留 v2 成员配置。
+	crashDir := t.TempDir()
+	cs, err := openRaftStorage(crashDir)
+	if err != nil {
+		t.Fatalf("open crashDir: %v", err)
+	}
+	if err := cs.AppendEntries([]apiv1.RaftLogEntry{
+		{Index: 1, Term: 1, Type: EntryCommand, Data: []byte("old-1")},
+		{Index: 2, Term: 1, Type: EntryCommand, Data: []byte("old-2")},
+		{Index: 3, Term: 1, Type: EntryCommand, Data: []byte("old-3")},
+	}); err != nil {
+		t.Fatalf("AppendEntries crashDir: %v", err)
+	}
+	if err := cs.saveSnapshotWithPeersAtomic(2, 5, wantPeers, []byte("crash-v2")); err != nil {
+		t.Fatalf("saveSnapshotWithPeersAtomic: %v", err)
+	}
+	_ = cs.Close()
+
+	reopenedCrash, err := openRaftStorage(crashDir)
+	if err != nil {
+		t.Fatalf("reopen crashDir: %v", err)
+	}
+	defer reopenedCrash.Close()
+	if reopenedCrash.BaseIndex() != 2 || reopenedCrash.BaseTerm() != 5 || reopenedCrash.LastIndex() != 2 {
+		t.Fatalf("expected conflicting suffix dropped after v2 snapshot crash: base=(%d,%d) last=%d",
+			reopenedCrash.BaseIndex(), reopenedCrash.BaseTerm(), reopenedCrash.LastIndex())
+	}
+	_, _, gotPeers, _, err := reopenedCrash.LoadSnapshotWithPeers()
+	if err != nil || !reflect.DeepEqual(gotPeers, wantPeers) {
+		t.Fatalf("expected v2 peers preserved after crash recovery: peers=%+v err=%v", gotPeers, err)
 	}
 }
 

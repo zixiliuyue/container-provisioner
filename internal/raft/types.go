@@ -3,6 +3,7 @@ package raft
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"google.golang.org/grpc"
@@ -29,7 +30,26 @@ const (
 	// EntryNoOp 表示 Leader 当选后立即追加的当前任期空日志屏障，
 	// 只有该屏障被应用（appliedIndex >= noopIndex）后 Leader 才对外激活读写服务。
 	EntryNoOp = "noop"
+	// EntryConfChange 表示单步成员变更日志条目，由 Raft 内核自行消费并绝不透传给业务 StateMachine.Apply。
+	EntryConfChange = "conf_change"
 )
+
+// ConfChangeType 定义单步 Raft 成员变更操作类型。
+type ConfChangeType string
+
+const (
+	// ConfChangeAddNode 向当前集群成员配置新增一个投票节点。
+	ConfChangeAddNode ConfChangeType = "add_node"
+	// ConfChangeRemoveNode 从当前集群成员配置移除指定投票节点。
+	ConfChangeRemoveNode ConfChangeType = "remove_node"
+)
+
+// ConfChange 是写入 EntryConfChange 日志条目的 JSON 载荷。
+type ConfChange struct {
+	Type    ConfChangeType `json:"type"`
+	NodeID  string         `json:"node_id"`
+	Address string         `json:"address,omitempty"`
+}
 
 const (
 	defaultElectionTimeout    = 300 * time.Millisecond
@@ -46,6 +66,14 @@ var (
 	ErrStopped = errors.New("raft: stopped")
 	// ErrCorruptedWAL 表示 raft.wal 或 raft.snap 存在不可安全尾截断的中间损坏或校验失败。
 	ErrCorruptedWAL = errors.New("raft: corrupted wal")
+	// ErrConfChangePending 表示上一笔成员变更尚未提交，单步变更协议拒绝重叠提议以防脑裂。
+	ErrConfChangePending = errors.New("raft: previous conf change still pending")
+	// ErrInvalidConfChange 表示成员变更参数非法（如未知类型、空节点 ID/地址或试图移除最后一名投票成员）。
+	ErrInvalidConfChange = errors.New("raft: invalid conf change")
+	// ErrPeerAlreadyExists 表示尝试添加的节点 ID 已存在于当前成员配置中。
+	ErrPeerAlreadyExists = errors.New("raft: peer already exists")
+	// ErrPeerNotFound 表示尝试移除的节点 ID 不存在于当前成员配置中。
+	ErrPeerNotFound = errors.New("raft: peer not found")
 )
 
 // NotLeaderError 包装 ErrNotLeader 并附带当前已知的 Leader 提示信息，便于上层自动转发或重定向。
@@ -69,8 +97,97 @@ func (e *NotLeaderError) Unwrap() error {
 
 // Peer 描述单个 Raft 集群成员的逻辑 ID 与 gRPC 监听地址。
 type Peer struct {
-	ID      string
-	Address string
+	ID      string `json:"id"`
+	Address string `json:"address"`
+}
+
+func clonePeers(peers []Peer) []Peer {
+	if len(peers) == 0 {
+		return nil
+	}
+	cp := make([]Peer, len(peers))
+	copy(cp, peers)
+	return cp
+}
+
+// normalizePeersExact 过滤空 ID、按 ID 去重并排序，保持成员列表与快照/日志中记录的集合严格一致。
+func normalizePeersExact(raw []Peer) []Peer {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]Peer, len(raw))
+	for _, p := range raw {
+		if p.ID == "" {
+			continue
+		}
+		if _, exists := seen[p.ID]; exists {
+			continue
+		}
+		seen[p.ID] = p
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]Peer, 0, len(seen))
+	for _, p := range seen {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// normalizePeersIncludeSelf 用于无 v2 快照的初始引导阶段，确保单节点等未显式列出自身的配置仍包含本节点。
+func normalizePeersIncludeSelf(selfID string, raw []Peer) []Peer {
+	out := normalizePeersExact(raw)
+	if selfID != "" && !containsPeer(out, selfID) {
+		out = append(out, Peer{ID: selfID})
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	}
+	return out
+}
+
+func containsPeer(peers []Peer, id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, p := range peers {
+		if p.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// applyConfChange 返回应用单步成员变更后的新有序成员切片，不原地修改输入切片。
+func applyConfChange(peers []Peer, cc ConfChange) []Peer {
+	out := make([]Peer, 0, len(peers)+1)
+	switch cc.Type {
+	case ConfChangeAddNode:
+		replaced := false
+		for _, p := range peers {
+			if p.ID == cc.NodeID {
+				out = append(out, Peer{ID: cc.NodeID, Address: cc.Address})
+				replaced = true
+				continue
+			}
+			out = append(out, p)
+		}
+		if !replaced && cc.NodeID != "" {
+			out = append(out, Peer{ID: cc.NodeID, Address: cc.Address})
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+		return out
+	case ConfChangeRemoveNode:
+		for _, p := range peers {
+			if p.ID == cc.NodeID {
+				continue
+			}
+			out = append(out, p)
+		}
+		return out
+	default:
+		return clonePeers(peers)
+	}
 }
 
 // HardState 记录 Raft 论文要求必须在回复投票/复制前同步落盘的持久化状态。
