@@ -319,22 +319,25 @@ type ContainerRecord struct {
 	Spec      ContainerSpec `json:"spec"`
 	NodeID    string        `json:"node_id,omitempty"`
 	// PinnedNodeID 在带卷容器首次调度时固定为落点节点，防止节点排空/失联后跨节点漂移导致卷数据丢失。
-	PinnedNodeID       string        `json:"pinned_node_id,omitempty"`
-	DesiredState       DesiredState  `json:"desired_state"`
-	ActualState        ActualState   `json:"actual_state"`
-	AssignedPorts      []PortMapping `json:"assigned_ports,omitempty"`
-	PlacementEpoch     uint64        `json:"placement_epoch"`
-	RestartCount       int           `json:"restart_count"`
-	Version            uint64        `json:"version"`
-	StatusMessage      string        `json:"status_message,omitempty"`
-	Ready              bool          `json:"ready"`
-	ProbeMessage       string        `json:"probe_message,omitempty"`
-	Pid                int           `json:"pid,omitempty"`
-	ExitCode           int           `json:"exit_code,omitempty"`
-	DeploymentID       string        `json:"deployment_id,omitempty"`
-	DeploymentRevision uint64        `json:"deployment_revision,omitempty"`
-	DeploymentSpecHash string        `json:"deployment_spec_hash,omitempty"`
-	TaintEvictAfter    *time.Time    `json:"taint_evict_after,omitempty"`
+	PinnedNodeID  string        `json:"pinned_node_id,omitempty"`
+	DesiredState  DesiredState  `json:"desired_state"`
+	ActualState   ActualState   `json:"actual_state"`
+	AssignedPorts []PortMapping `json:"assigned_ports,omitempty"`
+	// IPAddress 记录容器在运行时分得的容器 IP（CNI/网桥等），必须挂在 ContainerRecord 而非 ContainerSpec 中，
+	// 以免影响 Phase 1-8 已固化的 SpecHash 幂等与 Deployment 滚动升级指纹计算。
+	IPAddress          string     `json:"ip_address,omitempty"`
+	PlacementEpoch     uint64     `json:"placement_epoch"`
+	RestartCount       int        `json:"restart_count"`
+	Version            uint64     `json:"version"`
+	StatusMessage      string     `json:"status_message,omitempty"`
+	Ready              bool       `json:"ready"`
+	ProbeMessage       string     `json:"probe_message,omitempty"`
+	Pid                int        `json:"pid,omitempty"`
+	ExitCode           int        `json:"exit_code,omitempty"`
+	DeploymentID       string     `json:"deployment_id,omitempty"`
+	DeploymentRevision uint64     `json:"deployment_revision,omitempty"`
+	DeploymentSpecHash string     `json:"deployment_spec_hash,omitempty"`
+	TaintEvictAfter    *time.Time `json:"taint_evict_after,omitempty"`
 	// LastEvictedNodeID 与 LastEvictedAt 记录最近一次 NoExecute 污点驱逐源与时刻，
 	// 供调度器在冷却窗口内软性避让以防止单污点乒乓重调度；跨状态流转保留且 omitempty 兼容历史 JSON。
 	LastEvictedNodeID string     `json:"last_evicted_node_id,omitempty"`
