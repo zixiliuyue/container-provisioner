@@ -3,7 +3,6 @@
 package linux
 
 import (
-	"archive/tar"
 	"compress/gzip"
 	"errors"
 	"fmt"
@@ -12,19 +11,14 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/zixiliuyue/container-provisioner/internal/oci"
 )
 
 type devNodeSpec struct {
 	name  string
 	major uint64
 	minor uint64
-}
-
-const maxSymlinkHops = 40
-
-type dirModeEntry struct {
-	path string
-	mode os.FileMode
 }
 
 // 容器最小运行环境所需的字符设备节点：Go 运行时及常规进程依赖 /dev/null 与 /dev/urandom。
@@ -288,7 +282,7 @@ func makeLinuxDev(major, minor uint64) uint64 {
 }
 
 func copyDirTree(srcDir, dstDir string) error {
-	var dirModes []dirModeEntry
+	var dirModes []oci.DirModeEntry
 	var createdSymlinks []string
 	err := filepath.Walk(srcDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
@@ -298,7 +292,7 @@ func copyDirTree(srcDir, dstDir string) error {
 		if err != nil {
 			return err
 		}
-		cleanRel, skip, err := validateArchivePath(rel)
+		cleanRel, skip, err := oci.ValidateArchivePath(rel)
 		if err != nil {
 			return err
 		}
@@ -312,19 +306,19 @@ func copyDirTree(srcDir, dstDir string) error {
 
 		switch info.Mode() & os.ModeType {
 		case os.ModeDir:
-			if err := ensureSafeDir(dstDir, cleanRel); err != nil {
+			if err := oci.EnsureSafeDir(dstDir, cleanRel); err != nil {
 				return err
 			}
-			dirModes = append(dirModes, dirModeEntry{path: dstPath, mode: mode})
+			dirModes = append(dirModes, oci.DirModeEntry{Path: dstPath, Mode: mode})
 		case os.ModeSymlink:
 			target, err := os.Readlink(path)
 			if err != nil {
 				return fmt.Errorf("readlink %s: %w", path, err)
 			}
-			if err := validateSymlinkTarget(cleanRel, target); err != nil {
+			if err := oci.ValidateSymlinkTarget(cleanRel, target); err != nil {
 				return err
 			}
-			if err := ensureSafeDir(dstDir, filepath.Dir(cleanRel)); err != nil {
+			if err := oci.EnsureSafeDir(dstDir, filepath.Dir(cleanRel)); err != nil {
 				return err
 			}
 			if err := os.Symlink(target, dstPath); err != nil {
@@ -332,7 +326,7 @@ func copyDirTree(srcDir, dstDir string) error {
 			}
 			createdSymlinks = append(createdSymlinks, cleanRel)
 		case 0:
-			if err := ensureSafeDir(dstDir, filepath.Dir(cleanRel)); err != nil {
+			if err := oci.EnsureSafeDir(dstDir, filepath.Dir(cleanRel)); err != nil {
 				return err
 			}
 			if err := copyRegularFile(path, dstPath, mode); err != nil {
@@ -347,10 +341,10 @@ func copyDirTree(srcDir, dstDir string) error {
 		return err
 	}
 	// 在恢复只读目录权限之前执行全量真实符号链接链校验，防止乱序或多级跳转绕过词法检查。
-	if err := verifySymlinksWithinRoot(dstDir, createdSymlinks); err != nil {
+	if err := oci.VerifySymlinksWithinRoot(dstDir, createdSymlinks); err != nil {
 		return err
 	}
-	return applyDirModesReverse(dirModes)
+	return oci.ApplyDirModesReverse(dirModes)
 }
 
 func extractTarArchive(archivePath, dstDir string) error {
@@ -371,267 +365,9 @@ func extractTarArchive(archivePath, dstDir string) error {
 		reader = gzr
 	}
 
-	tr := tar.NewReader(reader)
-	var dirModes []dirModeEntry
-	var createdSymlinks []string
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("read tar entry: %w", err)
-		}
-		// 跳过 PAX 扩展头（archive/tar 内部通常已消费，此处兜底）。
-		if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader {
-			continue
-		}
-
-		cleanRel, skip, err := validateArchivePath(hdr.Name)
-		if err != nil {
-			return err
-		}
-		if skip {
-			continue
-		}
-
-		dstPath := filepath.Join(dstDir, cleanRel)
-		// 必须通过 hdr.FileInfo().Mode() 将 POSIX tar mode 位（如 sticky 0o1000）转换为 Go os.FileMode，
-		// 直接对 hdr.Mode 做 os.ModeSticky 掩码会丢失 sticky 位；同时剥离 setuid/setgid 防止提权残留。
-		mode := hdr.FileInfo().Mode() & (os.ModePerm | os.ModeSticky)
-
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if err := ensureSafeDir(dstDir, cleanRel); err != nil {
-				return err
-			}
-			dirModes = append(dirModes, dirModeEntry{path: dstPath, mode: mode})
-		case tar.TypeReg, tar.TypeRegA:
-			if err := ensureSafeDir(dstDir, filepath.Dir(cleanRel)); err != nil {
-				return err
-			}
-			if err := writeRegularFileFromReader(dstPath, tr, mode); err != nil {
-				return err
-			}
-		case tar.TypeSymlink:
-			if err := validateSymlinkTarget(cleanRel, hdr.Linkname); err != nil {
-				return err
-			}
-			if err := ensureSafeDir(dstDir, filepath.Dir(cleanRel)); err != nil {
-				return err
-			}
-			if err := os.Symlink(hdr.Linkname, dstPath); err != nil {
-				return fmt.Errorf("create symlink %s -> %s: %w", dstPath, hdr.Linkname, err)
-			}
-			createdSymlinks = append(createdSymlinks, cleanRel)
-		case tar.TypeLink:
-			linkRel, linkSkip, err := validateArchivePath(hdr.Linkname)
-			if err != nil || linkSkip {
-				return fmt.Errorf("invalid hardlink target %q for %q", hdr.Linkname, hdr.Name)
-			}
-			if err := ensureSafeNoSymlinkAncestors(dstDir, filepath.Dir(linkRel)); err != nil {
-				return err
-			}
-			linkSrc := filepath.Join(dstDir, linkRel)
-			srcInfo, err := os.Lstat(linkSrc)
-			if err != nil {
-				return fmt.Errorf("stat hardlink target %s: %w", linkRel, err)
-			}
-			if srcInfo.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("refusing hardlink to symlink %s", linkRel)
-			}
-			if err := ensureSafeDir(dstDir, filepath.Dir(cleanRel)); err != nil {
-				return err
-			}
-			if err := os.Link(linkSrc, dstPath); err != nil {
-				return fmt.Errorf("create hardlink %s -> %s: %w", dstPath, linkSrc, err)
-			}
-		default:
-			return fmt.Errorf("unsupported tar entry type %q for %s", hdr.Typeflag, hdr.Name)
-		}
-	}
-	// 所有条目落地后再沿虚拟根展开校验多级符号链接链（覆盖乱序条目，例如先 esc 后 a/sub）。
-	if err := verifySymlinksWithinRoot(dstDir, createdSymlinks); err != nil {
-		return err
-	}
-	return applyDirModesReverse(dirModes)
-}
-
-// validateArchivePath 严格拒绝绝对路径与任何含 ".." 段的条目，防止 tar-slip 目录穿越覆盖宿主机文件。
-func validateArchivePath(raw string) (cleanRel string, skip bool, err error) {
-	if raw == "" || raw == "." || raw == "./" {
-		return ".", true, nil
-	}
-	if strings.HasPrefix(raw, "/") {
-		return "", false, fmt.Errorf("archive path must be relative: %q", raw)
-	}
-	trimmed := strings.TrimSuffix(raw, "/")
-	for _, seg := range strings.Split(trimmed, "/") {
-		if seg == ".." {
-			return "", false, fmt.Errorf("archive path traversal rejected: %q", raw)
-		}
-	}
-	cleaned := filepath.Clean(trimmed)
-	if cleaned == "." {
-		return ".", true, nil
-	}
-	if filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", false, fmt.Errorf("archive path escapes rootfs: %q", raw)
-	}
-	return cleaned, false, nil
-}
-
-// validateSymlinkTarget 拒绝绝对软链接及解析后超出 rootfs 根目录的相对软链接，避免解压阶段越界读写宿主机。
-func validateSymlinkTarget(linkRelPath, target string) error {
-	if target == "" {
-		return fmt.Errorf("empty symlink target for %q", linkRelPath)
-	}
-	if strings.HasPrefix(target, "/") {
-		return fmt.Errorf("absolute symlink target rejected: %q -> %q", linkRelPath, target)
-	}
-	resolved := filepath.Clean(filepath.Join(filepath.Dir(linkRelPath), target))
-	if filepath.IsAbs(resolved) || resolved == ".." || strings.HasPrefix(resolved, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("symlink escapes rootfs: %q -> %q", linkRelPath, target)
-	}
-	return nil
-}
-
-// verifySymlinksWithinRoot 在 rootfs 全部目录与软链接落地后，模拟内核逐路径组件展开每个软链接链：
-// 单条词法检查无法识别多级跳转（例如 a/sub -> .. 与 esc -> a/sub/.. 各自看似合法，实际组合后走出 rootfs）。
-// 展开全程仅以 os.Lstat/os.Readlink 操作无软链接的 curParts 路径，并限制最大跳转数防环状死循环或软链接炸弹。
-func verifySymlinksWithinRoot(rootfsDir string, links []string) error {
-	for _, linkRel := range links {
-		if err := resolveSymlinkChainWithinRoot(rootfsDir, linkRel); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func resolveSymlinkChainWithinRoot(rootfsDir, linkRel string) error {
-	var curParts []string
-	pending := strings.Split(filepath.ToSlash(linkRel), "/")
-	hops := 0
-
-	for len(pending) > 0 {
-		seg := pending[0]
-		pending = pending[1:]
-		if seg == "" || seg == "." {
-			continue
-		}
-		if seg == ".." {
-			// 在虚拟根目录再次遇到 ".." 表示任意中间步骤已越出 rootfs 边界，必须立即拦截。
-			if len(curParts) == 0 {
-				return fmt.Errorf("symlink chain escapes rootfs: %q", linkRel)
-			}
-			curParts = curParts[:len(curParts)-1]
-			continue
-		}
-
-		nextParts := make([]string, len(curParts)+1)
-		copy(nextParts, curParts)
-		nextParts[len(curParts)] = seg
-		diskPath := filepath.Join(append([]string{rootfsDir}, nextParts...)...)
-
-		info, err := os.Lstat(diskPath)
-		if errors.Is(err, os.ErrNotExist) {
-			// 目标暂不存在时继续检查后续路径段，避免 "a/sub/../missing" 这类悬空越界链漏检。
-			curParts = nextParts
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("lstat symlink chain %q at %s: %w", linkRel, diskPath, err)
-		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			curParts = nextParts
-			continue
-		}
-
-		hops++
-		if hops > maxSymlinkHops {
-			return fmt.Errorf("symlink loop or too many hops (%d) resolving %q", maxSymlinkHops, linkRel)
-		}
-		target, err := os.Readlink(diskPath)
-		if err != nil {
-			return fmt.Errorf("readlink %s while verifying %q: %w", diskPath, linkRel, err)
-		}
-		if target == "" {
-			return fmt.Errorf("empty symlink target at %s while verifying %q", diskPath, linkRel)
-		}
-		if strings.HasPrefix(target, "/") {
-			return fmt.Errorf("absolute symlink target rejected in chain %q: %q", linkRel, target)
-		}
-		// 保持 curParts 指向软链接所在父目录，将展开后的目标段插到待解析队首，与 POSIX 逐段解析语义一致。
-		expanded := strings.Split(filepath.ToSlash(target), "/")
-		pending = append(expanded, pending...)
-	}
-	return nil
-}
-
-// ensureSafeDir 逐级创建目录并拒绝穿过已存在的软链接父目录，防备“先建软链接再往其下写文件”的组合穿越攻击。
-func ensureSafeDir(rootfsDir, relDir string) error {
-	if relDir == "" || relDir == "." {
-		return nil
-	}
-	cur := rootfsDir
-	for _, seg := range strings.Split(relDir, string(filepath.Separator)) {
-		if seg == "" || seg == "." {
-			continue
-		}
-		if seg == ".." {
-			return fmt.Errorf("invalid parent segment in %q", relDir)
-		}
-		cur = filepath.Join(cur, seg)
-		info, err := os.Lstat(cur)
-		if errors.Is(err, os.ErrNotExist) {
-			if err := os.Mkdir(cur, 0o755); err != nil {
-				return fmt.Errorf("mkdir %s: %w", cur, err)
-			}
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("lstat %s: %w", cur, err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to traverse symlink parent %s", cur)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("parent path is not a directory: %s", cur)
-		}
-	}
-	return nil
-}
-
-func ensureSafeNoSymlinkAncestors(rootfsDir, relDir string) error {
-	if relDir == "" || relDir == "." {
-		return nil
-	}
-	cur := rootfsDir
-	for _, seg := range strings.Split(relDir, string(filepath.Separator)) {
-		if seg == "" || seg == "." {
-			continue
-		}
-		cur = filepath.Join(cur, seg)
-		info, err := os.Lstat(cur)
-		if err != nil {
-			return fmt.Errorf("lstat ancestor %s: %w", cur, err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink ancestor %s", cur)
-		}
-	}
-	return nil
-}
-
-// applyDirModesReverse 在所有子项写入完成后逆序设置目录权限，避免只读目录阻断后续子文件创建，
-// 同时绕开 umask 以准确保留 /tmp 的 sticky 位。
-func applyDirModesReverse(entries []dirModeEntry) error {
-	for i := len(entries) - 1; i >= 0; i-- {
-		if err := os.Chmod(entries[i].path, entries[i].mode); err != nil {
-			return fmt.Errorf("chmod dir %s: %w", entries[i].path, err)
-		}
-	}
-	return nil
+	// 普通 Phase 2 rootfs 归档保持 HandleWhiteouts=false，确保既有行为逐位一致并复用统一安全解包校验。
+	_, err = oci.ExtractTarSafe(reader, dstDir, oci.ArchiveLimits{HandleWhiteouts: false})
+	return err
 }
 
 func copyRegularFile(src, dst string, mode os.FileMode) error {
@@ -640,26 +376,5 @@ func copyRegularFile(src, dst string, mode os.FileMode) error {
 		return fmt.Errorf("open source file %s: %w", src, err)
 	}
 	defer in.Close()
-	return writeRegularFileFromReader(dst, in, mode)
-}
-
-func writeRegularFileFromReader(dst string, r io.Reader, mode os.FileMode) error {
-	// O_NOFOLLOW 防止目标路径本身已是软链接时被追踪覆盖其他文件。
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, mode)
-	if err != nil {
-		return fmt.Errorf("create file %s: %w", dst, err)
-	}
-	if _, err := io.Copy(out, r); err != nil {
-		_ = out.Close()
-		return fmt.Errorf("write file %s: %w", dst, err)
-	}
-	// 通过已打开的 fd 显式 chmod，既消除 umask 对可执行位的裁切，也避免基于路径的 TOCTOU 竞争。
-	if err := out.Chmod(mode); err != nil {
-		_ = out.Close()
-		return fmt.Errorf("chmod file %s: %w", dst, err)
-	}
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("close file %s: %w", dst, err)
-	}
-	return nil
+	return oci.WriteRegularFileFromReader(dst, in, mode)
 }
