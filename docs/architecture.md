@@ -381,9 +381,9 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 - **跨租户同名隔离查询**：`GetDeploymentInNamespace(namespace, idOrName)`、`ListDeploymentsFiltered(DeploymentFilter)` 与 `ContainerFilter.Namespace` 保障不同命名空间内同名 Deployment/容器完全隔离共存，避免按名称查询误撞 `default` 或他租户对象。
 - **命名空间删除守卫、局部 RBAC 级联清理与原子 CAS**：`OpFinalizeDeleteNamespace` / `FinalizeDeleteNamespace(name, expectedVersion)` 严禁删除 `default`（返回 `ErrCannotDeleteDefaultNamespace`）；若目标命名空间仍存在未终结删除的容器或 Deployment，拒绝删除并返回 `ErrNamespaceNotEmpty`（控制面映射为 `codes.FailedPrecondition`）；清空后物理移除该命名空间并级联清理其局部 `Role`/`RoleBinding`，同时保留集群级 `ClusterRole`/`ClusterRoleBinding`。`ApplyRole`/`ApplyRoleBinding` 在 `StateEngine` 层执行原子的 `ExpectedVersion` CAS 校验（消除并发删除后静默按 `Version=1` 复活及 Raft 切主竞态）。
 
-### 12.3 mTLS Principal 提取、44-RPC Fail-Closed RBAC 与审计节流 (`internal/tlsx`, `internal/controlplane`)
+### 12.3 mTLS Principal 提取、46-RPC Fail-Closed RBAC 与审计节流 (`internal/tlsx`, `internal/controlplane`)
 - **`tlsx.ExtractPrincipal(ctx)`**：严格复用 `PeerCert(ctx)`，仅读取经 CA 链校验的 `VerifiedChains[0][0]`（绝不回退未验签 `PeerCertificates`），提取并裁剪去重 `CN` -> `Principal.Name`、`O` -> `Principal.Groups`、`OU` -> `Principal.OUs`；三者皆空返回 `false`。
-- **`ControlPlaneService` 44-RPC 默认拒绝鉴权**：`ControlPlaneService` 共 44 个 RPC（41 个 Unary + 3 个流式：`StreamContainerLogs`、`StreamEvents`、`ExecContainer`，含 Phase 9 新增的 6 个服务发现 RPC）。启用 `-rbac-enabled` 后，`authorizeRequest` 按 fail-closed 语义校验：
+- **`ControlPlaneService` 46-RPC 默认拒绝鉴权**：`ControlPlaneService` 共 46 个 RPC（43 个 Unary + 3 个流式：`StreamContainerLogs`、`StreamEvents`、`ExecContainer`，含 Phase 9 新增的 6 个服务发现 RPC 与 Phase 10 新增的 2 个集群成员变更 RPC：`AddClusterMember`、`RemoveClusterMember`）。启用 `-rbac-enabled` 后，`authorizeRequest` 按 fail-closed 语义校验：
   - 缺失已验证 Principal 返回 `codes.Unauthenticated`；
   - `OU=master` 内部证书与 `-rbac-admins` 指定的 `BootstrapClusterAdmins`（CN 白名单）直接放行；
   - 其余主体经 `domain.Authorize` 校验命名空间/集群级 `Role`/`RoleBinding`，未授权返回 `codes.PermissionDenied`，并保证 `ExecContainer`/`StreamContainerLogs` 拒绝请求绝不穿透到目标 Agent。
@@ -461,3 +461,59 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 1. `TestPhase9ClusterDNSAndHeadlessE2E`：3 节点 mTLS Raft + 2 真实 `agent.Agent` 验证自定义 `ServiceCIDR`、心跳快照同步、ClusterIP `A`/`SRV`、Headless 多 `A` 轮询、未知集群域 `NXDOMAIN` 零泄漏上游与非集群域转发。
 2. `TestPhase9HAServiceZeroLossRollingUpdateAndFailover`：在 `RollingUpdate(MaxSurge=1, MaxUnavailable=0)` 发布 `v1 -> v2` 并中途强杀 Raft Leader 期间，持续高频请求不变的 `ServiceProxy` 监听端点，断言零失败、监听地址恒定且流量平滑切换至 `v2`。
 3. `TestPhase9MultiTenantServiceRBACAndProxyIsolation`：启用 RBAC 的 3 节点 mTLS Raft 集群验证 `team-a`/`team-b` 同名 Service 独立 ClusterIP、跨租户 `PermissionDenied`/`NotFound`（Zero Oracle）、DNS/ServiceProxy 隔离及切主后策略保持。
+
+---
+
+## 14. Phase 10：动态 Raft 成员变更、mTLS 零重启热轮换与 OCI GC / 磁盘压力驱逐
+
+### 14.1 单步 Raft 成员变更与快照 v2 (`internal/raft`, `internal/controlplane`, `cmd/rail-master`, `cmd/railctl`)
+- **单步 `EntryConfChange` 协议（Raft thesis §4.1）**：新增日志类型 `EntryConfChange = "conf_change"`，载荷为 JSON `ConfChange{Type: "add_node"|"remove_node", NodeID, Address}`，由 Raft 内核自行消费且绝不透传至业务 `StateMachine.Apply`。
+  - `Node.ProposeConfChange(ctx, cc)` 仅在当前节点为已激活 Leader、未处于 `removed` 状态且上一笔成员变更已提交（`commitIndex >= lastConfIndex`）时受理新提议；存在未提交变更时返回 `ErrConfChangePending`，禁止并发重叠变更以维持新旧配置多数派交集；超时不清除 `lastConfIndex`。
+  - 参数与边界错误经 `mapConfChangeErr` 精确映射为 gRPC 状态码：`ErrInvalidConfChange -> InvalidArgument`、`ErrConfChangePending -> FailedPrecondition`、`ErrPeerAlreadyExists -> AlreadyExists`、`ErrPeerNotFound -> NotFound`、`ErrTimeout -> DeadlineExceeded`、`ErrStopped -> Unavailable`。
+  - **非成员投票门控与 `removed` 语义**：活跃配置非空时，`RequestVote`/`PreVote` 在检查 `req.Term > curTerm` 退位之前一律拒绝非成员候选人，防止已摘除节点凭高任期扰动集群 Term；在线 `AppendEntries` 未提交变更与后缀截断回滚绝不提前置位 `n.removed = true`，仅在 `NewNode` 重启重放、`InstallSnapshot` 权威基线重建或提交 `Remove(self)` 时置位；摘除节点或变更地址时通过 `GRPCTransport.EvictPeer(peerID)` 在锁外关闭旧连接。
+- **快照 v2 成员持久化（`0x52414632` `"RAF2"`）**：
+  - `raft.snap` 写入 `snapMagicV2 = 0x52414632`，载荷布局为 `[MetaLen(4B)][SnapshotMeta JSON][raw smData]`（`MetaLen` 上限 1 MiB，`smData` 上限 256 MiB），由头部 IEEE CRC32 整体覆盖校验；`SnapshotMeta` 记录已提交有序 `Peers`，防止节点重启后退回陈旧静态配置。
+  - `LoadSnapshotWithPeers` 同时保留对旧版 v1（`snapMagic = 0x52414653` `"RAFS"`，返回 `Peers=nil`）的只读向后兼容解码。
+- **控制面 RPC、RBAC 与 `LeaderPool` 策略**：
+  - `ControlPlaneService` 新增 `AddClusterMember(AddClusterMemberReq) -> ClusterStatusResp` 与 `RemoveClusterMember(RemoveClusterMemberReq) -> ClusterStatusResp`（总计 **46** 个 RPC：**43** 个 Unary + **3** 个流式；其余服务为 `RaftService` 3 个、`AgentControlService` 3 个、`NodeAgentService` 5 个）。
+  - 入口依次校验 Leader（向 Follower 返回 `LeaderHint`）与 `ResourceCluster`（`namespace="*"`）权限（`AddClusterMember` 需 `create`，`RemoveClusterMember` 需 `delete`），回包复用 `buildClusterStatusResp()` 而不额外要求 `ResourceNodes` 权限；审计事件记录 `ClusterMemberAdded` / `ClusterMemberRemoved`。
+  - `LeaderPool.AddClusterMember` / `RemoveClusterMember` 固定设置 `retryOnUnavailable = false`，避免高危配置变更在 `Unavailable` 下盲目重放（仅在明确的 `FailedPrecondition + x-rail-leader-addr` 零提交重定向时跳转重试）。
+- **CLI 扩展**：
+  - `rail-master -join`：要求同时提供 `-node-id` 与已有集群 seed `-peers`，允许本地 `-node-id` 暂不在初始 `-peers` 中。
+  - `railctl cluster`：`status`（默认子命令）、`add-member -id <node-id> -addr <host:port> [-output table|json]`、`remove-member -id <node-id> | <node-id> [-output table|json]`（二者互斥，拨号前严格校验）。
+
+### 14.2 `CertReloader` 零重启 mTLS 热轮换与连接重置钩子 (`internal/tlsx`, `internal/controlplane`, `internal/agent`, `cmd/rail-master`)
+- **单次读取防 TOCTOU 与 Fail-Safe Keep-Last-Good (`internal/tlsx/reloader.go`)**：
+  - `CertReloader` 每次 `Reload()` 在 `reloadMu` 串行保护下一次性读取全部 CA/Cert/Key 原文并计算长度前缀 SHA-256 摘要（无变化直接返回 `(false, nil)`）；任何读取、密钥配对或 CA PEM 解析失败均保留上一份 `atomic.Pointer[reloadedBundle]` 有效快照并原样返回错误。
+  - 实际切换成功后先释放 `reloadMu` 与 `cbMu`，再按注册顺序调用 `AddOnChange` 回调（`AddOnError` 用于观测后台 `StartWatch` 轮询或 `SIGHUP` 触发的失败）。
+  - **动态握手与防会话票据绕过**：gRPC 服务端（`ServerTLSConfig`）与 HTTPS 服务端（`NewHTTPServerTLSConfigWithReloader`）通过 `GetConfigForClient` 在每次握手返回最新克隆配置；启用 `RequireClientCert` 时强制设置 `SessionTicketsDisabled = true`，防止已撤销 CA 或旧 OU 客户端借历史 TLS session ticket 跳过校验恢复连接。客户端通过 `ClientTransportCredentials` 在每次建连/重连时无锁读取最新证书与根 CA。
+- **连接池重置与生命周期归属**：
+  - `controlplane.Server`：`-tls-reload-interval`（默认 `5s`，`0` 禁用定时器仅保留 `SIGHUP`，禁止负数）控制自有 `CertReloader`；`AddOnChange` 触发 `raftBackend.ResetTransportConns()` 关闭并清空 Raft Peer 缓存连接以触发新证书重拨，回连 Agent 走按需 `agentDialOpts`（置空内部 reloader 的 `ServerName`，确保 `TLS.ServerName` 不误覆盖 Agent SAN 校验）。若外部注入 `TLS.Reloader`，`Stop()` 仅注销回调而不关闭调用方实例。
+  - `rail-master` WebUI HTTPS/mTLS：由 `startHTTPReloader` 复用同一 `-tls-reload-interval` 与 `SIGHUP` 机制，保持 `AllowedClientOUs` 为空以由 `webui.RequireClientCertOU` 向合法 CA 的 `agent` 证书返回 `403 Forbidden`。
+  - `agent.Agent`：`-tls-reload-interval`（默认 `5s`）驱动 `ServerTLS` 与 `ClientTLS`（配置了 Cert/Key 时）自有 reloader；`ClientTLS` 的 `AddOnChange` 调用 `pool.ResetConns()`；停机严格按 `watchCancel -> Close 自有 Reloader -> 注销全部回调 -> pool.Close` 收尾。
+
+### 14.3 `oci.Store` `PinRef`、两阶段 GC 与 `LinuxDriver` 目录清理 (`internal/oci/store.go`, `internal/runtime/linux/gc_linux.go`)
+- **引用级 Pin/Unpin (`oci.Store.PinRef`)**：对规整化 `Reference.String()` 维护 `pinnedRefs` 引用计数并返回 `sync.Once` 幂等 `unpin` 闭包，阻止索引、层与 blob 在拉取前或拉取到启动交接窗口内被并发 GC 回收。
+- **两阶段 GC (`oci.Store.CollectGarbage`)**：在 `gcMu.Lock()` 下保护并发安全性（严格锁序 `gcMu -> mu`、`gcMu -> pinsMu`、`gcMu -> layerLocks[d] -> pinsMu`）：
+  1. 收集 `keepRefs`、在途 `flights` 与 `pinnedRefs` 构成受保护集合，并按 `maxUnusedBytes`（`<= 0` 全量淘汰，`> 0` 按 mtime 从新到旧保留预算）删除未引用 `refs/*.json`；
+  2. 删除后**二次全量扫描**存活的 `refs/*.json` 与 `activePullDigests`，再清理不可达 `images/layers/<key>`（及侧车 `.meta.json`）与 `images/blobs/<algo>/<hex>`，杜绝误删共享层或多层拉取早落盘层。
+- **`LinuxDriver` 联动回收 (`gc_linux.go`)**：
+  - `PinImage` 对本地目录/归档返回空闭包，对 OCI 镜像委托 `ociStore.PinRef`。
+  - `CollectImageGarbage(keepRefs, maxUnusedBytes)` 将外部 `keepRefs` 与 `ActiveImageRefs()` 合并后执行 `ociStore.CollectGarbage`，随后严格按 `d.mu -> d.overlayMu -> oci.Store.gcMu` 锁序重算 `CachedLayerKeys(latestKeep)`，调用 `pruneOverlayLayersLocked` 清理 `<StateDir>/overlay-layers/` 中孤儿物化层与 `.ready` 标记（跳过 `.ovl-tmp-*` / `.ovl-marker-*` 点前缀临时项且绝不触碰 `volumes/`）。
+  - `PruneUnusedContainerDirs(keepContainerIDs)` 扫描 `<StateDir>`，跳过保留目录（`images`/`volumes`/`overlay-layers`）、点前缀、符号链接与普通文件，清理前先经 `CleanupRootfs` 卸载残留挂载点，体积按同文件系统设备号不跟随符号链接口径统计（`walkSizeSameDeviceNoFollow`）。
+
+### 14.4 Agent 拉取 Pin 交接、滞回环路与控制面磁盘压力污点 CAS (`internal/agent/gc.go`, `agent.go`, `internal/controlplane/server.go`, `cluster_reconfig.go`)
+- **消除 `IsImageReady` TOCTOU 窗口**：`agent.dispatchOrPullLocked` 在调用 `IsImageReady` **之前**（且在 `a.mu` 锁外）向 `ImagePinDriver` 申请 `PinImage`；若命中异步拉取，`entry.pullUnpin`（配对单调 `pullGen` 防旧代次误释放）持续持有至 `launchContainerLocked` 完成 `CreateAndStart`、`cancelPullLocked` 取消或进入 `PermanentFail` 时才在锁外释放，并在收尾清理路径防御性剥离残余 `pullUnpin`。
+- **水位采样与 `[Low, High]` 滞回状态机**：
+  - `-gc-enabled`（默认 `false`）、`-gc-high-percent`（默认 `85`）、`-gc-low-percent`（默认 `75`，强制 `1 <= low < high <= 99`）、`-gc-interval`（默认 `30s`）、`-gc-max-unused-bytes`（默认 `0`）、`-gc-evict-noexecute`（默认 `false`）。
+  - 默认 `defaultStatfs` 采用非特权可用块 `Bavail` 计算使用率（避免 root 保留块掩盖低水位），并以浮点百分比比较阈值（支持测试注入 `StatfsFn`）。
+  - 锁外执行 `gcCheckOnce`：水位 `>= High` 时依次尽力执行 `PruneUnusedContainerDirs` 与 `CollectImageGarbage`（目录清理失败不阻断镜像 GC），随后复采水位——仍 `>= High` 或复采失败保守置位压力并唤醒心跳；已回落至 `< Low` 清除压力并唤醒心跳；落入 `[Low, High)` 维持原状态以防阈值抖动。
+- **控制面三态 `DiskPressure` 污点 CAS (`Heartbeat` + `applyDiskPressureTaints`)**：
+  - `HeartbeatReq.DiskPressure` 为三态 `*bool`：`nil`（旧版 Agent）不修改污点且不递增 `Version`；`true` 施加内置污点 `node.rail.io/disk-pressure=true:NoSchedule`（`DiskPressureNoExecute=true` 时同步施加 `NoExecute`，`false` 时移除 `NoExecute` 降级）；`false` 清除全部 `node.rail.io/disk-pressure` 污点；全过程完整保留无关运维污点。
+  - 稳态重复上报经 `domain.TaintsEqual` 短路跳过 `updateNodeCAS`，确保零 `Version` 递增与零重复事件；状态变更仅发出一次 `NodeDiskPressure`（Warning）或 `NodeDiskPressureCleared`（Normal），节点重连 `RegisterNode` 保留全部污点。
+
+### 14.5 全栈混沌验收测试 (`test/chaos/phase10_lifecycle_chaos_test.go`)
+- `TestChaosPhase10LiveReconfigTLSHotReloadAndDiskPressure`：在无特权真实 mTLS + 多节点 Raft + `agent.Agent`（注入 `chaosDiskGCDriver` 与 `StatfsFn`）集群上串联验证：
+  1. 活跃 2 副本反亲和 `RollingUpdate` Deployment 期间执行 `3 -> 5 -> 3` 在线 Raft 扩缩容、5 节点 Leader 强杀切换/追平，以及被移除节点 `n4`/`n5` 在线运行 `>= 4.5x ElectionTimeout` 无法当选且不扰动核心集群 `Term`/`LeaderID`；
+  2. 零重启分阶段执行 `CA1+CA2` 双根过渡 -> `PKI2` 叶子轮换 -> `CA2` 单根收口，验证 `LeaderPool` / Raft 复制 / Agent 心跳持续推进且旧 `PKI1` 客户端拨号被拒绝；
+  3. 注入 `90%` 高水位触发在途 `EnsureImage` Pin 保护、未引用镜像/孤儿目录 GC、`NoSchedule+NoExecute` 污点 CAS 零重复事件、非容忍容器驱逐迁往 `a2` 与容忍副本存活 -> `80%` 滞回区间保持污点与禁调度 -> `70%` 清除污点并发出唯一 `NodeDiskPressureCleared` 事件后恢复可调度。
