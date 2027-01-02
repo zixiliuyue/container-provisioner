@@ -107,6 +107,15 @@ func ValidateContainerSpec(spec ContainerSpec) error {
 	if err := validateSecuritySpec(spec.Security); err != nil {
 		return err
 	}
+	if err := validateLabels(spec.Labels); err != nil {
+		return err
+	}
+	if err := validateTolerations(spec.Tolerations); err != nil {
+		return err
+	}
+	if err := validateAffinitySpec(spec.Affinity); err != nil {
+		return err
+	}
 	return nil
 }
 

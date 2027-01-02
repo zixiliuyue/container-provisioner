@@ -783,4 +783,15 @@ func TestErrPermanentAndBackwardCompatJSON(t *testing.T) {
 	if strings.Contains(string(rawRec), `"pinned_node_id"`) {
 		t.Fatalf("legacy ContainerRecord JSON must omit pinned_node_id, got: %s", rawRec)
 	}
+	// Phase 6 字段同样不得出现在旧版零值序列化输出中，保证既有 SpecHash 字节级稳定。
+	for _, key := range []string{`"labels"`, `"affinity"`, `"tolerations"`} {
+		if strings.Contains(string(rawSpec), key) {
+			t.Fatalf("legacy ContainerSpec JSON must omit %s, got: %s", key, rawSpec)
+		}
+	}
+	for _, key := range []string{`"deployment_id"`, `"deployment_revision"`, `"deployment_spec_hash"`, `"taint_evict_after"`} {
+		if strings.Contains(string(rawRec), key) {
+			t.Fatalf("legacy ContainerRecord JSON must omit %s, got: %s", key, rawRec)
+		}
+	}
 }

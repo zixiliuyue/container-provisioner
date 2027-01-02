@@ -241,6 +241,9 @@ type ContainerSpec struct {
 	ReadinessProbe *ProbeSpec        `json:"readiness_probe,omitempty"`
 	Volumes        []VolumeMount     `json:"volumes,omitempty"`
 	Security       *SecuritySpec     `json:"security,omitempty"`
+	Labels         map[string]string `json:"labels,omitempty"`
+	Affinity       *AffinitySpec     `json:"affinity,omitempty"`
+	Tolerations    []Toleration      `json:"tolerations,omitempty"`
 }
 
 // Normalized 返回端口协议、健康探针、卷挂载与安全配置均已补全/规整的 ContainerSpec 副本。
@@ -271,6 +274,16 @@ func (s ContainerSpec) Normalized() ContainerSpec {
 		sec := s.Security.Normalized()
 		out.Security = &sec
 	}
+	// Phase 6 编排字段保持空值归一化为 nil，确保零值规格序列化与既有 SpecHash 字节级一致。
+	out.Labels = cloneStringMap(s.Labels)
+	if s.Affinity != nil {
+		out.Affinity = CloneAffinitySpec(s.Affinity)
+	}
+	if len(s.Tolerations) > 0 {
+		out.Tolerations = normalizeTolerations(s.Tolerations)
+	} else {
+		out.Tolerations = nil
+	}
 	return out
 }
 
@@ -286,6 +299,7 @@ type NodeRecord struct {
 	PortRangeStart int32             `json:"port_range_start"`
 	PortRangeEnd   int32             `json:"port_range_end"`
 	Labels         map[string]string `json:"labels,omitempty"`
+	Taints         []Taint           `json:"taints,omitempty"`
 	LeaseTTL       time.Duration     `json:"lease_ttl"`
 	LastHeartbeat  time.Time         `json:"last_heartbeat"`
 	LeaseExpiresAt time.Time         `json:"lease_expires_at"`
@@ -300,20 +314,24 @@ type ContainerRecord struct {
 	Spec   ContainerSpec `json:"spec"`
 	NodeID string        `json:"node_id,omitempty"`
 	// PinnedNodeID 在带卷容器首次调度时固定为落点节点，防止节点排空/失联后跨节点漂移导致卷数据丢失。
-	PinnedNodeID   string        `json:"pinned_node_id,omitempty"`
-	DesiredState   DesiredState  `json:"desired_state"`
-	ActualState    ActualState   `json:"actual_state"`
-	AssignedPorts  []PortMapping `json:"assigned_ports,omitempty"`
-	PlacementEpoch uint64        `json:"placement_epoch"`
-	RestartCount   int           `json:"restart_count"`
-	Version        uint64        `json:"version"`
-	StatusMessage  string        `json:"status_message,omitempty"`
-	Ready          bool          `json:"ready"`
-	ProbeMessage   string        `json:"probe_message,omitempty"`
-	Pid            int           `json:"pid,omitempty"`
-	ExitCode       int           `json:"exit_code,omitempty"`
-	CreatedAt      time.Time     `json:"created_at"`
-	UpdatedAt      time.Time     `json:"updated_at"`
+	PinnedNodeID       string        `json:"pinned_node_id,omitempty"`
+	DesiredState       DesiredState  `json:"desired_state"`
+	ActualState        ActualState   `json:"actual_state"`
+	AssignedPorts      []PortMapping `json:"assigned_ports,omitempty"`
+	PlacementEpoch     uint64        `json:"placement_epoch"`
+	RestartCount       int           `json:"restart_count"`
+	Version            uint64        `json:"version"`
+	StatusMessage      string        `json:"status_message,omitempty"`
+	Ready              bool          `json:"ready"`
+	ProbeMessage       string        `json:"probe_message,omitempty"`
+	Pid                int           `json:"pid,omitempty"`
+	ExitCode           int           `json:"exit_code,omitempty"`
+	DeploymentID       string        `json:"deployment_id,omitempty"`
+	DeploymentRevision uint64        `json:"deployment_revision,omitempty"`
+	DeploymentSpecHash string        `json:"deployment_spec_hash,omitempty"`
+	TaintEvictAfter    *time.Time    `json:"taint_evict_after,omitempty"`
+	CreatedAt          time.Time     `json:"created_at"`
+	UpdatedAt          time.Time     `json:"updated_at"`
 }
 
 // IdempotencyRecord 持久化创建请求的幂等键与规格指纹。
