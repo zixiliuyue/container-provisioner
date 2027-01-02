@@ -1873,6 +1873,80 @@ func TestStateEngineNamespaceIsolationAndQuota(t *testing.T) {
 		t.Fatalf("expected team-a-2 rb-key intact after default rollback, got res=%+v noOp=%v err=%v", replayARB, noOp, err)
 	}
 
+	// 4b. 保留幂等前缀、畸形命名空间与跨命名空间命中兜底：阻止伪造前缀碰撞、探测 Deployment 分桶与跨区重放泄漏。
+	cForgeNS := makeTestContainer("c-forge-ns", 10, 16, 16)
+	if res, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cForgeNS, IdempotencyKey: "ns:team-a:same-ctr-key", SpecHash: "hc",
+	}); err == nil || res.Replayed || errors.Is(err, ErrIdempotencyConflict) || errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected default container with ns: prefix rejected, got res=%+v err=%v", res, err)
+	}
+	cForgeDep := makeTestContainer("c-forge-dep", 10, 16, 16)
+	if res, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cForgeDep, IdempotencyKey: "dep:same-dep-key", SpecHash: "h1",
+	}); err == nil || res.Replayed || errors.Is(err, ErrIdempotencyConflict) || errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected default container with dep: prefix rejected, got res=%+v err=%v", res, err)
+	}
+	cTeamAForgedDep := makeTestContainer("c-a-forge-dep", 10, 16, 16)
+	cTeamAForgedDep.Namespace = "team-a"
+	for _, badKey := range []string{"dep:same-dep-key", "ns:team-a-2:same-ctr-key"} {
+		if res, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op: OpCreateContainer, Now: base, Container: &cTeamAForgedDep, IdempotencyKey: badKey, SpecHash: "h1",
+		}); err == nil || res.Replayed || errors.Is(err, ErrIdempotencyConflict) || errors.Is(err, ErrIdempotencyDeleted) {
+			t.Fatalf("expected team-a container with reserved key %q rejected, got res=%+v err=%v", badKey, res, err)
+		}
+	}
+	for _, ns := range []string{"default", "team-a"} {
+		for _, badKey := range []string{"dep:same-dep-key", "ns:team-a:same-ctr-key"} {
+			dForge := makeDep("d-forge-"+ns+"-"+badKey, ns, "forge-dep")
+			if res, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+				Op: OpCreateDeployment, Now: base, Deployment: &dForge, IdempotencyKey: badKey, SpecHash: "h1",
+			}); err == nil || res.Replayed || errors.Is(err, ErrIdempotencyConflict) || errors.Is(err, ErrIdempotencyDeleted) {
+				t.Fatalf("expected %s deployment with reserved key %q rejected, got res=%+v err=%v", ns, badKey, res, err)
+			}
+		}
+	}
+	// 畸形命名空间 "team-a:dep" 若未在幂等查表前校验，会拼接成 "ns:team-a:dep:same-dep-key" 探测 team-a 部署分桶并返回 ErrIdempotencyConflict。
+	cMalformedNS := makeTestContainer("c-malformed-ns", 10, 16, 16)
+	cMalformedNS.Namespace = "team-a:dep"
+	if res, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cMalformedNS, IdempotencyKey: "same-dep-key", SpecHash: "wrong-hash",
+	}); err == nil || res.Replayed || errors.Is(err, ErrIdempotencyConflict) || errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected malformed namespace container rejected before idempotency lookup, got res=%+v err=%v", res, err)
+	}
+	dMalformedNS := makeDep("d-malformed-ns", "team-a:dep", "probe-dep")
+	if res, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateDeployment, Now: base, Deployment: &dMalformedNS, IdempotencyKey: "same-dep-key", SpecHash: "wrong-hash",
+	}); err == nil || res.Replayed || errors.Is(err, ErrIdempotencyConflict) || errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected malformed namespace deployment rejected before idempotency lookup, got res=%+v err=%v", res, err)
+	}
+	// 纵深防御：模拟异常快照导致幂等索引指向其他命名空间记录时，禁止重放或经由 ErrIdempotencyConflict 泄漏哈希。
+	eng.idempotency["corrupt-ctr-key"] = domain.IdempotencyRecord{
+		Key: "corrupt-ctr-key", SpecHash: "h-corrupt", ContainerID: cA1Res.Container.ID, CreatedAt: base,
+	}
+	eng.idempotency[deploymentIdempotencyPrefix+"corrupt-dep-key"] = domain.IdempotencyRecord{
+		Key: deploymentIdempotencyPrefix + "corrupt-dep-key", SpecHash: "h-corrupt", ContainerID: depARes.Deployment.ID, CreatedAt: base,
+	}
+	defer func() {
+		delete(eng.idempotency, "corrupt-ctr-key")
+		delete(eng.idempotency, deploymentIdempotencyPrefix+"corrupt-dep-key")
+	}()
+	cCrossReplay := makeTestContainer("c-cross-replay", 10, 16, 16)
+	for _, hash := range []string{"h-corrupt", "other-hash"} {
+		if res, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op: OpCreateContainer, Now: base, Container: &cCrossReplay, IdempotencyKey: "corrupt-ctr-key", SpecHash: hash,
+		}); err == nil || res.Replayed || errors.Is(err, ErrIdempotencyConflict) {
+			t.Fatalf("expected cross-namespace container idempotency hit rejected for hash=%q, got res=%+v err=%v", hash, res, err)
+		}
+	}
+	dCrossReplay := makeDep("d-cross-replay", "default", "cross-replay-dep")
+	for _, hash := range []string{"h-corrupt", "other-hash"} {
+		if res, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op: OpCreateDeployment, Now: base, Deployment: &dCrossReplay, IdempotencyKey: "corrupt-dep-key", SpecHash: hash,
+		}); err == nil || res.Replayed || errors.Is(err, ErrIdempotencyConflict) {
+			t.Fatalf("expected cross-namespace deployment idempotency hit rejected for hash=%q, got res=%+v err=%v", hash, res, err)
+		}
+	}
+
 	// 5. Role / RoleBinding Apply（按 scoped key upsert、保留 ID 递增 Version）与非法校验。
 	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
 		Op:  OpApplyRole,
@@ -2016,6 +2090,17 @@ func TestStateEngineNamespaceIsolationAndQuota(t *testing.T) {
 	dInDelNS := makeDep("d-in-del-ns", "team-a", "blocked")
 	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateDeployment, Now: base, Deployment: &dInDelNS}); err == nil {
 		t.Fatal("expected error creating deployment in deleting namespace")
+	}
+	// 删除中的命名空间必须在幂等查表前被拦截，防止已进入删除流程的租户继续通过重放响应。
+	if res, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cA1, IdempotencyKey: "same-ctr-key", SpecHash: "hc",
+	}); err == nil || res.Replayed {
+		t.Fatalf("expected deleting namespace check before container idempotency replay, got res=%+v err=%v", res, err)
+	}
+	if res, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateDeployment, Now: base, Deployment: &depA, IdempotencyKey: "same-dep-key", SpecHash: "h1",
+	}); err == nil || res.Replayed {
+		t.Fatalf("expected deleting namespace check before deployment idempotency replay, got res=%+v err=%v", res, err)
 	}
 	for _, ctr := range eng.ListContainers(ContainerFilter{Namespace: "team-a"}) {
 		if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{

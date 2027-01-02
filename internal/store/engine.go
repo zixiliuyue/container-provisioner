@@ -672,20 +672,40 @@ func (e *StateEngine) BroadcastEvent(ev domain.EventRecord) {
 }
 
 func (e *StateEngine) prepareCreateContainer(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
-	targetNS := domain.DefaultNamespace
-	if cmd.Container != nil {
-		targetNS = domain.NormalizeNamespace(cmd.Container.Namespace)
+	if err := validateIdempotencyKey(cmd.IdempotencyKey); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
 	}
+	if cmd.Container == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("create container command requires container")
+	}
+	targetNS := domain.NormalizeNamespace(cmd.Container.Namespace)
+	if err := domain.ValidateNamespaceName(targetNS); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	// 命名空间合法性、存在性与删除态检查必须先于幂等查表，阻止畸形命名空间（如 "team-a:dep"）探测他人分桶或让删除中租户继续重放。
+	nsRec, ok := e.namespaces[targetNS]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace %s", ErrNotFound, targetNS)
+	}
+	if nsRec.Deleting {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("namespace %s is deleting", targetNS)
+	}
+
 	scopedKey := containerIdempotencyKey(targetNS, cmd.IdempotencyKey)
 	if cmd.IdempotencyKey != "" {
 		if idem, ok := e.idempotency[scopedKey]; ok {
 			if idem.Deleted {
 				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
 			}
+			existing, exists := e.containers[idem.ContainerID]
+			// 纵深防御：在哈希比对与重放前复核记录归属命名空间，避免异常索引错位时跨租户泄漏数据或探测 SpecHash。
+			if exists && domain.NormalizeNamespace(existing.Namespace) != targetNS {
+				return ApplyResult{}, walRecord{}, false, fmt.Errorf("idempotency key %q resolves to container %s in namespace %q, not %q",
+					cmd.IdempotencyKey, existing.ID, domain.NormalizeNamespace(existing.Namespace), targetNS)
+			}
 			if idem.SpecHash != cmd.SpecHash {
 				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
 			}
-			existing, exists := e.containers[idem.ContainerID]
 			if !exists {
 				// 理论不变量兜底：索引指向已移除容器时视同墓碑，防止误创建。
 				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
@@ -694,9 +714,6 @@ func (e *StateEngine) prepareCreateContainer(seq uint64, cmd Command) (ApplyResu
 		}
 	}
 
-	if cmd.Container == nil {
-		return ApplyResult{}, walRecord{}, false, errors.New("create container command requires container")
-	}
 	rec := *cmd.Container
 	rec.Namespace = targetNS
 	if rec.ID == "" {
@@ -711,14 +728,6 @@ func (e *StateEngine) prepareCreateContainer(seq uint64, cmd Command) (ApplyResu
 	}
 	if rec.ActualState != "" && rec.ActualState != domain.ActualPending {
 		return ApplyResult{}, walRecord{}, false, fmt.Errorf("create container %s initial actual_state must be empty or %q, got %q", rec.ID, domain.ActualPending, rec.ActualState)
-	}
-	// 命名空间存在性与删除保护守卫：阻止在不存在或删除中的命名空间创建新容器。
-	nsRec, ok := e.namespaces[rec.Namespace]
-	if !ok {
-		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace %s", ErrNotFound, rec.Namespace)
-	}
-	if nsRec.Deleting {
-		return ApplyResult{}, walRecord{}, false, fmt.Errorf("namespace %s is deleting", rec.Namespace)
 	}
 	// 引用完整性守卫：托管容器创建时必须指向同命名空间内存在的非删除态 Deployment，防止跨区挂载或孤儿遗留。
 	if rec.DeploymentID != "" {
@@ -1209,20 +1218,40 @@ func (e *StateEngine) prepareMarkNodeUnreachable(seq uint64, cmd Command) (Apply
 }
 
 func (e *StateEngine) prepareCreateDeployment(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
-	targetNS := domain.DefaultNamespace
-	if cmd.Deployment != nil {
-		targetNS = domain.NormalizeNamespace(cmd.Deployment.Namespace)
+	if err := validateIdempotencyKey(cmd.IdempotencyKey); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
 	}
+	if cmd.Deployment == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("create deployment command requires deployment")
+	}
+	targetNS := domain.NormalizeNamespace(cmd.Deployment.Namespace)
+	if err := domain.ValidateNamespaceName(targetNS); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	// 命名空间合法性、存在性与删除态检查必须先于幂等查表，阻止畸形命名空间探测他人分桶或让删除中租户继续重放。
+	nsRec, ok := e.namespaces[targetNS]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace %s", ErrNotFound, targetNS)
+	}
+	if nsRec.Deleting {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("namespace %s is deleting", targetNS)
+	}
+
 	scopedKey := deploymentIdempotencyKey(targetNS, cmd.IdempotencyKey)
 	if cmd.IdempotencyKey != "" {
 		if idem, ok := e.idempotency[scopedKey]; ok {
 			if idem.Deleted {
 				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
 			}
+			existing, exists := e.deployments[idem.ContainerID]
+			// 纵深防御：在哈希比对与重放前复核记录归属命名空间，避免异常索引错位时跨租户泄漏数据或探测 SpecHash。
+			if exists && domain.NormalizeNamespace(existing.Namespace) != targetNS {
+				return ApplyResult{}, walRecord{}, false, fmt.Errorf("idempotency key %q resolves to deployment %s in namespace %q, not %q",
+					cmd.IdempotencyKey, existing.ID, domain.NormalizeNamespace(existing.Namespace), targetNS)
+			}
 			if idem.SpecHash != cmd.SpecHash {
 				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
 			}
-			existing, exists := e.deployments[idem.ContainerID]
 			if !exists {
 				// 索引指向已清除记录时按墓碑处理，防止延迟重试误重建。
 				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
@@ -1231,9 +1260,6 @@ func (e *StateEngine) prepareCreateDeployment(seq uint64, cmd Command) (ApplyRes
 		}
 	}
 
-	if cmd.Deployment == nil {
-		return ApplyResult{}, walRecord{}, false, errors.New("create deployment command requires deployment")
-	}
 	rec := *cmd.Deployment
 	rec.Namespace = targetNS
 	if rec.ID == "" {
@@ -1247,13 +1273,6 @@ func (e *StateEngine) prepareCreateDeployment(seq uint64, cmd Command) (ApplyRes
 	}
 	if _, exists := e.deploymentNames[deploymentNameKey(rec.Namespace, rec.Name)]; exists {
 		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: deployment %s/%s already exists", ErrDuplicateName, rec.Namespace, rec.Name)
-	}
-	nsRec, ok := e.namespaces[rec.Namespace]
-	if !ok {
-		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace %s", ErrNotFound, rec.Namespace)
-	}
-	if nsRec.Deleting {
-		return ApplyResult{}, walRecord{}, false, fmt.Errorf("namespace %s is deleting", rec.Namespace)
 	}
 	if nsRec.HardQuota != nil && nsRec.HardQuota.MaxDeployments > 0 {
 		var count int64
@@ -1962,6 +1981,15 @@ func defaultNamespaceRecord() domain.NamespaceRecord {
 
 func deploymentNameKey(ns, name string) string {
 	return domain.NormalizeNamespace(ns) + "/" + name
+}
+
+// validateIdempotencyKey 拦截内部保留分桶前缀，防止直连 StateEngine/Store 的调用方伪造跨命名空间或跨资源类型的幂等键。
+func validateIdempotencyKey(key string) error {
+	if strings.HasPrefix(key, namespaceIdempotencyPrefix) || strings.HasPrefix(key, deploymentIdempotencyPrefix) {
+		return fmt.Errorf("idempotency key must not start with reserved prefix %q or %q",
+			namespaceIdempotencyPrefix, deploymentIdempotencyPrefix)
+	}
+	return nil
 }
 
 func containerIdempotencyKey(ns, key string) string {
