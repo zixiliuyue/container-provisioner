@@ -186,7 +186,7 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 - Opt-in via `rail-master -http-listen <addr>` (empty disables HTTP server). Graceful shutdown drains HTTP/SSE before closing the Store.
 - Endpoints:
   - `GET /`: zero-build `go:embed` dashboard (`static/index.html`, pure HTML/CSS/JS using `textContent` escaping).
-  - `GET /api/v1/overview`: cluster KPIs, nodes, containers, live stats, recent events, and `latest_seq`.
+  - `GET /api/v1/overview`: cluster KPIs, nodes, containers, live stats, recent events, `latest_seq`, and `raft` cluster summary.
   - `GET /api/v1/events`: event filtering + SSE `?follow=1` (subscribes before writing headers and replays safely).
   - `GET /api/v1/containers/{id}/logs`: log tail JSON or SSE `?follow=1` (headers deferred until first line/EOF so errors return proper 404/409/503 status codes).
   - `GET /metrics`: Prometheus text v0.0.4 exposition (`rail_nodes_total`, `rail_node_{cpu,memory,disk}_{capacity,allocated}_*`, `rail_containers_total`, `rail_container_cpu_percent`, `rail_container_memory_bytes`, `rail_container_restarts_total`, `rail_events_total`, `rail_raft_role`, `rail_raft_term`, `rail_raft_commit_index`, `rail_raft_applied_index`).

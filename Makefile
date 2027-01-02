@@ -52,7 +52,7 @@ demo-cluster-ha: build
 	@echo "=== Binaries built in $(BIN_DIR) ==="
 	@echo "1) Prepare CA and role certificates (OU=master / OU=agent / OU=cli; SANs include 127.0.0.1,localhost):"
 	@echo "   CERT_DIR=/tmp/rail-pki   # ca.crt, master-{1,2,3}.{crt,key}, agent-{1,2}.{crt,key}, cli.{crt,key}"
-	@echo "2) Start 3 Raft rail-master nodes (add -tls-ca/-tls-cert/-tls-key to enable gRPC/Raft mTLS, and -http-tls-* for HTTPS Web UI):"
+	@echo "2) Start 3 Raft rail-master nodes with gRPC/Raft mTLS and HTTPS Web UI mTLS:"
 	@echo "   PEERS=master-1=127.0.0.1:9091,master-2=127.0.0.1:9092,master-3=127.0.0.1:9093"
 	@echo "   $(BIN_DIR)/rail-master -node-id master-1 -peers \$$PEERS -listen 127.0.0.1:9091 -http-listen 127.0.0.1:8081 -data-dir /tmp/rail-m1 -tls-ca \$$CERT_DIR/ca.crt -tls-cert \$$CERT_DIR/master-1.crt -tls-key \$$CERT_DIR/master-1.key -http-tls-cert \$$CERT_DIR/master-1.crt -http-tls-key \$$CERT_DIR/master-1.key -http-tls-client-ca \$$CERT_DIR/ca.crt"
 	@echo "   $(BIN_DIR)/rail-master -node-id master-2 -peers \$$PEERS -listen 127.0.0.1:9092 -http-listen 127.0.0.1:8082 -data-dir /tmp/rail-m2 -tls-ca \$$CERT_DIR/ca.crt -tls-cert \$$CERT_DIR/master-2.crt -tls-key \$$CERT_DIR/master-2.key -http-tls-cert \$$CERT_DIR/master-2.crt -http-tls-key \$$CERT_DIR/master-2.key -http-tls-client-ca \$$CERT_DIR/ca.crt"

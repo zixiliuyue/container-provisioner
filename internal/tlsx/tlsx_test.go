@@ -643,6 +643,11 @@ func TestIdentityHelpersAndGenerateTestPKI(t *testing.T) {
 	if CertMatchesIdentity(mCert, "node-10") || CertMatchesIdentity(mCert, "") || CertMatchesIdentity(nil, "node-1") {
 		t.Fatalf("CertMatchesIdentity 不应允许前缀或空值匹配")
 	}
+	for _, wsID := range []string{" node-1 ", "node-1\n", "\tnode-1", "   "} {
+		if CertMatchesIdentity(mCert, wsID) {
+			t.Fatalf("CertMatchesIdentity 应对含首尾空白的身份 fail-closed 拒绝: %q", wsID)
+		}
+	}
 
 	// 验证 URI SAN 精确匹配（含 nil 条目防御、禁止路径后缀/前缀/跨命名空间模糊匹配）。
 	spiffeURI, err := url.Parse("spiffe://cluster.local/ns/prod/node/agent-7")

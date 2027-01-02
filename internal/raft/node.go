@@ -262,9 +262,19 @@ func (n *Node) Stop() {
 	n.stopped = true
 	started := n.started
 	cancel := n.cancel
+	wasActive := n.leaderActive
+	curTerm := n.term
+	// 停止时立即取消激活态并拒绝后续读写；等待者一律收到 ErrStopped 而非 ErrNotLeader，
+	// 同时若此前处于激活态且 callbackLoop 已启动，补发成对的 OnLeaderChange(false, term) 退位通知。
+	n.leaderActive = false
+	n.noopIndex = 0
+	n.role = RoleFollower
 	close(n.stopCh)
 	n.failWaitersLocked(ErrStopped)
 	n.broadcastApplyLocked()
+	if wasActive && started {
+		n.enqueueLeaderChange(false, curTerm)
+	}
 	n.mu.Unlock()
 
 	if cancel != nil {
@@ -723,26 +733,35 @@ func (n *Node) InstallSnapshot(_ context.Context, req *apiv1.InstallSnapshotReq)
 	n.lastLeaderContact = now
 	n.lastElectionReset = now
 	curSnapIdx := n.snapshotIndex
+	curAppliedIdx := n.appliedIndex
 	n.mu.Unlock()
 	n.persistMu.Unlock()
 
-	// 幂等忽略已不新于本地基线的旧快照，避免重复覆写状态机。
-	if req.LastIncludedIndex <= curSnapIdx {
+	// 幂等忽略已不新于本地快照基线或已应用水位的旧快照，防止落后快照将状态机回滚到历史状态。
+	if req.LastIncludedIndex <= curSnapIdx || req.LastIncludedIndex <= curAppliedIdx {
 		n.snapRecvMu.Lock()
 		n.snapRecv = snapshotStaging{}
 		n.snapRecvMu.Unlock()
 		return &apiv1.InstallSnapshotResp{Term: curTerm, Accepted: true}, nil
 	}
 
-	// 校验并缓存分片偏移，防止丢片/乱序拼出损坏快照。
-	var fullData []byte
+	// 校验并缓存分片偏移，防止丢片/乱序拼出损坏快照或超大快照在拼装阶段耗尽内存。
+	var (
+		fullData []byte
+		tooLarge bool
+	)
 	n.snapRecvMu.Lock()
 	if req.Offset == 0 {
-		n.snapRecv = snapshotStaging{
-			leaderID:          req.LeaderID,
-			lastIncludedIndex: req.LastIncludedIndex,
-			lastIncludedTerm:  req.LastIncludedTerm,
-			data:              append([]byte(nil), req.Data...),
+		if uint64(len(req.Data)) > maxSnapshotLen {
+			n.snapRecv = snapshotStaging{}
+			tooLarge = true
+		} else {
+			n.snapRecv = snapshotStaging{
+				leaderID:          req.LeaderID,
+				lastIncludedIndex: req.LastIncludedIndex,
+				lastIncludedTerm:  req.LastIncludedTerm,
+				data:              append([]byte(nil), req.Data...),
+			}
 		}
 	} else {
 		valid := n.snapRecv.leaderID == req.LeaderID &&
@@ -753,13 +772,21 @@ func (n *Node) InstallSnapshot(_ context.Context, req *apiv1.InstallSnapshotReq)
 			n.snapRecvMu.Unlock()
 			return &apiv1.InstallSnapshotResp{Term: curTerm, Accepted: false}, nil
 		}
-		n.snapRecv.data = append(n.snapRecv.data, req.Data...)
+		if uint64(len(req.Data)) > maxSnapshotLen || uint64(len(n.snapRecv.data))+uint64(len(req.Data)) > maxSnapshotLen {
+			n.snapRecv = snapshotStaging{}
+			tooLarge = true
+		} else {
+			n.snapRecv.data = append(n.snapRecv.data, req.Data...)
+		}
 	}
-	if req.Done {
+	if !tooLarge && req.Done {
 		fullData = n.snapRecv.data
 		n.snapRecv = snapshotStaging{}
 	}
 	n.snapRecvMu.Unlock()
+	if tooLarge {
+		return nil, status.Errorf(codes.ResourceExhausted, "raft snapshot size exceeds max %d", maxSnapshotLen)
+	}
 
 	if !req.Done {
 		return &apiv1.InstallSnapshotResp{Term: curTerm, Accepted: true}, nil
@@ -774,7 +801,7 @@ func (n *Node) InstallSnapshot(_ context.Context, req *apiv1.InstallSnapshotReq)
 		n.mu.Unlock()
 		return nil, status.Error(codes.Unavailable, ErrStopped.Error())
 	}
-	if req.LastIncludedIndex <= n.snapshotIndex {
+	if req.LastIncludedIndex <= n.snapshotIndex || req.LastIncludedIndex <= n.appliedIndex {
 		n.mu.Unlock()
 		return &apiv1.InstallSnapshotResp{Term: curTerm, Accepted: true}, nil
 	}
@@ -1713,6 +1740,10 @@ func (n *Node) processReadBatch() {
 				})
 				if err != nil {
 					resCh <- ackResult{peerID: peer.ID, err: err}
+					return
+				}
+				if resp == nil {
+					resCh <- ackResult{peerID: peer.ID, err: errors.New("raft: empty AppendEntries response")}
 					return
 				}
 				resCh <- ackResult{peerID: peer.ID, term: resp.Term}

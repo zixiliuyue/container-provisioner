@@ -53,7 +53,7 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 | `api/proto/v1`, `api/v1` | Canonical `.proto` IDL + zero-`protoc` HTTP/2 JSON gRPC codec & `ServiceDesc` |
 | `cmd/rail-master` | Control Plane daemon entrypoint (optional `-http-listen` dashboard & `/metrics`) |
 | `cmd/rail-agent` | Node Agent entrypoint (`-driver=sim\|proc\|linux`, init/exec sentinels) |
-| `cmd/railctl` | CLI for containers, probes, logs, events, interactive exec, top, nodes, drain & uncordon |
+| `cmd/railctl` | CLI for containers, probes, logs, events, interactive exec, top, nodes, drain, uncordon & `cluster` |
 | `cmd/testworkload` | Zero-CGO static test workload (`info`, `serve`, `exit`, `alloc`, `echo`) |
 | `internal/domain` | Core types (`ProbeSpec`, `EventRecord`, `ContainerStats`), dual state machine & rules |
 | `internal/raft` | Pure-Go Raft engine (`PreVote`, `CheckQuorum`, `ReadIndex`, CRC32 WAL, chunked snapshots) |
@@ -64,7 +64,7 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 | `internal/agent` | Heartbeat/reconcile loops, probe runner, stats sampler, event buffer, `Exec` server |
 | `internal/webui` | Embedded zero-build HTML/CSS/JS dashboard, JSON/SSE APIs & Prometheus `/metrics` |
 | `internal/runtime/...` | `RuntimeDriver` (`Stats`/`Exec`), `PortAllocator`, `pty_linux`, `sim`, `proc`, `linux` |
-| `test/chaos` | Oversubscription, partition fencing, WAL recovery, CLI smoke & Phase 3 full-stack chaos tests |
+| `test/chaos` | Oversubscription, partition fencing, WAL recovery, CLI smoke, Phase 3 & Phase 4 Raft HA/mTLS failover chaos tests |
 | `test/linux_e2e` | Full-stack `LinuxDriver` E2E test suite incl. `Exec` & cgroup stats (auto-skips unprivileged) |
 | `docs/architecture.md` | Full architecture, WAL format, probes/events/exec/webui design & rationale |
 

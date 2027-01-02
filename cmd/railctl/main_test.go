@@ -1177,7 +1177,7 @@ func TestRailctlExecDisconnectOnLeaderLossNoReplay(t *testing.T) {
 	)
 	m1 := &fakeClusterNode{
 		clusterFn: func(context.Context, *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
-			return &apiv1.ClusterStatusResp{NodeID: "m1", Role: "Leader", LeaderID: "m1", LeaderAddr: m1Addr}, nil
+			return &apiv1.ClusterStatusResp{NodeID: "m1", Role: "leader", LeaderID: "m1", LeaderAddr: m1Addr}, nil
 		},
 		execFn: func(stream apiv1.ControlPlaneService_ExecContainerServer) error {
 			if _, err := stream.Recv(); err != nil {
@@ -1190,7 +1190,7 @@ func TestRailctlExecDisconnectOnLeaderLossNoReplay(t *testing.T) {
 	}
 	m2 := &fakeClusterNode{
 		clusterFn: func(context.Context, *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
-			return &apiv1.ClusterStatusResp{NodeID: "m2", Role: "Leader", LeaderID: "m2", LeaderAddr: m2Addr}, nil
+			return &apiv1.ClusterStatusResp{NodeID: "m2", Role: "leader", LeaderID: "m2", LeaderAddr: m2Addr}, nil
 		},
 		execFn: func(apiv1.ControlPlaneService_ExecContainerServer) error {
 			m2ExecCnt.Add(1)
@@ -1211,6 +1211,36 @@ func TestRailctlExecDisconnectOnLeaderLossNoReplay(t *testing.T) {
 	if got := m2ExecCnt.Load(); got != 0 {
 		t.Fatalf("expected 0 replayed exec calls on m2, got %d", got)
 	}
+	// 验证已直连小写 "leader" 时复用原 LeaderPool，不触发多余 dialSingle。
+	t.Run("reuse pool when already connected to lowercase leader", func(t *testing.T) {
+		var leaderAddr string
+		leader := &fakeClusterNode{
+			clusterFn: func(context.Context, *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
+				return &apiv1.ClusterStatusResp{NodeID: "m1", Role: "leader", LeaderID: "m1", LeaderAddr: leaderAddr}, nil
+			},
+			execFn: func(stream apiv1.ControlPlaneService_ExecContainerServer) error {
+				if _, err := stream.Recv(); err != nil {
+					return err
+				}
+				return stream.Send(&apiv1.ExecFrame{Exited: true, ExitCode: 0})
+			},
+		}
+		leaderAddr = startFakeClusterNode(t, leader)
+		var dialSingleCalls atomic.Int32
+		var outBuf, errBuf bytes.Buffer
+		err := cmdExec(context.Background(), func() (*apiv1.LeaderPool, error) {
+			return apiv1.NewLeaderPool([]string{leaderAddr}, nil, nil, nil)
+		}, func(addr string) (*apiv1.LeaderPool, error) {
+			dialSingleCalls.Add(1)
+			return apiv1.NewLeaderPool([]string{addr}, nil, nil, nil)
+		}, []string{"ctr-1", "--", "/bin/true"}, nil, &outBuf, &errBuf)
+		if err != nil {
+			t.Fatalf("cmdExec on lowercase leader failed: %v", err)
+		}
+		if got := dialSingleCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 dialSingle calls when already connected to leader, got %d", got)
+		}
+	})
 }
 
 // TestRailctlLogsDoesNotReplayAfterPartialOutput 回归验证：
@@ -1298,7 +1328,7 @@ func TestRailctlClusterCommandAndTLSValidation(t *testing.T) {
 		clusterFn: func(context.Context, *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
 			return &apiv1.ClusterStatusResp{
 				NodeID:        "master-1",
-				Role:          "Leader",
+				Role:          "leader",
 				Term:          4,
 				LeaderID:      "master-1",
 				LeaderAddr:    "127.0.0.1:9090",
@@ -1321,7 +1351,7 @@ func TestRailctlClusterCommandAndTLSValidation(t *testing.T) {
 		t.Fatalf("cluster table failed: %v (stderr=%s)", err, stderr.String())
 	}
 	tableOut := stdout.String()
-	for _, want := range []string{"master-1", "Leader", "4", "42", "43", "16", "master-2", "true", "master-3", "false"} {
+	for _, want := range []string{"master-1", "leader", "4", "42", "43", "16", "master-2", "true", "master-3", "false"} {
 		if !strings.Contains(tableOut, want) {
 			t.Fatalf("cluster table output missing %q:\n%s", want, tableOut)
 		}
@@ -1334,7 +1364,7 @@ func TestRailctlClusterCommandAndTLSValidation(t *testing.T) {
 		t.Fatalf("cluster json failed: %v (stderr=%s)", err, stderr.String())
 	}
 	jsonOut := stdout.String()
-	for _, want := range []string{`"node_id": "master-1"`, `"role": "Leader"`, `"term": 4`, `"commit_index": 42`, `"snapshot_index": 16`, `"master-2"`} {
+	for _, want := range []string{`"node_id": "master-1"`, `"role": "leader"`, `"term": 4`, `"commit_index": 42`, `"snapshot_index": 16`, `"master-2"`} {
 		if !strings.Contains(jsonOut, want) {
 			t.Fatalf("cluster json output missing %q:\n%s", want, jsonOut)
 		}

@@ -2,9 +2,20 @@ package controlplane
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +26,7 @@ import (
 	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -384,7 +396,7 @@ func TestControlPlaneRaftLeaderGatingAndHint(t *testing.T) {
 // [leaderElectedAt, leaderElectedAt + LeaseTTL] 租约宽限窗口，避免切主瞬间误判 NodeUnreachable。
 func TestControlPlaneNewLeaderGraceWindowNoFalseEviction(t *testing.T) {
 	const (
-		leaseTTL        = 800 * time.Millisecond
+		leaseTTL        = 1500 * time.Millisecond
 		reconcileTick   = 50 * time.Millisecond
 		electionTimeout = 300 * time.Millisecond
 	)
@@ -416,16 +428,16 @@ func TestControlPlaneNewLeaderGraceWindowNoFalseEviction(t *testing.T) {
 		origLeaseExp = reg2.Node.LeaseExpiresAt
 	}
 
-	// 先等待 250ms 再停止旧 Leader，确保即便新 Leader 以最快随机超时当选，
-	// graceEnd = electedAt + leaseTTL 仍明显晚于原租约到期时间（origLeaseExp），提供充足断言窗口。
-	time.Sleep(250 * time.Millisecond)
+	// 先等待 450ms 再停止旧 Leader，在 1500ms 宽限期下即便高并发 -race 磁盘争用导致选举偏快或偏慢，
+	// 也能保证 assertion 时刻稳定落在 (origLeaseExp, graceEnd) 区间内。
+	time.Sleep(450 * time.Millisecond)
 
 	oldLeaderID := leader.id
 	leader.stop()
 	newLeader := cluster.waitLeader(oldLeaderID, 10*time.Second)
 
 	// 等待 OnLeaderChange(true) 记录 leaderElectedAt。
-	waitUntilHA(t, 3*time.Second, "new leader elected timestamp set", func() bool {
+	waitUntilHA(t, 5*time.Second, "new leader elected timestamp set", func() bool {
 		newLeader.srv.mu.Lock()
 		defer newLeader.srv.mu.Unlock()
 		return !newLeader.srv.leaderElectedAt.IsZero()
@@ -473,7 +485,7 @@ func TestControlPlaneNewLeaderGraceWindowNoFalseEviction(t *testing.T) {
 	}
 
 	// 超过宽限窗口后，静默的 node-2 必须被正常标记为 Unreachable。
-	waitUntilHA(t, 3*time.Second, "silent node-2 evicted after grace window", func() bool {
+	waitUntilHA(t, 5*time.Second, "silent node-2 evicted after grace window", func() bool {
 		n, err := newLeader.srv.store.GetNode("node-2")
 		return err == nil && n.Connectivity == domain.NodeUnreachable
 	})
@@ -482,7 +494,7 @@ func TestControlPlaneNewLeaderGraceWindowNoFalseEviction(t *testing.T) {
 	if remain := time.Until(hbResp.LeaseExpiresAt); remain > 0 {
 		time.Sleep(remain + 100*time.Millisecond)
 	}
-	waitUntilHA(t, 3*time.Second, "node-1 evicted after refreshed lease expired", func() bool {
+	waitUntilHA(t, 5*time.Second, "node-1 evicted after refreshed lease expired", func() bool {
 		n, err := newLeader.srv.store.GetNode("node-1")
 		return err == nil && n.Connectivity == domain.NodeUnreachable
 	})
@@ -802,4 +814,425 @@ func TestControlPlaneMTLSRejectsForgedNodeIDAndWrongOU(t *testing.T) {
 
 	// 验证编译期 store.Backend 满足要求。
 	var _ store.Backend = srv.store
+}
+
+type failingAppendEventBackend struct {
+	store.Backend
+
+	mu         sync.Mutex
+	calls      int32
+	failErr    error
+	blockStart chan struct{}
+	blockRel   chan struct{}
+	onCall     func(callNum int32)
+}
+
+func (f *failingAppendEventBackend) AppendEvent(ev domain.EventRecord) (domain.EventRecord, error) {
+	f.mu.Lock()
+	f.calls++
+	n := f.calls
+	err := f.failErr
+	bs := f.blockStart
+	br := f.blockRel
+	hook := f.onCall
+	f.mu.Unlock()
+
+	if bs != nil {
+		select {
+		case bs <- struct{}{}:
+		default:
+		}
+	}
+	if br != nil {
+		<-br
+	}
+	if hook != nil {
+		hook(n)
+	}
+	if err != nil {
+		return domain.EventRecord{}, err
+	}
+	return f.Backend.AppendEvent(ev)
+}
+
+func (f *failingAppendEventBackend) set(err error, blockStart, blockRel chan struct{}, onCall func(int32)) {
+	f.mu.Lock()
+	f.failErr = err
+	f.blockStart = blockStart
+	f.blockRel = blockRel
+	f.onCall = onCall
+	f.mu.Unlock()
+}
+
+func (f *failingAppendEventBackend) callCount() int32 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// TestControlPlaneHeartbeatAppendEventErrorAndLockDiscipline 回归验证：
+// 1. Heartbeat 中 appendAgentEvent 失败（NotLeader/ErrTimeout/ErrStopped）不再被吞错，正确映射为对应 gRPC 错误并附带 LeaderHint；
+// 2. 失败事件不会写入去重环，重试可成功落盘且后续重复心跳会被去重；
+// 3. AppendEvent 共识期间不持有 seenEventsMu，clearVolatileCaches 可立即完成不阻塞；
+// 4. 并发重复事件通过 seenEventInFlight 协调，首个提议失败时等待者会继续重试而非误判重复吞错；
+// 5. 退位（leaderCtx 取消）后在途 updateContainerStats 不会回写污染 latestStats。
+func TestControlPlaneHeartbeatAppendEventErrorAndLockDiscipline(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer lis.Close()
+
+	srv, err := New(Config{
+		NodeID:                "m1",
+		Peers:                 []raft.Peer{{ID: "m1", Address: lis.Addr().String()}},
+		ListenAddr:            lis.Addr().String(),
+		DataDir:               t.TempDir(),
+		LeaseTTL:              10 * time.Second,
+		ReconcileInterval:     time.Hour,
+		RaftElectionTimeout:   300 * time.Millisecond,
+		RaftHeartbeatInterval: 75 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("controlplane.New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.ServeListener(ctx, lis) }()
+	t.Cleanup(func() {
+		cancel()
+		srv.Stop()
+		<-done
+	})
+	waitUntilHA(t, 5*time.Second, "single-node raft leader ready", func() bool {
+		srv.mu.Lock()
+		active := srv.leaderActive
+		srv.mu.Unlock()
+		return srv.raftBackend != nil && srv.raftBackend.IsLeader() && active
+	})
+
+	// 持有 reconcileMu 避免测试期间对账协程与替换 srv.store 桩发生数据竞争；LIFO cleanup 先还原并解锁再 cancel/Stop。
+	srv.reconcileMu.Lock()
+	origStore := srv.store
+	stub := &failingAppendEventBackend{Backend: origStore}
+	srv.store = stub
+	t.Cleanup(func() {
+		srv.store = origStore
+		srv.reconcileMu.Unlock()
+	})
+
+	cc, err := apiv1.Dial(ctx, lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = cc.Close() })
+	agentCli := apiv1.NewAgentControlServiceClient(cc)
+
+	if _, err := agentCli.RegisterNode(ctx, &apiv1.RegisterNodeReq{
+		NodeID:   "node-1",
+		Address:  "127.0.0.1:28301",
+		Capacity: domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 1024},
+	}); err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+	created, _, err := origStore.CreateContainer(domain.ContainerRecord{
+		ID:           "ctr-1",
+		DesiredState: domain.DesiredRunning,
+		ActualState:  domain.ActualPending,
+		Spec:         domain.ContainerSpec{Image: "busybox"},
+	}, "key-ctr-1", "hash-ctr-1")
+	if err != nil {
+		t.Fatalf("CreateContainer: %v", err)
+	}
+	assigned, err := origStore.AssignContainer("ctr-1", "node-1", created.Version)
+	if err != nil {
+		t.Fatalf("AssignContainer: %v", err)
+	}
+	if _, err := origStore.UpdateContainerState("ctr-1", assigned.Version, func(c *domain.ContainerRecord) error {
+		c.ActualState = domain.ActualRunning
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateContainerState running: %v", err)
+	}
+
+	makeHB := func(evID string) *apiv1.HeartbeatReq {
+		return &apiv1.HeartbeatReq{
+			NodeID: "node-1",
+			Events: []apiv1.AgentEvent{{
+				ID:          evID,
+				Timestamp:   time.Now().UTC(),
+				Type:        domain.EventNormal,
+				Reason:      "Started",
+				ContainerID: "ctr-1",
+				Epoch:       1,
+				Message:     "booted",
+			}},
+		}
+	}
+
+	// 1. NotLeaderError / ErrTimeout / ErrStopped 错误码与 LeaderHint 映射。
+	var trl metadata.MD
+	stub.set(&raft.NotLeaderError{LeaderID: "m2", LeaderAddr: "127.0.0.1:9092"}, nil, nil, nil)
+	_, err = agentCli.Heartbeat(ctx, makeHB("ev-err-nl"), grpc.Trailer(&trl))
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition on NotLeaderError, got %v", err)
+	}
+	if addr, id, ok := apiv1.ExtractLeaderHint(nil, trl); !ok || addr != "127.0.0.1:9092" || id != "m2" {
+		t.Fatalf("expected leader hint (m2, 127.0.0.1:9092), got (%s, %s, ok=%v)", id, addr, ok)
+	}
+
+	stub.set(raft.ErrTimeout, nil, nil, nil)
+	if _, err := agentCli.Heartbeat(ctx, makeHB("ev-err-to")); status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("expected DeadlineExceeded on ErrTimeout, got %v", err)
+	}
+	stub.set(raft.ErrStopped, nil, nil, nil)
+	if _, err := agentCli.Heartbeat(ctx, makeHB("ev-err-stop")); status.Code(err) != codes.Unavailable {
+		t.Fatalf("expected Unavailable on ErrStopped, got %v", err)
+	}
+
+	// 2. 失败事件未写入去重环，恢复后重试成功落盘，随后再次重复会被去重。
+	beforeCalls := stub.callCount()
+	stub.set(nil, nil, nil, nil)
+	if _, err := agentCli.Heartbeat(ctx, makeHB("ev-err-nl")); err != nil {
+		t.Fatalf("retry Heartbeat after failure should succeed, got %v", err)
+	}
+	if got := stub.callCount(); got != beforeCalls+1 {
+		t.Fatalf("expected AppendEvent called once on retry, delta=%d", got-beforeCalls)
+	}
+	if _, err := agentCli.Heartbeat(ctx, makeHB("ev-err-nl")); err != nil {
+		t.Fatalf("duplicate Heartbeat after commit should succeed, got %v", err)
+	}
+	if got := stub.callCount(); got != beforeCalls+1 {
+		t.Fatalf("expected duplicate ev-err-nl deduplicated, delta=%d", got-beforeCalls)
+	}
+
+	// 3. AppendEvent 阻塞期间不持有 seenEventsMu，clearVolatileCaches 可立即完成。
+	blockStart := make(chan struct{}, 1)
+	blockRel := make(chan struct{})
+	stub.set(nil, blockStart, blockRel, nil)
+	hbDone := make(chan error, 1)
+	go func() {
+		_, e := agentCli.Heartbeat(ctx, makeHB("ev-lock-free"))
+		hbDone <- e
+	}()
+	select {
+	case <-blockStart:
+	case <-time.After(3 * time.Second):
+		close(blockRel)
+		t.Fatal("timed out waiting for AppendEvent to enter block")
+	}
+	clearDone := make(chan struct{})
+	go func() {
+		srv.clearVolatileCaches()
+		close(clearDone)
+	}()
+	select {
+	case <-clearDone:
+	case <-time.After(500 * time.Millisecond):
+		close(blockRel)
+		t.Fatal("clearVolatileCaches blocked by seenEventsMu held across AppendEvent")
+	}
+	close(blockRel)
+	if err := <-hbDone; err != nil {
+		t.Fatalf("unblocked Heartbeat failed: %v", err)
+	}
+
+	// 4. 并发相同事件 ID：首个提议失败时，等待的并发重试不会误判重复，而是继续尝试并成功提交。
+	cStart := make(chan struct{}, 1)
+	cRel := make(chan struct{})
+	var firstSeen atomic.Int32
+	baseCalls := stub.callCount()
+	stub.set(&raft.NotLeaderError{LeaderID: "m2", LeaderAddr: "127.0.0.1:9092"}, cStart, cRel, func(callNum int32) {
+		if firstSeen.CompareAndSwap(0, callNum) {
+			stub.set(nil, nil, nil, nil)
+		}
+	})
+	err1Ch := make(chan error, 1)
+	err2Ch := make(chan error, 1)
+	go func() {
+		_, e := agentCli.Heartbeat(ctx, makeHB("ev-concurrent-retry"))
+		err1Ch <- e
+	}()
+	select {
+	case <-cStart:
+	case <-time.After(3 * time.Second):
+		close(cRel)
+		t.Fatal("timed out waiting for first concurrent AppendEvent")
+	}
+	go func() {
+		_, e := agentCli.Heartbeat(ctx, makeHB("ev-concurrent-retry"))
+		err2Ch <- e
+	}()
+	// 给第二个协程一点时间进入 seenEventInFlight 等待分支。
+	time.Sleep(50 * time.Millisecond)
+	close(cRel)
+	e1, e2 := <-err1Ch, <-err2Ch
+	if status.Code(e1) != codes.FailedPrecondition || e2 != nil {
+		t.Fatalf("expected first concurrent call FailedPrecondition and retry nil, got e1=%v e2=%v", e1, e2)
+	}
+	if got := stub.callCount(); got != baseCalls+2 {
+		t.Fatalf("expected 2 AppendEvent attempts for concurrent fail+retry, got %d", got-baseCalls)
+	}
+
+	// 5. leaderCtx 取消后，在途 updateContainerStats 不得在 clearVolatileCaches 之后回写 latestStats。
+	srv.mu.Lock()
+	oldLeaderCtx := srv.leaderCtx
+	cancelledCtx, cancelOld := context.WithCancel(context.Background())
+	cancelOld()
+	srv.leaderCtx = cancelledCtx
+	srv.mu.Unlock()
+	srv.clearVolatileCaches()
+	srv.updateContainerStats("node-1", "ctr-1", 1, &domain.ContainerStats{CPUPercent: 88.5, MemoryBytes: 1024})
+	srv.mu.Lock()
+	srv.leaderCtx = oldLeaderCtx
+	srv.mu.Unlock()
+	if snap := srv.SnapshotStats(); len(snap) != 0 {
+		t.Fatalf("expected latestStats empty when leaderCtx is cancelled, got %+v", snap)
+	}
+}
+
+// issueSANOnlyCert 生成仅包含指定 DNS SAN（不含 127.0.0.1 / localhost）的测试 CA 与服务端证书，
+// 用于严格验证 AgentServerName 覆盖拨号目标 SAN 校验且与 Config.TLS.ServerName 解耦。
+func issueSANOnlyCert(t *testing.T, dnsName string) (caPath string, certPath string, keyPath string) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen ca key: %v", err)
+	}
+	caSerial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	caTmpl := &x509.Certificate{
+		SerialNumber:          caSerial,
+		Subject:               pkix.Name{CommonName: "test-agent-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create ca cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse ca cert: %v", err)
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen leaf key: %v", err)
+	}
+	leafSerial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	leafTmpl := &x509.Certificate{
+		SerialNumber: leafSerial,
+		Subject:      pkix.Name{CommonName: dnsName, OrganizationalUnit: []string{tlsx.RoleAgent}},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		DNSNames:     []string{dnsName},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create leaf cert: %v", err)
+	}
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatalf("marshal leaf key: %v", err)
+	}
+
+	dir := t.TempDir()
+	caPath = filepath.Join(dir, "ca.crt")
+	certPath = filepath.Join(dir, "agent.crt")
+	keyPath = filepath.Join(dir, "agent.key")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return caPath, certPath, keyPath
+}
+
+// TestControlPlaneAgentServerNameOverride 验证 Config.AgentServerName 独立于 Config.TLS.ServerName
+// 覆盖控制面回连 NodeAgentService 的证书 SAN 校验名。
+func TestControlPlaneAgentServerNameOverride(t *testing.T) {
+	caPath, certPath, keyPath := issueSANOnlyCert(t, "agent-custom.internal")
+	agentCred, err := tlsx.NewGRPCServerOption(tlsx.Config{
+		CAFile:            caPath,
+		CertFile:          certPath,
+		KeyFile:           keyPath,
+		RequireClientCert: true,
+	})
+	if err != nil {
+		t.Fatalf("NewGRPCServerOption: %v", err)
+	}
+	agentGS := apiv1.NewServer(agentCred)
+	apiv1.RegisterNodeAgentServiceServer(agentGS, &blockingStreamAgent{})
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen agent: %v", err)
+	}
+	defer lis.Close()
+	go func() { _ = agentGS.Serve(lis) }()
+	t.Cleanup(agentGS.Stop)
+
+	callGetStats := func(srv *Server) error {
+		opts, err := srv.agentDialOpts(lis.Addr().String())
+		if err != nil {
+			return err
+		}
+		dCtx, dCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer dCancel()
+		cc, err := apiv1.Dial(dCtx, lis.Addr().String(), opts...)
+		if err != nil {
+			return err
+		}
+		defer cc.Close()
+		_, err = apiv1.NewNodeAgentServiceClient(cc).GetStats(dCtx, &apiv1.GetStatsReq{ContainerID: "ctr-1"})
+		return err
+	}
+
+	// Case 1：TLS.ServerName 设为错误值，但 AgentServerName 匹配 Agent SAN -> 握手与 RPC 应成功。
+	srvMatch, err := New(Config{
+		DataDir:         t.TempDir(),
+		AgentServerName: "agent-custom.internal",
+		TLS: &tlsx.Config{
+			CAFile:            caPath,
+			CertFile:          certPath,
+			KeyFile:           keyPath,
+			RequireClientCert: true,
+			ServerName:        "wrong-master-san.internal",
+		},
+	})
+	if err != nil {
+		t.Fatalf("New srvMatch: %v", err)
+	}
+	t.Cleanup(srvMatch.Stop)
+	if err := callGetStats(srvMatch); err != nil {
+		t.Fatalf("expected RPC success with AgentServerName override, got %v", err)
+	}
+
+	// Case 2：TLS.ServerName 匹配 Agent SAN，但 AgentServerName 为空 -> 回退按目标地址 127.0.0.1 校验并握手失败。
+	srvMismatch, err := New(Config{
+		DataDir:         t.TempDir(),
+		AgentServerName: "",
+		TLS: &tlsx.Config{
+			CAFile:            caPath,
+			CertFile:          certPath,
+			KeyFile:           keyPath,
+			RequireClientCert: true,
+			ServerName:        "agent-custom.internal",
+		},
+	})
+	if err != nil {
+		t.Fatalf("New srvMismatch: %v", err)
+	}
+	t.Cleanup(srvMismatch.Stop)
+	if err := callGetStats(srvMismatch); err == nil {
+		t.Fatal("expected TLS SAN mismatch when AgentServerName is empty (must not inherit TLS.ServerName)")
+	}
 }

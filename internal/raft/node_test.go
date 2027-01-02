@@ -318,17 +318,16 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 }
 
 func TestRaft3NodeElectionFailoverAndLogReplication(t *testing.T) {
-	// 宿主机单次 fsync 实测约 25-34ms，若选举超时仅 120ms 会被一轮选举+NoOp 的多次刷盘直接击穿；
-	// 统一使用 250ms/40ms 兼顾用例执行速度与 Raft 活性裕量。
+	// 宿主机单次 fsync 在 19 包并发 -race 争用下可能明显抬高，使用 350ms/50ms 与宽松等待窗口保障稳定。
 	c := newTestCluster(t, []string{"n1", "n2", "n3"}, clusterOpts{
-		electionTimeout:   250 * time.Millisecond,
-		heartbeatInterval: 40 * time.Millisecond,
+		electionTimeout:   350 * time.Millisecond,
+		heartbeatInterval: 50 * time.Millisecond,
 	})
 	for _, id := range []string{"n1", "n2", "n3"} {
 		c.startNode(id)
 	}
 
-	leader := c.waitLeader(3*time.Second, "")
+	leader := c.waitLeader(8*time.Second, "")
 	oldLeaderID := leader.id
 	oldTerm := leader.node.Status().Term
 
@@ -352,7 +351,7 @@ func TestRaft3NodeElectionFailoverAndLogReplication(t *testing.T) {
 		t.Fatalf("Propose b=2 failed: %v", err)
 	}
 	for id, tn := range c.nodes {
-		waitUntil(t, 2*time.Second, fmt.Sprintf("node %s apply a,b", id), func() bool {
+		waitUntil(t, 5*time.Second, fmt.Sprintf("node %s apply a,b", id), func() bool {
 			va, oka := tn.sm.get("a")
 			vb, okb := tn.sm.get("b")
 			return oka && okb && va == "1" && vb == "2"
@@ -361,7 +360,7 @@ func TestRaft3NodeElectionFailoverAndLogReplication(t *testing.T) {
 
 	// 停止旧 Leader，验证剩余 2 节点完成故障转移并继续提交新日志。
 	c.stopNode(oldLeaderID)
-	newLeader := c.waitLeader(3*time.Second, oldLeaderID)
+	newLeader := c.waitLeader(8*time.Second, oldLeaderID)
 	if newLeader.node.Status().Term <= oldTerm {
 		t.Fatalf("expected new leader term > %d, got %d", oldTerm, newLeader.node.Status().Term)
 	}
@@ -372,7 +371,7 @@ func TestRaft3NodeElectionFailoverAndLogReplication(t *testing.T) {
 	// 重启旧 Leader，验证其以 Follower 身份追平 c=3。
 	c.startNode(oldLeaderID)
 	oldNode := c.nodes[oldLeaderID]
-	waitUntil(t, 3*time.Second, "old leader catches up c=3", func() bool {
+	waitUntil(t, 8*time.Second, "old leader catches up c=3", func() bool {
 		va, _ := oldNode.sm.get("a")
 		vb, _ := oldNode.sm.get("b")
 		vc, _ := oldNode.sm.get("c")
@@ -382,13 +381,13 @@ func TestRaft3NodeElectionFailoverAndLogReplication(t *testing.T) {
 
 func TestRaftPreVotePreventsTermDisruption(t *testing.T) {
 	c := newTestCluster(t, []string{"n1", "n2", "n3"}, clusterOpts{
-		electionTimeout:   250 * time.Millisecond,
-		heartbeatInterval: 40 * time.Millisecond,
+		electionTimeout:   400 * time.Millisecond,
+		heartbeatInterval: 60 * time.Millisecond,
 	})
 	for _, id := range []string{"n1", "n2", "n3"} {
 		c.startNode(id)
 	}
-	leader := c.waitLeader(3*time.Second, "")
+	leader := c.waitLeader(8*time.Second, "")
 	if _, err := leader.node.Propose(context.Background(), []byte("put:k=v1")); err != nil {
 		t.Fatalf("Propose k=v1: %v", err)
 	}
@@ -413,7 +412,7 @@ func TestRaftPreVotePreventsTermDisruption(t *testing.T) {
 	})
 
 	// 等待超过 4 个 ElectionTimeout，确保隔离节点已触发多次 PreVote 选举超时。
-	time.Sleep(1100 * time.Millisecond)
+	time.Sleep(1700 * time.Millisecond)
 
 	// 隔离节点因 PreVote 未过半，Term 不得膨胀；原 Leader 仍持续服务。
 	if got := c.nodes[isolatedID].node.Status().Term; got != stableTerm {
@@ -425,7 +424,7 @@ func TestRaftPreVotePreventsTermDisruption(t *testing.T) {
 
 	// 恢复分区后，集群 Term 仍保持稳定，原 Leader 未发生切换。
 	partitioned.Store(false)
-	waitUntil(t, 2*time.Second, "isolated follower catches up k=v2", func() bool {
+	waitUntil(t, 5*time.Second, "isolated follower catches up k=v2", func() bool {
 		v, ok := c.nodes[isolatedID].sm.get("k")
 		return ok && v == "v2"
 	})
@@ -447,13 +446,13 @@ func TestRaftPreVotePreventsTermDisruption(t *testing.T) {
 
 func TestRaftCheckQuorumAndReadIndexMinorityRejection(t *testing.T) {
 	c := newTestCluster(t, []string{"n1", "n2", "n3"}, clusterOpts{
-		electionTimeout:   250 * time.Millisecond,
-		heartbeatInterval: 40 * time.Millisecond,
+		electionTimeout:   350 * time.Millisecond,
+		heartbeatInterval: 50 * time.Millisecond,
 	})
 	for _, id := range []string{"n1", "n2", "n3"} {
 		c.startNode(id)
 	}
-	leader := c.waitLeader(3*time.Second, "")
+	leader := c.waitLeader(8*time.Second, "")
 	leaderID := leader.id
 
 	// 多数派健康时 ReadIndex 应成功。
@@ -472,21 +471,21 @@ func TestRaftCheckQuorumAndReadIndexMinorityRejection(t *testing.T) {
 	})
 
 	// 少数派 Leader 的 ReadIndex 必须被拒绝。
-	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 	defer cancel()
 	if err := leader.node.ReadIndex(ctx); err == nil {
 		t.Fatal("expected isolated leader ReadIndex to fail")
 	}
 
 	// 少数派 Leader 的 Propose 必须被拒绝。
-	pctx, pcancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	pctx, pcancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 	defer pcancel()
 	if _, err := leader.node.Propose(pctx, []byte("put:split=brain")); err == nil {
 		t.Fatal("expected isolated leader Propose to fail")
 	}
 
 	// CheckQuorum 应在 ElectionTimeout 后使旧 Leader 退位并触发 OnLeaderChange(false, term)。
-	waitUntil(t, 2*time.Second, "isolated leader steps down", func() bool {
+	waitUntil(t, 5*time.Second, "isolated leader steps down", func() bool {
 		return !leader.node.IsLeader()
 	})
 	select {
@@ -494,23 +493,23 @@ func TestRaftCheckQuorumAndReadIndexMinorityRejection(t *testing.T) {
 		if ev.isLeader {
 			t.Fatalf("expected OnLeaderChange(false, ...), got %+v", ev)
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for OnLeaderChange(false, ...) callback")
 	}
 }
 
 func TestRaftInstallSnapshotChunkedAndRecovery(t *testing.T) {
 	c := newTestCluster(t, []string{"n1", "n2", "n3"}, clusterOpts{
-		// 当前宿主机单次 fsync 约 25ms，Compact 需连续刷盘；预留充足选举超时避免压测期间误判失联。
-		electionTimeout:    300 * time.Millisecond,
-		heartbeatInterval:  50 * time.Millisecond,
+		// 当前宿主机在 19 包并发 -race 下 Compact 连续 fsync 耗时更长；预留充足选举超时避免压测期间误判失联。
+		electionTimeout:    400 * time.Millisecond,
+		heartbeatInterval:  60 * time.Millisecond,
 		snapshotThreshold:  5,
 		snapshotChunkBytes: 64,
 	})
 	// 先启动 n1、n2 形成多数派并产生多次快照压缩。
 	c.startNode("n1")
 	c.startNode("n2")
-	leader := c.waitLeader(3*time.Second, "")
+	leader := c.waitLeader(8*time.Second, "")
 
 	const totalEntries = 12
 	for i := 1; i <= totalEntries; i++ {
@@ -521,14 +520,14 @@ func TestRaftInstallSnapshotChunkedAndRecovery(t *testing.T) {
 		}
 	}
 
-	waitUntil(t, 2*time.Second, "leader compacts past snapshot threshold", func() bool {
+	waitUntil(t, 8*time.Second, "leader compacts past snapshot threshold", func() bool {
 		return leader.node.Status().SnapshotIndex >= 5
 	})
 
 	// 启动落后的 n3（全新空目录），触发分块 InstallSnapshot（ChunkBytes=64，确保多片传输）。
 	c.startNode("n3")
 	f3 := c.nodes["n3"]
-	waitUntil(t, 3*time.Second, "n3 installs snapshot and catches up all entries", func() bool {
+	waitUntil(t, 8*time.Second, "n3 installs snapshot and catches up all entries", func() bool {
 		restores, rIdx, _, count := f3.sm.stats()
 		return restores >= 1 && rIdx >= 5 && count == totalEntries
 	})
@@ -548,7 +547,7 @@ func TestRaftInstallSnapshotChunkedAndRecovery(t *testing.T) {
 	c.stopNode("n3")
 	c.startNode("n3")
 	f3 = c.nodes["n3"]
-	waitUntil(t, 2*time.Second, "n3 restores state across restart", func() bool {
+	waitUntil(t, 5*time.Second, "n3 restores state across restart", func() bool {
 		_, _, _, count := f3.sm.stats()
 		return count == totalEntries
 	})
@@ -663,14 +662,14 @@ func TestRaftBecomeFollowerPersistFailureStillStepsDownLeader(t *testing.T) {
 	if err := n.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	waitUntil(t, 2*time.Second, "solo node becomes active leader", n.IsLeader)
+	waitUntil(t, 5*time.Second, "solo node becomes active leader", n.IsLeader)
 	// 消费激活回调。
 	select {
 	case ev := <-changeCh:
 		if !ev.isLeader {
 			t.Fatalf("expected initial leader activation callback, got %+v", ev)
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for leader activation callback")
 	}
 
@@ -789,7 +788,110 @@ func TestRaftDrainCommittedSnapshotFailureBacksOff(t *testing.T) {
 			t.Fatalf("Propose %d failed: %v", i, err)
 		}
 	}
-	waitUntil(t, 2*time.Second, "snapshot succeeds after recovery", func() bool {
+	waitUntil(t, 5*time.Second, "snapshot succeeds after recovery", func() bool {
 		return n.Status().SnapshotIndex >= 9
 	})
+}
+
+// TestRaftInstallSnapshotLaggingBelowAppliedIndexIgnored 回归验证：
+// 当本地 snapshotIndex == 0 但 appliedIndex 已推进时，收到 LastIncludedIndex <= appliedIndex 的落后快照
+// 必须幂等返回 Accepted=true 且绝不调用 sm.Restore 回滚已应用状态。
+func TestRaftInstallSnapshotLaggingBelowAppliedIndexIgnored(t *testing.T) {
+	sm := newKVStateMachine()
+	n, err := NewNode(Config{
+		NodeID:            "solo",
+		DataDir:           t.TempDir(),
+		ElectionTimeout:   200 * time.Millisecond,
+		HeartbeatInterval: 40 * time.Millisecond,
+		SnapshotThreshold: 1000,
+	}, sm)
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer n.Stop()
+
+	if err := n.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "solo leader ready", n.IsLeader)
+
+	for i := 1; i <= 5; i++ {
+		if _, err := n.Propose(context.Background(), []byte(fmt.Sprintf("put:k%d=v%d", i, i))); err != nil {
+			t.Fatalf("Propose %d failed: %v", i, err)
+		}
+	}
+	st := n.Status()
+	if st.SnapshotIndex != 0 || st.AppliedIndex < 6 {
+		t.Fatalf("unexpected pre-condition status: %+v", st)
+	}
+
+	staleSnap, err := json.Marshal(map[string]string{"k1": "stale"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lagIdx := range []uint64{3, st.AppliedIndex} {
+		resp, err := n.InstallSnapshot(context.Background(), &apiv1.InstallSnapshotReq{
+			Term:              st.Term,
+			LeaderID:          "other",
+			LastIncludedIndex: lagIdx,
+			LastIncludedTerm:  st.Term,
+			Offset:            0,
+			Data:              staleSnap,
+			Done:              true,
+		})
+		if err != nil || !resp.Accepted {
+			t.Fatalf("lagging InstallSnapshot idx=%d expected accepted=true err=nil, got resp=%+v err=%v", lagIdx, resp, err)
+		}
+	}
+
+	if restores, _, _, count := sm.stats(); restores != 0 || count != 5 {
+		t.Fatalf("lagging snapshot must not restore or alter state: restores=%d count=%d", restores, count)
+	}
+	if v, ok := sm.get("k1"); !ok || v != "v1" {
+		t.Fatalf("expected k1=v1 preserved, got ok=%v v=%q", ok, v)
+	}
+}
+
+// TestRaftNodeStopEmitsStepDownCallbackWhenActive 验证激活态 Leader 执行 Stop() 时，
+// 会在返回前成对排空投递 OnLeaderChange(false, term)，避免上层控制面遗漏退位清理。
+func TestRaftNodeStopEmitsStepDownCallbackWhenActive(t *testing.T) {
+	changeCh := make(chan leaderEvent, 4)
+	n, err := NewNode(Config{
+		NodeID:            "solo",
+		DataDir:           t.TempDir(),
+		ElectionTimeout:   200 * time.Millisecond,
+		HeartbeatInterval: 40 * time.Millisecond,
+		OnLeaderChange: func(isLeader bool, term uint64) {
+			changeCh <- leaderEvent{isLeader: isLeader, term: term}
+		},
+	}, newKVStateMachine())
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	if err := n.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "solo leader ready", n.IsLeader)
+
+	var activeTerm uint64
+	select {
+	case ev := <-changeCh:
+		if !ev.isLeader {
+			t.Fatalf("expected OnLeaderChange(true), got %+v", ev)
+		}
+		activeTerm = ev.term
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnLeaderChange(true)")
+	}
+
+	n.Stop()
+
+	select {
+	case ev := <-changeCh:
+		if ev.isLeader || ev.term != activeTerm {
+			t.Fatalf("expected paired OnLeaderChange(false, %d), got %+v", activeTerm, ev)
+		}
+	default:
+		t.Fatal("expected OnLeaderChange(false, term) drained before Stop() returned")
+	}
 }

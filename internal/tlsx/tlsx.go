@@ -397,23 +397,20 @@ func CertHasAnyOU(cert *x509.Certificate, allowed ...string) bool {
 }
 
 // CertMatchesIdentity 判断证书是否精确匹配指定身份（CN 严格区分大小写，DNS SAN 大小写不敏感，IP SAN 按值比较，URI SAN 全串精确匹配）。
+// 对身份字符串执行 fail-closed 严格校验：空串或包含首尾空白字符时直接拒绝，防止异常输入被静默裁剪后绕过身份校验。
 func CertMatchesIdentity(cert *x509.Certificate, identity string) bool {
-	if cert == nil {
+	if cert == nil || identity == "" || strings.TrimSpace(identity) != identity {
 		return false
 	}
-	id := strings.TrimSpace(identity)
-	if id == "" {
-		return false
-	}
-	if cert.Subject.CommonName == id {
+	if cert.Subject.CommonName == identity {
 		return true
 	}
 	for _, dns := range cert.DNSNames {
-		if strings.EqualFold(dns, id) {
+		if strings.EqualFold(dns, identity) {
 			return true
 		}
 	}
-	if ip := net.ParseIP(id); ip != nil {
+	if ip := net.ParseIP(identity); ip != nil {
 		for _, certIP := range cert.IPAddresses {
 			if ip.Equal(certIP) {
 				return true
@@ -422,7 +419,7 @@ func CertMatchesIdentity(cert *x509.Certificate, identity string) bool {
 	}
 	// URI SAN 必须全串精确相等，严禁按路径后缀或子串匹配以防跨命名空间身份绕过。
 	for _, u := range cert.URIs {
-		if u != nil && u.String() == id {
+		if u != nil && u.String() == identity {
 			return true
 		}
 	}

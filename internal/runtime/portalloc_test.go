@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -85,22 +86,63 @@ func TestPortAllocatorStaticDynamicAndRelease(t *testing.T) {
 	}
 
 	// 场景 4：probeOS=true 自动跳过宿主机已监听的 TCP 端口，并拒绝静态绑定已占用的 TCP/UDP 端口。
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("监听测试 TCP 端口失败: %v", err)
-	}
-	defer ln.Close()
-	busyTCP := int32(ln.Addr().(*net.TCPAddr).Port)
+	// 并发执行全量测试时相邻端口可能被其他测试瞬间占用，因此主动探寻空闲连续端口对并在极小竞态下重试。
+	var (
+		lnBusy     net.Listener
+		busyTCP    int32
+		probeAlloc *PortAllocator
+		gotProbe   []domain.PortMapping
+	)
+	for attempt := 0; attempt < 32; attempt++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("监听测试 TCP 端口失败: %v", err)
+		}
+		p := int32(ln.Addr().(*net.TCPAddr).Port)
+		if p >= 65535 {
+			_ = ln.Close()
+			continue
+		}
+		nextTCP, errTCP := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p+1))
+		if errTCP != nil {
+			_ = ln.Close()
+			continue
+		}
+		nextUDP, errUDP := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", p+1))
+		if errUDP != nil {
+			_ = nextTCP.Close()
+			_ = ln.Close()
+			continue
+		}
+		_ = nextUDP.Close()
+		_ = nextTCP.Close()
 
-	// 构造以 busyTCP 为起点的窄区间，验证动态分配跳过 busyTCP 并在紧邻端口耗尽时报错。
-	probeAlloc := NewPortAllocator(busyTCP, busyTCP+1, true)
-	if _, err := probeAlloc.Allocate("p-static", []domain.PortMapping{{ContainerPort: 80, HostPort: busyTCP}}); !errors.Is(err, ErrPortInUse) {
-		t.Fatalf("probeOS=true 时静态申请已占用 TCP 端口 %d 应返回 ErrPortInUse，实际 %v", busyTCP, err)
+		// 构造以 busyTCP 为起点的窄区间，验证动态分配跳过 busyTCP 并在紧邻端口耗尽时报错。
+		candidate := NewPortAllocator(p, p+1, true)
+		if _, err := candidate.Allocate("p-static", []domain.PortMapping{{ContainerPort: 80, HostPort: p}}); !errors.Is(err, ErrPortInUse) {
+			_ = ln.Close()
+			t.Fatalf("probeOS=true 时静态申请已占用 TCP 端口 %d 应返回 ErrPortInUse，实际 %v", p, err)
+		}
+		got, err := candidate.Allocate("p-dyn", []domain.PortMapping{{ContainerPort: 80, HostPort: 0}})
+		if errors.Is(err, ErrPortInUse) {
+			// 若 p+1 在探测释放与 Allocate 之间恰好被并发测试抢占，则换一组连续端口重试。
+			_ = ln.Close()
+			continue
+		}
+		if err != nil {
+			_ = ln.Close()
+			t.Fatalf("probeOS=true 动态分配应跳过 %d 并分配可用端口，实际失败: %v", p, err)
+		}
+		lnBusy = ln
+		busyTCP = p
+		probeAlloc = candidate
+		gotProbe = got
+		break
 	}
-	gotProbe, err := probeAlloc.Allocate("p-dyn", []domain.PortMapping{{ContainerPort: 80, HostPort: 0}})
-	if err != nil {
-		t.Fatalf("probeOS=true 动态分配应跳过 %d 并分配可用端口，实际失败: %v", busyTCP, err)
+	if lnBusy == nil {
+		t.Fatal("连续 32 次未找到空闲连续测试端口对 [p, p+1]")
 	}
+	defer lnBusy.Close()
 	if gotProbe[0].HostPort == busyTCP {
 		t.Fatalf("动态分配未跳过已被 OS 监听的 TCP 端口 %d", busyTCP)
 	}

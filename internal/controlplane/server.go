@@ -115,11 +115,13 @@ type Server struct {
 	statsMu     sync.RWMutex
 	latestStats map[string]domain.ContainerStats
 
-	// seenEventsMu 保护有界 FIFO 去重环，拦截 Agent 心跳超时重试携带的重复 AgentEvent.ID。
-	seenEventsMu   sync.Mutex
-	seenEventSet   map[string]struct{}
-	seenEventOrder []string
-	seenEventHead  int
+	// seenEventsMu 保护有界 FIFO 去重环与并发重试协调表，拦截 Agent 心跳超时重试携带的重复 AgentEvent.ID。
+	// 严禁跨越 s.store.AppendEvent 的 Raft 共识 RTT 持有此锁；锁序严格为 seenEventsMu -> mu。
+	seenEventsMu      sync.Mutex
+	seenEventSet      map[string]struct{}
+	seenEventOrder    []string
+	seenEventHead     int
+	seenEventInFlight map[string]chan struct{}
 
 	// schedFailMu 保护每个 Pending 周期内的 ScheduleFailed 节流标记，避免对账 tick 刷屏事件账本。
 	schedFailMu         sync.Mutex
@@ -388,6 +390,8 @@ func (s *Server) ServeListener(ctx context.Context, lis net.Listener) error {
 		case <-ctx.Done():
 			if s.raftBackend != nil {
 				s.cancelLeaderContext()
+				// 立即取消在途 Raft 提议等待，防止失联多数派下停机被 proposeTimeout（5s）拖住。
+				s.raftBackend.CancelProposals()
 			}
 			gs.Stop()
 			s.stopReconciler()
@@ -1783,7 +1787,9 @@ func (s *Server) Heartbeat(ctx context.Context, req *apiv1.HeartbeatReq) (*apiv1
 	}
 
 	for _, ev := range req.Events {
-		s.appendAgentEvent(req.NodeID, ev)
+		if evErr := s.appendAgentEvent(ctx, req.NodeID, ev); evErr != nil {
+			return nil, s.mapMutationErr(ctx, evErr, "append agent event", ev.ContainerID)
+		}
 	}
 
 	assigned := s.store.ListContainers(store.ContainerFilter{NodeID: req.NodeID})
@@ -2414,13 +2420,45 @@ func (s *Server) collectValidAgentEventReasons(nodeID string, events []apiv1.Age
 	return reasons
 }
 
-func (s *Server) appendAgentEvent(nodeID string, ev apiv1.AgentEvent) {
+func (s *Server) appendAgentEvent(ctx context.Context, nodeID string, ev apiv1.AgentEvent) error {
 	if ev.ContainerID == "" || ev.Reason == "" {
-		return
+		return nil
 	}
 	c, err := s.store.GetContainer(ev.ContainerID)
 	if err != nil || domain.IsFenced(c.NodeID, c.PlacementEpoch, nodeID, ev.Epoch) {
-		return
+		return nil
+	}
+
+	// 入口处先快照当前领导权与任期，避免将上一任期的在途事件误计入新任期去重环。
+	var (
+		capturedActive bool
+		capturedTerm   uint64
+		leaderCtx      context.Context
+	)
+	if s.raftBackend != nil {
+		st := s.raftBackend.RaftStatus()
+		if !s.raftBackend.IsLeader() || st.Role != raft.RoleLeader {
+			return raft.ErrNotLeader
+		}
+		capturedTerm = st.Term
+		s.mu.Lock()
+		stopped := s.stopped
+		capturedActive = s.leaderActive && s.leaderTerm == capturedTerm
+		leaderCtx = s.leaderCtx
+		s.mu.Unlock()
+		if stopped {
+			return raft.ErrStopped
+		}
+		if capturedActive && leaderCtx != nil && leaderCtx.Err() != nil {
+			return raft.ErrNotLeader
+		}
+	} else {
+		s.mu.Lock()
+		stopped := s.stopped
+		s.mu.Unlock()
+		if stopped {
+			return raft.ErrStopped
+		}
 	}
 
 	dedupKey := ""
@@ -2429,14 +2467,44 @@ func (s *Server) appendAgentEvent(nodeID string, ev apiv1.AgentEvent) {
 		dedupKey = nodeID + "\x00" + ev.ID
 	}
 
-	// 持 seenEventsMu 覆盖查重与落盘，避免并发重试心跳双写同一 AgentEvent.ID；
-	// 仅依赖 seenEventsMu -> store.mu 单向锁序，不会与其他控制面互斥锁形成环路。
-	s.seenEventsMu.Lock()
-	defer s.seenEventsMu.Unlock()
+	// 不跨越 s.store.AppendEvent 的 Raft 共识 RTT 持有 seenEventsMu，防止失联退位时 clearVolatileCaches 被阻塞；
+	// 并发重试同一 dedupKey 通过 seenEventInFlight 通道协调，确保首个提议未提交前不会误判重复而吞错。
+	var inFlightCh chan struct{}
 	if dedupKey != "" {
-		if _, dup := s.seenEventSet[dedupKey]; dup {
-			return
+		for {
+			s.seenEventsMu.Lock()
+			if !s.canCommitAgentEvent(capturedActive, capturedTerm, leaderCtx) {
+				s.seenEventsMu.Unlock()
+				if s.raftBackend != nil {
+					return raft.ErrNotLeader
+				}
+				return raft.ErrStopped
+			}
+			if _, dup := s.seenEventSet[dedupKey]; dup {
+				s.seenEventsMu.Unlock()
+				return nil
+			}
+			if ch, busy := s.seenEventInFlight[dedupKey]; busy {
+				s.seenEventsMu.Unlock()
+				if waitErr := waitInFlightEvent(ctx, capturedActive, leaderCtx, s.baseCtx, ch, s.raftBackend != nil); waitErr != nil {
+					return waitErr
+				}
+				continue
+			}
+			inFlightCh = make(chan struct{})
+			if s.seenEventInFlight == nil {
+				s.seenEventInFlight = make(map[string]chan struct{})
+			}
+			s.seenEventInFlight[dedupKey] = inFlightCh
+			s.seenEventsMu.Unlock()
+			break
 		}
+		defer func() {
+			s.seenEventsMu.Lock()
+			delete(s.seenEventInFlight, dedupKey)
+			close(inFlightCh)
+			s.seenEventsMu.Unlock()
+		}()
 	}
 
 	rec := domain.EventRecord{
@@ -2455,15 +2523,94 @@ func (s *Server) appendAgentEvent(nodeID string, ev apiv1.AgentEvent) {
 			log.Printf("controlplane: auto compact failed after appending agent event %s (%s): %v",
 				ev.Reason, ev.ContainerID, err)
 		} else {
-			// WAL 未提交成功时不记录去重键，使 Agent 下次心跳重试仍可补报该事件。
+			// WAL/Raft 未提交成功时不记录去重键并显式返回错误，使 Agent 保留 pendingEvents 并在新 Leader 上重试。
 			log.Printf("controlplane: append agent event %s (%s) failed: %v",
 				ev.Reason, ev.ContainerID, err)
-			return
+			return err
 		}
 	}
 	if dedupKey != "" {
-		s.recordSeenAgentEventLocked(dedupKey)
+		s.seenEventsMu.Lock()
+		// 仅当领导权与任期仍有效（leaderCtx 未取消）时写入去重环，防止退位清空缓存后被在途提交重新污染。
+		if s.canCommitAgentEvent(capturedActive, capturedTerm, leaderCtx) {
+			s.recordSeenAgentEventLocked(dedupKey)
+		}
+		s.seenEventsMu.Unlock()
 	}
+	return nil
+}
+
+// canCommitAgentEvent 在持有 seenEventsMu 时复核领导权与任期有效性（严格遵循 seenEventsMu -> mu 单向锁序）。
+// 兼顾刚当选但异步 OnLeaderChange(true) 尚未执行的瞬态窗口，同时拦截任何退位/切任期后的在途回写。
+func (s *Server) canCommitAgentEvent(capturedActive bool, capturedTerm uint64, leaderCtx context.Context) bool {
+	s.mu.Lock()
+	stopped := s.stopped
+	leaderActive := s.leaderActive
+	leaderTerm := s.leaderTerm
+	curLeaderCtx := s.leaderCtx
+	s.mu.Unlock()
+	if stopped {
+		return false
+	}
+	if s.raftBackend == nil {
+		return true
+	}
+	if !s.raftBackend.IsLeader() || s.raftBackend.RaftStatus().Term != capturedTerm {
+		return false
+	}
+	if capturedActive {
+		return leaderActive && leaderTerm == capturedTerm && curLeaderCtx == leaderCtx && leaderCtx != nil && leaderCtx.Err() == nil
+	}
+	if leaderActive && leaderTerm != capturedTerm {
+		return false
+	}
+	return true
+}
+
+func waitInFlightEvent(ctx context.Context, capturedActive bool, leaderCtx, baseCtx context.Context, ch <-chan struct{}, isRaft bool) error {
+	var cancelCh <-chan struct{}
+	if capturedActive && leaderCtx != nil {
+		cancelCh = leaderCtx.Done()
+	} else if baseCtx != nil {
+		cancelCh = baseCtx.Done()
+	}
+	var rpcDone <-chan struct{}
+	if ctx != nil {
+		rpcDone = ctx.Done()
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-cancelCh:
+		if isRaft {
+			return raft.ErrNotLeader
+		}
+		return raft.ErrStopped
+	case <-rpcDone:
+		return ctx.Err()
+	}
+}
+
+func (s *Server) canUpdateVolatileStats() bool {
+	s.mu.Lock()
+	stopped := s.stopped
+	leaderActive := s.leaderActive
+	leaderCtx := s.leaderCtx
+	s.mu.Unlock()
+	if stopped {
+		return false
+	}
+	if s.raftBackend == nil {
+		return true
+	}
+	// 退位后 Raft IsLeader() 立即置 false；若已进入回调激活态则同时校验 leaderCtx 未被取消。
+	if !s.raftBackend.IsLeader() {
+		return false
+	}
+	if leaderActive && leaderCtx != nil && leaderCtx.Err() != nil {
+		return false
+	}
+	return true
 }
 
 func (s *Server) recordSeenAgentEventLocked(key string) {
@@ -2482,10 +2629,13 @@ func (s *Server) updateContainerStats(nodeID, containerID string, epoch uint64, 
 	if stats == nil {
 		return
 	}
-	// 先持 statsMu 再查 store（严格遵循 statsMu -> store.mu 单向锁序；store 不反向依赖 statsMu），
-	// 使状态复核与写缓存原子衔接，彻底消除释放/停止驱逐完成后在途心跳回写过期样本的竞态窗口。
+	// 先持 statsMu 再复核领导权与 store 状态（严格遵循 statsMu -> mu / statsMu -> store.mu 单向锁序），
+	// 使状态复核、退位缓存清理与写缓存原子衔接，防止释放/停止或失联退位后的在途心跳回写过期样本。
 	s.statsMu.Lock()
 	defer s.statsMu.Unlock()
+	if !s.canUpdateVolatileStats() {
+		return
+	}
 	cur, err := s.store.GetContainer(containerID)
 	if err != nil ||
 		cur.DesiredState == domain.DesiredDeleted ||
@@ -2588,6 +2738,12 @@ func (s *Server) mapMutationErr(ctx context.Context, err error, action, target s
 	switch {
 	case errors.Is(err, raft.ErrNotLeader):
 		return s.notLeaderErrFrom(ctx, err)
+	case errors.Is(err, raft.ErrTimeout):
+		return status.Error(codes.DeadlineExceeded, err.Error())
+	case errors.Is(err, raft.ErrStopped):
+		return status.Error(codes.Unavailable, err.Error())
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return status.FromContextError(err).Err()
 	case errors.Is(err, store.ErrNotFound):
 		return status.Errorf(codes.NotFound, "%s %s not found", action, target)
 	case errors.Is(err, errPrecondition):

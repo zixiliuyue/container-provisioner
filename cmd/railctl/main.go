@@ -21,6 +21,7 @@ import (
 
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/raft"
 	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
@@ -931,7 +932,8 @@ func cmdExec(ctx context.Context, dial poolDialer, dialSingle func(string) (*api
 		if preErr != nil && status.Code(preErr) != codes.Unimplemented {
 			return preErr
 		}
-		if preErr == nil && stResp != nil && stResp.Role != "Leader" && strings.TrimSpace(stResp.LeaderAddr) != "" {
+		// 控制面 GetClusterStatus 返回小写 raft.RoleLeader（"leader"），使用 EqualFold 兼容大小写避免误判后多余重连。
+		if preErr == nil && stResp != nil && !strings.EqualFold(stResp.Role, string(raft.RoleLeader)) && strings.TrimSpace(stResp.LeaderAddr) != "" {
 			lp, lpErr := dialSingle(strings.TrimSpace(stResp.LeaderAddr))
 			if lpErr != nil {
 				return lpErr
