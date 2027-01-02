@@ -70,6 +70,36 @@ type ServiceInspector interface {
 	ListEndpoints() []domain.EndpointsRecord
 }
 
+// HPAInspector 为可选接口，供支持水平自动扩缩容的控制面适配器向监控看板与指标暴露 HPA 列表。
+// 通过类型断言接入以保持既有 ClusterInspector 实现与只读单测夹具向后兼容。
+type HPAInspector interface {
+	ListHPAs() []domain.HPARecord
+}
+
+// DaemonSetInspector 为可选接口，供支持守护进程工作负载的控制面适配器向监控看板与指标暴露 DaemonSet 列表。
+// 通过类型断言接入以保持既有 ClusterInspector 实现与只读单测夹具向后兼容。
+type DaemonSetInspector interface {
+	ListDaemonSets() []domain.DaemonSetRecord
+}
+
+// JobInspector 为可选接口，供支持批处理任务的控制面适配器向监控看板与指标暴露 Job 列表。
+// 通过类型断言接入以保持既有 ClusterInspector 实现与只读单测夹具向后兼容。
+type JobInspector interface {
+	ListJobs() []domain.JobRecord
+}
+
+// CronJobInspector 为可选接口，供支持定时任务的控制面适配器向监控看板与指标暴露 CronJob 列表。
+// 通过类型断言接入以保持既有 ClusterInspector 实现与只读单测夹具向后兼容。
+type CronJobInspector interface {
+	ListCronJobs() []domain.CronJobRecord
+}
+
+// StatefulSetInspector 为可选接口，供支持有状态工作负载的控制面适配器向监控看板与指标暴露 StatefulSet 列表。
+// 通过类型断言接入以保持既有 ClusterInspector 实现与只读单测夹具向后兼容。
+type StatefulSetInspector interface {
+	ListStatefulSets() []domain.StatefulSetRecord
+}
+
 // ControlPlaneAdapter 将 *controlplane.Server 适配为 ClusterInspector 及各可选只读 Inspector 接口。
 // 直接复用控制面本地只读快照方法与日志代理流，避免在进程内额外建立本地 gRPC loopback 连接，
 // 同时确保 Follower 节点上的 /api/v1/overview 与 /metrics 仍能展示已复制的集群状态。
@@ -132,6 +162,46 @@ func (a *ControlPlaneAdapter) ListEndpoints() []domain.EndpointsRecord {
 		return nil
 	}
 	return a.srv.SnapshotEndpoints()
+}
+
+// ListHPAs 读取控制面本地状态机视图下的全部 HPA 记录，确保 Follower 上仍可只读展示。
+func (a *ControlPlaneAdapter) ListHPAs() []domain.HPARecord {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	return a.srv.SnapshotHPAs()
+}
+
+// ListDaemonSets 读取控制面本地状态机视图下的全部 DaemonSet 记录，确保 Follower 上仍可只读展示。
+func (a *ControlPlaneAdapter) ListDaemonSets() []domain.DaemonSetRecord {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	return a.srv.SnapshotDaemonSets()
+}
+
+// ListJobs 读取控制面本地状态机视图下的全部 Job 记录，确保 Follower 上仍可只读展示。
+func (a *ControlPlaneAdapter) ListJobs() []domain.JobRecord {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	return a.srv.SnapshotJobs()
+}
+
+// ListCronJobs 读取控制面本地状态机视图下的全部 CronJob 记录，确保 Follower 上仍可只读展示。
+func (a *ControlPlaneAdapter) ListCronJobs() []domain.CronJobRecord {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	return a.srv.SnapshotCronJobs()
+}
+
+// ListStatefulSets 读取控制面本地状态机视图下的全部 StatefulSet 记录，确保 Follower 上仍可只读展示。
+func (a *ControlPlaneAdapter) ListStatefulSets() []domain.StatefulSetRecord {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	return a.srv.SnapshotStatefulSets()
 }
 
 // RaftStatus 返回控制面当前的 Raft 共识状态快照；未注入控制面实例时返回零值状态。
@@ -197,24 +267,32 @@ func (s *logStreamCallbackServer) Send(entry *apiv1.LogEntry) error {
 
 // OverviewSummary 汇总控制台顶部 KPI 指标，避免前端重复遍历计算。
 type OverviewSummary struct {
-	NodesTotal          int   `json:"nodes_total"`
-	NodesReady          int   `json:"nodes_ready"`
-	NodesDraining       int   `json:"nodes_draining"`
-	ContainersTotal     int   `json:"containers_total"`
-	ContainersRunning   int   `json:"containers_running"`
-	ContainersReady     int   `json:"containers_ready"`
-	ContainersPending   int   `json:"containers_pending"`
-	ContainersFailed    int   `json:"containers_failed"`
-	DeploymentsTotal    int   `json:"deployments_total"`
-	ServicesTotal       int   `json:"services_total"`
-	EndpointsReadyTotal int   `json:"endpoints_ready_total"`
-	CPUCapacityMillis   int64 `json:"cpu_capacity_millis"`
-	CPUAllocatedMillis  int64 `json:"cpu_allocated_millis"`
-	MemoryCapacityMB    int64 `json:"memory_capacity_mb"`
-	MemoryAllocatedMB   int64 `json:"memory_allocated_mb"`
-	DiskCapacityMB      int64 `json:"disk_capacity_mb"`
-	DiskAllocatedMB     int64 `json:"disk_allocated_mb"`
-	TotalRestarts       int   `json:"total_restarts"`
+	NodesTotal                int   `json:"nodes_total"`
+	NodesReady                int   `json:"nodes_ready"`
+	NodesDraining             int   `json:"nodes_draining"`
+	ContainersTotal           int   `json:"containers_total"`
+	ContainersRunning         int   `json:"containers_running"`
+	ContainersReady           int   `json:"containers_ready"`
+	ContainersPending         int   `json:"containers_pending"`
+	ContainersFailed          int   `json:"containers_failed"`
+	DeploymentsTotal          int   `json:"deployments_total"`
+	ServicesTotal             int   `json:"services_total"`
+	EndpointsReadyTotal       int   `json:"endpoints_ready_total"`
+	HPAsTotal                 int   `json:"hpas_total"`
+	DaemonSetsTotal           int   `json:"daemon_sets_total"`
+	JobsTotal                 int   `json:"jobs_total"`
+	JobsActiveTotal           int   `json:"jobs_active_total"`
+	CronJobsTotal             int   `json:"cron_jobs_total"`
+	CronJobsActiveTotal       int   `json:"cron_jobs_active_total"`
+	StatefulSetsTotal         int   `json:"stateful_sets_total"`
+	StatefulSetsReadyReplicas int   `json:"stateful_sets_ready_replicas"`
+	CPUCapacityMillis         int64 `json:"cpu_capacity_millis"`
+	CPUAllocatedMillis        int64 `json:"cpu_allocated_millis"`
+	MemoryCapacityMB          int64 `json:"memory_capacity_mb"`
+	MemoryAllocatedMB         int64 `json:"memory_allocated_mb"`
+	DiskCapacityMB            int64 `json:"disk_capacity_mb"`
+	DiskAllocatedMB           int64 `json:"disk_allocated_mb"`
+	TotalRestarts             int   `json:"total_restarts"`
 }
 
 // RaftPeerSummary 汇总单个 Raft 成员的复制进度与健康态，供监控看板展示。
@@ -244,17 +322,22 @@ type RaftSummary struct {
 
 // OverviewResponse 封装 /api/v1/overview 一次拉取所需的全部只读集群状态。
 type OverviewResponse struct {
-	Summary     OverviewSummary                  `json:"summary"`
-	Namespaces  []domain.NamespaceRecord         `json:"namespaces"`
-	Nodes       []domain.NodeRecord              `json:"nodes"`
-	Containers  []domain.ContainerRecord         `json:"containers"`
-	Deployments []domain.DeploymentRecord        `json:"deployments"`
-	Services    []domain.ServiceRecord           `json:"services"`
-	Endpoints   []domain.EndpointsRecord         `json:"endpoints"`
-	Stats       map[string]domain.ContainerStats `json:"stats"`
-	Events      []domain.EventRecord             `json:"events"`
-	LatestSeq   uint64                           `json:"latest_seq"`
-	Raft        *RaftSummary                     `json:"raft,omitempty"`
+	Summary      OverviewSummary                  `json:"summary"`
+	Namespaces   []domain.NamespaceRecord         `json:"namespaces"`
+	Nodes        []domain.NodeRecord              `json:"nodes"`
+	Containers   []domain.ContainerRecord         `json:"containers"`
+	Deployments  []domain.DeploymentRecord        `json:"deployments"`
+	Services     []domain.ServiceRecord           `json:"services"`
+	Endpoints    []domain.EndpointsRecord         `json:"endpoints"`
+	HPAs         []domain.HPARecord               `json:"hpas"`
+	DaemonSets   []domain.DaemonSetRecord         `json:"daemon_sets"`
+	Jobs         []domain.JobRecord               `json:"jobs"`
+	CronJobs     []domain.CronJobRecord           `json:"cron_jobs"`
+	StatefulSets []domain.StatefulSetRecord       `json:"stateful_sets"`
+	Stats        map[string]domain.ContainerStats `json:"stats"`
+	Events       []domain.EventRecord             `json:"events"`
+	LatestSeq    uint64                           `json:"latest_seq"`
+	Raft         *RaftSummary                     `json:"raft,omitempty"`
 }
 
 type eventsResponse struct {
@@ -326,6 +409,11 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	deployments := s.sortedDeployments()
 	services := s.sortedServices()
 	endpoints := s.sortedEndpoints()
+	hpas := s.sortedHPAs()
+	daemonSets := s.sortedDaemonSets()
+	jobs := s.sortedJobs()
+	cronJobs := s.sortedCronJobs()
+	statefulSets := s.sortedStatefulSets()
 	stats := s.snapshotStatsNonNil()
 
 	if nsFilter != "" {
@@ -353,6 +441,46 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		endpoints = filteredEndpoints
+
+		filteredHPAs := make([]domain.HPARecord, 0, len(hpas))
+		for _, h := range hpas {
+			if domain.NormalizeNamespace(h.Namespace) == nsFilter {
+				filteredHPAs = append(filteredHPAs, h)
+			}
+		}
+		hpas = filteredHPAs
+
+		filteredDS := make([]domain.DaemonSetRecord, 0, len(daemonSets))
+		for _, ds := range daemonSets {
+			if domain.NormalizeNamespace(ds.Namespace) == nsFilter {
+				filteredDS = append(filteredDS, ds)
+			}
+		}
+		daemonSets = filteredDS
+
+		filteredJobs := make([]domain.JobRecord, 0, len(jobs))
+		for _, j := range jobs {
+			if domain.NormalizeNamespace(j.Namespace) == nsFilter {
+				filteredJobs = append(filteredJobs, j)
+			}
+		}
+		jobs = filteredJobs
+
+		filteredCJ := make([]domain.CronJobRecord, 0, len(cronJobs))
+		for _, cj := range cronJobs {
+			if domain.NormalizeNamespace(cj.Namespace) == nsFilter {
+				filteredCJ = append(filteredCJ, cj)
+			}
+		}
+		cronJobs = filteredCJ
+
+		filteredSTS := make([]domain.StatefulSetRecord, 0, len(statefulSets))
+		for _, sts := range statefulSets {
+			if domain.NormalizeNamespace(sts.Namespace) == nsFilter {
+				filteredSTS = append(filteredSTS, sts)
+			}
+		}
+		statefulSets = filteredSTS
 
 		filteredContainers := make([]domain.ContainerRecord, 0, len(containers))
 		filteredStats := make(map[string]domain.ContainerStats)
@@ -415,6 +543,24 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	for _, ep := range endpoints {
 		summary.EndpointsReadyTotal += len(ep.ReadyAddresses)
 	}
+	summary.HPAsTotal = len(hpas)
+	summary.DaemonSetsTotal = len(daemonSets)
+	summary.JobsTotal = len(jobs)
+	for _, j := range jobs {
+		if !j.Completed && !j.Deleting {
+			summary.JobsActiveTotal++
+		}
+	}
+	summary.CronJobsTotal = len(cronJobs)
+	for _, cj := range cronJobs {
+		if !cj.Suspend && !cj.Deleting {
+			summary.CronJobsActiveTotal++
+		}
+	}
+	summary.StatefulSetsTotal = len(statefulSets)
+	for _, sts := range statefulSets {
+		summary.StatefulSetsReadyReplicas += int(sts.ReadyReplicas)
+	}
 
 	var latestSeq uint64
 	if len(events) > 0 {
@@ -427,17 +573,22 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, OverviewResponse{
-		Summary:     summary,
-		Namespaces:  namespaces,
-		Nodes:       nodes,
-		Containers:  containers,
-		Deployments: deployments,
-		Services:    services,
-		Endpoints:   endpoints,
-		Stats:       stats,
-		Events:      events,
-		LatestSeq:   latestSeq,
-		Raft:        raftSummary,
+		Summary:      summary,
+		Namespaces:   namespaces,
+		Nodes:        nodes,
+		Containers:   containers,
+		Deployments:  deployments,
+		Services:     services,
+		Endpoints:    endpoints,
+		HPAs:         hpas,
+		DaemonSets:   daemonSets,
+		Jobs:         jobs,
+		CronJobs:     cronJobs,
+		StatefulSets: statefulSets,
+		Stats:        stats,
+		Events:       events,
+		LatestSeq:    latestSeq,
+		Raft:         raftSummary,
 	})
 }
 
@@ -704,6 +855,11 @@ func (s *server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	deployments := s.sortedDeployments()
 	services := s.sortedServices()
 	endpoints := s.sortedEndpoints()
+	hpas := s.sortedHPAs()
+	daemonSets := s.sortedDaemonSets()
+	jobs := s.sortedJobs()
+	cronJobs := s.sortedCronJobs()
+	statefulSets := s.sortedStatefulSets()
 	stats := s.snapshotStatsNonNil()
 	// 控制面事件账本上限默认 1000，与 store 最大查询页保持一致以统计当前保留窗口。
 	events := s.inspector.SnapshotEvents(store.EventFilter{Limit: eventReplayPageSize})
@@ -904,6 +1060,100 @@ func (s *server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	for _, svc := range services {
 		fmt.Fprintf(&b, "rail_service_endpoints_ready{service_id=\"%s\",namespace=\"%s\",name=\"%s\"} %d\n",
 			escapePromLabel(svc.ID), escapePromLabel(domain.NormalizeNamespace(svc.Namespace)), escapePromLabel(svc.Name), readyByServiceID[svc.ID])
+	}
+
+	// Phase 11 高级工作负载指标：即便未实现可选 Inspector 或集群为空，也显式输出 0 值总数与指标头以便告警稳定求值。
+	writeMetricHeader(&b, "rail_hpas_total", "Total number of HorizontalPodAutoscalers.", "gauge")
+	fmt.Fprintf(&b, "rail_hpas_total %d\n", len(hpas))
+
+	writeMetricHeader(&b, "rail_hpa_replicas_current", "Current replica count observed per HPA.", "gauge")
+	for _, h := range hpas {
+		fmt.Fprintf(&b, "rail_hpa_replicas_current{hpa_id=\"%s\",namespace=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(h.ID), escapePromLabel(domain.NormalizeNamespace(h.Namespace)), escapePromLabel(h.Name), h.CurrentReplicas)
+	}
+
+	writeMetricHeader(&b, "rail_hpa_replicas_desired", "Desired replica count computed per HPA.", "gauge")
+	for _, h := range hpas {
+		fmt.Fprintf(&b, "rail_hpa_replicas_desired{hpa_id=\"%s\",namespace=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(h.ID), escapePromLabel(domain.NormalizeNamespace(h.Namespace)), escapePromLabel(h.Name), h.DesiredReplicas)
+	}
+
+	writeMetricHeader(&b, "rail_daemonsets_total", "Total number of DaemonSets.", "gauge")
+	fmt.Fprintf(&b, "rail_daemonsets_total %d\n", len(daemonSets))
+
+	writeMetricHeader(&b, "rail_daemonset_desired_scheduled", "Desired number of scheduled replicas per DaemonSet.", "gauge")
+	for _, ds := range daemonSets {
+		fmt.Fprintf(&b, "rail_daemonset_desired_scheduled{daemonset_id=\"%s\",namespace=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(ds.ID), escapePromLabel(domain.NormalizeNamespace(ds.Namespace)), escapePromLabel(ds.Name), ds.DesiredNumberScheduled)
+	}
+
+	writeMetricHeader(&b, "rail_daemonset_number_ready", "Number of ready replicas per DaemonSet.", "gauge")
+	for _, ds := range daemonSets {
+		fmt.Fprintf(&b, "rail_daemonset_number_ready{daemonset_id=\"%s\",namespace=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(ds.ID), escapePromLabel(domain.NormalizeNamespace(ds.Namespace)), escapePromLabel(ds.Name), ds.NumberReady)
+	}
+
+	activeJobs := 0
+	for _, j := range jobs {
+		if !j.Completed && !j.Deleting {
+			activeJobs++
+		}
+	}
+	writeMetricHeader(&b, "rail_jobs_total", "Total number of Jobs.", "gauge")
+	fmt.Fprintf(&b, "rail_jobs_total %d\n", len(jobs))
+
+	writeMetricHeader(&b, "rail_jobs_active_total", "Total number of incomplete non-deleting Jobs.", "gauge")
+	fmt.Fprintf(&b, "rail_jobs_active_total %d\n", activeJobs)
+
+	writeMetricHeader(&b, "rail_job_succeeded", "Succeeded container executions per Job.", "gauge")
+	for _, j := range jobs {
+		fmt.Fprintf(&b, "rail_job_succeeded{job_id=\"%s\",namespace=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(j.ID), escapePromLabel(domain.NormalizeNamespace(j.Namespace)), escapePromLabel(j.Name), j.Succeeded)
+	}
+
+	writeMetricHeader(&b, "rail_job_failed", "Failed container executions per Job.", "gauge")
+	for _, j := range jobs {
+		fmt.Fprintf(&b, "rail_job_failed{job_id=\"%s\",namespace=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(j.ID), escapePromLabel(domain.NormalizeNamespace(j.Namespace)), escapePromLabel(j.Name), j.Failed)
+	}
+
+	writeMetricHeader(&b, "rail_job_active", "Currently active container executions per Job.", "gauge")
+	for _, j := range jobs {
+		fmt.Fprintf(&b, "rail_job_active{job_id=\"%s\",namespace=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(j.ID), escapePromLabel(domain.NormalizeNamespace(j.Namespace)), escapePromLabel(j.Name), j.Active)
+	}
+
+	activeCronJobs := 0
+	for _, cj := range cronJobs {
+		if !cj.Suspend && !cj.Deleting {
+			activeCronJobs++
+		}
+	}
+	writeMetricHeader(&b, "rail_cronjobs_total", "Total number of CronJobs.", "gauge")
+	fmt.Fprintf(&b, "rail_cronjobs_total %d\n", len(cronJobs))
+
+	writeMetricHeader(&b, "rail_cronjobs_active_total", "Total number of non-suspended non-deleting CronJobs.", "gauge")
+	fmt.Fprintf(&b, "rail_cronjobs_active_total %d\n", activeCronJobs)
+
+	writeMetricHeader(&b, "rail_cronjob_active_jobs", "Number of currently active child Jobs per CronJob.", "gauge")
+	for _, cj := range cronJobs {
+		fmt.Fprintf(&b, "rail_cronjob_active_jobs{cronjob_id=\"%s\",namespace=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(cj.ID), escapePromLabel(domain.NormalizeNamespace(cj.Namespace)), escapePromLabel(cj.Name), len(cj.ActiveJobIDs))
+	}
+
+	writeMetricHeader(&b, "rail_statefulsets_total", "Total number of StatefulSets.", "gauge")
+	fmt.Fprintf(&b, "rail_statefulsets_total %d\n", len(statefulSets))
+
+	writeMetricHeader(&b, "rail_statefulset_replicas_desired", "Desired replica count per StatefulSet.", "gauge")
+	for _, sts := range statefulSets {
+		fmt.Fprintf(&b, "rail_statefulset_replicas_desired{statefulset_id=\"%s\",namespace=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(sts.ID), escapePromLabel(domain.NormalizeNamespace(sts.Namespace)), escapePromLabel(sts.Name), sts.Replicas)
+	}
+
+	writeMetricHeader(&b, "rail_statefulset_replicas_ready", "Ready replica count per StatefulSet.", "gauge")
+	for _, sts := range statefulSets {
+		fmt.Fprintf(&b, "rail_statefulset_replicas_ready{statefulset_id=\"%s\",namespace=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(sts.ID), escapePromLabel(domain.NormalizeNamespace(sts.Namespace)), escapePromLabel(sts.Name), sts.ReadyReplicas)
 	}
 
 	// 新增独立命名空间级聚合指标，保持既有容器/部署/事件指标标签集合不变，避免破坏 Phase 1-7 既有告警规则。
@@ -1150,6 +1400,92 @@ func (s *server) sortedEndpoints() []domain.EndpointsRecord {
 	copy(out, endpoints)
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].ServiceID < out[j].ServiceID
+	})
+	return out
+}
+
+func (s *server) sortedHPAs() []domain.HPARecord {
+	hi, ok := s.inspector.(HPAInspector)
+	if !ok || hi == nil {
+		// 兼容未实现 HPAInspector 的旧桩对象，始终返回非 nil 空切片以便 JSON 输出 []。
+		return []domain.HPARecord{}
+	}
+	items := hi.ListHPAs()
+	if len(items) == 0 {
+		return []domain.HPARecord{}
+	}
+	out := make([]domain.HPARecord, len(items))
+	copy(out, items)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *server) sortedDaemonSets() []domain.DaemonSetRecord {
+	di, ok := s.inspector.(DaemonSetInspector)
+	if !ok || di == nil {
+		return []domain.DaemonSetRecord{}
+	}
+	items := di.ListDaemonSets()
+	if len(items) == 0 {
+		return []domain.DaemonSetRecord{}
+	}
+	out := make([]domain.DaemonSetRecord, len(items))
+	copy(out, items)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *server) sortedJobs() []domain.JobRecord {
+	ji, ok := s.inspector.(JobInspector)
+	if !ok || ji == nil {
+		return []domain.JobRecord{}
+	}
+	items := ji.ListJobs()
+	if len(items) == 0 {
+		return []domain.JobRecord{}
+	}
+	out := make([]domain.JobRecord, len(items))
+	copy(out, items)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *server) sortedCronJobs() []domain.CronJobRecord {
+	ci, ok := s.inspector.(CronJobInspector)
+	if !ok || ci == nil {
+		return []domain.CronJobRecord{}
+	}
+	items := ci.ListCronJobs()
+	if len(items) == 0 {
+		return []domain.CronJobRecord{}
+	}
+	out := make([]domain.CronJobRecord, len(items))
+	copy(out, items)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *server) sortedStatefulSets() []domain.StatefulSetRecord {
+	si, ok := s.inspector.(StatefulSetInspector)
+	if !ok || si == nil {
+		return []domain.StatefulSetRecord{}
+	}
+	items := si.ListStatefulSets()
+	if len(items) == 0 {
+		return []domain.StatefulSetRecord{}
+	}
+	out := make([]domain.StatefulSetRecord, len(items))
+	copy(out, items)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
 	})
 	return out
 }

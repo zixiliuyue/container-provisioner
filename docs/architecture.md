@@ -381,9 +381,9 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 - **跨租户同名隔离查询**：`GetDeploymentInNamespace(namespace, idOrName)`、`ListDeploymentsFiltered(DeploymentFilter)` 与 `ContainerFilter.Namespace` 保障不同命名空间内同名 Deployment/容器完全隔离共存，避免按名称查询误撞 `default` 或他租户对象。
 - **命名空间删除守卫、局部 RBAC 级联清理与原子 CAS**：`OpFinalizeDeleteNamespace` / `FinalizeDeleteNamespace(name, expectedVersion)` 严禁删除 `default`（返回 `ErrCannotDeleteDefaultNamespace`）；若目标命名空间仍存在未终结删除的容器或 Deployment，拒绝删除并返回 `ErrNamespaceNotEmpty`（控制面映射为 `codes.FailedPrecondition`）；清空后物理移除该命名空间并级联清理其局部 `Role`/`RoleBinding`，同时保留集群级 `ClusterRole`/`ClusterRoleBinding`。`ApplyRole`/`ApplyRoleBinding` 在 `StateEngine` 层执行原子的 `ExpectedVersion` CAS 校验（消除并发删除后静默按 `Version=1` 复活及 Raft 切主竞态）。
 
-### 12.3 mTLS Principal 提取、46-RPC Fail-Closed RBAC 与审计节流 (`internal/tlsx`, `internal/controlplane`)
+### 12.3 mTLS Principal 提取、Fail-Closed RBAC 与审计节流 (`internal/tlsx`, `internal/controlplane`)
 - **`tlsx.ExtractPrincipal(ctx)`**：严格复用 `PeerCert(ctx)`，仅读取经 CA 链校验的 `VerifiedChains[0][0]`（绝不回退未验签 `PeerCertificates`），提取并裁剪去重 `CN` -> `Principal.Name`、`O` -> `Principal.Groups`、`OU` -> `Principal.OUs`；三者皆空返回 `false`。
-- **`ControlPlaneService` 46-RPC 默认拒绝鉴权**：`ControlPlaneService` 共 46 个 RPC（43 个 Unary + 3 个流式：`StreamContainerLogs`、`StreamEvents`、`ExecContainer`，含 Phase 9 新增的 6 个服务发现 RPC 与 Phase 10 新增的 2 个集群成员变更 RPC：`AddClusterMember`、`RemoveClusterMember`）。启用 `-rbac-enabled` 后，`authorizeRequest` 按 fail-closed 语义校验：
+- **`ControlPlaneService` 全量默认拒绝鉴权（当前共 74 个 RPC）**：`ControlPlaneService` 当前共 **74** 个 RPC（**71** 个 Unary + **3** 个流式：`StreamContainerLogs`、`StreamEvents`、`ExecContainer`，在 Phase 8 基准 38 个 RPC 之上累加 Phase 9 的 6 个 Service/Endpoints RPC、Phase 10 的 2 个集群成员变更 RPC 及 Phase 11 的 28 个工作负载 RPC）。启用 `-rbac-enabled` 后，`authorizeRequest` 按 fail-closed 语义校验：
   - 缺失已验证 Principal 返回 `codes.Unauthenticated`；
   - `OU=master` 内部证书与 `-rbac-admins` 指定的 `BootstrapClusterAdmins`（CN 白名单）直接放行；
   - 其余主体经 `domain.Authorize` 校验命名空间/集群级 `Role`/`RoleBinding`，未授权返回 `codes.PermissionDenied`，并保证 `ExecContainer`/`StreamContainerLogs` 拒绝请求绝不穿透到目标 Agent。
@@ -475,7 +475,7 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
   - `raft.snap` 写入 `snapMagicV2 = 0x52414632`，载荷布局为 `[MetaLen(4B)][SnapshotMeta JSON][raw smData]`（`MetaLen` 上限 1 MiB，`smData` 上限 256 MiB），由头部 IEEE CRC32 整体覆盖校验；`SnapshotMeta` 记录已提交有序 `Peers`，防止节点重启后退回陈旧静态配置。
   - `LoadSnapshotWithPeers` 同时保留对旧版 v1（`snapMagic = 0x52414653` `"RAFS"`，返回 `Peers=nil`）的只读向后兼容解码。
 - **控制面 RPC、RBAC 与 `LeaderPool` 策略**：
-  - `ControlPlaneService` 新增 `AddClusterMember(AddClusterMemberReq) -> ClusterStatusResp` 与 `RemoveClusterMember(RemoveClusterMemberReq) -> ClusterStatusResp`（总计 **46** 个 RPC：**43** 个 Unary + **3** 个流式；其余服务为 `RaftService` 3 个、`AgentControlService` 3 个、`NodeAgentService` 5 个）。
+  - `ControlPlaneService` 新增 `AddClusterMember(AddClusterMemberReq) -> ClusterStatusResp` 与 `RemoveClusterMember(RemoveClusterMemberReq) -> ClusterStatusResp`（Phase 10 收口时为 **46** 个 RPC，叠加 Phase 11 新增 28 个工作负载 RPC 后当前总计 **74** 个 RPC：**71** 个 Unary + **3** 个流式；其余服务为 `RaftService` 3 个、`AgentControlService` 3 个、`NodeAgentService` 5 个，全量合计 **85** 个 RPC）。
   - 入口依次校验 Leader（向 Follower 返回 `LeaderHint`）与 `ResourceCluster`（`namespace="*"`）权限（`AddClusterMember` 需 `create`，`RemoveClusterMember` 需 `delete`），回包复用 `buildClusterStatusResp()` 而不额外要求 `ResourceNodes` 权限；审计事件记录 `ClusterMemberAdded` / `ClusterMemberRemoved`。
   - `LeaderPool.AddClusterMember` / `RemoveClusterMember` 固定设置 `retryOnUnavailable = false`，避免高危配置变更在 `Unavailable` 下盲目重放（仅在明确的 `FailedPrecondition + x-rail-leader-addr` 零提交重定向时跳转重试）。
 - **CLI 扩展**：
@@ -517,3 +517,38 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
   1. 活跃 2 副本反亲和 `RollingUpdate` Deployment 期间执行 `3 -> 5 -> 3` 在线 Raft 扩缩容、5 节点 Leader 强杀切换/追平，以及被移除节点 `n4`/`n5` 在线运行 `>= 4.5x ElectionTimeout` 无法当选且不扰动核心集群 `Term`/`LeaderID`；
   2. 零重启分阶段执行 `CA1+CA2` 双根过渡 -> `PKI2` 叶子轮换 -> `CA2` 单根收口，验证 `LeaderPool` / Raft 复制 / Agent 心跳持续推进且旧 `PKI1` 客户端拨号被拒绝；
   3. 注入 `90%` 高水位触发在途 `EnsureImage` Pin 保护、未引用镜像/孤儿目录 GC、`NoSchedule+NoExecute` 污点 CAS 零重复事件、非容忍容器驱逐迁往 `a2` 与容忍副本存活 -> `80%` 滞回区间保持污点与禁调度 -> `70%` 清除污点并发出唯一 `NodeDiskPressureCleared` 事件后恢复可调度。
+
+---
+
+## 15. Phase 11：高级工作负载与弹性伸缩（HPA / DaemonSet / Job / CronJob / StatefulSet）
+
+### 15.1 领域模型、存储契约与防脑裂隔离 (`internal/domain`, `internal/store`, `internal/controlplane`)
+- **独立归属字段与向后兼容**：在 `ContainerRecord` 新增 `OwnerKind`（`DaemonSet` / `StatefulSet` / `Job`）、`OwnerID`、`OwnerRevision`、`OwnerSpecHash`、`Ordinal`、`Hostname` 与 `ForceDeleted`（全部 `omitempty`），与既有 `DeploymentID` 完全解耦。
+- **保留幂等键分桶前缀（9 类）**：统一由 `reservedIdempotencyPrefixErrMsg` 拦截 `"dep:"`、`"ns:"`、`"svc:"`、`"hpa:"`、`"ds:"`、`"job:"`、`"cj:"`、`"cjslot:"` 与 `"sts:"`（含 `CreateDeployment` 与 `CreateService`），并在 CronJob 定时槽位调度中使用 `"cjslot:"` 防止 Raft 切主竞态重复创建子 Job。
+- **五大控制面对账顺序**：`reconcileOnceWithContext` 按 `HPA -> DaemonSet -> Job -> CronJob -> StatefulSet` 顺序执行：
+  - **HPA (`workloads_hpa.go`)**：仅统计目标 Deployment 下 `DesiredRunning && ActualRunning && Ready && nodeReady` 且样本年龄 `<= 15s` 的新鲜容器指标；叠加 `±10%` 死区、`[MinReplicas, MaxReplicas]` 截断以及独立扩/缩容冷却窗口（默认 `60s`/`300s`）。
+  - **DaemonSet (`workloads_ds.go`)**：按节点 ID 升序匹配健康且满足选择器/亲和性/污点容忍的节点集合，以 `PinnedNodeID=node.ID` 确保每合格节点恰好 1 副本，模板更新时先删旧等待确认再重建。
+  - **Job & CronJob (`workloads_job_cron.go`)**：支持 `Completions`、`Parallelism`、`BackoffLimit`（显式 `0` 表示不重试）与仅限 `Never`/`OnFailure` 重启策略；CronJob 支持 5 段 UTC Cron 与 `@hourly`/`@daily`/`@weekly`/`@monthly` 别名、`Allow`/`Forbid`/`Replace` 并发策略（`TriggerCronJob` 在 `Replace` 下先成功创建新 Job 再标记旧 Job 替换删除，避免幂等冲突/墓碑误杀活跃任务）与 `Suspend`/`Resume`。
+  - **StatefulSet (`workloads_statefulset.go`)**：支持 `OrderedReady`（`0..N-1` 有序启动、`N-1..0` 逆序缩容/滚动更新）与 `Parallel`；按 `domain.StatefulSetVolumeName` 哈希派生独占 PVC。
+- **失联节点有状态防脑裂围栏（跨文件对齐）**：`isStatefulSetFenced(c)` 在所在节点为 `Unreachable`/`Offline` 或记录缺失（fail-closed）且未显式 `ForceDeleteStatefulSetPod` 时，同时拦截 `reconciler.go` 删除终结、`workloads_statefulset.go` 槽位重建与 `deployments.go` `reconcileNoExecuteTaintsLocked` 的 `NoExecute` 驱逐；在线节点触发 `evictContainerForTaintLocked` 驱逐时，即便 StatefulSet 副本无卷亦强制保留 `PinnedNodeID` 防跨节点漂移。
+
+### 15.2 28 个新增 `ControlPlaneService` RPC（全量 85 RPC）
+当前 `.proto` 精确 RPC 汇总：`ControlPlaneService` = **74**（**71** Unary + **3** Streaming），`RaftService` = **3**，`AgentControlService` = **3**，`NodeAgentService` = **5**（总计 **85**）：
+- **HPA (5)**：`CreateHPA`、`GetHPA`、`ListHPAs`、`UpdateHPA`、`DeleteHPA`。
+- **DaemonSet (5)**：`CreateDaemonSet`、`GetDaemonSet`、`ListDaemonSets`、`UpdateDaemonSet`、`DeleteDaemonSet`。
+- **Job (4)**：`CreateJob`、`GetJob`、`ListJobs`、`DeleteJob`。
+- **CronJob (7)**：`CreateCronJob`、`GetCronJob`、`ListCronJobs`、`UpdateCronJob`、`SuspendCronJob`、`TriggerCronJob`、`DeleteCronJob`。
+- **StatefulSet (7)**：`CreateStatefulSet`、`GetStatefulSet`、`ListStatefulSets`、`UpdateStatefulSet`、`ScaleStatefulSet`、`ForceDeleteStatefulSetPod`、`DeleteStatefulSet`。
+
+### 15.3 容器 `Hostname` 透传与 Headless 单副本 DNS/SRV (`internal/agent/dns.go`)
+- 控制面通过 `ContainerAssignment.Hostname` 与 `EndpointAddress.Hostname` 将 `<sts>-<ord>` 稳定主机名透传至 Agent 与 `EndpointsRecord`，并将 `Hostname` 纳入 `ServicesRevision` 的 FNV-64a 摘要。
+- 仅对 Headless Service（`ClusterIP == "None"`）索引 4 标签单副本 `A` 记录 `<pod>.<svc>.<ns>.svc.<clusterDomain>`，并在 `SRV` 查询 `_<portName>._<proto>.<svc>.<ns>.svc.<clusterDomain>` 时为每个具备合法 `Hostname` 的唯一就绪副本输出 4 标签目标。
+
+### 15.4 `railctl` 工作负载子命令与只读 WebUI / Prometheus 指标
+- **`railctl`（`cmd/railctl/workloads.go`）**：新增 `hpa`、`ds`、`job`、`cronjob`、`sts` 五组子命令（共用 `deploy_expr.go` 标签/亲和性/容忍解析，拨号前严格校验参数）。
+- **只读 WebUI（`internal/webui`）**：新增 5 个可选接口（`HPAInspector`、`DaemonSetInspector`、`JobInspector`、`CronJobInspector`、`StatefulSetInspector`），扩展 `.kpi-grid` 为平衡的 `3×4`（12 张卡片），在 `#services-panel` 与容器表之间新增单一可切换 Tab 的严格只读面板 `#workloads-panel`（`HPAs | DaemonSets | Jobs | CronJobs | StatefulSets`）；`/api/v1/overview` 新增 5 组非 nil 空数组字段并支持 `?namespace=` 过滤。
+- **Prometheus `/metrics`**：始终输出零值总数与指标头（`rail_hpas_total`、`rail_daemonsets_total`、`rail_jobs_total`、`rail_jobs_active_total`、`rail_cronjobs_total`、`rail_cronjobs_active_total`、`rail_statefulsets_total`）及逐资源指标（`rail_hpa_replicas_current|desired`、`rail_daemonset_desired_scheduled|number_ready`、`rail_job_succeeded|failed|active`、`rail_cronjob_active_jobs`、`rail_statefulset_replicas_desired|ready`）。
+
+### 15.5 Phase 11 全栈 HA 集成验证 (`internal/controlplane/phase11_workloads_ha_test.go`)
+1. `TestPhase11WorkloadsHAAndHeadlessDNS`：3 节点 mTLS Raft + 2 真实 `agent.Agent` 验证统一 `reservedIdempotencyPrefixErrMsg`、Headless Service + `OrderedReady` StatefulSet（`Hostname` 透传、序号有序启动、独占 PVC 隔离、单副本 `<pod>.<svc>.<ns>.svc.cluster.local` `A` 记录与 4 标签 `SRV` 目标）、DaemonSet 污点放置与容忍、HPA 基于 Agent 实时上报指标扩容，以及 CronJob 在 Raft Leader 强杀切换后持续追踪子 Job。
+2. `TestPhase11NoExecuteUnreachableFencingAndPinnedNodePreservation`：验证 `Unreachable` 节点叠加 `NoExecute` 污点时无卷 StatefulSet 副本仍受围栏锁定直至 `ForceDeleteStatefulSetPod` 解锁重建；并验证 `Ready` 节点叠加 `NoExecute` 污点时无卷 StatefulSet 副本驱逐后保留 `PinnedNodeID` 不跨节点漂移。

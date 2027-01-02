@@ -62,7 +62,7 @@ func (s *Server) CreateService(ctx context.Context, req *apiv1.CreateServiceReq)
 		return nil, err
 	}
 	if isReservedIdempotencyPrefix(req.IdempotencyKey) {
-		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\", \"ns:\" or \"svc:\"")
+		return nil, status.Error(codes.InvalidArgument, reservedIdempotencyPrefixErrMsg)
 	}
 
 	rawSvc := domain.ServiceRecord{

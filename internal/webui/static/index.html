@@ -324,6 +324,37 @@
       width: 132px;
     }
 
+    .tab-bar {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .tab-btn {
+      font-family: inherit;
+      font-size: 12px;
+      color: var(--text-muted);
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 2px;
+      padding: 3px 8px;
+      line-height: 1.3;
+      cursor: pointer;
+    }
+
+    .tab-btn:hover {
+      color: var(--text);
+      background: #eef2f6;
+    }
+
+    .tab-btn[aria-selected="true"] {
+      color: var(--accent);
+      background: var(--surface);
+      border-color: var(--border);
+      font-weight: 600;
+    }
+
     .drawer {
       position: fixed;
       right: 16px;
@@ -460,6 +491,26 @@
         <div id="kpi-services-sub" class="kpi-sub">-</div>
       </div>
       <div class="kpi-card">
+        <div class="kpi-label">HPAs</div>
+        <div id="kpi-hpas" class="kpi-value">-</div>
+        <div id="kpi-hpas-sub" class="kpi-sub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">DaemonSets</div>
+        <div id="kpi-daemonsets" class="kpi-value">-</div>
+        <div id="kpi-daemonsets-sub" class="kpi-sub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Jobs &amp; CronJobs</div>
+        <div id="kpi-jobs" class="kpi-value">-</div>
+        <div id="kpi-jobs-sub" class="kpi-sub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">StatefulSets</div>
+        <div id="kpi-statefulsets" class="kpi-value">-</div>
+        <div id="kpi-statefulsets-sub" class="kpi-sub">-</div>
+      </div>
+      <div class="kpi-card">
         <div class="kpi-label">CPU 分配</div>
         <div id="kpi-cpu" class="kpi-value">-</div>
         <div id="kpi-cpu-sub" class="kpi-sub">-</div>
@@ -548,6 +599,25 @@
       </div>
     </section>
 
+    <section class="panel" id="workloads-panel" aria-label="高级工作负载">
+      <div class="panel-head">
+        <div class="panel-title">高级工作负载 <span id="workloads-count" class="panel-count">0</span></div>
+        <div class="tab-bar" role="tablist" aria-label="工作负载类型">
+          <button type="button" role="tab" class="tab-btn" data-workload-tab="hpas" aria-selected="true" aria-controls="workloads-table-wrap">HPAs</button>
+          <button type="button" role="tab" class="tab-btn" data-workload-tab="daemonsets" aria-selected="false" aria-controls="workloads-table-wrap">DaemonSets</button>
+          <button type="button" role="tab" class="tab-btn" data-workload-tab="jobs" aria-selected="false" aria-controls="workloads-table-wrap">Jobs</button>
+          <button type="button" role="tab" class="tab-btn" data-workload-tab="cronjobs" aria-selected="false" aria-controls="workloads-table-wrap">CronJobs</button>
+          <button type="button" role="tab" class="tab-btn" data-workload-tab="statefulsets" aria-selected="false" aria-controls="workloads-table-wrap">StatefulSets</button>
+        </div>
+      </div>
+      <div class="table-wrap" id="workloads-table-wrap" role="tabpanel">
+        <table>
+          <thead id="workloads-thead"></thead>
+          <tbody id="workloads-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="panel">
       <div class="panel-head">
         <div class="panel-title">容器 <span id="containers-count" class="panel-count">0</span></div>
@@ -584,6 +654,11 @@
             <option value="Container">Container</option>
             <option value="Deployment">Deployment</option>
             <option value="Service">Service</option>
+            <option value="HPA">HPA</option>
+            <option value="DaemonSet">DaemonSet</option>
+            <option value="Job">Job</option>
+            <option value="CronJob">CronJob</option>
+            <option value="StatefulSet">StatefulSet</option>
             <option value="Node">Node</option>
             <option value="Cluster">Cluster</option>
           </select>
@@ -660,7 +735,15 @@
         activeLogController: null,
         activeLogSource: null,
         logLineCount: 0,
-        raft: null
+        raft: null,
+        activeWorkloadTab: "hpas",
+        workloads: {
+          hpas: [],
+          daemonSets: [],
+          jobs: [],
+          cronJobs: [],
+          statefulSets: []
+        }
       };
 
       const el = {
@@ -679,6 +762,14 @@
         kpiDeploymentsSub: document.getElementById("kpi-deployments-sub"),
         kpiServices: document.getElementById("kpi-services"),
         kpiServicesSub: document.getElementById("kpi-services-sub"),
+        kpiHPAs: document.getElementById("kpi-hpas"),
+        kpiHPAsSub: document.getElementById("kpi-hpas-sub"),
+        kpiDaemonSets: document.getElementById("kpi-daemonsets"),
+        kpiDaemonSetsSub: document.getElementById("kpi-daemonsets-sub"),
+        kpiJobs: document.getElementById("kpi-jobs"),
+        kpiJobsSub: document.getElementById("kpi-jobs-sub"),
+        kpiStatefulSets: document.getElementById("kpi-statefulsets"),
+        kpiStatefulSetsSub: document.getElementById("kpi-statefulsets-sub"),
         kpiCPU: document.getElementById("kpi-cpu"),
         kpiCPUSub: document.getElementById("kpi-cpu-sub"),
         kpiMem: document.getElementById("kpi-mem"),
@@ -693,6 +784,10 @@
         deploymentsBody: document.getElementById("deployments-tbody"),
         servicesCount: document.getElementById("services-count"),
         servicesBody: document.getElementById("services-tbody"),
+        workloadsCount: document.getElementById("workloads-count"),
+        workloadsHead: document.getElementById("workloads-thead"),
+        workloadsBody: document.getElementById("workloads-tbody"),
+        workloadTabs: Array.from(document.querySelectorAll("[data-workload-tab]")),
         containersCount: document.getElementById("containers-count"),
         containersBody: document.getElementById("containers-tbody"),
         eventsCount: document.getElementById("events-count"),
@@ -878,6 +973,42 @@
         el.kpiDeploymentsSub.textContent = "Paused " + pausedCount + " · Deleting " + deletingCount;
         el.kpiServices.textContent = String(servicesTotal);
         el.kpiServicesSub.textContent = "就绪端点 " + endpointsReadyTotal;
+
+        const wl = state.workloads;
+        const hpasTotal = typeof summary.hpas_total === "number" ? summary.hpas_total : wl.hpas.length;
+        let hpaScaling = 0;
+        for (const h of wl.hpas) {
+          if (h && !h.deleting && h.desired_replicas !== h.current_replicas) hpaScaling += 1;
+        }
+        const dsTotal = typeof summary.daemon_sets_total === "number" ? summary.daemon_sets_total : wl.daemonSets.length;
+        let dsDesired = 0;
+        let dsReady = 0;
+        for (const ds of wl.daemonSets) {
+          if (ds && !ds.deleting) {
+            dsDesired += ds.desired_number_scheduled || 0;
+            dsReady += ds.number_ready || 0;
+          }
+        }
+        const jobsTotal = typeof summary.jobs_total === "number" ? summary.jobs_total : wl.jobs.length;
+        const jobsActive = typeof summary.jobs_active_total === "number" ? summary.jobs_active_total : 0;
+        const cjTotal = typeof summary.cron_jobs_total === "number" ? summary.cron_jobs_total : wl.cronJobs.length;
+        const cjActive = typeof summary.cron_jobs_active_total === "number" ? summary.cron_jobs_active_total : 0;
+        const stsTotal = typeof summary.stateful_sets_total === "number" ? summary.stateful_sets_total : wl.statefulSets.length;
+        const stsReady = typeof summary.stateful_sets_ready_replicas === "number" ? summary.stateful_sets_ready_replicas : 0;
+        let stsDesired = 0;
+        for (const sts of wl.statefulSets) {
+          if (sts && !sts.deleting) stsDesired += sts.replicas || 0;
+        }
+
+        el.kpiHPAs.textContent = String(hpasTotal);
+        el.kpiHPAsSub.textContent = "调谐中 " + hpaScaling;
+        el.kpiDaemonSets.textContent = String(dsTotal);
+        el.kpiDaemonSetsSub.textContent = "Ready " + dsReady + " / " + dsDesired;
+        el.kpiJobs.textContent = jobsTotal + " / " + cjTotal;
+        el.kpiJobsSub.textContent = "活跃 Job " + jobsActive + " · 启用 Cron " + cjActive;
+        el.kpiStatefulSets.textContent = String(stsTotal);
+        el.kpiStatefulSetsSub.textContent = "Ready " + stsReady + " / " + stsDesired;
+
         el.kpiCPU.textContent = summary.cpu_allocated_millis + " / " + summary.cpu_capacity_millis + " m";
         el.kpiCPUSub.textContent = "利用率 " + formatPct(summary.cpu_allocated_millis, summary.cpu_capacity_millis);
         el.kpiMem.textContent = summary.memory_allocated_mb + " / " + summary.memory_capacity_mb + " MB";
@@ -1077,6 +1208,203 @@
         el.servicesBody.replaceChildren(frag);
       }
 
+      // 动态构建当前工作负载 Tab 的表头，保持单一面板与零重复 DOM 节点，全部文本经 textContent 写入。
+      function setWorkloadsHeader(cols) {
+        const tr = document.createElement("tr");
+        for (const label of cols) {
+          const th = document.createElement("th");
+          th.textContent = label;
+          tr.appendChild(th);
+        }
+        el.workloadsHead.replaceChildren(tr);
+      }
+
+      function renderWorkloads() {
+        const wl = state.workloads;
+        const counts = {
+          hpas: wl.hpas.length,
+          daemonsets: wl.daemonSets.length,
+          jobs: wl.jobs.length,
+          cronjobs: wl.cronJobs.length,
+          statefulsets: wl.statefulSets.length
+        };
+        const labels = {
+          hpas: "HPAs",
+          daemonsets: "DaemonSets",
+          jobs: "Jobs",
+          cronjobs: "CronJobs",
+          statefulsets: "StatefulSets"
+        };
+        const tab = counts[state.activeWorkloadTab] !== undefined ? state.activeWorkloadTab : "hpas";
+        state.activeWorkloadTab = tab;
+
+        for (const btn of el.workloadTabs) {
+          const key = btn.getAttribute("data-workload-tab");
+          const selected = key === tab;
+          btn.setAttribute("aria-selected", selected ? "true" : "false");
+          btn.textContent = (labels[key] || key) + " (" + (counts[key] || 0) + ")";
+        }
+        el.workloadsCount.textContent = String(counts[tab] || 0);
+
+        const frag = document.createDocumentFragment();
+        if (tab === "hpas") {
+          setWorkloadsHeader(["NS", "Name", "Target", "Replicas (Cur / Des / Range)", "Utilization (CPU / Mem)", "状态"]);
+          if (wl.hpas.length === 0) {
+            el.workloadsBody.replaceChildren(makeEmptyRow(6, "暂无 HPA"));
+            return;
+          }
+          for (const h of wl.hpas) {
+            const tr = document.createElement("tr");
+            tr.appendChild(makeCell(h.namespace || "default", "mono"));
+            const name = h.name || h.id || "-";
+            tr.appendChild(makeCell(name, "mono truncate-cell", h.id ? name + " (" + h.id + ")" : name));
+            tr.appendChild(makeCell(h.target_deployment || "-", "mono truncate-cell", h.target_deployment || ""));
+            const cur = h.current_replicas || 0;
+            const des = h.desired_replicas || 0;
+            tr.appendChild(makeCell(cur + " / " + des + " (" + (h.min_replicas || 0) + "-" + (h.max_replicas || 0) + ")", "num"));
+            const cpuText = h.target_cpu_percent ? (h.current_cpu_percent || 0) + "%/" + h.target_cpu_percent + "%" : "-";
+            const memText = h.target_mem_percent ? (h.current_mem_percent || 0) + "%/" + h.target_mem_percent + "%" : "-";
+            tr.appendChild(makeCell("CPU " + cpuText + " · Mem " + memText, "num"));
+            const stTd = document.createElement("td");
+            if (h.deleting) {
+              stTd.appendChild(makeBadge("Deleting", "badge-err"));
+            } else if (des !== cur) {
+              stTd.appendChild(makeBadge("Scaling", "badge-warn"));
+            } else {
+              stTd.appendChild(makeBadge("Stable", "badge-ok"));
+            }
+            tr.appendChild(stTd);
+            frag.appendChild(tr);
+          }
+          el.workloadsBody.replaceChildren(frag);
+          return;
+        }
+
+        if (tab === "daemonsets") {
+          setWorkloadsHeader(["NS", "Name", "Revision", "Desired", "Current / Ready", "状态"]);
+          if (wl.daemonSets.length === 0) {
+            el.workloadsBody.replaceChildren(makeEmptyRow(6, "暂无 DaemonSet"));
+            return;
+          }
+          for (const ds of wl.daemonSets) {
+            const tr = document.createElement("tr");
+            tr.appendChild(makeCell(ds.namespace || "default", "mono"));
+            const name = ds.name || ds.id || "-";
+            tr.appendChild(makeCell(name, "mono truncate-cell", ds.id ? name + " (" + ds.id + ")" : name));
+            tr.appendChild(makeCell("r" + (ds.revision || 0), "num"));
+            const des = ds.desired_number_scheduled || 0;
+            const cur = ds.current_number_scheduled || 0;
+            const rdy = ds.number_ready || 0;
+            tr.appendChild(makeCell(String(des), "num"));
+            tr.appendChild(makeCell(cur + " / " + rdy, "num"));
+            const stTd = document.createElement("td");
+            if (ds.deleting) {
+              stTd.appendChild(makeBadge("Deleting", "badge-err"));
+            } else if (rdy >= des && cur === des) {
+              stTd.appendChild(makeBadge("Ready", "badge-ok"));
+            } else {
+              stTd.appendChild(makeBadge("Progressing", "badge-warn"));
+            }
+            tr.appendChild(stTd);
+            frag.appendChild(tr);
+          }
+          el.workloadsBody.replaceChildren(frag);
+          return;
+        }
+
+        if (tab === "jobs") {
+          setWorkloadsHeader(["NS", "Name", "Source", "Comp / Par", "Succ / Fail / Act", "Reason", "状态"]);
+          if (wl.jobs.length === 0) {
+            el.workloadsBody.replaceChildren(makeEmptyRow(7, "暂无 Job"));
+            return;
+          }
+          for (const j of wl.jobs) {
+            const tr = document.createElement("tr");
+            tr.appendChild(makeCell(j.namespace || "default", "mono"));
+            const name = j.name || j.id || "-";
+            tr.appendChild(makeCell(name, "mono truncate-cell", j.id ? name + " (" + j.id + ")" : name));
+            tr.appendChild(makeCell(j.cron_job_id || "manual", "mono truncate-cell", j.cron_job_id || ""));
+            tr.appendChild(makeCell((j.completions || 0) + " / " + (j.parallelism || 0), "num"));
+            tr.appendChild(makeCell((j.succeeded || 0) + " / " + (j.failed || 0) + " / " + (j.active || 0), "num"));
+            tr.appendChild(makeCell(j.completion_reason || "-", "mono truncate-cell", j.completion_reason || ""));
+            const stTd = document.createElement("td");
+            if (j.deleting) {
+              stTd.appendChild(makeBadge("Deleting", "badge-err"));
+            } else if (j.completed) {
+              const variant = j.completion_reason === "Complete" ? "badge-ok" : "badge-err";
+              stTd.appendChild(makeBadge(j.completion_reason || "Completed", variant));
+            } else {
+              stTd.appendChild(makeBadge("Running", "badge-warn"));
+            }
+            tr.appendChild(stTd);
+            frag.appendChild(tr);
+          }
+          el.workloadsBody.replaceChildren(frag);
+          return;
+        }
+
+        if (tab === "cronjobs") {
+          setWorkloadsHeader(["NS", "Name", "Schedule", "Policy", "Active", "Last Sched", "状态"]);
+          if (wl.cronJobs.length === 0) {
+            el.workloadsBody.replaceChildren(makeEmptyRow(7, "暂无 CronJob"));
+            return;
+          }
+          for (const cj of wl.cronJobs) {
+            const tr = document.createElement("tr");
+            tr.appendChild(makeCell(cj.namespace || "default", "mono"));
+            const name = cj.name || cj.id || "-";
+            tr.appendChild(makeCell(name, "mono truncate-cell", cj.id ? name + " (" + cj.id + ")" : name));
+            tr.appendChild(makeCell(cj.schedule || "-", "mono truncate-cell", cj.schedule || ""));
+            tr.appendChild(makeCell(cj.concurrency_policy || "Allow", "mono"));
+            const activeCount = Array.isArray(cj.active_job_ids) ? cj.active_job_ids.length : 0;
+            tr.appendChild(makeCell(String(activeCount), "num"));
+            tr.appendChild(makeCell(formatTime(cj.last_schedule_time), "num"));
+            const stTd = document.createElement("td");
+            if (cj.deleting) {
+              stTd.appendChild(makeBadge("Deleting", "badge-err"));
+            } else if (cj.suspend) {
+              stTd.appendChild(makeBadge("Suspended", "badge-warn"));
+            } else {
+              stTd.appendChild(makeBadge("Active", "badge-ok"));
+            }
+            tr.appendChild(stTd);
+            frag.appendChild(tr);
+          }
+          el.workloadsBody.replaceChildren(frag);
+          return;
+        }
+
+        setWorkloadsHeader(["NS", "Name", "Service", "Policy", "Rev", "Ready / Cur / Des", "状态"]);
+        if (wl.statefulSets.length === 0) {
+          el.workloadsBody.replaceChildren(makeEmptyRow(7, "暂无 StatefulSet"));
+          return;
+        }
+        for (const sts of wl.statefulSets) {
+          const tr = document.createElement("tr");
+          tr.appendChild(makeCell(sts.namespace || "default", "mono"));
+          const name = sts.name || sts.id || "-";
+          tr.appendChild(makeCell(name, "mono truncate-cell", sts.id ? name + " (" + sts.id + ")" : name));
+          tr.appendChild(makeCell(sts.service_name || "-", "mono truncate-cell", sts.service_name || ""));
+          tr.appendChild(makeCell(sts.pod_management_policy || "OrderedReady", "mono"));
+          tr.appendChild(makeCell("r" + (sts.revision || 0), "num"));
+          const rdy = sts.ready_replicas || 0;
+          const cur = sts.current_replicas || 0;
+          const des = sts.replicas || 0;
+          tr.appendChild(makeCell(rdy + " / " + cur + " / " + des, "num"));
+          const stTd = document.createElement("td");
+          if (sts.deleting) {
+            stTd.appendChild(makeBadge("Deleting", "badge-err"));
+          } else if (rdy >= des && cur === des) {
+            stTd.appendChild(makeBadge("Ready", "badge-ok"));
+          } else {
+            stTd.appendChild(makeBadge("Progressing", "badge-warn"));
+          }
+          tr.appendChild(stTd);
+          frag.appendChild(tr);
+        }
+        el.workloadsBody.replaceChildren(frag);
+      }
+
       function renderContainers(containers, statsMap) {
         el.containersCount.textContent = String(containers.length);
         if (containers.length === 0) {
@@ -1173,6 +1501,12 @@
         const svcList = Array.isArray(services) ? services : [];
         for (const s of svcList) {
           nsSet.add((s && s.namespace) ? String(s.namespace) : "default");
+        }
+        const wl = state.workloads;
+        for (const group of [wl.hpas, wl.daemonSets, wl.jobs, wl.cronJobs, wl.statefulSets]) {
+          for (const item of group) {
+            nsSet.add((item && item.namespace) ? String(item.namespace) : "default");
+          }
         }
         if (state.selectedNamespace) {
           nsSet.add(state.selectedNamespace);
@@ -1393,6 +1727,13 @@
           const services = Array.isArray(data.services) ? data.services : [];
           const endpoints = Array.isArray(data.endpoints) ? data.endpoints : [];
           const containers = Array.isArray(data.containers) ? data.containers : [];
+          state.workloads = {
+            hpas: Array.isArray(data.hpas) ? data.hpas : [],
+            daemonSets: Array.isArray(data.daemon_sets) ? data.daemon_sets : [],
+            jobs: Array.isArray(data.jobs) ? data.jobs : [],
+            cronJobs: Array.isArray(data.cron_jobs) ? data.cron_jobs : [],
+            statefulSets: Array.isArray(data.stateful_sets) ? data.stateful_sets : []
+          };
           const stats = data.stats || {};
           const latestSeq = typeof data.latest_seq === "number" ? data.latest_seq : 0;
 
@@ -1404,6 +1745,7 @@
           renderNodes(nodes);
           renderDeployments(deployments);
           renderServices(services, endpoints);
+          renderWorkloads();
           renderContainers(containers, stats);
 
           if (!hasEventFilter()) {
@@ -1580,6 +1922,13 @@
         renderEvents();
         await fetchOverview(true);
       });
+
+      for (const tabBtn of el.workloadTabs) {
+        tabBtn.addEventListener("click", function () {
+          state.activeWorkloadTab = tabBtn.getAttribute("data-workload-tab") || "hpas";
+          renderWorkloads();
+        });
+      }
 
       el.refreshBtn.addEventListener("click", function () {
         fetchOverview(true);
