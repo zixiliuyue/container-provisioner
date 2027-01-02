@@ -264,14 +264,18 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	if pidsMax == 0 {
 		pidsMax = d.pidsMax
 	}
-	// 在检查权限、拉取镜像、复制 rootfs 与 fork 子进程之前前置校验资源与显式安全规格，
-	// 使非法用户/能力/配额立即以确定性错误收敛，避免无谓的磁盘/网络开销。
+	// 在检查权限、拉取镜像、复制 rootfs 与 fork 子进程之前前置校验资源、显式安全规格与 Namespace，
+	// 使非法用户/能力/配额/换行注入立即以确定性错误收敛，避免无谓的磁盘/网络开销。
 	if _, _, err := validateApplyArgs(0, spec.Resources, pidsMax); err != nil {
 		return runtime.RuntimeStatus{}, fmt.Errorf("container %s has invalid resources: %w", spec.ID, err)
 	}
 	secCfg, err := ResolveProcessSecurity(spec.Security, "")
 	if err != nil {
 		return runtime.RuntimeStatus{}, fmt.Errorf("container %s invalid security spec: %w", spec.ID, err)
+	}
+	resolvConfContent, err := d.buildResolvConfForSpec(spec)
+	if err != nil {
+		return runtime.RuntimeStatus{}, fmt.Errorf("container %s invalid resolv.conf config: %w", spec.ID, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return runtime.RuntimeStatus{}, err
@@ -392,7 +396,7 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 		OverlayOpts:       overlayOpts,
 		MergedDir:         mergedDir,
 		ReadOnlyRootfs:    secCfg.ReadOnlyRootfs,
-		ResolvConfContent: d.buildResolvConfForSpec(spec),
+		ResolvConfContent: resolvConfContent,
 		Security:          cloneProcessSecurity(&secCfg),
 	})
 	if err != nil {
@@ -916,7 +920,7 @@ func isReservedStateDirName(id string) bool {
 
 // buildResolvConfForSpec 解析当前驱动的 Cluster DNS 地址（显式 DNSServerIP 优先，否则回退网桥网关），
 // 生成容器专属 /etc/resolv.conf 文本。
-func (d *Driver) buildResolvConfForSpec(spec runtime.ContainerSpec) string {
+func (d *Driver) buildResolvConfForSpec(spec runtime.ContainerSpec) (string, error) {
 	dnsIP := d.dnsServerIP
 	if dnsIP == "" && d.network != nil {
 		dnsIP = d.network.GatewayIP()
@@ -925,14 +929,21 @@ func (d *Driver) buildResolvConfForSpec(spec runtime.ContainerSpec) string {
 }
 
 // buildContainerResolvConf 构造容器 /etc/resolv.conf 内容。
+// 对非空 Namespace 直接执行 domain.ValidateNamespaceName 校验（不做 TrimSpace 以防首尾换行绕过），
 // 仅接收合法 IP（过滤换行/非法字符串以防配置注入），并对可选上游地址剥离端口及去重，
 // search 域按 <ns>.svc.cluster.local svc.cluster.local cluster.local 顺序排列以支持短名服务发现。
-func buildContainerResolvConf(namespace, dnsIP string, upstreams []string) string {
+func buildContainerResolvConf(namespace, dnsIP string, upstreams []string) (string, error) {
+	ns := domain.DefaultNamespace
+	if namespace != "" {
+		if err := domain.ValidateNamespaceName(namespace); err != nil {
+			return "", domain.MarkPermanent(fmt.Errorf("invalid container namespace: %w", err))
+		}
+		ns = namespace
+	}
 	primary := strings.TrimSpace(dnsIP)
 	if primary == "" || net.ParseIP(primary) == nil {
-		return ""
+		return "", nil
 	}
-	ns := domain.NormalizeNamespace(namespace)
 	seen := map[string]struct{}{primary: {}}
 	var b strings.Builder
 	b.WriteString("nameserver ")
@@ -966,7 +977,7 @@ func buildContainerResolvConf(namespace, dnsIP string, upstreams []string) strin
 	b.WriteByte(' ')
 	b.WriteString(domain.ClusterDomain)
 	b.WriteString("\noptions ndots:5\n")
-	return b.String()
+	return b.String(), nil
 }
 
 func (d *Driver) hasContainerPrivileges() bool {

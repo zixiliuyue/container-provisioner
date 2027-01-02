@@ -3,6 +3,7 @@ package agent_test
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"reflect"
@@ -382,4 +383,247 @@ func TestDNSServerConcurrentUpdateAndQueries(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	close(stop)
 	wg.Wait()
+}
+
+func queryDNSUDPWithEDNS(t *testing.T, addr, name string, qtype dnsmessage.Type, udpPayloadSize uint16) dnsmessage.Message {
+	t.Helper()
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+		ID:               0x2468,
+		RecursionDesired: true,
+	})
+	if err := b.StartQuestions(); err != nil {
+		t.Fatalf("StartQuestions: %v", err)
+	}
+	if err := b.Question(dnsmessage.Question{
+		Name:  dnsmessage.MustNewName(name),
+		Type:  qtype,
+		Class: dnsmessage.ClassINET,
+	}); err != nil {
+		t.Fatalf("Question: %v", err)
+	}
+	if err := b.StartAdditionals(); err != nil {
+		t.Fatalf("StartAdditionals: %v", err)
+	}
+	if err := b.OPTResource(dnsmessage.ResourceHeader{
+		Name:  dnsmessage.MustNewName("."),
+		Type:  dnsmessage.TypeOPT,
+		Class: dnsmessage.Class(udpPayloadSize),
+	}, dnsmessage.OPTResource{}); err != nil {
+		t.Fatalf("OPTResource: %v", err)
+	}
+	raw, err := b.Finish()
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	conn, err := net.DialTimeout("udp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial udp %s: %v", addr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write(raw); err != nil {
+		t.Fatalf("write udp query: %v", err)
+	}
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("read udp response: %v", err)
+	}
+	var msg dnsmessage.Message
+	if err := msg.Unpack(buf[:n]); err != nil {
+		t.Fatalf("unpack response: %v", err)
+	}
+	return msg
+}
+
+func TestDNSServerHonorsEDNS0UDPPayloadSize(t *testing.T) {
+	srv, err := agent.NewDNSServer(agent.DNSConfig{
+		Enabled:    true,
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("NewDNSServer failed: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer srv.Stop()
+
+	// 未启用压缩时 50 条 A 记录的 wire 大小约 2400 字节（> 1232 且 < 4096），精确区分 OPT=1232 与 OPT=4096 边界。
+	addrs := make([]domain.EndpointAddress, 0, 50)
+	for i := 1; i <= 50; i++ {
+		addrs = append(addrs, domain.EndpointAddress{
+			ContainerID: fmt.Sprintf("p-%d", i),
+			NodeID:      "n1",
+			PodIP:       fmt.Sprintf("10.88.1.%d", i),
+		})
+	}
+	srv.UpdateSnapshot(1, []apiv1.ServiceEndpointsSnapshot{
+		{
+			Service: domain.ServiceRecord{
+				ID:        "svc-many",
+				Namespace: "default",
+				Name:      "many",
+				ClusterIP: domain.ClusterIPNone,
+				Ports:     []domain.ServicePort{{Name: "http", Protocol: "tcp", Port: 80, TargetPort: 80}},
+			},
+			ReadyAddresses: addrs,
+		},
+		{
+			Service: domain.ServiceRecord{
+				ID:        "svc-one",
+				Namespace: "default",
+				Name:      "one",
+				ClusterIP: "10.96.0.12",
+				Ports:     []domain.ServicePort{{Name: "http", Protocol: "tcp", Port: 80, TargetPort: 80}},
+			},
+		},
+	})
+
+	trunc := queryDNSUDPWithEDNS(t, srv.Addr(), "many.default.svc.cluster.local.", dnsmessage.TypeA, 1232)
+	if !trunc.Header.Truncated || len(trunc.Answers) != 0 {
+		t.Fatalf("expected TC=1 empty answer for OPT=1232, got tc=%v answers=%d", trunc.Header.Truncated, len(trunc.Answers))
+	}
+
+	fullUDP := queryDNSUDPWithEDNS(t, srv.Addr(), "many.default.svc.cluster.local.", dnsmessage.TypeA, 4096)
+	if fullUDP.Header.Truncated || len(fullUDP.Answers) != 50 {
+		t.Fatalf("expected full 50 answers for OPT=4096, got tc=%v answers=%d", fullUDP.Header.Truncated, len(fullUDP.Answers))
+	}
+
+	// 声明小于 512 的值必须夹紧为 512，避免正常单条 A 记录被误截断。
+	small := queryDNSUDPWithEDNS(t, srv.Addr(), "one.default.svc.cluster.local.", dnsmessage.TypeA, 256)
+	if small.Header.Truncated || !reflect.DeepEqual(extractARecords(small), []string{"10.96.0.12"}) {
+		t.Fatalf("expected OPT=256 clamped to 512 without truncation, got tc=%v ips=%v", small.Header.Truncated, extractARecords(small))
+	}
+}
+
+func TestDNSServerStopInterruptsBlockedUpstream(t *testing.T) {
+	t.Run("udp", func(t *testing.T) {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen silent udp upstream: %v", err)
+		}
+		defer pc.Close()
+
+		gotQuery := make(chan struct{}, 1)
+		go func() {
+			buf := make([]byte, 1024)
+			if _, _, readErr := pc.ReadFrom(buf); readErr == nil {
+				gotQuery <- struct{}{}
+			}
+		}()
+
+		srv, err := agent.NewDNSServer(agent.DNSConfig{
+			Enabled:         true,
+			ListenAddr:      "127.0.0.1:0",
+			UpstreamServers: []string{pc.LocalAddr().String()},
+		})
+		if err != nil {
+			t.Fatalf("NewDNSServer failed: %v", err)
+		}
+		if err := srv.Start(context.Background()); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+
+		conn, err := net.DialTimeout("udp", srv.Addr(), time.Second)
+		if err != nil {
+			_ = srv.Stop()
+			t.Fatalf("dial dns udp: %v", err)
+		}
+		defer conn.Close()
+		if _, err := conn.Write(buildDNSQuery(t, 0x9999, "slow.example.com.", dnsmessage.TypeA)); err != nil {
+			_ = srv.Stop()
+			t.Fatalf("write dns udp query: %v", err)
+		}
+
+		select {
+		case <-gotQuery:
+		case <-time.After(time.Second):
+			_ = srv.Stop()
+			t.Fatal("timed out waiting for silent udp upstream to receive query")
+		}
+
+		start := time.Now()
+		if err := srv.Stop(); err != nil {
+			t.Fatalf("Stop failed: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("expected Stop() to interrupt blocked udp upstream read promptly, took %s", elapsed)
+		}
+	})
+
+	t.Run("tcp", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen silent tcp upstream: %v", err)
+		}
+		defer lis.Close()
+
+		gotQuery := make(chan struct{}, 1)
+		hold := make(chan struct{})
+		defer close(hold)
+		go func() {
+			conn, acceptErr := lis.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer conn.Close()
+			var lenBuf [2]byte
+			if _, readErr := io.ReadFull(conn, lenBuf[:]); readErr != nil {
+				return
+			}
+			payload := make([]byte, binary.BigEndian.Uint16(lenBuf[:]))
+			if _, readErr := io.ReadFull(conn, payload); readErr != nil {
+				return
+			}
+			gotQuery <- struct{}{}
+			<-hold
+		}()
+
+		srv, err := agent.NewDNSServer(agent.DNSConfig{
+			Enabled:         true,
+			ListenAddr:      "127.0.0.1:0",
+			UpstreamServers: []string{lis.Addr().String()},
+		})
+		if err != nil {
+			t.Fatalf("NewDNSServer failed: %v", err)
+		}
+		if err := srv.Start(context.Background()); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+
+		conn, err := net.DialTimeout("tcp", srv.Addr(), time.Second)
+		if err != nil {
+			_ = srv.Stop()
+			t.Fatalf("dial dns tcp: %v", err)
+		}
+		defer conn.Close()
+		raw := buildDNSQuery(t, 0xaaaa, "slow-tcp.example.com.", dnsmessage.TypeA)
+		var lenBuf [2]byte
+		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(raw)))
+		if _, err := conn.Write(lenBuf[:]); err != nil {
+			_ = srv.Stop()
+			t.Fatalf("write tcp len: %v", err)
+		}
+		if _, err := conn.Write(raw); err != nil {
+			_ = srv.Stop()
+			t.Fatalf("write tcp query: %v", err)
+		}
+
+		select {
+		case <-gotQuery:
+		case <-time.After(time.Second):
+			_ = srv.Stop()
+			t.Fatal("timed out waiting for silent tcp upstream to receive query")
+		}
+
+		start := time.Now()
+		if err := srv.Stop(); err != nil {
+			t.Fatalf("Stop failed: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("expected Stop() to interrupt blocked tcp upstream read promptly, took %s", elapsed)
+		}
+	})
 }

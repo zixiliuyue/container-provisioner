@@ -351,7 +351,15 @@ func (s *DNSServer) handleQuery(raw []byte, isTCP bool) []byte {
 	maxUDPBytes := standardDNSUDPMaxBytes
 	for _, add := range req.Additionals {
 		if add.Header.Type == dnsmessage.TypeOPT {
-			maxUDPBytes = ednsDNSUDPMaxBytes
+			// 按 RFC 6891 §6.2.3 读取 OPT 记录 Class 字段声明的 UDP payload 上限，
+			// 并夹紧在 [512, 4096] 之间，防止超过客户端接收上限触发分片丢包或异常小值破坏响应。
+			advertised := int(add.Header.Class)
+			if advertised < standardDNSUDPMaxBytes {
+				advertised = standardDNSUDPMaxBytes
+			} else if advertised > ednsDNSUDPMaxBytes {
+				advertised = ednsDNSUDPMaxBytes
+			}
+			maxUDPBytes = advertised
 			break
 		}
 	}
@@ -614,6 +622,11 @@ func (s *DNSServer) forwardUpstream(raw []byte, isTCP bool) ([]byte, error) {
 			}
 			continue
 		}
+		// DialContext 返回后 ctx 取消不会打断阻塞中的 Read；绑定 AfterFunc 在 Stop()/超时取消时立即关闭 conn，
+		// 确保 DNSServer.Stop() 毫秒级唤醒并回收转发协程，而非死等 defaultDNSFwdTimeout（2s）。
+		stopClose := context.AfterFunc(ctx, func() {
+			_ = conn.Close()
+		})
 		_ = conn.SetDeadline(time.Now().Add(defaultDNSFwdTimeout))
 		var resp []byte
 		if isTCP {
@@ -621,14 +634,18 @@ func (s *DNSServer) forwardUpstream(raw []byte, isTCP bool) ([]byte, error) {
 		} else {
 			resp, err = exchangeUDP(conn, raw)
 		}
+		stopClose()
 		_ = conn.Close()
 		cancel()
 		if err == nil && len(resp) > 0 {
 			return resp, nil
 		}
 		lastErr = err
-		if baseCtx.Err() != nil {
-			return nil, baseCtx.Err()
+		if ctx.Err() != nil {
+			if baseCtx.Err() != nil {
+				return nil, baseCtx.Err()
+			}
+			continue
 		}
 	}
 	if lastErr == nil {

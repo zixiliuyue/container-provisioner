@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestBuildMinimalRootfsLayout(t *testing.T) {
@@ -638,6 +639,56 @@ func TestWriteContainerResolvConf(t *testing.T) {
 		}
 		if err := writeContainerResolvConf(root, "nameserver 10.88.0.1\n"); err == nil {
 			t.Fatal("expected error when /etc/resolv.conf is a directory")
+		}
+	})
+
+	t.Run("rejects FIFO at resolv.conf path without blocking", func(t *testing.T) {
+		root := t.TempDir()
+		etcDir := filepath.Join(root, "etc")
+		if err := os.MkdirAll(etcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fifoPath := filepath.Join(etcDir, "resolv.conf")
+		if err := syscall.Mkfifo(fifoPath, 0o644); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- writeContainerResolvConf(root, "nameserver 10.88.0.1\n")
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected error when /etc/resolv.conf is a FIFO")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("writeContainerResolvConf blocked on FIFO")
+		}
+	})
+
+	t.Run("rejects multi-hardlink resolv.conf without truncating shared inode", func(t *testing.T) {
+		root := t.TempDir()
+		etcDir := filepath.Join(root, "etc")
+		if err := os.MkdirAll(etcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		shared := filepath.Join(t.TempDir(), "host-resolv.conf")
+		const origContent = "nameserver 9.9.9.9\n"
+		if err := os.WriteFile(shared, []byte(origContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(shared, filepath.Join(etcDir, "resolv.conf")); err != nil {
+			t.Fatalf("link shared inode: %v", err)
+		}
+		if err := writeContainerResolvConf(root, "nameserver 10.88.0.1\n"); err == nil {
+			t.Fatal("expected error when /etc/resolv.conf has multiple hardlinks")
+		}
+		got, err := os.ReadFile(shared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != origContent {
+			t.Fatalf("shared inode was mutated: got %q want %q", string(got), origContent)
 		}
 	})
 }

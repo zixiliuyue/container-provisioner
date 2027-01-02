@@ -340,14 +340,31 @@ func writeContainerResolvConf(absRoot, content string) error {
 			}
 		} else if resolvInfo.IsDir() {
 			return fmt.Errorf("refusing to overwrite directory %s", resolvPath)
+		} else if !resolvInfo.Mode().IsRegular() {
+			// 拒绝 FIFO/设备节点/Unix socket，防止 OpenFile(O_WRONLY) 永久阻塞容器 init 或误写设备节点。
+			return fmt.Errorf("refusing to overwrite non-regular file %s (mode=%v)", resolvPath, resolvInfo.Mode())
+		} else if st, ok := resolvInfo.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+			// 拒绝多硬链接文件，防止 VFS 等共享 inode 场景下 O_TRUNC 截断宿主或其他镜像层文件。
+			return fmt.Errorf("refusing to overwrite hardlinked %s (nlink=%d)", resolvPath, st.Nlink)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lstat %s: %w", resolvPath, err)
 	}
 
-	f, err := os.OpenFile(resolvPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
+	// 附加 O_NONBLOCK 防止 Lstat 与 OpenFile 之间的极短 TOCTOU 窗口被替换为 FIFO 后阻塞 init。
+	f, err := os.OpenFile(resolvPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", resolvPath, err)
+	}
+	if fi, err := f.Stat(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("stat opened %s: %w", resolvPath, err)
+	} else if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return fmt.Errorf("refusing to write non-regular file %s (mode=%v)", resolvPath, fi.Mode())
+	} else if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+		_ = f.Close()
+		return fmt.Errorf("refusing to write hardlinked %s (nlink=%d)", resolvPath, st.Nlink)
 	}
 	if _, err := io.WriteString(f, content); err != nil {
 		_ = f.Close()
