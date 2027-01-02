@@ -2445,9 +2445,13 @@ func TestDeployCommandsEndToEndMockPool(t *testing.T) {
 			{"deploy create recreate rejects max-unavailable", []string{"-master", "127.0.0.1:1", "deploy", "create", "-name", "web", "-image", "nginx", "-strategy", "Recreate", "-max-unavailable", "1"}, "-max-surge and -max-unavailable are only valid for RollingUpdate strategy"},
 			{"deploy update rejects replicas", []string{"-master", "127.0.0.1:1", "deploy", "update", "web", "-replicas", "4"}, "scale"},
 			{"deploy update rejects explicit zero revision-history-limit", []string{"-master", "127.0.0.1:1", "deploy", "update", "web", "-revision-history-limit", "0"}, "invalid -revision-history-limit 0 (must be in [2, 50])"},
+			{"deploy update recreate rejects max-surge", []string{"-master", "127.0.0.1:1", "deploy", "update", "web", "-strategy", "Recreate", "-max-surge", "1"}, "-max-surge and -max-unavailable are only valid for RollingUpdate strategy"},
+			{"deploy update recreate rejects max-unavailable", []string{"-master", "127.0.0.1:1", "deploy", "update", "web", "-strategy", "Recreate", "-max-unavailable", "1"}, "-max-surge and -max-unavailable are only valid for RollingUpdate strategy"},
 			{"deploy scale requires replicas", []string{"-master", "127.0.0.1:1", "deploy", "scale", "web"}, "-replicas"},
 			{"deploy scale negative replicas", []string{"-master", "127.0.0.1:1", "deploy", "scale", "web", "-replicas", "-1"}, "replicas"},
 			{"taint missing args", []string{"-master", "127.0.0.1:1", "taint", "node-1"}, "usage: railctl taint"},
+			{"taint empty node id", []string{"-master", "127.0.0.1:1", "taint", "", "env=prod:NoSchedule"}, "node id must not be empty"},
+			{"taint flag before empty node id", []string{"-master", "127.0.0.1:1", "taint", "-output", "table", "", "env=prod:NoSchedule"}, "node id must not be empty"},
 			{"taint conflicting exprs", []string{"-master", "127.0.0.1:1", "taint", "node-1", "env=prod:NoSchedule", "env:NoSchedule-"}, "conflict"},
 		}
 		for _, tc := range failCases {
