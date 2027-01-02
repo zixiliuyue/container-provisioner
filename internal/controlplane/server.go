@@ -60,7 +60,14 @@ var (
 	_ apiv1.AgentControlServiceServer = (*Server)(nil)
 )
 
-// Config 定义控制面服务的监听地址、持久化目录、调度策略、租约/对账周期及可选 Raft/mTLS 配置。
+// RBACConfig 控制控制面多租户 RBAC 鉴权开关与启动期集群管理员白名单。
+// Enabled 默认为 false，确保既有 Phase 1~7 部署与单测零改动向后兼容。
+type RBACConfig struct {
+	Enabled                bool
+	BootstrapClusterAdmins []string
+}
+
+// Config 定义控制面服务的监听地址、持久化目录、调度策略、租约/对账周期及可选 Raft/mTLS/RBAC 配置。
 type Config struct {
 	ListenAddr            string
 	DataDir               string
@@ -76,6 +83,8 @@ type Config struct {
 	RaftHeartbeatInterval time.Duration
 	// TLS 同时作为 gRPC 服务端 mTLS 与 Raft Peer 客户端 mTLS 配置；nil 表示明文模式。
 	TLS *tlsx.Config
+	// RBAC 控制是否基于已校验 mTLS 客户端证书 Principal 强制执行命名空间与集群级授权。
+	RBAC RBACConfig
 	// AgentServerName 可选覆盖控制面回连 Agent NodeAgentService 的目标证书 SAN 校验名。
 	AgentServerName string
 	// PeerDialOpts 为可选的 Raft Peer 拨号选项（便于测试注入 bufconn）。
@@ -99,6 +108,7 @@ type Server struct {
 	reconcileMu       sync.Mutex // 串行化单次对账扫描，避免慢盘或短间隔下多个 tick 重叠执行
 	schedMu           sync.Mutex // 串行化调度选点与绑定，锁序严格为 reconcileMu -> schedMu，严禁持锁执行远程 gRPC 推送
 	registerMu        sync.Mutex // 串行化 RegisterNode 的查改/首次 UpsertNode，防止并发首次注册互相覆盖账本或 Draining
+	rbacMu            sync.Mutex // 串行化 ApplyRole/ApplyRoleBinding 的 ExpectedVersion 预校验与写入，避免单 Leader 并发覆盖
 	reconcileWakeCh   chan struct{}
 	baseCtx           context.Context
 	baseCancel        context.CancelFunc
@@ -250,6 +260,10 @@ func normalizeConfig(cfg Config) Config {
 			copied.AllowedClientOUs = append([]string(nil), cfg.TLS.AllowedClientOUs...)
 		}
 		cfg.TLS = &copied
+	}
+	if len(cfg.RBAC.BootstrapClusterAdmins) > 0 {
+		// 深拷贝启动管理员名单，避免外部修改配置切片引发数据竞态或权限漂移。
+		cfg.RBAC.BootstrapClusterAdmins = append([]string(nil), cfg.RBAC.BootstrapClusterAdmins...)
 	}
 	return cfg
 }
@@ -491,7 +505,10 @@ func (s *Server) RaftStatus() raft.Status {
 }
 
 // GetClusterStatus 返回当前节点视角的 Raft 集群角色、日志进度与成员健康摘要（在 Leader 与 Follower 上均可用）。
-func (s *Server) GetClusterStatus(_ context.Context, _ *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
+func (s *Server) GetClusterStatus(ctx context.Context, _ *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
+	if _, err := s.authorizeRequest(ctx, domain.VerbGet, domain.ResourceNodes, "*", ""); err != nil {
+		return nil, err
+	}
 	st := s.RaftStatus()
 	peers := make([]apiv1.RaftPeerStatus, 0, len(st.Peers))
 	for _, p := range st.Peers {
@@ -732,9 +749,16 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request must not be nil")
 	}
-	// 保留 "dep:" 前缀专供 Deployment 幂等键命名空间，防止单容器重试与 Deployment 发生冲突或误墓碑化。
-	if strings.HasPrefix(req.IdempotencyKey, "dep:") {
-		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\"")
+	ns, err := validateExplicitNamespace(req.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.authorizeRequest(ctx, domain.VerbCreate, domain.ResourceContainers, ns, ""); err != nil {
+		return nil, err
+	}
+	// 保留 "dep:" 与 "ns:" 前缀专供内部幂等键命名空间隔离，防止单容器重试跨资源或跨租户碰撞。
+	if isReservedIdempotencyPrefix(req.IdempotencyKey) {
+		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\" or \"ns:\"")
 	}
 
 	spec := req.Spec
@@ -764,6 +788,7 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 
 	created, replayed, err := s.store.CreateContainer(domain.ContainerRecord{
 		ID:           id,
+		Namespace:    ns,
 		Name:         req.Name,
 		Spec:         spec,
 		DesiredState: domain.DesiredRunning,
@@ -775,9 +800,13 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 			log.Printf("controlplane: auto compact failed after create container %s: %v", created.ID, err)
 		} else if errors.Is(err, raft.ErrNotLeader) {
 			return nil, s.notLeaderErrFrom(ctx, err)
+		} else if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "create container: %v", err)
+		} else if errors.Is(err, store.ErrQuotaExceeded) {
+			return nil, status.Error(codes.ResourceExhausted, err.Error())
 		} else if errors.Is(err, store.ErrIdempotencyConflict) {
 			return nil, status.Error(codes.AlreadyExists, err.Error())
-		} else if errors.Is(err, store.ErrIdempotencyDeleted) {
+		} else if errors.Is(err, store.ErrIdempotencyDeleted) || strings.Contains(err.Error(), "is deleting") {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		} else {
 			return nil, status.Errorf(codes.Internal, "create container: %v", err)
@@ -791,6 +820,7 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 		Reason:       "Created",
 		ResourceKind: "Container",
 		ResourceID:   created.ID,
+		Namespace:    created.Namespace,
 		Message:      fmt.Sprintf("container %s created (image=%s)", created.ID, spec.Image),
 	})
 
@@ -857,7 +887,7 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 			}
 			return &apiv1.CreateContainerResp{Container: latest, Replayed: false}, nil
 		}
-		s.emitScheduleFailedThrottled(created.ID, "insufficient capacity (fail-fast rolled back)")
+		s.emitScheduleFailedThrottled(created.Namespace, created.ID, "insufficient capacity (fail-fast rolled back)")
 		s.clearScheduleFailed(created.ID)
 		return nil, status.Errorf(codes.ResourceExhausted, "insufficient capacity for container %s", created.ID)
 	}
@@ -869,13 +899,14 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 			Reason:       "Scheduled",
 			ResourceKind: "Container",
 			ResourceID:   scheduledRec.ID,
+			Namespace:    scheduledRec.Namespace,
 			NodeID:       scheduledRec.NodeID,
 			Epoch:        scheduledRec.PlacementEpoch,
 			Message:      fmt.Sprintf("scheduled onto node %s (epoch=%d)", scheduledRec.NodeID, scheduledRec.PlacementEpoch),
 		})
 		s.dispatchAsync(scheduledRec)
 	} else {
-		s.emitScheduleFailedThrottled(created.ID, scheduledRec.StatusMessage)
+		s.emitScheduleFailedThrottled(created.Namespace, created.ID, scheduledRec.StatusMessage)
 	}
 	return &apiv1.CreateContainerResp{Container: scheduledRec, Replayed: false}, nil
 }
@@ -888,17 +919,14 @@ func (s *Server) GetContainer(ctx context.Context, req *apiv1.GetContainerReq) (
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "container id must not be empty")
 	}
-	rec, err := s.store.GetContainer(req.ID)
+	rec, err := s.resolveAuthorizedContainer(ctx, domain.VerbGet, domain.ResourceContainers, req.Namespace, req.ID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, status.Errorf(codes.NotFound, "container %s not found", req.ID)
-		}
-		return nil, status.Errorf(codes.Internal, "get container %s: %v", req.ID, err)
+		return nil, err
 	}
 	return &apiv1.ContainerResp{Container: rec}, nil
 }
 
-// ListContainers 按节点或双状态条件返回容器列表。
+// ListContainers 按命名空间、节点或双状态条件返回容器列表；未指定命名空间时仅返回调用方授权命名空间。
 func (s *Server) ListContainers(ctx context.Context, req *apiv1.ListContainersReq) (*apiv1.ListContainersResp, error) {
 	if err := s.requireLeaderRead(ctx); err != nil {
 		return nil, err
@@ -910,8 +938,41 @@ func (s *Server) ListContainers(ctx context.Context, req *apiv1.ListContainersRe
 			DesiredState: req.DesiredState,
 			ActualState:  req.ActualState,
 		}
+		if req.Namespace != "" {
+			ns, err := validateExplicitNamespace(req.Namespace)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := s.authorizeRequest(ctx, domain.VerbList, domain.ResourceContainers, ns, ""); err != nil {
+				return nil, err
+			}
+			filter.Namespace = ns
+			return &apiv1.ListContainersResp{Containers: s.store.ListContainers(filter)}, nil
+		}
 	}
-	return &apiv1.ListContainersResp{Containers: s.store.ListContainers(filter)}, nil
+	p, bypass, err := s.resolvePrincipalForList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if bypass {
+		return &apiv1.ListContainersResp{Containers: s.store.ListContainers(filter)}, nil
+	}
+	allNS, allowedNS := s.allowedNamespacesFor(p, domain.VerbList, domain.ResourceContainers)
+	if !allNS && len(allowedNS) == 0 {
+		s.emitRBACDenied(p, domain.VerbList, domain.ResourceContainers, "*", "", "no accessible namespaces")
+		return nil, status.Error(codes.PermissionDenied, "permission denied: no accessible namespaces")
+	}
+	all := s.store.ListContainers(filter)
+	if allNS {
+		return &apiv1.ListContainersResp{Containers: all}, nil
+	}
+	filtered := make([]domain.ContainerRecord, 0, len(all))
+	for _, c := range all {
+		if _, ok := allowedNS[domain.NormalizeNamespace(c.Namespace)]; ok {
+			filtered = append(filtered, c)
+		}
+	}
+	return &apiv1.ListContainersResp{Containers: filtered}, nil
 }
 
 // StopContainer 将容器期望态置为 DesiredStopped：
@@ -923,6 +984,9 @@ func (s *Server) StopContainer(ctx context.Context, req *apiv1.StopContainerReq)
 	}
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "container id must not be empty")
+	}
+	if _, err := s.resolveAuthorizedContainer(ctx, domain.VerbUpdate, domain.ResourceContainers, req.Namespace, req.ID); err != nil {
+		return nil, err
 	}
 	var shouldPushStop bool
 	var stopMsg string
@@ -972,6 +1036,7 @@ func (s *Server) StopContainer(ctx context.Context, req *apiv1.StopContainerReq)
 			Reason:       "Stopped",
 			ResourceKind: "Container",
 			ResourceID:   updated.ID,
+			Namespace:    updated.Namespace,
 			NodeID:       updated.NodeID,
 			Epoch:        updated.PlacementEpoch,
 			Message:      stopMsg,
@@ -991,6 +1056,9 @@ func (s *Server) StartContainer(ctx context.Context, req *apiv1.StartContainerRe
 	}
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "container id must not be empty")
+	}
+	if _, err := s.resolveAuthorizedContainer(ctx, domain.VerbUpdate, domain.ResourceContainers, req.Namespace, req.ID); err != nil {
+		return nil, err
 	}
 	cur, _, err := s.updateContainerCAS(req.ID, func(c *domain.ContainerRecord) error {
 		if c.DesiredState == domain.DesiredDeleted {
@@ -1067,6 +1135,7 @@ func (s *Server) StartContainer(ctx context.Context, req *apiv1.StartContainerRe
 			Reason:       "Scheduled",
 			ResourceKind: "Container",
 			ResourceID:   scheduledRec.ID,
+			Namespace:    scheduledRec.Namespace,
 			NodeID:       scheduledRec.NodeID,
 			Epoch:        scheduledRec.PlacementEpoch,
 			Message:      fmt.Sprintf("scheduled onto node %s (epoch=%d)", scheduledRec.NodeID, scheduledRec.PlacementEpoch),
@@ -1107,7 +1176,7 @@ func (s *Server) StartContainer(ctx context.Context, req *apiv1.StartContainerRe
 	}
 	if parkedChanged {
 		s.evictContainerStats(req.ID)
-		s.emitScheduleFailedThrottled(req.ID, parked.StatusMessage)
+		s.emitScheduleFailedThrottled(parked.Namespace, req.ID, parked.StatusMessage)
 	}
 	if parked.ID != "" {
 		return &apiv1.ContainerResp{Container: parked}, nil
@@ -1127,6 +1196,9 @@ func (s *Server) DeleteContainer(ctx context.Context, req *apiv1.DeleteContainer
 	}
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "container id must not be empty")
+	}
+	if _, err := s.resolveAuthorizedContainer(ctx, domain.VerbDelete, domain.ResourceContainers, req.Namespace, req.ID); err != nil {
+		return nil, err
 	}
 	updated, _, err := s.updateContainerCAS(req.ID, func(c *domain.ContainerRecord) error {
 		nextActual := c.ActualState
@@ -1174,12 +1246,9 @@ func (s *Server) StreamContainerLogs(req *apiv1.StreamLogsReq, stream apiv1.Cont
 	if req == nil || req.ContainerID == "" {
 		return status.Error(codes.InvalidArgument, "container_id must not be empty")
 	}
-	c, err := s.store.GetContainer(req.ContainerID)
+	c, err := s.resolveAuthorizedContainer(rpcCtx, domain.VerbLogs, domain.ResourceContainersLogs, req.Namespace, req.ContainerID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return status.Errorf(codes.NotFound, "container %s not found", req.ContainerID)
-		}
-		return status.Errorf(codes.Internal, "get container %s: %v", req.ContainerID, err)
+		return err
 	}
 	if c.NodeID == "" {
 		return status.Errorf(codes.FailedPrecondition, "container %s is not assigned to any node", req.ContainerID)
@@ -1241,6 +1310,9 @@ func (s *Server) ListNodes(ctx context.Context, _ *apiv1.ListNodesReq) (*apiv1.L
 	if err := s.requireLeaderRead(ctx); err != nil {
 		return nil, err
 	}
+	if _, err := s.authorizeRequest(ctx, domain.VerbList, domain.ResourceNodes, "*", ""); err != nil {
+		return nil, err
+	}
 	return &apiv1.ListNodesResp{Nodes: s.store.ListNodes()}, nil
 }
 
@@ -1251,6 +1323,9 @@ func (s *Server) DrainNode(ctx context.Context, req *apiv1.DrainNodeReq) (*apiv1
 	}
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
+	}
+	if _, err := s.authorizeRequest(ctx, domain.VerbDrain, domain.ResourceNodes, "*", req.NodeID); err != nil {
+		return nil, err
 	}
 	node, changed, err := s.updateNodeCAS(ctx, req.NodeID, func(n *domain.NodeRecord) error {
 		if n.Draining {
@@ -1290,6 +1365,9 @@ func (s *Server) UncordonNode(ctx context.Context, req *apiv1.UncordonNodeReq) (
 	}
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
+	}
+	if _, err := s.authorizeRequest(ctx, domain.VerbDrain, domain.ResourceNodes, "*", req.NodeID); err != nil {
+		return nil, err
 	}
 	node, changed, err := s.updateNodeCAS(ctx, req.NodeID, func(n *domain.NodeRecord) error {
 		if !n.Draining {
@@ -1350,7 +1428,7 @@ func (s *Server) SnapshotStats() map[string]domain.ContainerStats {
 	return out
 }
 
-// ListEvents 处理 ControlPlaneService.ListEvents 集群事件查询请求。
+// ListEvents 处理 ControlPlaneService.ListEvents 集群事件查询请求；未指定命名空间时严格过滤至调用方授权命名空间。
 func (s *Server) ListEvents(ctx context.Context, req *apiv1.ListEventsReq) (*apiv1.ListEventsResp, error) {
 	if err := s.requireLeaderRead(ctx); err != nil {
 		return nil, err
@@ -1365,8 +1443,34 @@ func (s *Server) ListEvents(ctx context.Context, req *apiv1.ListEventsReq) (*api
 			SinceSeq:     req.SinceSeq,
 			Limit:        req.Limit,
 		}
+		if req.Namespace != "" {
+			ns, err := validateExplicitNamespace(req.Namespace)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := s.authorizeRequest(ctx, domain.VerbList, domain.ResourceEvents, ns, ""); err != nil {
+				return nil, err
+			}
+			filter.Namespace = ns
+			return &apiv1.ListEventsResp{Events: s.store.ListEvents(filter)}, nil
+		}
 	}
-	return &apiv1.ListEventsResp{Events: s.store.ListEvents(filter)}, nil
+	p, bypass, err := s.resolvePrincipalForList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if bypass {
+		return &apiv1.ListEventsResp{Events: s.store.ListEvents(filter)}, nil
+	}
+	allNS, allowedNS := s.allowedNamespacesFor(p, domain.VerbList, domain.ResourceEvents)
+	if !allNS && len(allowedNS) == 0 {
+		s.emitRBACDenied(p, domain.VerbList, domain.ResourceEvents, "*", "", "no accessible namespaces")
+		return nil, status.Error(codes.PermissionDenied, "permission denied: no accessible namespaces")
+	}
+	if allNS {
+		return &apiv1.ListEventsResp{Events: s.store.ListEvents(filter)}, nil
+	}
+	return &apiv1.ListEventsResp{Events: s.listEventsInAllowedNamespaces(filter, allowedNS)}, nil
 }
 
 // StreamEvents 实现 ControlPlaneService.StreamEvents 服务端流式事件推送。
@@ -1379,7 +1483,12 @@ func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlan
 	if err := s.requireLeaderRead(rpcCtx); err != nil {
 		return err
 	}
-	var filter store.EventFilter
+	var (
+		filter    store.EventFilter
+		bypass    = true
+		allNS     = true
+		allowedNS map[string]struct{}
+	)
 	if req != nil {
 		filter = store.EventFilter{
 			ResourceKind: req.ResourceKind,
@@ -1388,6 +1497,30 @@ func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlan
 			Reason:       req.Reason,
 			SinceSeq:     req.SinceSeq,
 			Limit:        req.Limit,
+		}
+		if req.Namespace != "" {
+			ns, err := validateExplicitNamespace(req.Namespace)
+			if err != nil {
+				return err
+			}
+			if _, err := s.authorizeRequest(rpcCtx, domain.VerbList, domain.ResourceEvents, ns, ""); err != nil {
+				return err
+			}
+			filter.Namespace = ns
+		}
+	}
+	if filter.Namespace == "" {
+		p, isBypass, err := s.resolvePrincipalForList(rpcCtx)
+		if err != nil {
+			return err
+		}
+		bypass = isBypass
+		if !bypass {
+			allNS, allowedNS = s.allowedNamespacesFor(p, domain.VerbList, domain.ResourceEvents)
+			if !allNS && len(allowedNS) == 0 {
+				s.emitRBACDenied(p, domain.VerbList, domain.ResourceEvents, "*", "", "no accessible namespaces")
+				return status.Error(codes.PermissionDenied, "permission denied: no accessible namespaces")
+			}
 		}
 	}
 
@@ -1420,18 +1553,27 @@ func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlan
 					return status.FromContextError(ctx.Err()).Err()
 				}
 				ev := history[i]
+				// 即使该事件因跨租户过滤被跳过，仍须推进游标与去重水位以免死循环回放。
+				lastSentSeq = ev.Seq
+				cursor = ev.Seq
+				if !allowedEventForPrincipal(ev, bypass, allNS, allowedNS) {
+					continue
+				}
 				if err := stream.Send(&ev); err != nil {
 					return err
 				}
-				lastSentSeq = ev.Seq
-				cursor = ev.Seq
 			}
 			if len(history) < eventReplayPageSize {
 				break
 			}
 		}
 	} else if filter.Limit > 0 {
-		history := s.store.ListEvents(filter)
+		var history []domain.EventRecord
+		if filter.Namespace == "" && !bypass && !allNS {
+			history = s.listEventsInAllowedNamespaces(filter, allowedNS)
+		} else {
+			history = s.store.ListEvents(filter)
+		}
 		for i := range history {
 			if ctx.Err() != nil {
 				if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
@@ -1461,7 +1603,7 @@ func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlan
 				}
 				return nil
 			}
-			if ev.Seq <= lastSentSeq || !matchEventFilter(ev, filter) {
+			if ev.Seq <= lastSentSeq || !matchEventFilter(ev, filter) || !allowedEventForPrincipal(ev, bypass, allNS, allowedNS) {
 				continue
 			}
 			if err := stream.Send(&ev); err != nil {
@@ -1477,6 +1619,35 @@ func (s *Server) GetContainerStats(ctx context.Context, req *apiv1.GetContainerS
 	if err := s.requireLeaderRead(ctx); err != nil {
 		return nil, err
 	}
+	var (
+		filterNS  string
+		bypass    = true
+		allNS     = true
+		allowedNS map[string]struct{}
+	)
+	if req != nil && req.Namespace != "" {
+		var err error
+		filterNS, err = validateExplicitNamespace(req.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := s.authorizeRequest(ctx, domain.VerbList, domain.ResourceStats, filterNS, ""); err != nil {
+			return nil, err
+		}
+	} else {
+		p, isBypass, err := s.resolvePrincipalForList(ctx)
+		if err != nil {
+			return nil, err
+		}
+		bypass = isBypass
+		if !bypass {
+			allNS, allowedNS = s.allowedNamespacesFor(p, domain.VerbList, domain.ResourceStats)
+			if !allNS && len(allowedNS) == 0 {
+				s.emitRBACDenied(p, domain.VerbList, domain.ResourceStats, "*", "", "no accessible namespaces")
+				return nil, status.Error(codes.PermissionDenied, "permission denied: no accessible namespaces")
+			}
+		}
+	}
 	snapshot := s.SnapshotStats()
 	out := make([]domain.ContainerStats, 0, len(snapshot))
 	for _, st := range snapshot {
@@ -1486,6 +1657,22 @@ func (s *Server) GetContainerStats(ctx context.Context, req *apiv1.GetContainerS
 			}
 			if req.NodeID != "" && st.NodeID != req.NodeID {
 				continue
+			}
+		}
+		if filterNS != "" || (!bypass && !allNS) {
+			// 按容器持久化记录解析归属命名空间；记录已消失时 fail-closed 跳过以防残留指标跨租户泄漏。
+			c, err := s.store.GetContainer(st.ContainerID)
+			if err != nil {
+				continue
+			}
+			cNS := domain.NormalizeNamespace(c.Namespace)
+			if filterNS != "" && cNS != filterNS {
+				continue
+			}
+			if !bypass && !allNS {
+				if _, ok := allowedNS[cNS]; !ok {
+					continue
+				}
 			}
 		}
 		out = append(out, st)
@@ -1519,12 +1706,10 @@ func (s *Server) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerSer
 	}
 
 	ctrID := first.Init.ContainerID
-	c, err := s.store.GetContainer(ctrID)
+	// 必须在拨号 Agent 之前完成基于目标容器真实命名空间的 exec 鉴权，防止跨租户执行命令。
+	c, err := s.resolveAuthorizedContainer(rpcCtx, domain.VerbExec, domain.ResourceContainersExec, first.Init.Namespace, ctrID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return status.Errorf(codes.NotFound, "container %s not found", ctrID)
-		}
-		return status.Errorf(codes.Internal, "get container %s: %v", ctrID, err)
+		return err
 	}
 	if c.NodeID == "" {
 		return status.Errorf(codes.FailedPrecondition, "container %s is not assigned to any node", ctrID)
@@ -1859,6 +2044,7 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 			Reason:       "Fenced",
 			ResourceKind: "Container",
 			ResourceID:   rep.ContainerID,
+			Namespace:    c.Namespace,
 			NodeID:       nodeID,
 			Epoch:        rep.Epoch,
 			Message:      fmt.Sprintf("fenced report from node %s epoch=%d (active node=%s epoch=%d)", nodeID, rep.Epoch, c.NodeID, c.PlacementEpoch),
@@ -1924,6 +2110,7 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 				Reason:       "Fenced",
 				ResourceKind: "Container",
 				ResourceID:   rep.ContainerID,
+				Namespace:    c.Namespace,
 				NodeID:       nodeID,
 				Epoch:        rep.Epoch,
 				Message:      fmt.Sprintf("fenced report from node %s epoch=%d during CAS", nodeID, rep.Epoch),
@@ -1957,6 +2144,7 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 					Reason:       "Started",
 					ResourceKind: "Container",
 					ResourceID:   rep.ContainerID,
+					Namespace:    c.Namespace,
 					NodeID:       nodeID,
 					Epoch:        rep.Epoch,
 					Message:      fmt.Sprintf("container started on node %s (pid=%d)", nodeID, rep.Pid),
@@ -1973,6 +2161,7 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 					Reason:       "Failed",
 					ResourceKind: "Container",
 					ResourceID:   rep.ContainerID,
+					Namespace:    c.Namespace,
 					NodeID:       nodeID,
 					Epoch:        rep.Epoch,
 					Message:      msg,
@@ -1989,6 +2178,7 @@ func (s *Server) processContainerReport(nodeID string, rep apiv1.ContainerStatus
 				Reason:       "Stopped",
 				ResourceKind: "Container",
 				ResourceID:   rep.ContainerID,
+				Namespace:    c.Namespace,
 				NodeID:       nodeID,
 				Epoch:        rep.Epoch,
 				Message:      msg,
@@ -2055,11 +2245,13 @@ func applyReportFields(cur *domain.ContainerRecord, rep apiv1.ContainerStatusRep
 }
 
 func (s *Server) markReportPortConflict(nodeID string, rep apiv1.ContainerStatusReport, conflictErr error) {
+	var failedNS string
 	_, changed, err := s.updateContainerCAS(rep.ContainerID, func(cur *domain.ContainerRecord) error {
 		if domain.IsFenced(cur.NodeID, cur.PlacementEpoch, nodeID, rep.Epoch) ||
 			cur.DesiredState == domain.DesiredDeleted {
 			return errNoOp
 		}
+		failedNS = cur.Namespace
 		if domain.CanTransitionActual(cur.ActualState, domain.ActualFailed) {
 			cur.ActualState = domain.ActualFailed
 		}
@@ -2080,6 +2272,7 @@ func (s *Server) markReportPortConflict(nodeID string, rep apiv1.ContainerStatus
 			Reason:       "Failed",
 			ResourceKind: "Container",
 			ResourceID:   rep.ContainerID,
+			Namespace:    failedNS,
 			NodeID:       nodeID,
 			Epoch:        rep.Epoch,
 			Message:      conflictErr.Error(),
@@ -2399,6 +2592,7 @@ func (s *Server) finalizeDeleteCAS(containerID string) error {
 				Reason:       "Deleted",
 				ResourceKind: "Container",
 				ResourceID:   containerID,
+				Namespace:    cur.Namespace,
 				NodeID:       cur.NodeID,
 				Epoch:        cur.PlacementEpoch,
 				Message:      fmt.Sprintf("container %s deleted", containerID),
@@ -2441,6 +2635,7 @@ func (s *Server) finalizeDeleteOnNodeAbsence(containerID, nodeID string) {
 				Reason:       "Deleted",
 				ResourceKind: "Container",
 				ResourceID:   containerID,
+				Namespace:    cur.Namespace,
 				NodeID:       nodeID,
 				Epoch:        cur.PlacementEpoch,
 				Message:      fmt.Sprintf("container %s deleted after node %s confirmation/absence", containerID, nodeID),
@@ -2578,6 +2773,7 @@ func (s *Server) appendAgentEvent(ctx context.Context, nodeID string, ev apiv1.A
 
 	rec := domain.EventRecord{
 		ID:           ev.ID,
+		Namespace:    c.Namespace,
 		Timestamp:    ev.Timestamp,
 		Type:         ev.Type,
 		Reason:       ev.Reason,
@@ -2743,7 +2939,7 @@ func (s *Server) evictNodeStats(nodeID string) {
 	s.statsMu.Unlock()
 }
 
-func (s *Server) emitScheduleFailedThrottled(containerID, msg string) {
+func (s *Server) emitScheduleFailedThrottled(namespace, containerID, msg string) {
 	if containerID == "" {
 		return
 	}
@@ -2763,6 +2959,7 @@ func (s *Server) emitScheduleFailedThrottled(containerID, msg string) {
 		Reason:       "ScheduleFailed",
 		ResourceKind: "Container",
 		ResourceID:   containerID,
+		Namespace:    namespace,
 		Message:      msg,
 	})
 }
@@ -2774,6 +2971,10 @@ func (s *Server) clearScheduleFailed(containerID string) {
 }
 
 func matchEventFilter(ev domain.EventRecord, filter store.EventFilter) bool {
+	// 与存储层 EventFilter 语义一致：Namespace 精确匹配，防止空 Namespace 集群事件泄漏进租户流。
+	if filter.Namespace != "" && ev.Namespace != filter.Namespace {
+		return false
+	}
 	if filter.ResourceKind != "" && ev.ResourceKind != filter.ResourceKind {
 		return false
 	}
@@ -2818,6 +3019,12 @@ func (s *Server) mapMutationErr(ctx context.Context, err error, action, target s
 		return status.Error(codes.Canceled, err.Error())
 	case errors.Is(err, store.ErrNotFound):
 		return status.Errorf(codes.NotFound, "%s %s not found", action, target)
+	case errors.Is(err, store.ErrQuotaExceeded):
+		return status.Error(codes.ResourceExhausted, err.Error())
+	case errors.Is(err, store.ErrNamespaceNotEmpty), errors.Is(err, store.ErrCannotDeleteDefaultNamespace):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, store.ErrDuplicateName):
+		return status.Error(codes.AlreadyExists, err.Error())
 	case errors.Is(err, errPrecondition):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, store.ErrVersionConflict):

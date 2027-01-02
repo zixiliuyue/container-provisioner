@@ -222,6 +222,7 @@ func (s *Server) releaseNodeContainers(nodeID, reason string, finalizeDeleted bo
 				Reason:       "MigrationTriggered",
 				ResourceKind: "Container",
 				ResourceID:   c.ID,
+				Namespace:    c.Namespace,
 				NodeID:       nodeID,
 				Epoch:        c.PlacementEpoch,
 				Message:      fmt.Sprintf("released container %s from node %s for rescheduling (%s)", c.ID, nodeID, reason),
@@ -255,6 +256,7 @@ func (s *Server) finalizeDeleteIfUnreachable(containerID string) {
 				Reason:       "Deleted",
 				ResourceKind: "Container",
 				ResourceID:   containerID,
+				Namespace:    cur.Namespace,
 				NodeID:       cur.NodeID,
 				Epoch:        cur.PlacementEpoch,
 				Message:      fmt.Sprintf("container %s deleted (node unreachable/offline)", containerID),
@@ -303,6 +305,7 @@ func (s *Server) schedulePendingBestEffort() {
 				Reason:       "Scheduled",
 				ResourceKind: "Container",
 				ResourceID:   rec.ID,
+				Namespace:    rec.Namespace,
 				NodeID:       rec.NodeID,
 				Epoch:        rec.PlacementEpoch,
 				Message:      fmt.Sprintf("scheduled onto node %s (epoch=%d)", rec.NodeID, rec.PlacementEpoch),
@@ -311,7 +314,7 @@ func (s *Server) schedulePendingBestEffort() {
 		}
 		// 仅在仍为 Pending 且 DesiredRunning 时记录节流告警，避免并发 Stop/Delete 后误报。
 		if rec.DesiredState == domain.DesiredRunning && rec.ActualState == domain.ActualPending {
-			s.emitScheduleFailedThrottled(rec.ID, rec.StatusMessage)
+			s.emitScheduleFailedThrottled(rec.Namespace, rec.ID, rec.StatusMessage)
 		}
 	}
 	if scheduled > 0 {
