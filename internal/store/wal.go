@@ -36,6 +36,12 @@ const (
 	walOpCreateDeployment    walRecordType = "create_deployment"
 	walOpUpdateDeployment    walRecordType = "update_deployment"
 	walOpDeleteDeployment    walRecordType = "delete_deployment"
+	walOpUpsertNamespace     walRecordType = "upsert_namespace"
+	walOpDeleteNamespace     walRecordType = "delete_namespace"
+	walOpApplyRole           walRecordType = "apply_role"
+	walOpDeleteRole          walRecordType = "delete_role"
+	walOpApplyRoleBinding    walRecordType = "apply_role_binding"
+	walOpDeleteRoleBinding   walRecordType = "delete_role_binding"
 	walOpAppendEvent         walRecordType = "append_event"
 )
 
@@ -49,6 +55,14 @@ type walRecord struct {
 	DeleteContainerID     string                     `json:"delete_container_id,omitempty"`
 	Deployment            *domain.DeploymentRecord   `json:"deployment,omitempty"`
 	DeleteDeploymentID    string                     `json:"delete_deployment_id,omitempty"`
+	Namespace             *domain.NamespaceRecord    `json:"namespace,omitempty"`
+	DeleteNamespaceName   string                     `json:"delete_namespace_name,omitempty"`
+	Role                  *domain.RoleRecord         `json:"role,omitempty"`
+	DeleteRoleID          string                     `json:"delete_role_id,omitempty"`
+	DeleteRoleIDs         []string                   `json:"delete_role_ids,omitempty"`
+	RoleBinding           *domain.RoleBindingRecord  `json:"role_binding,omitempty"`
+	DeleteRoleBindingID   string                     `json:"delete_role_binding_id,omitempty"`
+	DeleteRoleBindingIDs  []string                   `json:"delete_role_binding_ids,omitempty"`
 	Idempotencies         []domain.IdempotencyRecord `json:"idempotencies,omitempty"`
 	DeleteIdempotencyKeys []string                   `json:"delete_idempotency_keys,omitempty"`
 	// Event 记录集群事件追加帧；Event.Seq 使用独立于 WAL 事务 Seq 的事件单调序列号。

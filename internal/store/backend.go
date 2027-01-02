@@ -22,7 +22,22 @@ type Backend interface {
 	UpdateDeployment(id string, expectedVersion uint64, mutate func(*domain.DeploymentRecord) error) (domain.DeploymentRecord, error)
 	FinalizeDeleteDeployment(id string, expectedVersion uint64) error
 	GetDeployment(idOrName string) (domain.DeploymentRecord, error)
+	GetDeploymentInNamespace(namespace, idOrName string) (domain.DeploymentRecord, error)
 	ListDeployments() []domain.DeploymentRecord
+	ListDeploymentsFiltered(filter DeploymentFilter) []domain.DeploymentRecord
+	CreateNamespace(ns domain.NamespaceRecord) (domain.NamespaceRecord, error)
+	UpdateNamespace(name string, expectedVersion uint64, mutate func(*domain.NamespaceRecord) error) (domain.NamespaceRecord, error)
+	FinalizeDeleteNamespace(name string, expectedVersion uint64) error
+	GetNamespace(name string) (domain.NamespaceRecord, error)
+	ListNamespaces() []domain.NamespaceRecord
+	ApplyRole(role domain.RoleRecord) (domain.RoleRecord, error)
+	DeleteRole(id string) error
+	GetRole(id string) (domain.RoleRecord, error)
+	ListRoles() []domain.RoleRecord
+	ApplyRoleBinding(binding domain.RoleBindingRecord) (domain.RoleBindingRecord, error)
+	DeleteRoleBinding(id string) error
+	GetRoleBinding(id string) (domain.RoleBindingRecord, error)
+	ListRoleBindings() []domain.RoleBindingRecord
 	GetContainer(id string) (domain.ContainerRecord, error)
 	ListContainers(filter ContainerFilter) []domain.ContainerRecord
 	GetNode(id string) (domain.NodeRecord, error)

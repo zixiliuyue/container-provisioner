@@ -35,6 +35,12 @@ var (
 	ErrDeploymentDeleting = errors.New("deployment is deleting")
 	// ErrDeploymentHasContainers 表示目标 Deployment 仍存在未终结删除的关联容器，拒绝摘除主记录。
 	ErrDeploymentHasContainers = errors.New("deployment still has containers")
+	// ErrQuotaExceeded 表示目标命名空间内容器/部署数量或三维资源申请超出 HardQuota 上限。
+	ErrQuotaExceeded = errors.New("namespace resource quota exceeded")
+	// ErrNamespaceNotEmpty 表示目标命名空间仍存在未终结删除的容器或 Deployment，拒绝物理删除。
+	ErrNamespaceNotEmpty = errors.New("namespace still contains active resources")
+	// ErrCannotDeleteDefaultNamespace 表示禁止标记删除或物理移除系统保留的 default 命名空间。
+	ErrCannotDeleteDefaultNamespace = errors.New("cannot delete default namespace")
 	// ErrWALCorrupted 表示 WAL 非末尾记录或帧头校验失败，拒绝静默丢数据启动。
 	ErrWALCorrupted = errors.New("wal corrupted")
 	// ErrCompactFailed 表示业务事务已成功写入 WAL 并提交内存，仅随后的自动快照压缩失败；
@@ -64,6 +70,7 @@ type StoreConfig struct {
 // SinceSeq == 0 时按尾部窗口返回最新 Limit 条（结果仍保持 Seq 升序）；
 // SinceSeq > 0 时按前向游标返回 Seq > SinceSeq 中最早的 Limit 条（结果保持 Seq 升序）。
 type EventFilter struct {
+	Namespace    string
 	ResourceKind string
 	ResourceID   string
 	NodeID       string
@@ -74,10 +81,16 @@ type EventFilter struct {
 
 // ContainerFilter 定义容器列表查询的等值过滤条件；空字段表示不限制该维度。
 type ContainerFilter struct {
+	Namespace    string
 	NodeID       string
 	DeploymentID string
 	DesiredState domain.DesiredState
 	ActualState  domain.ActualState
+}
+
+// DeploymentFilter 定义 Deployment 列表查询的等值过滤条件；空字段表示不限制该维度。
+type DeploymentFilter struct {
+	Namespace string
 }
 
 // Store 提供基于 StateEngine + CRC32 WAL 先写刷盘 + 原子快照压缩的单机强一致事务存储。
@@ -550,11 +563,18 @@ func (s *Store) FinalizeDeleteDeployment(id string, expectedVersion uint64) erro
 	return compactErr
 }
 
-// GetDeployment 先按 ID 精确匹配，未命中时回退至唯一活跃名称索引。
+// GetDeployment 先按 ID 精确匹配，未命中时回退至 default 命名空间活跃名称索引。
 func (s *Store) GetDeployment(idOrName string) (domain.DeploymentRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.engine.GetDeployment(idOrName)
+}
+
+// GetDeploymentInNamespace 在指定命名空间内按 ID 或名称查询 Deployment，拦截跨命名空间越界访问。
+func (s *Store) GetDeploymentInNamespace(namespace, idOrName string) (domain.DeploymentRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetDeploymentInNamespace(namespace, idOrName)
 }
 
 // ListDeployments 返回全部 Deployment 深拷贝切片，按 ID 字典序稳定排列。
@@ -562,6 +582,234 @@ func (s *Store) ListDeployments() []domain.DeploymentRecord {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.engine.ListDeployments()
+}
+
+// ListDeploymentsFiltered 按过滤条件返回 Deployment 深拷贝切片，按 ID 字典序稳定排列。
+func (s *Store) ListDeploymentsFiltered(filter DeploymentFilter) []domain.DeploymentRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.ListDeploymentsFiltered(filter)
+}
+
+// CreateNamespace 创建新的多租户命名空间记录；若名称已存在则返回 ErrDuplicateName。
+func (s *Store) CreateNamespace(ns domain.NamespaceRecord) (domain.NamespaceRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.NamespaceRecord{}, errStoreClosed
+	}
+
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:        OpUpsertNamespace,
+		Now:       time.Now().UTC(),
+		Namespace: &ns,
+	})
+	if err != nil {
+		return domain.NamespaceRecord{}, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.NamespaceRecord{}, err
+	}
+	return res.Namespace, compactErr
+}
+
+// UpdateNamespace 在 CAS 乐观锁保护下执行 mutate 回调并校验/持久化命名空间变更。
+func (s *Store) UpdateNamespace(name string, expectedVersion uint64, mutate func(*domain.NamespaceRecord) error) (domain.NamespaceRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.NamespaceRecord{}, errStoreClosed
+	}
+
+	oldNS, ok := s.engine.namespaces[name]
+	if !ok {
+		return domain.NamespaceRecord{}, ErrNotFound
+	}
+	if oldNS.Version != expectedVersion {
+		return domain.NamespaceRecord{}, ErrVersionConflict
+	}
+
+	nextNS := domain.CloneNamespaceRecord(oldNS)
+	if err := mutate(&nextNS); err != nil {
+		return domain.NamespaceRecord{}, err
+	}
+	if nextNS.Name != oldNS.Name {
+		return domain.NamespaceRecord{}, errors.New("namespace name is immutable")
+	}
+
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:              OpUpdateNamespace,
+		Now:             time.Now().UTC(),
+		ExpectedVersion: expectedVersion,
+		Namespace:       &nextNS,
+	})
+	if err != nil {
+		return domain.NamespaceRecord{}, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.NamespaceRecord{}, err
+	}
+	return res.Namespace, compactErr
+}
+
+// FinalizeDeleteNamespace 在确认无残留容器与 Deployment 后物理删除非 default 命名空间及其局部 RBAC。
+func (s *Store) FinalizeDeleteNamespace(name string, expectedVersion uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errStoreClosed
+	}
+
+	_, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:                  OpFinalizeDeleteNamespace,
+		Now:                 time.Now().UTC(),
+		DeleteNamespaceName: name,
+		ExpectedVersion:     expectedVersion,
+	})
+	if err != nil {
+		return err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return err
+	}
+	return compactErr
+}
+
+// GetNamespace 返回指定命名空间的深拷贝副本；不存在时返回 ErrNotFound。
+func (s *Store) GetNamespace(name string) (domain.NamespaceRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetNamespace(name)
+}
+
+// ListNamespaces 返回全部命名空间的深拷贝切片，按 Name 字典序稳定排列。
+func (s *Store) ListNamespaces() []domain.NamespaceRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.ListNamespaces()
+}
+
+// ApplyRole 按 (isCluster, namespace, name) 或 ID 幂等创建/更新 Role 或 ClusterRole。
+func (s *Store) ApplyRole(role domain.RoleRecord) (domain.RoleRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.RoleRecord{}, errStoreClosed
+	}
+
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:   OpApplyRole,
+		Now:  time.Now().UTC(),
+		Role: &role,
+	})
+	if err != nil {
+		return domain.RoleRecord{}, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.RoleRecord{}, err
+	}
+	return res.Role, compactErr
+}
+
+// DeleteRole 按 ID 删除指定 Role 或 ClusterRole。
+func (s *Store) DeleteRole(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errStoreClosed
+	}
+
+	_, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:           OpDeleteRole,
+		Now:          time.Now().UTC(),
+		DeleteRoleID: id,
+	})
+	if err != nil {
+		return err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return err
+	}
+	return compactErr
+}
+
+// GetRole 返回指定 Role/ClusterRole 的深拷贝副本；不存在时返回 ErrNotFound。
+func (s *Store) GetRole(id string) (domain.RoleRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetRole(id)
+}
+
+// ListRoles 返回全部 Role/ClusterRole 深拷贝切片，按 ID 字典序稳定排列。
+func (s *Store) ListRoles() []domain.RoleRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.ListRoles()
+}
+
+// ApplyRoleBinding 按 (isCluster, namespace, name) 或 ID 幂等创建/更新 RoleBinding 或 ClusterRoleBinding。
+func (s *Store) ApplyRoleBinding(binding domain.RoleBindingRecord) (domain.RoleBindingRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.RoleBindingRecord{}, errStoreClosed
+	}
+
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:          OpApplyRoleBinding,
+		Now:         time.Now().UTC(),
+		RoleBinding: &binding,
+	})
+	if err != nil {
+		return domain.RoleBindingRecord{}, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.RoleBindingRecord{}, err
+	}
+	return res.RoleBinding, compactErr
+}
+
+// DeleteRoleBinding 按 ID 删除指定 RoleBinding 或 ClusterRoleBinding。
+func (s *Store) DeleteRoleBinding(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errStoreClosed
+	}
+
+	_, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:                  OpDeleteRoleBinding,
+		Now:                 time.Now().UTC(),
+		DeleteRoleBindingID: id,
+	})
+	if err != nil {
+		return err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return err
+	}
+	return compactErr
+}
+
+// GetRoleBinding 返回指定 RoleBinding/ClusterRoleBinding 的深拷贝副本；不存在时返回 ErrNotFound。
+func (s *Store) GetRoleBinding(id string) (domain.RoleBindingRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetRoleBinding(id)
+}
+
+// ListRoleBindings 返回全部 RoleBinding/ClusterRoleBinding 深拷贝切片，按 ID 字典序稳定排列。
+func (s *Store) ListRoleBindings() []domain.RoleBindingRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.ListRoleBindings()
 }
 
 // AppendEvent 为事件分配单调递增的 Seq，经 WAL 同步落盘后更新有界事件账本并向订阅者非阻塞广播。

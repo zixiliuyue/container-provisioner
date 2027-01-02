@@ -1569,3 +1569,555 @@ func TestEngineClearsTaintEvictAfterOnStoppedAndFailedAndIsolatesLastEvictedAt(t
 		})
 	}
 }
+
+// TestStateEngineNamespaceIsolationAndQuota 验证多租户命名空间生命周期、跨命名空间 Deployment 名称与 ID 隔离、
+// 幂等键分桶隔离、配额硬限制、RBAC 持久化校验与历史快照/WAL 兼容迁移。
+func TestStateEngineNamespaceIsolationAndQuota(t *testing.T) {
+	base := time.Date(2027, 1, 2, 18, 0, 0, 0, time.UTC)
+	eng := NewStateEngine(64)
+	var seq uint64
+	nextSeq := func() uint64 {
+		seq++
+		return seq
+	}
+
+	// 1. 新建引擎自动播种 default 命名空间。
+	defNS, err := eng.GetNamespace(domain.DefaultNamespace)
+	if err != nil {
+		t.Fatalf("expected default namespace seeded, got %v", err)
+	}
+	if defNS.Name != domain.DefaultNamespace || defNS.Version != 1 {
+		t.Fatalf("unexpected default namespace: %+v", defNS)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:        OpUpsertNamespace,
+		Now:       base,
+		Namespace: &domain.NamespaceRecord{Name: domain.DefaultNamespace},
+	}); !errors.Is(err, ErrDuplicateName) {
+		t.Fatalf("expected ErrDuplicateName for duplicate default namespace, got %v", err)
+	}
+
+	// 拒绝非法命名空间名与负配额，禁止将 default 标记为删除中或物理删除。
+	badQuota := domain.ResourceQuotaSpec{CPUMillis: -1}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:        OpUpsertNamespace,
+		Now:       base,
+		Namespace: &domain.NamespaceRecord{Name: "team-bad", HardQuota: &badQuota},
+	}); err == nil {
+		t.Fatal("expected error for negative quota")
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:        OpUpsertNamespace,
+		Now:       base,
+		Namespace: &domain.NamespaceRecord{Name: "Team/Bad"},
+	}); err == nil {
+		t.Fatal("expected error for invalid DNS namespace name")
+	}
+	delDefault := domain.CloneNamespaceRecord(defNS)
+	delDefault.Deleting = true
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpUpdateNamespace,
+		Now:             base,
+		ExpectedVersion: defNS.Version,
+		Namespace:       &delDefault,
+	}); !errors.Is(err, ErrCannotDeleteDefaultNamespace) {
+		t.Fatalf("expected ErrCannotDeleteDefaultNamespace when marking default deleting, got %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:                  OpFinalizeDeleteNamespace,
+		Now:                 base,
+		DeleteNamespaceName: domain.DefaultNamespace,
+		ExpectedVersion:     defNS.Version,
+	}); !errors.Is(err, ErrCannotDeleteDefaultNamespace) {
+		t.Fatalf("expected ErrCannotDeleteDefaultNamespace on finalize delete default, got %v", err)
+	}
+
+	// 2. 创建 team-a（带配额）与 team-a-2（验证前缀隔离，避免 "ns:team-a:" 误伤 "ns:team-a-2:"）。
+	teamAQuota := domain.ResourceQuotaSpec{
+		CPUMillis:      1000,
+		MemoryMB:       1024,
+		DiskMB:         2048,
+		MaxContainers:  2,
+		MaxDeployments: 1,
+	}
+	nsARes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpUpsertNamespace,
+		Now: base,
+		Namespace: &domain.NamespaceRecord{
+			Name:      "team-a",
+			Labels:    map[string]string{"env": "prod"},
+			HardQuota: &teamAQuota,
+		},
+	})
+	if err != nil {
+		t.Fatalf("create team-a: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:        OpUpsertNamespace,
+		Now:       base,
+		Namespace: &domain.NamespaceRecord{Name: "team-a-2"},
+	}); err != nil {
+		t.Fatalf("create team-a-2: %v", err)
+	}
+
+	// 3. Deployment 跨命名空间同名隔离、GetDeploymentInNamespace 与 MaxDeployments 配额。
+	makeDep := func(id, ns, name string) domain.DeploymentRecord {
+		return domain.DeploymentRecord{
+			ID:        id,
+			Namespace: ns,
+			Name:      name,
+			Replicas:  1,
+			Template: domain.ContainerSpec{
+				Image:     "nginx:1.25",
+				Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 128, DiskMB: 64},
+			},
+		}
+	}
+	depDef := makeDep("dep-def-1", "", "web")
+	depDefRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateDeployment, Now: base, Deployment: &depDef, IdempotencyKey: "same-dep-key", SpecHash: "h1",
+	})
+	if err != nil || depDefRes.Deployment.Namespace != domain.DefaultNamespace {
+		t.Fatalf("create default dep web: res=%+v err=%v", depDefRes.Deployment, err)
+	}
+	depA := makeDep("dep-a-1", "team-a", "web")
+	depARes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateDeployment, Now: base, Deployment: &depA, IdempotencyKey: "same-dep-key", SpecHash: "h1",
+	})
+	if err != nil {
+		t.Fatalf("create team-a dep web with same name/key should succeed: %v", err)
+	}
+	// 同命名空间重名拒绝。
+	depADup := makeDep("dep-a-2", "team-a", "web")
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateDeployment, Now: base, Deployment: &depADup,
+	}); !errors.Is(err, ErrDuplicateName) {
+		t.Fatalf("expected ErrDuplicateName for duplicate deployment in team-a, got %v", err)
+	}
+	// team-a MaxDeployments=1，不同名也应触发 ErrQuotaExceeded。
+	depAOver := makeDep("dep-a-over", "team-a", "api")
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateDeployment, Now: base, Deployment: &depAOver,
+	}); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for team-a deployments, got %v", err)
+	}
+	// 跨命名空间查询隔离。
+	if got, err := eng.GetDeployment("web"); err != nil || got.ID != "dep-def-1" {
+		t.Fatalf("GetDeployment(web) should resolve default dep-def-1, got %+v err=%v", got, err)
+	}
+	if got, err := eng.GetDeploymentInNamespace("team-a", "web"); err != nil || got.ID != "dep-a-1" {
+		t.Fatalf("GetDeploymentInNamespace(team-a, web) failed: %+v err=%v", got, err)
+	}
+	if _, err := eng.GetDeploymentInNamespace("default", "dep-a-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-namespace ID lookup, got %v", err)
+	}
+	if got := eng.ListDeploymentsFiltered(DeploymentFilter{Namespace: "team-a"}); len(got) != 1 || got[0].ID != "dep-a-1" {
+		t.Fatalf("ListDeploymentsFiltered(team-a) unexpected: %+v", got)
+	}
+
+	// 禁止原地篡改 Deployment.Namespace。
+	mutDep := depARes.Deployment
+	mutDep.Namespace = "default"
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpUpdateDeployment, Now: base, DeploymentID: depARes.Deployment.ID, ExpectedVersion: depARes.Deployment.Version, Deployment: &mutDep,
+	}); err == nil {
+		t.Fatal("expected error when mutating deployment namespace")
+	}
+
+	// 4. 容器引用完整性、命名空间幂等键隔离与三维/数量配额守卫。
+	missingNSCtr := makeTestContainer("c-missing-ns", 100, 128, 64)
+	missingNSCtr.Namespace = "no-such-ns"
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &missingNSCtr}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing namespace, got %v", err)
+	}
+	crossDepCtr := makeTestContainer("c-cross-dep", 100, 128, 64)
+	crossDepCtr.Namespace = "default"
+	crossDepCtr.DeploymentID = "dep-a-1"
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &crossDepCtr}); err == nil {
+		t.Fatal("expected error when container references deployment in another namespace")
+	}
+
+	cDef := makeTestContainer("c-def-1", 400, 256, 256)
+	cDefRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cDef, IdempotencyKey: "same-ctr-key", SpecHash: "hc",
+	})
+	if err != nil || cDefRes.Container.Namespace != domain.DefaultNamespace {
+		t.Fatalf("create default ctr: %+v err=%v", cDefRes.Container, err)
+	}
+	cA1 := makeTestContainer("c-a-1", 600, 512, 1024)
+	cA1.Namespace = "team-a"
+	cA1.DeploymentID = "dep-a-1"
+	cA1Res, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cA1, IdempotencyKey: "same-ctr-key", SpecHash: "hc",
+	})
+	if err != nil {
+		t.Fatalf("create team-a ctr with same idempotency key should succeed: %v", err)
+	}
+	cA2Prefix := makeTestContainer("c-a2-1", 100, 128, 64)
+	cA2Prefix.Namespace = "team-a-2"
+	cA2PrefixRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cA2Prefix, IdempotencyKey: "same-ctr-key", SpecHash: "hc",
+	})
+	if err != nil {
+		t.Fatalf("create team-a-2 ctr should succeed: %v", err)
+	}
+
+	// 校验配额拒绝 CPU / Memory / Disk / MaxContainers，且 DesiredDeleted 不计入已用配额。
+	cAOverCPU := makeTestContainer("c-a-cpu", 500, 128, 128)
+	cAOverCPU.Namespace = "team-a"
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cAOverCPU}); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for CPU, got %v", err)
+	}
+	cAOverMem := makeTestContainer("c-a-mem", 100, 600, 128)
+	cAOverMem.Namespace = "team-a"
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cAOverMem}); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for Memory, got %v", err)
+	}
+	cAOverDisk := makeTestContainer("c-a-disk", 100, 128, 1200)
+	cAOverDisk.Namespace = "team-a"
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cAOverDisk}); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for Disk, got %v", err)
+	}
+	// 创建第 2 个合规容器占满 MaxContainers=2。
+	cA2 := makeTestContainer("c-a-2", 400, 512, 1024)
+	cA2.Namespace = "team-a"
+	cA2Res, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cA2})
+	if err != nil {
+		t.Fatalf("create c-a-2 fitting exact quota should succeed: %v", err)
+	}
+	cA3 := makeTestContainer("c-a-3", 0, 0, 0)
+	cA3.Namespace = "team-a"
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cA3}); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for MaxContainers, got %v", err)
+	}
+	// 将 c-a-2 置为 DesiredDeleted 后不再占用配额，0 资源容器应可创建。
+	delCA2 := cloneContainer(cA2Res.Container)
+	delCA2.DesiredState = domain.DesiredDeleted
+	cA2Res, _, _, err = eng.ApplyCommand(nextSeq(), Command{
+		Op: OpUpdateContainer, Now: base, ContainerID: cA2Res.Container.ID, ExpectedVersion: cA2Res.Container.Version, NextContainer: &delCA2,
+	})
+	if err != nil {
+		t.Fatalf("mark c-a-2 DesiredDeleted: %v", err)
+	}
+	cA3Res, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cA3})
+	if err != nil {
+		t.Fatalf("expected creation allowed after existing container marked DesiredDeleted, got %v", err)
+	}
+	// 禁止原地篡改 Container.Namespace。
+	mutCtr := cloneContainer(cA3Res.Container)
+	mutCtr.Namespace = "default"
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpUpdateContainer, Now: base, ContainerID: cA3Res.Container.ID, ExpectedVersion: cA3Res.Container.Version, NextContainer: &mutCtr,
+	}); err == nil {
+		t.Fatal("expected error when mutating container namespace")
+	}
+
+	// 验证删除 default 容器仅墓碑化 default 幂等键，不影响 team-a / team-a-2。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpFinalizeDeleteContainer, Now: base, ContainerID: cDefRes.Container.ID, ExpectedVersion: cDefRes.Container.Version,
+	}); err != nil {
+		t.Fatalf("delete default ctr: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cDef, IdempotencyKey: "same-ctr-key", SpecHash: "hc",
+	}); !errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected ErrIdempotencyDeleted in default, got %v", err)
+	}
+	if replayA, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cA1, IdempotencyKey: "same-ctr-key", SpecHash: "hc",
+	}); err != nil || !noOp || !replayA.Replayed || replayA.Container.ID != cA1Res.Container.ID {
+		t.Fatalf("expected team-a idempotency intact after default delete, got res=%+v noOp=%v err=%v", replayA, noOp, err)
+	}
+	if replayA2, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cA2Prefix, IdempotencyKey: "same-ctr-key", SpecHash: "hc",
+	}); err != nil || !noOp || !replayA2.Replayed || replayA2.Container.ID != cA2PrefixRes.Container.ID {
+		t.Fatalf("expected team-a-2 idempotency intact, got res=%+v noOp=%v err=%v", replayA2, noOp, err)
+	}
+
+	// 删除 default deployment 仅墓碑化 default dep: 键，不影响 team-a。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpFinalizeDeleteDeployment, Now: base, DeploymentID: depDefRes.Deployment.ID, ExpectedVersion: depDefRes.Deployment.Version,
+	}); err != nil {
+		t.Fatalf("delete default dep: %v", err)
+	}
+	if replayDepA, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateDeployment, Now: base, Deployment: &depA, IdempotencyKey: "same-dep-key", SpecHash: "h1",
+	}); err != nil || !noOp || !replayDepA.Replayed || replayDepA.Deployment.ID != depARes.Deployment.ID {
+		t.Fatalf("expected team-a deployment idempotency intact, got res=%+v noOp=%v err=%v", replayDepA, noOp, err)
+	}
+
+	// 回滚 default 未调度容器仅删除 default 键，不影响 team-a 同名幂等键。
+	cDefRB := makeTestContainer("c-def-rb", 50, 64, 32)
+	cDefRBRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cDefRB, IdempotencyKey: "rb-key", SpecHash: "hrb",
+	})
+	if err != nil {
+		t.Fatalf("create default rollback ctr: %v", err)
+	}
+	cARB := makeTestContainer("c-a2-rb", 50, 64, 32)
+	cARB.Namespace = "team-a-2"
+	cARBRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cARB, IdempotencyKey: "rb-key", SpecHash: "hrb",
+	})
+	if err != nil {
+		t.Fatalf("create team-a-2 rollback ctr: %v", err)
+	}
+	if rbRes, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpRollbackUnscheduledContainer, Now: base, ContainerID: cDefRBRes.Container.ID, ExpectedVersion: cDefRBRes.Container.Version,
+	}); err != nil || noOp || !rbRes.Reclaimed {
+		t.Fatalf("rollback default ctr failed: res=%+v noOp=%v err=%v", rbRes, noOp, err)
+	}
+	if replayARB, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &cARB, IdempotencyKey: "rb-key", SpecHash: "hrb",
+	}); err != nil || !noOp || !replayARB.Replayed || replayARB.Container.ID != cARBRes.Container.ID {
+		t.Fatalf("expected team-a-2 rb-key intact after default rollback, got res=%+v noOp=%v err=%v", replayARB, noOp, err)
+	}
+
+	// 5. Role / RoleBinding Apply（按 scoped key upsert、保留 ID 递增 Version）与非法校验。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpApplyRole,
+		Now: base,
+		Role: &domain.RoleRecord{
+			Name:          "bad-cluster-role",
+			Namespace:     "team-a",
+			IsClusterRole: true,
+			Rules:         []domain.PolicyRule{{Resources: []string{"nodes"}, Verbs: []string{"get"}}},
+		},
+	}); err == nil {
+		t.Fatal("expected error for cluster role with non-empty namespace")
+	}
+	cRoleRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpApplyRole,
+		Now: base,
+		Role: &domain.RoleRecord{
+			ID:            "cr-admin",
+			Name:          "cluster-admin",
+			IsClusterRole: true,
+			Rules:         []domain.PolicyRule{{Resources: []string{"*"}, Verbs: []string{"*"}}},
+		},
+	})
+	if err != nil || cRoleRes.Role.Version != 1 {
+		t.Fatalf("apply cluster role: %+v err=%v", cRoleRes.Role, err)
+	}
+	nsRoleRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpApplyRole,
+		Now: base,
+		Role: &domain.RoleRecord{
+			Namespace: "team-a",
+			Name:      "dev",
+			Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"get", "list"}}},
+		},
+	})
+	if err != nil || nsRoleRes.Role.ID == "" || nsRoleRes.Role.Version != 1 {
+		t.Fatalf("apply namespaced role: %+v err=%v", nsRoleRes.Role, err)
+	}
+	// 不传 ID 再次按 (isCluster, ns, name) Apply 必须保留原 ID 并递增 Version。
+	nsRoleUpd, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpApplyRole,
+		Now: base.Add(time.Second),
+		Role: &domain.RoleRecord{
+			Namespace: "team-a",
+			Name:      "dev",
+			Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"*"}}},
+		},
+	})
+	if err != nil || nsRoleUpd.Role.ID != nsRoleRes.Role.ID || nsRoleUpd.Role.Version != 2 {
+		t.Fatalf("upsert role should preserve ID=%s and bump Version=2, got %+v err=%v", nsRoleRes.Role.ID, nsRoleUpd.Role, err)
+	}
+	// 相同 (isCluster, ns, name) 与不同显式 ID 冲突应拒绝。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpApplyRole,
+		Now: base,
+		Role: &domain.RoleRecord{
+			ID:        "conflict-id",
+			Namespace: "team-a",
+			Name:      "dev",
+			Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"get"}}},
+		},
+	}); !errors.Is(err, ErrDuplicateName) {
+		t.Fatalf("expected ErrDuplicateName on role ID/name conflict, got %v", err)
+	}
+
+	nsRBRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpApplyRoleBinding,
+		Now: base,
+		RoleBinding: &domain.RoleBindingRecord{
+			Namespace: "team-a",
+			Name:      "dev-binding",
+			RoleRef:   "dev",
+			Subjects:  []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "alice"}},
+		},
+	})
+	if err != nil || nsRBRes.RoleBinding.Version != 1 {
+		t.Fatalf("apply namespaced role binding: %+v err=%v", nsRBRes.RoleBinding, err)
+	}
+	nsRBUpd, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpApplyRoleBinding,
+		Now: base.Add(time.Second),
+		RoleBinding: &domain.RoleBindingRecord{
+			Namespace: "team-a",
+			Name:      "dev-binding",
+			RoleRef:   "dev",
+			Subjects:  []domain.SubjectRef{{Kind: domain.SubjectGroup, Name: "team-a-devs"}},
+		},
+	})
+	if err != nil || nsRBUpd.RoleBinding.ID != nsRBRes.RoleBinding.ID || nsRBUpd.RoleBinding.Version != 2 {
+		t.Fatalf("upsert role binding should preserve ID=%s and bump Version=2, got %+v err=%v", nsRBRes.RoleBinding.ID, nsRBUpd.RoleBinding, err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpApplyRoleBinding,
+		Now: base,
+		RoleBinding: &domain.RoleBindingRecord{
+			ID:        "conflict-rb-id",
+			Namespace: "team-a",
+			Name:      "dev-binding",
+			RoleRef:   "dev",
+			Subjects:  []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "alice"}},
+		},
+	}); !errors.Is(err, ErrDuplicateName) {
+		t.Fatalf("expected ErrDuplicateName on role binding ID/name conflict, got %v", err)
+	}
+	cRBRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpApplyRoleBinding,
+		Now: base,
+		RoleBinding: &domain.RoleBindingRecord{
+			ID:               "crb-admin",
+			Name:             "admins",
+			RoleRef:          "cluster-admin",
+			RoleIsCluster:    true,
+			IsClusterBinding: true,
+			Subjects:         []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "root"}},
+		},
+	})
+	if err != nil || cRBRes.RoleBinding.Version != 1 {
+		t.Fatalf("apply cluster role binding: %+v err=%v", cRBRes.RoleBinding, err)
+	}
+
+	// 6. 删除非空命名空间被 ErrNamespaceNotEmpty 拦截；标记 Deleting 后拒绝新建容器/部署/角色；清空资源后级联清理本命名空间 RBAC，保留集群 RBAC。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpFinalizeDeleteNamespace, Now: base, DeleteNamespaceName: "team-a", ExpectedVersion: nsARes.Namespace.Version,
+	}); !errors.Is(err, ErrNamespaceNotEmpty) {
+		t.Fatalf("expected ErrNamespaceNotEmpty for team-a, got %v", err)
+	}
+	delNSA := domain.CloneNamespaceRecord(nsARes.Namespace)
+	delNSA.Deleting = true
+	nsADelRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpUpdateNamespace, Now: base, ExpectedVersion: nsARes.Namespace.Version, Namespace: &delNSA,
+	})
+	if err != nil || !nsADelRes.Namespace.Deleting {
+		t.Fatalf("mark team-a deleting failed: res=%+v err=%v", nsADelRes.Namespace, err)
+	}
+	nsARes = nsADelRes
+	cInDelNS := makeTestContainer("c-in-del-ns", 10, 16, 16)
+	cInDelNS.Namespace = "team-a"
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cInDelNS}); err == nil {
+		t.Fatal("expected error creating container in deleting namespace")
+	}
+	dInDelNS := makeDep("d-in-del-ns", "team-a", "blocked")
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateDeployment, Now: base, Deployment: &dInDelNS}); err == nil {
+		t.Fatal("expected error creating deployment in deleting namespace")
+	}
+	for _, ctr := range eng.ListContainers(ContainerFilter{Namespace: "team-a"}) {
+		if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op: OpFinalizeDeleteContainer, Now: base, ContainerID: ctr.ID, ExpectedVersion: ctr.Version,
+		}); err != nil {
+			t.Fatalf("cleanup team-a ctr %s: %v", ctr.ID, err)
+		}
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpFinalizeDeleteDeployment, Now: base, DeploymentID: depARes.Deployment.ID, ExpectedVersion: depARes.Deployment.Version,
+	}); err != nil {
+		t.Fatalf("cleanup team-a dep: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpFinalizeDeleteNamespace, Now: base, DeleteNamespaceName: "team-a", ExpectedVersion: nsARes.Namespace.Version,
+	}); err != nil {
+		t.Fatalf("finalize delete empty team-a should succeed: %v", err)
+	}
+	if _, err := eng.GetNamespace("team-a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected team-a removed, got %v", err)
+	}
+	if _, err := eng.GetRole(nsRoleRes.Role.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected team-a role cascaded away, got %v", err)
+	}
+	if _, err := eng.GetRoleBinding(nsRBRes.RoleBinding.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected team-a role binding cascaded away, got %v", err)
+	}
+	if _, err := eng.GetRole(cRoleRes.Role.ID); err != nil {
+		t.Fatalf("cluster role must remain after namespace delete: %v", err)
+	}
+	if _, err := eng.GetRoleBinding(cRBRes.RoleBinding.ID); err != nil {
+		t.Fatalf("cluster role binding must remain after namespace delete: %v", err)
+	}
+
+	// 7. 事件过滤：保留空 Namespace 作为集群事件，不混入 tenant 过滤。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpAppendEvent, Now: base, Event: &domain.EventRecord{Reason: "NodeReady", ResourceKind: "Node", ResourceID: "n1"},
+	}); err != nil {
+		t.Fatalf("append cluster event: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpAppendEvent, Now: base, Event: &domain.EventRecord{Namespace: "default", Reason: "Created", ResourceKind: "Container", ResourceID: "c1"},
+	}); err != nil {
+		t.Fatalf("append default event: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpAppendEvent, Now: base, Event: &domain.EventRecord{Namespace: "team-a-2", Reason: "Created", ResourceKind: "Container", ResourceID: "c2"},
+	}); err != nil {
+		t.Fatalf("append team-a-2 event: %v", err)
+	}
+	if all := eng.ListEvents(EventFilter{}); len(all) != 3 || all[0].Namespace != "" {
+		t.Fatalf("empty EventFilter must return all events preserving cluster empty namespace, got %+v", all)
+	}
+	if defEvs := eng.ListEvents(EventFilter{Namespace: "default"}); len(defEvs) != 1 || defEvs[0].Namespace != "default" {
+		t.Fatalf("EventFilter(default) must not leak cluster events, got %+v", defEvs)
+	}
+	if a2Evs := eng.ListEvents(EventFilter{Namespace: "team-a-2"}); len(a2Evs) != 1 || a2Evs[0].Namespace != "team-a-2" {
+		t.Fatalf("EventFilter(team-a-2) unexpected: %+v", a2Evs)
+	}
+
+	// 8. 历史快照与 legacy WAL 回放迁移：空容器/部署命名空间归一至 default，事件保持空串。
+	legacySnap := StateSnapshot{
+		LastSeq: 10,
+		Containers: map[string]domain.ContainerRecord{
+			"legacy-c": {ID: "legacy-c", DesiredState: domain.DesiredRunning, ActualState: domain.ActualPending, Version: 1},
+		},
+		Deployments: map[string]domain.DeploymentRecord{
+			"legacy-d": {ID: "legacy-d", Name: "legacy-web", Replicas: 1, Version: 1},
+		},
+		Events: []domain.EventRecord{
+			{ID: "ev-1", Seq: 1, Reason: "NodeReady", ResourceKind: "Node", ResourceID: "n-old"},
+		},
+	}
+	migrated := NewStateEngine(16)
+	migrated.RestoreSnapshot(legacySnap)
+	if _, err := migrated.GetNamespace(domain.DefaultNamespace); err != nil {
+		t.Fatalf("RestoreSnapshot must seed default namespace: %v", err)
+	}
+	if lc, err := migrated.GetContainer("legacy-c"); err != nil || lc.Namespace != domain.DefaultNamespace {
+		t.Fatalf("expected legacy container migrated to default, got %+v err=%v", lc, err)
+	}
+	if ld, err := migrated.GetDeploymentInNamespace(domain.DefaultNamespace, "legacy-web"); err != nil || ld.ID != "legacy-d" || ld.Namespace != domain.DefaultNamespace {
+		t.Fatalf("expected legacy deployment indexed under default/legacy-web, got %+v err=%v", ld, err)
+	}
+	if evs := migrated.ListEvents(EventFilter{}); len(evs) != 1 || evs[0].Namespace != "" {
+		t.Fatalf("expected legacy cluster event namespace kept empty, got %+v", evs)
+	}
+
+	migrated.ApplyWALRecord(walRecord{
+		Seq:        11,
+		Type:       walOpCreateContainer,
+		Container:  &domain.ContainerRecord{ID: "wal-c", DesiredState: domain.DesiredRunning, ActualState: domain.ActualPending, Version: 1},
+		Deployment: &domain.DeploymentRecord{ID: "wal-d", Name: "wal-web", Replicas: 1, Version: 1},
+		Event:      &domain.EventRecord{ID: "ev-2", Seq: 2, Reason: "NodeTick", ResourceKind: "Node", ResourceID: "n-old"},
+	})
+	if wc, err := migrated.GetContainer("wal-c"); err != nil || wc.Namespace != domain.DefaultNamespace {
+		t.Fatalf("expected legacy WAL container migrated to default, got %+v err=%v", wc, err)
+	}
+	if wd, err := migrated.GetDeploymentInNamespace(domain.DefaultNamespace, "wal-web"); err != nil || wd.ID != "wal-d" || wd.Namespace != domain.DefaultNamespace {
+		t.Fatalf("expected legacy WAL deployment migrated to default/wal-web, got %+v err=%v", wd, err)
+	}
+	if evs := migrated.ListEvents(EventFilter{SinceSeq: 1}); len(evs) != 1 || evs[0].Namespace != "" {
+		t.Fatalf("expected legacy WAL cluster event namespace kept empty, got %+v", evs)
+	}
+}

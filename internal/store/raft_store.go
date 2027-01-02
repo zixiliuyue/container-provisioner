@@ -215,6 +215,15 @@ func (r *RaftStore) Restore(index, _ uint64, data []byte) error {
 		if snap.Deployments == nil {
 			snap.Deployments = make(map[string]domain.DeploymentRecord)
 		}
+		if snap.Namespaces == nil {
+			snap.Namespaces = make(map[string]domain.NamespaceRecord)
+		}
+		if snap.Roles == nil {
+			snap.Roles = make(map[string]domain.RoleRecord)
+		}
+		if snap.RoleBindings == nil {
+			snap.RoleBindings = make(map[string]domain.RoleBindingRecord)
+		}
 		if snap.Idempotency == nil {
 			snap.Idempotency = make(map[string]domain.IdempotencyRecord)
 		}
@@ -528,11 +537,18 @@ func (r *RaftStore) FinalizeDeleteDeployment(id string, expectedVersion uint64) 
 	return err
 }
 
-// GetDeployment 返回本地状态机中的指定 Deployment 深拷贝（ID 精确匹配优先，回退活跃名称索引）。
+// GetDeployment 返回本地状态机中的指定 Deployment 深拷贝（ID 精确匹配优先，回退 default 活跃名称索引）。
 func (r *RaftStore) GetDeployment(idOrName string) (domain.DeploymentRecord, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.engine.GetDeployment(idOrName)
+}
+
+// GetDeploymentInNamespace 在指定命名空间内按 ID 或名称查询本地状态机 Deployment，拦截跨命名空间访问。
+func (r *RaftStore) GetDeploymentInNamespace(namespace, idOrName string) (domain.DeploymentRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetDeploymentInNamespace(namespace, idOrName)
 }
 
 // ListDeployments 返回本地状态机中的全部 Deployment 深拷贝切片（按 ID 字典序排列）。
@@ -540,6 +556,176 @@ func (r *RaftStore) ListDeployments() []domain.DeploymentRecord {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.engine.ListDeployments()
+}
+
+// ListDeploymentsFiltered 按过滤条件返回本地状态机中的 Deployment 深拷贝切片（按 ID 字典序排列）。
+func (r *RaftStore) ListDeploymentsFiltered(filter DeploymentFilter) []domain.DeploymentRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListDeploymentsFiltered(filter)
+}
+
+// CreateNamespace 通过 Raft 提交创建新的多租户命名空间记录；名称已存在时返回 ErrDuplicateName。
+func (r *RaftStore) CreateNamespace(ns domain.NamespaceRecord) (domain.NamespaceRecord, error) {
+	nsCopy := domain.CloneNamespaceRecord(ns)
+	res, _, err := r.propose(Command{
+		Op:        OpUpsertNamespace,
+		Now:       time.Now().UTC(),
+		Namespace: &nsCopy,
+	})
+	if err != nil {
+		return domain.NamespaceRecord{}, err
+	}
+	return res.Namespace, nil
+}
+
+// UpdateNamespace 先在锁外检查领导权再读取本地状态执行 mutate，随后经 Raft 复制 OpUpdateNamespace。
+func (r *RaftStore) UpdateNamespace(name string, expectedVersion uint64, mutate func(*domain.NamespaceRecord) error) (domain.NamespaceRecord, error) {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return domain.NamespaceRecord{}, errStoreClosed
+	}
+	if err := r.checkLeader(); err != nil {
+		return domain.NamespaceRecord{}, err
+	}
+
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return domain.NamespaceRecord{}, errStoreClosed
+	}
+	rawOld, ok := r.engine.namespaces[name]
+	if !ok {
+		r.mu.RUnlock()
+		return domain.NamespaceRecord{}, ErrNotFound
+	}
+	oldNS := domain.CloneNamespaceRecord(rawOld)
+	r.mu.RUnlock()
+	if oldNS.Version != expectedVersion {
+		return domain.NamespaceRecord{}, ErrVersionConflict
+	}
+
+	nextNS := domain.CloneNamespaceRecord(oldNS)
+	if err := mutate(&nextNS); err != nil {
+		return domain.NamespaceRecord{}, err
+	}
+	if nextNS.Name != oldNS.Name {
+		return domain.NamespaceRecord{}, errors.New("namespace name is immutable")
+	}
+
+	res, _, err := r.propose(Command{
+		Op:              OpUpdateNamespace,
+		Now:             time.Now().UTC(),
+		ExpectedVersion: expectedVersion,
+		Namespace:       &nextNS,
+	})
+	if err != nil {
+		return domain.NamespaceRecord{}, err
+	}
+	return res.Namespace, nil
+}
+
+// FinalizeDeleteNamespace 通过 Raft 原子核验无残留容器与 Deployment 后移除非 default 命名空间及局部 RBAC。
+func (r *RaftStore) FinalizeDeleteNamespace(name string, expectedVersion uint64) error {
+	_, _, err := r.propose(Command{
+		Op:                  OpFinalizeDeleteNamespace,
+		Now:                 time.Now().UTC(),
+		DeleteNamespaceName: name,
+		ExpectedVersion:     expectedVersion,
+	})
+	return err
+}
+
+// GetNamespace 返回本地状态机中指定命名空间的深拷贝副本；不存在时返回 ErrNotFound。
+func (r *RaftStore) GetNamespace(name string) (domain.NamespaceRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetNamespace(name)
+}
+
+// ListNamespaces 返回本地状态机中全部命名空间的深拷贝切片（按 Name 字典序排列）。
+func (r *RaftStore) ListNamespaces() []domain.NamespaceRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListNamespaces()
+}
+
+// ApplyRole 通过 Raft 幂等提交 Role/ClusterRole 创建或更新。
+func (r *RaftStore) ApplyRole(role domain.RoleRecord) (domain.RoleRecord, error) {
+	roleCopy := domain.CloneRoleRecord(role)
+	res, _, err := r.propose(Command{
+		Op:   OpApplyRole,
+		Now:  time.Now().UTC(),
+		Role: &roleCopy,
+	})
+	if err != nil {
+		return domain.RoleRecord{}, err
+	}
+	return res.Role, nil
+}
+
+// DeleteRole 通过 Raft 按 ID 删除指定 Role/ClusterRole。
+func (r *RaftStore) DeleteRole(id string) error {
+	_, _, err := r.propose(Command{
+		Op:           OpDeleteRole,
+		Now:          time.Now().UTC(),
+		DeleteRoleID: id,
+	})
+	return err
+}
+
+// GetRole 返回本地状态机中指定 Role/ClusterRole 的深拷贝副本；不存在时返回 ErrNotFound。
+func (r *RaftStore) GetRole(id string) (domain.RoleRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetRole(id)
+}
+
+// ListRoles 返回本地状态机中全部 Role/ClusterRole 的深拷贝切片（按 ID 字典序排列）。
+func (r *RaftStore) ListRoles() []domain.RoleRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListRoles()
+}
+
+// ApplyRoleBinding 通过 Raft 幂等提交 RoleBinding/ClusterRoleBinding 创建或更新。
+func (r *RaftStore) ApplyRoleBinding(binding domain.RoleBindingRecord) (domain.RoleBindingRecord, error) {
+	rbCopy := domain.CloneRoleBindingRecord(binding)
+	res, _, err := r.propose(Command{
+		Op:          OpApplyRoleBinding,
+		Now:         time.Now().UTC(),
+		RoleBinding: &rbCopy,
+	})
+	if err != nil {
+		return domain.RoleBindingRecord{}, err
+	}
+	return res.RoleBinding, nil
+}
+
+// DeleteRoleBinding 通过 Raft 按 ID 删除指定 RoleBinding/ClusterRoleBinding。
+func (r *RaftStore) DeleteRoleBinding(id string) error {
+	_, _, err := r.propose(Command{
+		Op:                  OpDeleteRoleBinding,
+		Now:                 time.Now().UTC(),
+		DeleteRoleBindingID: id,
+	})
+	return err
+}
+
+// GetRoleBinding 返回本地状态机中指定 RoleBinding/ClusterRoleBinding 的深拷贝副本；不存在时返回 ErrNotFound。
+func (r *RaftStore) GetRoleBinding(id string) (domain.RoleBindingRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetRoleBinding(id)
+}
+
+// ListRoleBindings 返回本地状态机中全部 RoleBinding/ClusterRoleBinding 的深拷贝切片（按 ID 字典序排列）。
+func (r *RaftStore) ListRoleBindings() []domain.RoleBindingRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListRoleBindings()
 }
 
 // AppendEvent 清空调用方传入的 Event.ID 并固定时间戳后经 Raft 复制，
