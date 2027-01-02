@@ -54,6 +54,9 @@ type ContainerSpec struct {
 	// Namespace 仅作为单机运行时本地元数据（如生成容器 /etc/resolv.conf 的 DNS search 域），
 	// 不参与控制面 domain.SpecHash 计算，避免影响既有镜像规格哈希稳定性。
 	Namespace string
+	// Hostname 指定写入容器 UTS Namespace 的主机名（如 StatefulSet 稳定副本名 sts-0）；
+	// 为空或全空白时由运行时回退为 spec.ID，以保持既有容器主机名行为向后兼容且不扰动 SpecHash。
+	Hostname  string
 	Epoch     uint64
 	Image     string
 	Command   []string

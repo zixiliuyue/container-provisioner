@@ -414,6 +414,8 @@ func (s *Server) reconcileServicesLocked(ctx context.Context) {
 					NodeID:      c.NodeID,
 					PodIP:       podIP,
 					HostIP:      hostIP,
+					// 透传裁剪后的容器主机名，供 Headless Service 派生 4 标签 DNS 与 SRV 目标。
+					Hostname: strings.TrimSpace(c.Hostname),
 				}
 				if isReady && podIP != "" {
 					ready = append(ready, addr)
@@ -431,6 +433,8 @@ func (s *Server) reconcileServicesLocked(ctx context.Context) {
 					HostIP:      hostIP,
 					HostPort:    hp,
 					TargetPort:  port.TargetPort,
+					// 多端口服务对同一容器各端口重复携带相同 Hostname，供 Agent 按唯一主机名去重生成 SRV。
+					Hostname: strings.TrimSpace(c.Hostname),
 				}
 				// 至少具备一种可达端点（容器 PodIP 或节点 HostIP+HostPort）时才允许暴露为就绪后端。
 				reachable := podIP != "" || (hostIP != "" && hp > 0)
@@ -494,6 +498,11 @@ func (s *Server) buildClusterServicesSnapshot(knownRevision uint64) (uint64, []a
 		writeHashField(h, svc.ClusterIP)
 		writeHashUint64(h, ep.Version)
 		writeHashUint64(h, uint64(len(ep.ReadyAddresses)))
+		// 将就绪端点 Hostname 纳入 FNV-64a 摘要，确保新增或变更副本主机名时即便端点数量与版本未变，
+		// 也能确定性推进 ServicesRevision 并向 Agent 下发最新 Headless DNS 快照。
+		for _, addr := range ep.ReadyAddresses {
+			writeHashField(h, addr.Hostname)
+		}
 	}
 	rev := h.Sum64()
 	if rev == 0 {
@@ -656,7 +665,11 @@ func sortEndpointAddresses(addrs []domain.EndpointAddress) {
 		if a.PodIP != b.PodIP {
 			return a.PodIP < b.PodIP
 		}
-		return a.HostIP < b.HostIP
+		if a.HostIP != b.HostIP {
+			return a.HostIP < b.HostIP
+		}
+		// 纳入 Hostname 保证仅有主机名不同的端点也具备稳定排序；endpointSlicesEqual 通过结构体全等对比感知 Hostname 变更。
+		return a.Hostname < b.Hostname
 	})
 }
 

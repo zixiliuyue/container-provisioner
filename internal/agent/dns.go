@@ -46,7 +46,12 @@ type dnsServiceEntry struct {
 	clusterIP    [4]byte
 	hasClusterIP bool
 	podIPs       [][4]byte
-	rr           atomic.Uint64
+	// hostIPs 与 srvHosts 仅对 Headless Service 维护：
+	// hostIPs 按小写归一化主机名保存去重且升序的 IPv4 列表，供 4 标签 <pod>.<svc>.<ns>.svc.<domain> 查询；
+	// srvHosts 保存存在有效 IPv4 且可编码为单标签 DNS 名称的唯一主机名升序列表，供 SRV 目标与附加 A 记录使用。
+	hostIPs  map[string][][4]byte
+	srvHosts []string
+	rr       atomic.Uint64
 }
 
 type dnsTable struct {
@@ -256,6 +261,10 @@ func (s *DNSServer) UpdateSnapshot(rev uint64, services []apiv1.ServiceEndpoints
 		if len(snap.ReadyAddresses) > 0 {
 			seen := make(map[[4]byte]struct{}, len(snap.ReadyAddresses))
 			podIPs := make([][4]byte, 0, len(snap.ReadyAddresses))
+			var (
+				hostIPMap  map[string][][4]byte
+				hostIPSeen map[string]map[[4]byte]struct{}
+			)
 			for _, addr := range snap.ReadyAddresses {
 				ip4 := net.ParseIP(strings.TrimSpace(addr.PodIP)).To4()
 				if ip4 == nil {
@@ -263,17 +272,49 @@ func (s *DNSServer) UpdateSnapshot(rev uint64, services []apiv1.ServiceEndpoints
 				}
 				var keyIP [4]byte
 				copy(keyIP[:], ip4)
-				if _, dup := seen[keyIP]; dup {
-					continue
+				if _, dup := seen[keyIP]; !dup {
+					seen[keyIP] = struct{}{}
+					podIPs = append(podIPs, keyIP)
 				}
-				seen[keyIP] = struct{}{}
-				podIPs = append(podIPs, keyIP)
+				// 仅 Headless Service 索引 4 标签单副本记录；同一容器多端口会产生重复 (Hostname, PodIP)，
+				// 需按主机名独立去重，并跳过含点号或无法经 dnsmessage.NewName 编码的异常名称。
+				if entry.headless {
+					host := strings.ToLower(strings.TrimSpace(addr.Hostname))
+					if host != "" && !strings.Contains(host, ".") {
+						if _, err := dnsmessage.NewName(host + "." + key + ".svc." + s.clusterDomain + "."); err == nil {
+							if hostIPMap == nil {
+								hostIPMap = make(map[string][][4]byte)
+								hostIPSeen = make(map[string]map[[4]byte]struct{})
+							}
+							if hostIPSeen[host] == nil {
+								hostIPSeen[host] = make(map[[4]byte]struct{})
+							}
+							if _, dup := hostIPSeen[host][keyIP]; !dup {
+								hostIPSeen[host][keyIP] = struct{}{}
+								hostIPMap[host] = append(hostIPMap[host], keyIP)
+							}
+						}
+					}
+				}
 			}
 			// 对 Headless 就绪 IP 排序后再按原子轮询游标旋转，确保相同快照下顺序确定且负载均衡。
 			sort.Slice(podIPs, func(i, j int) bool {
 				return bytes.Compare(podIPs[i][:], podIPs[j][:]) < 0
 			})
 			entry.podIPs = podIPs
+			if len(hostIPMap) > 0 {
+				srvHosts := make([]string, 0, len(hostIPMap))
+				for host, ips := range hostIPMap {
+					sort.Slice(ips, func(i, j int) bool {
+						return bytes.Compare(ips[i][:], ips[j][:]) < 0
+					})
+					hostIPMap[host] = ips
+					srvHosts = append(srvHosts, host)
+				}
+				sort.Strings(srvHosts)
+				entry.hostIPs = hostIPMap
+				entry.srvHosts = srvHosts
+			}
 		}
 		entries[key] = entry
 	}
@@ -430,6 +471,7 @@ func (s *DNSServer) resolveClusterQuery(reqHdr dnsmessage.Header, q dnsmessage.Q
 	labels := strings.Split(rel, ".")
 
 	var (
+		podName     string
 		svcName     string
 		ns          string
 		srvPortName string
@@ -438,6 +480,12 @@ func (s *DNSServer) resolveClusterQuery(reqHdr dnsmessage.Header, q dnsmessage.Q
 	switch {
 	case len(labels) == 3 && labels[2] == "svc":
 		svcName, ns = labels[0], labels[1]
+	case len(labels) == 4 && labels[3] == "svc":
+		// 4 标签 <pod-hostname>.<svc>.<ns>.svc.<clusterDomain> 仅用于 Headless 单副本 DNS 解析。
+		podName, svcName, ns = labels[0], labels[1], labels[2]
+		if podName == "" {
+			return buildEmptyResponse(reqHdr, q, true, true, dnsmessage.RCodeNameError, len(s.cfg.UpstreamServers) > 0)
+		}
 	case len(labels) == 5 && labels[4] == "svc" && strings.HasPrefix(labels[0], "_") && strings.HasPrefix(labels[1], "_"):
 		srvPortName = strings.TrimPrefix(labels[0], "_")
 		srvProto = strings.TrimPrefix(labels[1], "_")
@@ -463,6 +511,22 @@ func (s *DNSServer) resolveClusterQuery(reqHdr dnsmessage.Header, q dnsmessage.Q
 		RecursionDesired:   reqHdr.RecursionDesired,
 		RecursionAvailable: ra,
 		RCode:              dnsmessage.RCodeSuccess,
+	}
+
+	if podName != "" {
+		// 对齐 Kubernetes DNS：非 Headless（ClusterIP）Service 不暴露 4 标签单副本记录，未知副本名同样返回 NXDOMAIN。
+		if !entry.headless {
+			return buildEmptyResponse(reqHdr, q, true, true, dnsmessage.RCodeNameError, ra)
+		}
+		ips := entry.hostIPs[podName]
+		if len(ips) == 0 {
+			return buildEmptyResponse(reqHdr, q, true, true, dnsmessage.RCodeNameError, ra)
+		}
+		if q.Type == dnsmessage.TypeA {
+			return buildIPListAResponse(hdr, q, ips, isTCP, maxUDPBytes)
+		}
+		// 单副本主机名已存在时，对 SRV/AAAA 等其他记录类型返回 NOERROR 空 NODATA，避免客户端沿 search 域重试风暴。
+		return buildEmptyResponse(reqHdr, q, true, true, dnsmessage.RCodeSuccess, ra)
 	}
 
 	switch q.Type {
@@ -545,13 +609,9 @@ func buildAResponse(hdr dnsmessage.Header, q dnsmessage.Question, entry *dnsServ
 	return wire
 }
 
-func buildSRVResponse(hdr dnsmessage.Header, q dnsmessage.Question, entry *dnsServiceEntry, clusterDomain string, ports []domain.ServicePort, isTCP bool, maxUDPBytes int) []byte {
-	targetStr := strings.ToLower(entry.svc.Name) + "." + strings.ToLower(entry.svc.Namespace) + ".svc." + clusterDomain + "."
-	targetName, err := dnsmessage.NewName(targetStr)
-	if err != nil {
-		hdr.RCode = dnsmessage.RCodeServerFailure
-		return buildEmptyWithHeader(hdr, q)
-	}
+// buildIPListAResponse 为确定性 IPv4 列表构造 A 记录响应（供 4 标签 Headless 单副本查询复用），
+// 超出 UDP payload 上限时返回 TC=1 截断头以触发客户端 TCP 回退。
+func buildIPListAResponse(hdr dnsmessage.Header, q dnsmessage.Question, ips [][4]byte, isTCP bool, maxUDPBytes int) []byte {
 	b := dnsmessage.NewBuilder(nil, hdr)
 	if err := b.StartQuestions(); err != nil {
 		return nil
@@ -562,26 +622,131 @@ func buildSRVResponse(hdr dnsmessage.Header, q dnsmessage.Question, entry *dnsSe
 	if err := b.StartAnswers(); err != nil {
 		return nil
 	}
-	for _, p := range ports {
-		if p.Port <= 0 || p.Port > 65535 {
-			continue
-		}
-		if err := b.SRVResource(dnsmessage.ResourceHeader{
+	for _, ip4 := range ips {
+		if err := b.AResource(dnsmessage.ResourceHeader{
 			Name:  q.Name,
-			Type:  dnsmessage.TypeSRV,
+			Type:  dnsmessage.TypeA,
 			Class: dnsmessage.ClassINET,
 			TTL:   defaultDNSRecordTTL,
-		}, dnsmessage.SRVResource{
-			Priority: 0,
-			Weight:   100,
-			Port:     uint16(p.Port),
-			Target:   targetName,
-		}); err != nil {
+		}, dnsmessage.AResource{A: ip4}); err != nil {
 			return nil
 		}
 	}
 	wire, err := b.Finish()
 	if err != nil {
+		return nil
+	}
+	if !isTCP && len(wire) > maxUDPBytes {
+		hdr.Truncated = true
+		return buildEmptyWithHeader(hdr, q)
+	}
+	return wire
+}
+
+type srvTarget struct {
+	name dnsmessage.Name
+	host string // 非空时对应 Headless 单副本主机名，用于附加 Additional A 记录
+}
+
+func buildSRVResponse(hdr dnsmessage.Header, q dnsmessage.Question, entry *dnsServiceEntry, clusterDomain string, ports []domain.ServicePort, isTCP bool, maxUDPBytes int) []byte {
+	svcTarget := strings.ToLower(entry.svc.Name) + "." + strings.ToLower(entry.svc.Namespace) + ".svc." + clusterDomain + "."
+	var targets []srvTarget
+	if entry.headless && len(entry.srvHosts) > 0 {
+		// Headless Service 存在合法 Hostname 时，为每个唯一就绪副本输出 4 标签 SRV 目标；
+		// 逐条校验 dnsmessage.NewName 并跳过非法名称，防止异常名称引发整包 SERVFAIL。
+		for _, host := range entry.srvHosts {
+			targetName, err := dnsmessage.NewName(host + "." + svcTarget)
+			if err != nil {
+				continue
+			}
+			targets = append(targets, srvTarget{name: targetName, host: host})
+		}
+	}
+	// 非 Headless Service 或没有任何合法单副本 Hostname 时回退为 3 标签服务名目标，保持历史行为兼容。
+	if len(targets) == 0 {
+		targetName, err := dnsmessage.NewName(svcTarget)
+		if err != nil {
+			hdr.RCode = dnsmessage.RCodeServerFailure
+			return buildEmptyWithHeader(hdr, q)
+		}
+		targets = []srvTarget{{name: targetName}}
+	}
+
+	buildWire := func(includeAdditionals bool) []byte {
+		b := dnsmessage.NewBuilder(nil, hdr)
+		if err := b.StartQuestions(); err != nil {
+			return nil
+		}
+		if err := b.Question(q); err != nil {
+			return nil
+		}
+		if err := b.StartAnswers(); err != nil {
+			return nil
+		}
+		for _, p := range ports {
+			if p.Port <= 0 || p.Port > 65535 {
+				continue
+			}
+			for _, tgt := range targets {
+				if err := b.SRVResource(dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeSRV,
+					Class: dnsmessage.ClassINET,
+					TTL:   defaultDNSRecordTTL,
+				}, dnsmessage.SRVResource{
+					Priority: 0,
+					Weight:   100,
+					Port:     uint16(p.Port),
+					Target:   tgt.name,
+				}); err != nil {
+					return nil
+				}
+			}
+		}
+		if includeAdditionals && entry.headless && len(ports) > 0 {
+			started := false
+			for _, tgt := range targets {
+				if tgt.host == "" {
+					continue
+				}
+				ips := entry.hostIPs[tgt.host]
+				if len(ips) == 0 {
+					continue
+				}
+				if !started {
+					if err := b.StartAdditionals(); err != nil {
+						return nil
+					}
+					started = true
+				}
+				for _, ip4 := range ips {
+					if err := b.AResource(dnsmessage.ResourceHeader{
+						Name:  tgt.name,
+						Type:  dnsmessage.TypeA,
+						Class: dnsmessage.ClassINET,
+						TTL:   defaultDNSRecordTTL,
+					}, dnsmessage.AResource{A: ip4}); err != nil {
+						return nil
+					}
+				}
+			}
+		}
+		wire, err := b.Finish()
+		if err != nil {
+			return nil
+		}
+		return wire
+	}
+
+	// 优先附带 Additional A 记录（RFC 2782）；若 UDP 报文因此超限，则剥离 Additional 避免无谓触发 TC=1/TCP 回退。
+	hasHeadlessTarget := entry.headless && len(targets) > 0 && targets[0].host != ""
+	if hasHeadlessTarget {
+		if withAdd := buildWire(true); len(withAdd) > 0 && (isTCP || len(withAdd) <= maxUDPBytes) {
+			return withAdd
+		}
+	}
+	wire := buildWire(false)
+	if len(wire) == 0 {
 		return nil
 	}
 	if !isTCP && len(wire) > maxUDPBytes {
