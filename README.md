@@ -11,6 +11,7 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 - **Phase 1 — Distributed Control Plane & Scheduler**: Crash-safe CRC32 WAL & atomic snapshot store, multi-dimensional resource/port scheduler (`BinPack` / `Spread`), lease-based heartbeat reconciler, `PlacementEpoch` split-brain fencing, Node Agent with exponential-backoff restart policies, `SimDriver` / `ProcDriver`, `rail-master` / `rail-agent` / `railctl` CLIs, and cluster chaos suite. Runs 100% with `go test -race ./...` in unprivileged environments.
 - **Phase 2 — Native Linux Runtime (`LinuxDriver`)**: Pure-Go OS-primitives runtime (`//go:build linux`) behind the exact same `RuntimeDriver` contract — `/proc/self/exe` 3-pipe namespace bootstrap (`PID/UTS/IPC/Mount/Net`), `pivot_root` rootfs isolation, adaptive cgroup v1/v2 limits, and `vishvananda/netlink` bridge/IPAM/`veth` + user-space TCP port proxy.
 - **Phase 3 — Observability, Health Probes, Stats & Interactive Exec**: `http`/`tcp`/`exec` `LivenessProbe` and `ReadinessProbe`, bounded cluster `EventRecord` ledger (`ListEvents` / `StreamEvents`), live CPU/Memory/PID `Stats` across `Sim`/`Proc`/`Linux` drivers (`GetContainerStats` + heartbeat telemetry cache), bidirectional streaming `Exec` (PTY + CGO `nsexec` / `!cgo` `nsenter`), opt-in embedded Web dashboard & Prometheus `/metrics` (`-http-listen`), and `railctl` `events` / `exec` / `top` / `-output table` extensions.
+- **Phase 4 — Multi-Master Raft HA & Full-Link mTLS**: Pure-Go Raft consensus (`PreVote`, `CheckQuorum`, `ReadIndex`, CRC32 WAL, chunked snapshots) via `store.RaftStore`, leader lease grace window, `GetClusterStatus` + `x-rail-leader-addr` failover hints, `api/v1.LeaderPool`, end-to-end mTLS with role/NodeID binding (`internal/tlsx`), Follower HTTP `409 Conflict` log guarding & HTTPS/mTLS Web UI (`-http-tls-*`), `railctl cluster` / auto-UUID `create` / reconnecting `events -follow` / non-replaying `exec` disconnect, and 3-node mTLS failover + `PreVote` chaos tests.
 
 ---
 
@@ -55,7 +56,9 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 | `cmd/railctl` | CLI for containers, probes, logs, events, interactive exec, top, nodes, drain & uncordon |
 | `cmd/testworkload` | Zero-CGO static test workload (`info`, `serve`, `exit`, `alloc`, `echo`) |
 | `internal/domain` | Core types (`ProbeSpec`, `EventRecord`, `ContainerStats`), dual state machine & rules |
-| `internal/store` | CRC32 WAL, atomic `state.snap` compaction, bounded event ledger, CAS transactions |
+| `internal/raft` | Pure-Go Raft engine (`PreVote`, `CheckQuorum`, `ReadIndex`, CRC32 WAL, chunked snapshots) |
+| `internal/tlsx` | Zero-dependency TLS 1.2+ / mTLS builders, role/NodeID gRPC interceptors & `GenerateTestPKI` |
+| `internal/store` | `StateEngine`, `Backend` interface, standalone WAL store, `RaftStore` & bounded event ledger |
 | `internal/scheduler` | `BinPack` / `Spread` placement, port & label filtering |
 | `internal/controlplane` | gRPC API handlers, reconciler, event stream, stats cache, bidi `Exec` proxy |
 | `internal/agent` | Heartbeat/reconcile loops, probe runner, stats sampler, event buffer, `Exec` server |
@@ -94,8 +97,9 @@ make test-race
 # Build rail-master, rail-agent, and railctl into ./bin/
 make build
 
-# Print local multi-process cluster demo commands
+# Print local multi-process cluster demo commands (standalone or 3-node Raft HA + mTLS)
 make demo-cluster
+make demo-cluster-ha
 ```
 
 ### Local Multi-Process Cluster Demo (1 Master + 2 Agents + `railctl`)
@@ -157,10 +161,41 @@ make demo-cluster
 When `rail-master` is started with `-http-listen 127.0.0.1:8080` (disabled by default when empty):
 
 - `GET /` — zero-build embedded single-page dashboard (`go:embed`) showing cluster KPIs, nodes, container readiness & live CPU/Mem/PID stats, filterable events, and container log tailing.
-- `GET /api/v1/overview` — consolidated JSON snapshot (`summary`, `nodes`, `containers`, `stats`, `events`, `latest_seq`).
+- `GET /api/v1/overview` — consolidated JSON snapshot (`summary`, `nodes`, `containers`, `stats`, `events`, `latest_seq`, and `raft` cluster summary).
 - `GET /api/v1/events` — query parameters `resource_kind`, `resource_id`, `node_id`, `reason`, `since_seq`, `limit`, and SSE `?follow=1`.
-- `GET /api/v1/containers/{id}/logs` — query parameters `tail` and SSE `?follow=1`.
-- `GET /metrics` — Prometheus text v0.0.4 metrics (`rail_nodes_total`, `rail_node_{cpu,memory,disk}_{capacity,allocated}_*`, `rail_containers_total`, `rail_container_cpu_percent`, `rail_container_memory_bytes`, `rail_container_restarts_total`, `rail_events_total`).
+- `GET /api/v1/containers/{id}/logs` — query parameters `tail` and SSE `?follow=1` (returns HTTP `409 Conflict` JSON with `leader_id`/`leader_addr` when queried on a Raft Follower).
+- `GET /metrics` — Prometheus text v0.0.4 metrics (`rail_nodes_total`, `rail_node_{cpu,memory,disk}_{capacity,allocated}_*`, `rail_containers_total`, `rail_container_cpu_percent`, `rail_container_memory_bytes`, `rail_container_restarts_total`, `rail_events_total`, `rail_raft_role`, `rail_raft_term`, `rail_raft_commit_index`, `rail_raft_applied_index`).
+
+### Multi-Master Raft HA & Full-Link mTLS (`Phase 4`)
+
+Print ready-to-run commands with `make demo-cluster-ha`, or start a 3-node cluster directly:
+
+```bash
+PEERS=master-1=127.0.0.1:9091,master-2=127.0.0.1:9092,master-3=127.0.0.1:9093
+MASTERS=127.0.0.1:9091,127.0.0.1:9092,127.0.0.1:9093
+CERT_DIR=/tmp/rail-pki # ca.crt, master-{1,2,3}.{crt,key}, agent-{1,2}.{crt,key}, cli.{crt,key}
+
+# Start each control-plane node (gRPC/Raft mTLS + optional HTTPS/mTLS Web UI)
+./bin/rail-master -node-id master-1 -peers "$PEERS" -listen 127.0.0.1:9091 -http-listen 127.0.0.1:8081 -data-dir /tmp/rail-m1 \
+  -raft-snapshot-threshold 512 -raft-heartbeat-interval 100ms -raft-election-timeout 1000ms \
+  -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/master-1.crt" -tls-key "$CERT_DIR/master-1.key" \
+  -http-tls-cert "$CERT_DIR/master-1.crt" -http-tls-key "$CERT_DIR/master-1.key" -http-tls-client-ca "$CERT_DIR/ca.crt"
+
+# Start multi-master mTLS agent (comma-separated -master; NodeAgentService allows only OU=master)
+./bin/rail-agent -node-id agent-1 -master "$MASTERS" -driver proc -port-start 20000 -port-end 20999 \
+  -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/agent-1.crt" -tls-key "$CERT_DIR/agent-1.key"
+
+# Drive cluster via railctl (auto-failover pool, fail-closed TLS flags)
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/cli.crt" -tls-key "$CERT_DIR/cli.key" cluster -output table
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/cli.crt" -tls-key "$CERT_DIR/cli.key" cluster -output json
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/cli.crt" -tls-key "$CERT_DIR/cli.key" create -image busybox -cmd "/bin/sh -c 'echo ha-ok; sleep 60'"
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/cli.crt" -tls-key "$CERT_DIR/cli.key" events -follow
+```
+
+Key flags & safety rules:
+- `rail-master`: `-node-id`, `-peers`, `-raft-snapshot-threshold`, `-raft-heartbeat-interval`, `-raft-election-timeout`, `-tls-ca`, `-tls-cert`, `-tls-key`, `-tls-server-name`, `-tls-agent-server-name`, `-http-tls-cert`, `-http-tls-key`, `-http-tls-client-ca`. Passing any `-tls-*` flag requires `-tls-ca`, `-tls-cert`, and `-tls-key`; HTTP mTLS restricts access to `cli` and `master` OUs (valid CA `agent` certs receive HTTP `403 Forbidden`).
+- `rail-agent`: comma-separated `-master`, plus `-tls-ca`, `-tls-cert`, `-tls-key`, `-tls-server-name`.
+- `railctl`: comma-separated `-master`, fail-closed `-tls-ca`/`-tls-cert`/`-tls-key`/`-tls-server-name`, `cluster -output table|json`, automatic per-invocation UUIDv4 in `create` when `-idempotency-key` is omitted, seamless `events -follow` reconnect with `SinceSeq=lastSeq`, and explicit `exec` disconnect message on leader loss without silent command replay.
 
 ---
 

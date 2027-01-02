@@ -11,6 +11,7 @@
 - **Phase 1（已完成）**：纯 Go 控制面（强一致 WAL/Snapshot 存储、多维资源与端口调度器、节点租约心跳、期望/实际双状态机对账、`PlacementEpoch` 脑裂围栏）、Node Agent（局部指数退避重启与 Fence 清理）、`SimDriver` / `ProcDriver` 双执行驱动、`rail-master` / `rail-agent` / `railctl` 三大 CLI 与端到端混沌验收套件。
 - **Phase 2（已完成核心实现与验收套件）**：在完全不变更控制面与 `RuntimeDriver` 契约的前提下，挂载原生 Linux 隔离执行驱动 `LinuxDriver`（`PID/UTS/IPC/Mount/Net` Namespaces、三管道自举、`pivot_root`、cgroup v1/v2 自适应限额、`vishvananda/netlink` `rail0` 网桥/IPAM/纯 Go TCP 端口代理）；真实隔离验证需在具备 `CAP_SYS_ADMIN`/`CAP_NET_ADMIN` 的特权 Linux 主机执行。
 - **Phase 3（已完成）**：健康探针（`http`/`tcp`/`exec` `LivenessProbe` 与 `ReadinessProbe`）、有界集群事件账本（`ListEvents` / `StreamEvents`）、三驱动统一 `Stats` 指标采集（`Sim` / `/proc` / cgroup v1&v2）与内存态汇总缓存（零 WAL 写放大）、双向流式 `Exec`（PTY 伪终端 + CGO `nsexec` / `!cgo` `nsenter`）、可选内置零构建 Web 监控看板与 Prometheus `/metrics`（`-http-listen`），以及 `railctl` `events` / `exec` / `top` / 探针参数与 `-output table` 输出。
+- **Phase 4（已完成）**：纯 Go Raft 共识高可用（`PreVote`、`CheckQuorum`、`ReadIndex`、CRC32 WAL、分块快照）与 `store.RaftStore` 复制状态机、Leader 选举租约宽限窗口、`GetClusterStatus` 与 `x-rail-leader-addr` 寻主提示、零依赖全链路 mTLS 角色/NodeID 鉴权（`internal/tlsx`）、`api/v1.LeaderPool` 自动故障转移、Follower 日志 HTTP `409 Conflict` 拦截与 HTTPS/mTLS Web UI（`-http-tls-*`）、`railctl cluster` / `create` 自动 UUID / `events -follow` 无缝续订 / `exec` 失主断开提示，以及 3 节点 mTLS 故障转移与 `PreVote` 分区混沌测试。
 
 ---
 
@@ -104,6 +105,8 @@
 | `ControlPlaneService` | `ListEvents` / `StreamEvents` | 查询有界事件账本或实时流式订阅（支持游标 `SinceSeq` 与回放 `Limit`） |
 | `ControlPlaneService` | `GetContainerStats` | 查询控制面内存态汇总的容器 CPU/内存/PID 指标 |
 | `ControlPlaneService` | `ExecContainer` | 双向流式透明代理到目标节点 `NodeAgentService.Exec` |
+| `ControlPlaneService` | `GetClusterStatus` | 查询节点 Raft 角色、Term、提交/应用水位与 Peer 健康状态（Leader/Follower 均可用） |
+| `RaftService` | `RequestVote` / `AppendEntries` / `InstallSnapshot` | Raft 选主（含 `PreVote`）、心跳与日志复制、分块快照安装（仅放行 `OU=master`） |
 | `AgentControlService` | `RegisterNode` / `Heartbeat` / `DeregisterNode` | 节点注册、心跳上报（含 `Ready`/`RestartCount`/`Stats`/`Events`）与下发 `FenceStops`、优雅下线 |
 | `NodeAgentService` | `DispatchContainer` / `StopContainer` / `StreamLogs` | 控制面主动推送容器分配、停止清理与拉取日志流 |
 | `NodeAgentService` | `Exec` / `GetStats` | 本地驱动双向流式命令执行（支持 PTY 与 resize）及实时按需指标采集 |
@@ -126,8 +129,9 @@ make test-race
 # 构建 rail-master / rail-agent / railctl 到 ./bin/
 make build
 
-# 查看本地多进程演示集群完整命令
+# 查看本地多进程演示集群完整命令（单机或 3 节点 Raft HA + mTLS）
 make demo-cluster
+make demo-cluster-ha
 ```
 
 ### 5.2 本地多进程集群演示（1 Master + 2 Agent + railctl）
@@ -186,10 +190,41 @@ make demo-cluster
 
 内置 Web 监控看板与指标端点（`rail-master -http-listen 127.0.0.1:8080`，默认禁用）：
 - `GET /`：零构建嵌入的单页监控看板（节点容量、容器就绪态、CPU/内存/PID 实时指标、事件过滤与日志抽屉）。
-- `GET /api/v1/overview`：一次返回 `summary`、`nodes`、`containers`、`stats`、`events` 与 `latest_seq`。
+- `GET /api/v1/overview`：一次返回 `summary`、`nodes`、`containers`、`stats`、`events`、`latest_seq` 与 `raft` 集群状态摘要。
 - `GET /api/v1/events`：支持 `resource_kind`、`resource_id`、`node_id`、`reason`、`since_seq`、`limit` 及 SSE `?follow=1`。
-- `GET /api/v1/containers/{id}/logs`：支持 `tail` 与 SSE `?follow=1`。
-- `GET /metrics`：Prometheus v0.0.4 文本指标导出。
+- `GET /api/v1/containers/{id}/logs`：支持 `tail` 与 SSE `?follow=1`（在 Raft Follower 上直接返回 HTTP `409 Conflict` JSON，附带 `leader_id` 与 `leader_addr`）。
+- `GET /metrics`：Prometheus v0.0.4 文本指标导出（新增 `rail_raft_role`、`rail_raft_term`、`rail_raft_commit_index`、`rail_raft_applied_index`）。
+
+### 5.2.1 多主 Raft HA 与全链路 mTLS 集群（Phase 4）
+
+可通过 `make demo-cluster-ha` 打印完整命令模板，核心启动参数与安全约束如下：
+
+```bash
+PEERS=master-1=127.0.0.1:9091,master-2=127.0.0.1:9092,master-3=127.0.0.1:9093
+MASTERS=127.0.0.1:9091,127.0.0.1:9092,127.0.0.1:9093
+CERT_DIR=/tmp/rail-pki # 需含 ca.crt、master-{1,2,3}.{crt,key}、agent-{1,2}.{crt,key}、cli.{crt,key}
+
+# 启动控制面节点（启用 gRPC/Raft mTLS 与可选 HTTPS/mTLS Web 看板）
+./bin/rail-master -node-id master-1 -peers "$PEERS" -listen 127.0.0.1:9091 -http-listen 127.0.0.1:8081 -data-dir /tmp/rail-m1 \
+  -raft-snapshot-threshold 512 -raft-heartbeat-interval 100ms -raft-election-timeout 1000ms \
+  -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/master-1.crt" -tls-key "$CERT_DIR/master-1.key" \
+  -http-tls-cert "$CERT_DIR/master-1.crt" -http-tls-key "$CERT_DIR/master-1.key" -http-tls-client-ca "$CERT_DIR/ca.crt"
+
+# 启动多主 mTLS Agent（NodeAgentService 仅放行 OU=master）
+./bin/rail-agent -node-id agent-1 -master "$MASTERS" -driver proc -port-start 20000 -port-end 20999 \
+  -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/agent-1.crt" -tls-key "$CERT_DIR/agent-1.key"
+
+# 通过 railctl 自动寻主管理集群
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/cli.crt" -tls-key "$CERT_DIR/cli.key" cluster -output table
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/cli.crt" -tls-key "$CERT_DIR/cli.key" cluster -output json
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/cli.crt" -tls-key "$CERT_DIR/cli.key" create -image busybox -cmd "/bin/sh -c 'echo ha-ok; sleep 60'"
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/cli.crt" -tls-key "$CERT_DIR/cli.key" events -follow
+```
+
+参数与安全语义：
+- `rail-master`：支持 `-node-id`、`-peers`、`-raft-snapshot-threshold`、`-raft-heartbeat-interval`、`-raft-election-timeout`、`-tls-ca`、`-tls-cert`、`-tls-key`、`-tls-server-name`、`-tls-agent-server-name`、`-http-tls-cert`、`-http-tls-key`、`-http-tls-client-ca`。任一 `-tls-*` 参数启用后必须齐备 CA、证书与私钥；HTTP mTLS 仅放行 `cli`/`master` OU（合法 CA 签发的 `agent` 证书收到 HTTP `403 Forbidden`）。
+- `rail-agent`：`-master` 支持逗号分隔多节点列表，并支持 `-tls-ca`、`-tls-cert`、`-tls-key`、`-tls-server-name`。
+- `railctl`：`-master` 支持多主故障转移连接池；任一 `-tls-*` 启用时 fail-closed 要求齐备三件套；新增 `cluster -output table|json`；`create` 未传 `-idempotency-key` 时自动生成单次 UUIDv4 并在重定向/故障重试间复用；`events -follow` 在 Leader 切换/失联后携 `SinceSeq=lastSeq` 无缝续订；`exec` 预先通过 `GetClusterStatus` 寻主，会话断开时明确提示新 Leader 且绝不静默重放命令。
 
 ### 5.3 混沌验收测试套件
 
@@ -199,6 +234,8 @@ make demo-cluster
 3. `TestChaosMasterCrashRestartWALRecovery`：停机重启 `rail-master` 复用同一 `DataDir` 与监听地址，验证节点资源账本、已占用端口、容器 `Epoch` 与幂等键活跃重放/删除墓碑无损恢复。
 4. `TestChaosCLIBinariesSmoke`：真实构建并拉起 `rail-master`、`rail-agent`（`proc` + `sim`）与 `railctl`，端到端验证全部基础子命令与 JSON 默认输出兼容性。
 5. `TestChaosPhase3ProbesEventsExecStatsAndWebUI`：拉起真实 `rail-master`（含 Web HTTP 服务）及 `ProcDriver`/`SimDriver` 双节点，验证 HTTP 就绪/TCP 存活探针、非零内存 `Stats`、真实 TCP gRPC 双向流 `ExecContainer`、事件账本（`Created`/`Scheduled`/`Started`/`ReadinessPassed`）以及 `/metrics` 与 `/api/v1/overview`。
+6. `TestChaosPhase4MultiMasterMTLSAndLeaderFailover`：签发完整 CA 与 `master`/`agent`/`cli` 证书，启动 3 节点 mTLS Raft 控制面与 2 个 mTLS `ProcDriver` Agent；停掉当前 Leader 后验证选主切换、原运行容器在宽限窗口内不迁移且 `RestartCount == 0`（原 OS PID 未重启）、`LeaderPool` 透明重定向执行 `Create`/`Stop`/`Delete` 并触发快照压缩，以及旧 Leader 重启后通过快照/日志追平并拒绝直写（返回 `FailedPrecondition` 与新 Leader 提示）。
+7. `TestChaosPhase4PreVotePartition`：通过每节点独立的本地 TCP 分区代理隔离 1 个 Follower 入站流量，验证出站 `PreVote` 被健康多数派拒绝、集群 `Term` 与 `Leader` 稳定、运行容器零扰动、多数派持续可写且分区愈合后无损追平。
 
 ---
 

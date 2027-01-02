@@ -21,13 +21,16 @@ import (
 	"github.com/zixiliuyue/container-provisioner/internal/agent"
 	"github.com/zixiliuyue/container-provisioner/internal/controlplane"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/raft"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime/proc"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime/sim"
+	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 	"github.com/zixiliuyue/container-provisioner/internal/webui"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -1471,4 +1474,626 @@ func TestChaosPhase3ProbesEventsExecStatsAndWebUI(t *testing.T) {
 	if overview.Stats[cid].MemoryBytes <= 0 {
 		t.Fatalf("expected non-zero stats memory for %s in overview, got %+v", cid, overview.Stats[cid])
 	}
+}
+
+// startRaftClusterNode 启动绑定指定监听器的 Raft 控制面节点（支持重启复用同一地址与 DataDir）。
+func startRaftClusterNode(t *testing.T, lis net.Listener, cfg controlplane.Config) *masterHandle {
+	t.Helper()
+	srv, err := controlplane.New(cfg)
+	if err != nil {
+		_ = lis.Close()
+		t.Fatalf("create raft controlplane %s: %v", cfg.NodeID, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	h := &masterHandle{
+		srv:    srv,
+		addr:   lis.Addr().String(),
+		cancel: cancel,
+		done:   done,
+	}
+	go func() {
+		defer close(done)
+		h.serveErr = srv.ServeListener(ctx, lis)
+	}()
+	t.Cleanup(func() {
+		_ = h.stop()
+	})
+	return h
+}
+
+func waitForRaftLeader(t *testing.T, timeout time.Duration, nodes []*masterHandle, excludeID string) (idx int, st raft.Status) {
+	t.Helper()
+	waitUntil(t, timeout, "raft leader election", func() (bool, string) {
+		var leaders []int
+		var statuses []string
+		for i, n := range nodes {
+			if n == nil {
+				statuses = append(statuses, fmt.Sprintf("idx%d=stopped", i))
+				continue
+			}
+			cur := n.srv.RaftStatus()
+			statuses = append(statuses, fmt.Sprintf("%s(role=%s,term=%d,leader=%s,applied=%d,snap=%d)",
+				cur.NodeID, cur.Role, cur.Term, cur.LeaderID, cur.AppliedIndex, cur.SnapshotIndex))
+			if cur.Role == raft.RoleLeader && cur.Term > 0 && cur.NodeID != excludeID {
+				leaders = append(leaders, i)
+			}
+		}
+		if len(leaders) == 1 {
+			idx = leaders[0]
+			st = nodes[idx].srv.RaftStatus()
+			return true, ""
+		}
+		return false, strings.Join(statuses, "; ")
+	})
+	return idx, st
+}
+
+// TestChaosPhase4MultiMasterMTLSAndLeaderFailover 全栈验收 Phase 4 多主 Raft HA 与全链路 mTLS：
+// 1) 签发自建 CA 与 master/agent/cli 三角色证书，启动 3 节点 mTLS Raft 控制面与 2 个 mTLS ProcDriver Agent；
+// 2) 创建运行中容器后停掉当前 Raft Leader，验证剩余 2 节点选出新 Leader；
+// 3) 验证原容器在宽限窗口内持续运行（原节点、Epoch 不变、RestartCount == 0、原 OS PID 未重启）；
+// 4) 验证多主 mTLS LeaderPool 透明重定向至新 Leader 完成 Create / Stop / Delete 并触发快照压缩；
+// 5) 重启旧 Leader 复用同一 DataDir 与地址，验证其以 Follower 身份通过快照/日志追平并拒绝直写（附带新 Leader 提示）。
+func TestChaosPhase4MultiMasterMTLSAndLeaderFailover(t *testing.T) {
+	masterIDs := []string{"master-1", "master-2", "master-3"}
+	agentIDs := []string{"agent-1", "agent-2"}
+	pki := tlsx.GenerateTestPKI(t, masterIDs, agentIDs, []string{"127.0.0.1"})
+
+	// 先绑定全部 3 个监听器再构建 Peers，彻底消除随机端口探测到监听之间的 TOCTOU 竞争。
+	listeners := make([]net.Listener, 3)
+	peers := make([]raft.Peer, 3)
+	masterAddrs := make([]string, 3)
+	dataDirs := make([]string, 3)
+	for i, id := range masterIDs {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen %s: %v", id, err)
+		}
+		listeners[i] = lis
+		masterAddrs[i] = lis.Addr().String()
+		peers[i] = raft.Peer{ID: id, Address: masterAddrs[i]}
+		dataDirs[i] = t.TempDir()
+	}
+
+	buildMasterCfg := func(idx int) controlplane.Config {
+		id := masterIDs[idx]
+		pair := pki.MasterCerts[id]
+		return controlplane.Config{
+			ListenAddr:            masterAddrs[idx],
+			DataDir:               dataDirs[idx],
+			Strategy:              domain.StrategyBinPack,
+			HeartbeatInterval:     150 * time.Millisecond,
+			LeaseTTL:              1500 * time.Millisecond,
+			ReconcileInterval:     150 * time.Millisecond,
+			NodeID:                id,
+			Peers:                 peers,
+			SnapshotThreshold:     16,
+			RaftElectionTimeout:   400 * time.Millisecond,
+			RaftHeartbeatInterval: 60 * time.Millisecond,
+			TLS: &tlsx.Config{
+				CAFile:            pki.CACertPath,
+				CertFile:          pair.CertPath,
+				KeyFile:           pair.KeyPath,
+				RequireClientCert: true,
+			},
+		}
+	}
+
+	masters := make([]*masterHandle, 3)
+	for i := range masterIDs {
+		masters[i] = startRaftClusterNode(t, listeners[i], buildMasterCfg(i))
+	}
+
+	oldLeaderIdx, oldLeaderSt := waitForRaftLeader(t, 15*time.Second, masters, "")
+	oldLeaderID := oldLeaderSt.NodeID
+	oldLeaderAddr := masterAddrs[oldLeaderIdx]
+
+	// 启动 2 个启用双向 mTLS（含 AllowedClientOUs=[master]）的 ProcDriver Agent。
+	for i, aid := range agentIDs {
+		portStart := int32(26000 + i*300)
+		portEnd := portStart + 299
+		drv, err := proc.NewDriver(t.TempDir(), runtime.NewPortAllocator(portStart, portEnd, true))
+		if err != nil {
+			t.Fatalf("init proc driver for %s: %v", aid, err)
+		}
+		pair := pki.AgentCerts[aid]
+		startAgent(t, agent.Config{
+			NodeID:         aid,
+			MasterAddrs:    masterAddrs,
+			ListenAddr:     "127.0.0.1:0",
+			Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 4096},
+			PortRangeStart: portStart,
+			PortRangeEnd:   portEnd,
+			ServerTLS: &tlsx.Config{
+				CAFile:            pki.CACertPath,
+				CertFile:          pair.CertPath,
+				KeyFile:           pair.KeyPath,
+				RequireClientCert: true,
+				AllowedClientOUs:  []string{tlsx.RoleMaster},
+			},
+			ClientTLS: &tlsx.Config{
+				CAFile:   pki.CACertPath,
+				CertFile: pair.CertPath,
+				KeyFile:  pair.KeyPath,
+			},
+		}, drv)
+	}
+
+	cliTLS := &tlsx.Config{
+		CAFile:   pki.CACertPath,
+		CertFile: pki.CLICert.CertPath,
+		KeyFile:  pki.CLICert.KeyPath,
+	}
+	pool, err := apiv1.NewLeaderPool(masterAddrs, cliTLS, nil, nil)
+	if err != nil {
+		t.Fatalf("NewLeaderPool: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	waitUntil(t, 15*time.Second, "both mTLS agents ready", func() (bool, string) {
+		var resp *apiv1.ListNodesResp
+		callErr := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = c.ListNodes(ctx, &apiv1.ListNodesReq{}, opts...)
+			return e
+		})
+		if callErr != nil {
+			return false, callErr.Error()
+		}
+		if len(resp.Nodes) != 2 {
+			return false, fmt.Sprintf("got %d nodes", len(resp.Nodes))
+		}
+		for _, n := range resp.Nodes {
+			if n.Connectivity != domain.NodeReady {
+				return false, fmt.Sprintf("node %s connectivity=%s", n.ID, n.Connectivity)
+			}
+		}
+		return true, ""
+	})
+
+	// 创建持续运行的业务容器（必须跨 Leader 故障转移保持零重启）。
+	var created1 *apiv1.CreateContainerResp
+	if err := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var e error
+		created1, e = c.CreateContainer(ctx, &apiv1.CreateContainerReq{
+			IdempotencyKey: "chaos-ha-stable-1",
+			Name:           "ha-stable",
+			Spec: domain.ContainerSpec{
+				Image:         "busybox",
+				Command:       []string{"/bin/sh", "-c", "echo ha-alive; sleep 60"},
+				Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 512},
+				RestartPolicy: domain.RestartAlways,
+			},
+		}, opts...)
+		return e
+	}); err != nil {
+		t.Fatalf("CreateContainer ha-stable: %v", err)
+	}
+	cid1 := created1.Container.ID
+
+	var (
+		origNodeID string
+		origEpoch  uint64
+		origPID    int
+	)
+	waitUntil(t, 12*time.Second, "ha-stable running", func() (bool, string) {
+		var resp *apiv1.ContainerResp
+		callErr := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = c.GetContainer(ctx, &apiv1.GetContainerReq{ID: cid1}, opts...)
+			return e
+		})
+		if callErr != nil {
+			return false, callErr.Error()
+		}
+		rec := resp.Container
+		if rec.ActualState == domain.ActualRunning && rec.Pid > 0 && rec.NodeID != "" {
+			origNodeID = rec.NodeID
+			origEpoch = rec.PlacementEpoch
+			origPID = rec.Pid
+			if rec.RestartCount != 0 {
+				return false, fmt.Sprintf("unexpected initial restart_count=%d", rec.RestartCount)
+			}
+			return true, ""
+		}
+		return false, fmt.Sprintf("node=%s state=%s pid=%d", rec.NodeID, rec.ActualState, rec.Pid)
+	})
+
+	// 停止当前 Raft Leader。
+	stopMaster(t, masters[oldLeaderIdx])
+	masters[oldLeaderIdx] = nil
+
+	// (1) 验证剩余 2 节点选出新 Leader。
+	newLeaderIdx, newLeaderSt := waitForRaftLeader(t, 15*time.Second, masters, oldLeaderID)
+	newLeaderAddr := masterAddrs[newLeaderIdx]
+	if newLeaderSt.Term <= oldLeaderSt.Term {
+		t.Fatalf("expected new leader term > %d, got %d", oldLeaderSt.Term, newLeaderSt.Term)
+	}
+
+	// (2) 通过同一多主 mTLS pool（PreferredLeader 仍指向旧死节点）透明切换并验证原容器未迁移、未重启。
+	var created2 *apiv1.CreateContainerResp
+	if err := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		var e error
+		created2, e = c.CreateContainer(ctx, &apiv1.CreateContainerReq{
+			IdempotencyKey: "chaos-ha-new-2",
+			Name:           "ha-new",
+			Spec: domain.ContainerSpec{
+				Image:         "busybox",
+				Command:       []string{"/bin/sh", "-c", "echo ha-new; sleep 60"},
+				Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 512},
+				RestartPolicy: domain.RestartOnFailure,
+			},
+		}, opts...)
+		return e
+	}); err != nil {
+		t.Fatalf("CreateContainer ha-new via failover pool: %v", err)
+	}
+	cid2 := created2.Container.ID
+
+	waitUntil(t, 12*time.Second, "ha-new running", func() (bool, string) {
+		var resp *apiv1.ContainerResp
+		callErr := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = c.GetContainer(ctx, &apiv1.GetContainerReq{ID: cid2}, opts...)
+			return e
+		})
+		if callErr != nil {
+			return false, callErr.Error()
+		}
+		return resp.Container.ActualState == domain.ActualRunning, string(resp.Container.ActualState)
+	})
+
+	// 等待超过一个 LeaseTTL，确认新 Leader 租约宽限窗口保护运行中容器不被误迁移或重启。
+	time.Sleep(1800 * time.Millisecond)
+	var stableCheck *apiv1.ContainerResp
+	if err := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var e error
+		stableCheck, e = c.GetContainer(ctx, &apiv1.GetContainerReq{ID: cid1}, opts...)
+		return e
+	}); err != nil {
+		t.Fatalf("GetContainer ha-stable after failover: %v", err)
+	}
+	if stableCheck.Container.NodeID != origNodeID ||
+		stableCheck.Container.PlacementEpoch != origEpoch ||
+		stableCheck.Container.RestartCount != 0 ||
+		stableCheck.Container.Pid != origPID ||
+		stableCheck.Container.ActualState != domain.ActualRunning {
+		t.Fatalf("ha-stable disturbed by leader failover: got=%+v want(node=%s,epoch=%d,pid=%d,restarts=0)",
+			stableCheck.Container, origNodeID, origEpoch, origPID)
+	}
+	if err := syscall.Kill(origPID, 0); err != nil {
+		t.Fatalf("original OS pid %d died during leader failover: %v", origPID, err)
+	}
+
+	// (3) 经新 Leader 完成 StopContainer 与 DeleteContainer，并产生足够日志以触发快照压缩。
+	if err := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, e := c.StopContainer(ctx, &apiv1.StopContainerReq{ID: cid2, GracePeriodSec: 1}, opts...)
+		return e
+	}); err != nil {
+		t.Fatalf("StopContainer ha-new: %v", err)
+	}
+	waitUntil(t, 10*time.Second, "ha-new stopped", func() (bool, string) {
+		var resp *apiv1.ContainerResp
+		callErr := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = c.GetContainer(ctx, &apiv1.GetContainerReq{ID: cid2}, opts...)
+			return e
+		})
+		if callErr != nil {
+			return false, callErr.Error()
+		}
+		return resp.Container.ActualState == domain.ActualStopped, string(resp.Container.ActualState)
+	})
+	if err := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, e := c.DeleteContainer(ctx, &apiv1.DeleteContainerReq{ID: cid2}, opts...)
+		return e
+	}); err != nil {
+		t.Fatalf("DeleteContainer ha-new: %v", err)
+	}
+	waitUntil(t, 10*time.Second, "ha-new deleted", func() (bool, string) {
+		callErr := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			_, e := c.GetContainer(ctx, &apiv1.GetContainerReq{ID: cid2}, opts...)
+			return e
+		})
+		return status.Code(callErr) == codes.NotFound, fmt.Sprintf("err=%v", callErr)
+	})
+
+	// 若日志条数尚未跨过 SnapshotThreshold=16，补充少量幂等创建/删除确保旧 Leader 重连能真正演练快照追平。
+	for round := 0; round < 6 && masters[newLeaderIdx].srv.RaftStatus().SnapshotIndex == 0; round++ {
+		var tmp *apiv1.CreateContainerResp
+		key := fmt.Sprintf("chaos-ha-snap-%d", round)
+		if err := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			tmp, e = c.CreateContainer(ctx, &apiv1.CreateContainerReq{
+				IdempotencyKey: key,
+				Name:           key,
+				Spec: domain.ContainerSpec{
+					Image:         "busybox",
+					Command:       []string{"/bin/sh", "-c", "sleep 30"},
+					Resources:     domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 64},
+					RestartPolicy: domain.RestartNever,
+				},
+			}, opts...)
+			return e
+		}); err != nil {
+			t.Fatalf("create snapshot filler %s: %v", key, err)
+		}
+		tmpID := tmp.Container.ID
+		_ = pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			_, e := c.DeleteContainer(ctx, &apiv1.DeleteContainerReq{ID: tmpID}, opts...)
+			return e
+		})
+	}
+	waitUntil(t, 10*time.Second, "new leader snapshot compacted", func() (bool, string) {
+		st := masters[newLeaderIdx].srv.RaftStatus()
+		return st.SnapshotIndex > 0, fmt.Sprintf("lastLog=%d applied=%d snapshot=%d", st.LastLogIndex, st.AppliedIndex, st.SnapshotIndex)
+	})
+	targetApplied := masters[newLeaderIdx].srv.RaftStatus().AppliedIndex
+	targetTerm := masters[newLeaderIdx].srv.RaftStatus().Term
+
+	// (4) 重启旧 Leader 复用同一 DataDir 与监听地址，验证其以 Follower 身份追平快照与日志。
+	reboundLis, err := net.Listen("tcp", oldLeaderAddr)
+	if err != nil {
+		t.Fatalf("re-listen old leader %s: %v", oldLeaderAddr, err)
+	}
+	masters[oldLeaderIdx] = startRaftClusterNode(t, reboundLis, buildMasterCfg(oldLeaderIdx))
+
+	waitUntil(t, 15*time.Second, "restarted old leader caught up via snapshot/logs", func() (bool, string) {
+		oldSt := masters[oldLeaderIdx].srv.RaftStatus()
+		if oldSt.Role != raft.RoleFollower {
+			return false, fmt.Sprintf("old role=%s term=%d", oldSt.Role, oldSt.Term)
+		}
+		if oldSt.Term != targetTerm || oldSt.AppliedIndex < targetApplied || oldSt.SnapshotIndex == 0 {
+			return false, fmt.Sprintf("old(term=%d,applied=%d,snap=%d) want(term=%d,applied>=%d,snap>0)",
+				oldSt.Term, oldSt.AppliedIndex, oldSt.SnapshotIndex, targetTerm, targetApplied)
+		}
+		leaderSt := masters[newLeaderIdx].srv.RaftStatus()
+		for _, p := range leaderSt.Peers {
+			if p.ID == oldLeaderID {
+				return p.Healthy && p.MatchIndex >= targetApplied,
+					fmt.Sprintf("peer healthy=%v match=%d want>=%d", p.Healthy, p.MatchIndex, targetApplied)
+			}
+		}
+		return false, "old leader not found in peer status"
+	})
+
+	// 直连旧 Leader 发起写请求必须返回 FailedPrecondition 并携带新 Leader 地址提示。
+	oldTLSOpt, err := tlsx.NewGRPCDialOption(*cliTLS, oldLeaderAddr)
+	if err != nil {
+		t.Fatalf("build old leader tls dial opt: %v", err)
+	}
+	oldConn, err := apiv1.Dial(context.Background(), oldLeaderAddr, oldTLSOpt)
+	if err != nil {
+		t.Fatalf("dial old leader: %v", err)
+	}
+	defer oldConn.Close()
+	var hdr, trl metadata.MD
+	_, directErr := apiv1.NewControlPlaneServiceClient(oldConn).CreateContainer(
+		context.Background(),
+		&apiv1.CreateContainerReq{
+			IdempotencyKey: "chaos-ha-direct-old",
+			Spec: domain.ContainerSpec{
+				Image:     "busybox",
+				Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 64},
+			},
+		},
+		grpc.Header(&hdr),
+		grpc.Trailer(&trl),
+	)
+	hintAddr, _, ok := apiv1.ExtractLeaderHint(hdr, trl)
+	if status.Code(directErr) != codes.FailedPrecondition || !ok || hintAddr != newLeaderAddr {
+		t.Fatalf("expected FailedPrecondition with leader hint %s from rejoined follower, got err=%v hint=%q ok=%v",
+			newLeaderAddr, directErr, hintAddr, ok)
+	}
+
+	// 最终清理稳定容器。
+	if err := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, e := c.DeleteContainer(ctx, &apiv1.DeleteContainerReq{ID: cid1}, opts...)
+		return e
+	}); err != nil {
+		t.Fatalf("cleanup DeleteContainer ha-stable: %v", err)
+	}
+}
+
+// TestChaosPhase4PreVotePartition 通过每节点独立的本地 TCP 分区代理隔离 1 个 Follower 的入站流量，
+// 使该 Follower 反复触发选举超时并向健康多数派发送出站 PreVote 请求；
+// 验证健康多数派拒绝提升任期（Term 与 Leader 稳定）、运行容器零干扰、多数派持续可写，且分区愈合后自动追平。
+func TestChaosPhase4PreVotePartition(t *testing.T) {
+	masterIDs := []string{"pv-1", "pv-2", "pv-3"}
+	listeners := make([]net.Listener, 3)
+	proxies := make([]*partitionProxy, 3)
+	proxyAddrs := make([]string, 3)
+	peers := make([]raft.Peer, 3)
+	for i, id := range masterIDs {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen %s: %v", id, err)
+		}
+		listeners[i] = lis
+		proxies[i] = newPartitionProxy(t, lis.Addr().String())
+		proxyAddrs[i] = proxies[i].Addr()
+		peers[i] = raft.Peer{ID: id, Address: proxyAddrs[i]}
+	}
+
+	masters := make([]*masterHandle, 3)
+	for i, id := range masterIDs {
+		masters[i] = startRaftClusterNode(t, listeners[i], controlplane.Config{
+			ListenAddr:            proxyAddrs[i],
+			DataDir:               t.TempDir(),
+			Strategy:              domain.StrategyBinPack,
+			HeartbeatInterval:     150 * time.Millisecond,
+			LeaseTTL:              1500 * time.Millisecond,
+			ReconcileInterval:     150 * time.Millisecond,
+			NodeID:                id,
+			Peers:                 peers,
+			SnapshotThreshold:     64,
+			RaftElectionTimeout:   400 * time.Millisecond,
+			RaftHeartbeatInterval: 60 * time.Millisecond,
+		})
+	}
+
+	leaderIdx, leaderSt := waitForRaftLeader(t, 15*time.Second, masters, "")
+	stableLeaderID := leaderSt.NodeID
+	stableTerm := leaderSt.Term
+	isolatedIdx := (leaderIdx + 1) % 3
+	otherHealthyIdx := (leaderIdx + 2) % 3
+	isolatedID := masterIDs[isolatedIdx]
+
+	// 接入 1 个 ProcDriver 节点并运行受保护容器。
+	drv, err := proc.NewDriver(t.TempDir(), runtime.NewPortAllocator(26700, 26899, true))
+	if err != nil {
+		t.Fatalf("init proc driver: %v", err)
+	}
+	startAgent(t, agent.Config{
+		NodeID:         "pv-agent-1",
+		MasterAddrs:    proxyAddrs,
+		ListenAddr:     "127.0.0.1:0",
+		Capacity:       domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 4096},
+		PortRangeStart: 26700,
+		PortRangeEnd:   26899,
+	}, drv)
+
+	pool, err := apiv1.NewLeaderPool(proxyAddrs, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewLeaderPool: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	waitUntil(t, 12*time.Second, "pv-agent-1 ready", func() (bool, string) {
+		var resp *apiv1.ListNodesResp
+		callErr := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = c.ListNodes(ctx, &apiv1.ListNodesReq{}, opts...)
+			return e
+		})
+		if callErr != nil {
+			return false, callErr.Error()
+		}
+		return len(resp.Nodes) == 1 && resp.Nodes[0].Connectivity == domain.NodeReady, fmt.Sprintf("nodes=%+v", resp.Nodes)
+	})
+
+	var created *apiv1.CreateContainerResp
+	if err := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var e error
+		created, e = c.CreateContainer(ctx, &apiv1.CreateContainerReq{
+			IdempotencyKey: "pv-workload-1",
+			Name:           "pv-workload",
+			Spec: domain.ContainerSpec{
+				Image:         "busybox",
+				Command:       []string{"/bin/sh", "-c", "echo pv-alive; sleep 60"},
+				Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 512},
+				RestartPolicy: domain.RestartAlways,
+			},
+		}, opts...)
+		return e
+	}); err != nil {
+		t.Fatalf("CreateContainer pv-workload: %v", err)
+	}
+	cid := created.Container.ID
+
+	var origPID int
+	var origEpoch uint64
+	waitUntil(t, 10*time.Second, "pv-workload running", func() (bool, string) {
+		var resp *apiv1.ContainerResp
+		callErr := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = c.GetContainer(ctx, &apiv1.GetContainerReq{ID: cid}, opts...)
+			return e
+		})
+		if callErr != nil {
+			return false, callErr.Error()
+		}
+		if resp.Container.ActualState == domain.ActualRunning && resp.Container.Pid > 0 {
+			origPID = resp.Container.Pid
+			origEpoch = resp.Container.PlacementEpoch
+			return true, ""
+		}
+		return false, string(resp.Container.ActualState)
+	})
+
+	// 切断孤立 Follower 的入站代理（模拟非对称分区：其出站 PreVote 可真实抵达多数派）。
+	proxies[isolatedIdx].Cut()
+
+	// 持续观察 2s（>= 5x RaftElectionTimeout=400ms），验证 PreVote 有效阻止任期抖动与切主。
+	time.Sleep(2 * time.Second)
+	for _, idx := range []int{leaderIdx, otherHealthyIdx} {
+		st := masters[idx].srv.RaftStatus()
+		if st.Term != stableTerm || st.LeaderID != stableLeaderID {
+			t.Fatalf("healthy node %s term/leader drifted during PreVote partition: got(term=%d,leader=%s) want(term=%d,leader=%s)",
+				st.NodeID, st.Term, st.LeaderID, stableTerm, stableLeaderID)
+		}
+	}
+	if isoSt := masters[isolatedIdx].srv.RaftStatus(); isoSt.Term != stableTerm {
+		t.Fatalf("isolated follower %s bumped term despite PreVote: got=%d want=%d", isolatedID, isoSt.Term, stableTerm)
+	}
+
+	// 验证运行中容器完全不受影响且多数派仍可接受写请求。
+	var probeResp *apiv1.CreateContainerResp
+	if err := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var e error
+		probeResp, e = c.CreateContainer(ctx, &apiv1.CreateContainerReq{
+			IdempotencyKey: "pv-write-during-partition",
+			Name:           "pv-probe",
+			Spec: domain.ContainerSpec{
+				Image:         "busybox",
+				Command:       []string{"/bin/sh", "-c", "sleep 30"},
+				Resources:     domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 64},
+				RestartPolicy: domain.RestartNever,
+			},
+		}, opts...)
+		return e
+	}); err != nil {
+		t.Fatalf("majority write during partition failed: %v", err)
+	}
+	probeID := probeResp.Container.ID
+	if err := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, e := c.DeleteContainer(ctx, &apiv1.DeleteContainerReq{ID: probeID}, opts...)
+		return e
+	}); err != nil {
+		t.Fatalf("delete pv-probe during partition failed: %v", err)
+	}
+
+	var checkResp *apiv1.ContainerResp
+	if err := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var e error
+		checkResp, e = c.GetContainer(ctx, &apiv1.GetContainerReq{ID: cid}, opts...)
+		return e
+	}); err != nil {
+		t.Fatalf("GetContainer pv-workload: %v", err)
+	}
+	if checkResp.Container.ActualState != domain.ActualRunning ||
+		checkResp.Container.PlacementEpoch != origEpoch ||
+		checkResp.Container.RestartCount != 0 ||
+		checkResp.Container.Pid != origPID {
+		t.Fatalf("pv-workload disturbed during PreVote partition: %+v", checkResp.Container)
+	}
+	if err := syscall.Kill(origPID, 0); err != nil {
+		t.Fatalf("pv-workload OS pid %d died during PreVote partition: %v", origPID, err)
+	}
+
+	// 恢复分区并验证孤立 Follower 以原稳定任期无损追平。
+	targetApplied := masters[leaderIdx].srv.RaftStatus().AppliedIndex
+	proxies[isolatedIdx].Heal()
+	waitUntil(t, 12*time.Second, "isolated follower healed and caught up", func() (bool, string) {
+		isoSt := masters[isolatedIdx].srv.RaftStatus()
+		if isoSt.Term != stableTerm || isoSt.Role != raft.RoleFollower || isoSt.AppliedIndex < targetApplied {
+			return false, fmt.Sprintf("iso(role=%s,term=%d,applied=%d) want(Follower,term=%d,applied>=%d)",
+				isoSt.Role, isoSt.Term, isoSt.AppliedIndex, stableTerm, targetApplied)
+		}
+		for _, p := range masters[leaderIdx].srv.RaftStatus().Peers {
+			if p.ID == isolatedID {
+				return p.Healthy && p.MatchIndex >= targetApplied,
+					fmt.Sprintf("peer healthy=%v match=%d want>=%d", p.Healthy, p.MatchIndex, targetApplied)
+			}
+		}
+		return false, "isolated peer missing"
+	})
+
+	_ = pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, e := c.DeleteContainer(ctx, &apiv1.DeleteContainerReq{ID: cid}, opts...)
+		return e
+	})
 }

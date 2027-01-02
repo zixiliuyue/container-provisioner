@@ -1,4 +1,4 @@
-.PHONY: test test-race vet build build-testworkload build-linux-e2e test-linux-priv demo-cluster clean
+.PHONY: test test-race vet build build-testworkload build-linux-e2e test-linux-priv demo-cluster demo-cluster-ha clean
 
 # 默认输出到项目根目录下已忽略的 ./bin，避免污染系统临时目录；可通过 BIN_DIR=... 覆盖。
 BIN_DIR ?= ./bin
@@ -46,6 +46,25 @@ demo-cluster: build
 	@echo "   $(BIN_DIR)/railctl -master 127.0.0.1:9090 create -image busybox -cmd \"/bin/sh -c 'echo hello; sleep 30'\" -cpu 500 -mem 256 -disk 512 -port 8080 -restart Always -selector driver=proc -name demo-app"
 	@echo "   $(BIN_DIR)/railctl -master 127.0.0.1:9090 list"
 	@echo "   $(BIN_DIR)/railctl -master 127.0.0.1:9090 logs <container-id> -tail 20"
+
+# 仅打印 3 节点 Raft HA + 全链路 mTLS 集群演示命令，避免遗留后台进程与临时证书。
+demo-cluster-ha: build
+	@echo "=== Binaries built in $(BIN_DIR) ==="
+	@echo "1) Prepare CA and role certificates (OU=master / OU=agent / OU=cli; SANs include 127.0.0.1,localhost):"
+	@echo "   CERT_DIR=/tmp/rail-pki   # ca.crt, master-{1,2,3}.{crt,key}, agent-{1,2}.{crt,key}, cli.{crt,key}"
+	@echo "2) Start 3 Raft rail-master nodes (add -tls-ca/-tls-cert/-tls-key to enable gRPC/Raft mTLS, and -http-tls-* for HTTPS Web UI):"
+	@echo "   PEERS=master-1=127.0.0.1:9091,master-2=127.0.0.1:9092,master-3=127.0.0.1:9093"
+	@echo "   $(BIN_DIR)/rail-master -node-id master-1 -peers \$$PEERS -listen 127.0.0.1:9091 -http-listen 127.0.0.1:8081 -data-dir /tmp/rail-m1 -tls-ca \$$CERT_DIR/ca.crt -tls-cert \$$CERT_DIR/master-1.crt -tls-key \$$CERT_DIR/master-1.key -http-tls-cert \$$CERT_DIR/master-1.crt -http-tls-key \$$CERT_DIR/master-1.key -http-tls-client-ca \$$CERT_DIR/ca.crt"
+	@echo "   $(BIN_DIR)/rail-master -node-id master-2 -peers \$$PEERS -listen 127.0.0.1:9092 -http-listen 127.0.0.1:8082 -data-dir /tmp/rail-m2 -tls-ca \$$CERT_DIR/ca.crt -tls-cert \$$CERT_DIR/master-2.crt -tls-key \$$CERT_DIR/master-2.key -http-tls-cert \$$CERT_DIR/master-2.crt -http-tls-key \$$CERT_DIR/master-2.key -http-tls-client-ca \$$CERT_DIR/ca.crt"
+	@echo "   $(BIN_DIR)/rail-master -node-id master-3 -peers \$$PEERS -listen 127.0.0.1:9093 -http-listen 127.0.0.1:8083 -data-dir /tmp/rail-m3 -tls-ca \$$CERT_DIR/ca.crt -tls-cert \$$CERT_DIR/master-3.crt -tls-key \$$CERT_DIR/master-3.key -http-tls-cert \$$CERT_DIR/master-3.crt -http-tls-key \$$CERT_DIR/master-3.key -http-tls-client-ca \$$CERT_DIR/ca.crt"
+	@echo "3) Start multi-master mTLS Agents:"
+	@echo "   MASTERS=127.0.0.1:9091,127.0.0.1:9092,127.0.0.1:9093"
+	@echo "   $(BIN_DIR)/rail-agent -node-id agent-1 -master \$$MASTERS -driver proc -port-start 20000 -port-end 20999 -tls-ca \$$CERT_DIR/ca.crt -tls-cert \$$CERT_DIR/agent-1.crt -tls-key \$$CERT_DIR/agent-1.key"
+	@echo "   $(BIN_DIR)/rail-agent -node-id agent-2 -master \$$MASTERS -driver sim  -port-start 21000 -port-end 21999 -tls-ca \$$CERT_DIR/ca.crt -tls-cert \$$CERT_DIR/agent-2.crt -tls-key \$$CERT_DIR/agent-2.key"
+	@echo "4) Query cluster status & manage workloads via multi-master railctl:"
+	@echo "   $(BIN_DIR)/railctl -master \$$MASTERS -tls-ca \$$CERT_DIR/ca.crt -tls-cert \$$CERT_DIR/cli.crt -tls-key \$$CERT_DIR/cli.key cluster -output table"
+	@echo "   $(BIN_DIR)/railctl -master \$$MASTERS -tls-ca \$$CERT_DIR/ca.crt -tls-cert \$$CERT_DIR/cli.crt -tls-key \$$CERT_DIR/cli.key create -image busybox -cmd \"/bin/sh -c 'echo ha-ok; sleep 60'\" -name ha-app"
+	@echo "   $(BIN_DIR)/railctl -master \$$MASTERS -tls-ca \$$CERT_DIR/ca.crt -tls-cert \$$CERT_DIR/cli.crt -tls-key \$$CERT_DIR/cli.key events -follow"
 
 clean:
 	rm -rf $(BIN_DIR)

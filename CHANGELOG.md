@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-02
+
+### Added
+- Pure-Go Raft consensus engine (`internal/raft`) supporting `PreVote`, `CheckQuorum`, current-term NoOp barrier, `ReadIndex` linearizable reads, CRC32 framed Raft WAL, conflict-term backtracking, and chunked `InstallSnapshot` transfer.
+- `store.StateEngine` extraction, unified `store.Backend` interface, and `store.RaftStore` replicated state machine (`internal/store/engine.go`, `internal/store/raft_store.go`).
+- Control Plane HA integration (`internal/controlplane`): leader-gated mutations & reads with `x-rail-leader-addr` / `x-rail-leader-id` trailer hints, `GetClusterStatus` RPC, election lease grace window (protecting live workloads during leader transitions), and gRPC mTLS role/NodeID authorization (`RaftService` -> `master`, `AgentControlService` -> `agent`/`master` with CN/SAN binding, `ControlPlaneService` -> `cli`/`master`).
+- Zero-dependency mTLS toolkit (`internal/tlsx`): fail-closed `Config.Validate()`, TLS 1.2+ server/client builders, `NewHTTPServerTLSConfig`, `NewAuthInterceptors`, and `GenerateTestPKI`.
+- Multi-master automatic failover `api/v1.LeaderPool` (with `retryOnUnavailable` idempotency guard and `ParseMasterAddrs`) integrated into `rail-agent` (plus `NodeAgentService` mTLS requiring `master` OU) and `railctl`.
+- `rail-master` Raft & mTLS flags: `-node-id`, `-peers`, `-raft-snapshot-threshold`, `-raft-heartbeat-interval`, `-raft-election-timeout`, `-tls-ca`, `-tls-cert`, `-tls-key`, `-tls-server-name`, `-tls-agent-server-name`, `-http-tls-cert`, `-http-tls-key`, and `-http-tls-client-ca`.
+- `rail-agent` multi-master `-master` list and `-tls-ca` / `-tls-cert` / `-tls-key` / `-tls-server-name` mTLS support.
+- `railctl` Phase 4 enhancements: comma-separated `-master` failover pool, `-tls-ca`/`-tls-cert`/`-tls-key`/`-tls-server-name` fail-closed flags, `cluster -output table|json`, automatic per-invocation UUIDv4 in `create` when `-idempotency-key` is omitted, seamless `events -follow` reconnect with `SinceSeq=lastSeq`, and explicit `exec` disconnect notice on leader loss without silent command replay.
+- Web UI & Prometheus Raft observability (`internal/webui`): `raft` summary in `/api/v1/overview`, `rail_raft_role`/`rail_raft_term`/`rail_raft_commit_index`/`rail_raft_applied_index` in `/metrics`, HTTP `409 Conflict` JSON with `leader_id`/`leader_addr` on Follower log requests, and `RequireClientCertOU` middleware (`cli`/`master` OU; valid CA `agent` certs receive `403 Forbidden`).
+- Phase 4 chaos tests (`TestChaosPhase4MultiMasterMTLSAndLeaderFailover`, `TestChaosPhase4PreVotePartition`) and `make demo-cluster-ha`.
+
 ## [0.3.0] - 2027-01-01
 
 ### Added

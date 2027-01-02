@@ -29,7 +29,6 @@ By decoupling these layers strictly behind a single [`RuntimeDriver`](../interna
 - **Zero-CLI Native Linux Isolation**: Direct Linux syscalls (`unshare`/clone flags, `pivot_root`, `waitid`), `sysfs` cgroup v1/v2 control, and `github.com/vishvananda/netlink v1.3.0` (`rail0` bridge, IPAM, `veth` pairs, user-space TCP port proxy).
 
 ### Explicit Non-Goals
-- Multi-master consensus (Raft/Paxos) — focused on deterministic single-master WAL persistence behind a clean `Store` boundary.
 - Remote OCI Registry auth/pull protocol — images in Phase 2 accept local rootfs directories or `.tar` / `.tar.gz` archives.
 - Shelling out to `docker`, `containerd`, `runc`, `ip`, or `iptables` CLIs.
 
@@ -190,4 +189,31 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
   - `GET /api/v1/overview`: cluster KPIs, nodes, containers, live stats, recent events, and `latest_seq`.
   - `GET /api/v1/events`: event filtering + SSE `?follow=1` (subscribes before writing headers and replays safely).
   - `GET /api/v1/containers/{id}/logs`: log tail JSON or SSE `?follow=1` (headers deferred until first line/EOF so errors return proper 404/409/503 status codes).
-  - `GET /metrics`: Prometheus text v0.0.4 exposition (`rail_nodes_total`, `rail_node_{cpu,memory,disk}_{capacity,allocated}_*`, `rail_containers_total`, `rail_container_cpu_percent`, `rail_container_memory_bytes`, `rail_container_restarts_total`, `rail_events_total`).
+  - `GET /metrics`: Prometheus text v0.0.4 exposition (`rail_nodes_total`, `rail_node_{cpu,memory,disk}_{capacity,allocated}_*`, `rail_containers_total`, `rail_container_cpu_percent`, `rail_container_memory_bytes`, `rail_container_restarts_total`, `rail_events_total`, `rail_raft_role`, `rail_raft_term`, `rail_raft_commit_index`, `rail_raft_applied_index`).
+
+---
+
+## 9. Phase 4 Multi-Master Raft HA & Full-Link mTLS
+
+### 9.1 Raft Consensus & Replicated Store (`internal/raft`, `internal/store`)
+- `store.StateEngine` encapsulates the deterministic in-memory state machine and snapshot/command codec shared between standalone `Store` (`state.wal` + `state.snap`) and HA `RaftStore` behind the unified `store.Backend` interface.
+- `internal/raft` implements single-group Raft purely in Go over gRPC (`RaftService`: `RequestVote`, `AppendEntries`, `InstallSnapshot`):
+  - `PreVote` prevents partitioned followers from bumping cluster term.
+  - `CheckQuorum` steps down isolated leaders when majority contact lapses.
+  - Current-term `NoOp` activation barrier & `ReadIndex` heartbeat quorum guarantee linearizable leadership reads/writes.
+  - CRC32-framed Raft WAL, conflict-term backtracking, and chunked `InstallSnapshot` transfer keep lagging or restarted followers caught up cleanly.
+
+### 9.2 Leader Election Grace Window & Client Failover (`internal/controlplane`, `api/v1`)
+- Non-leader nodes return `codes.FailedPrecondition` with `x-rail-leader-addr` / `x-rail-leader-id` gRPC trailers when a leader is known (or `codes.Unavailable` during election gaps).
+- Upon election, the new leader holds an election lease grace window (`LeaseTTL`) before marking previously `Ready` nodes `Unreachable`, protecting live containers from spurious rescheduling/restarts across leader failover.
+- `api/v1.LeaderPool` caches connections, tracks preferred leader hints, validates optional `tlsx.Config` fail-closed, and guards retries via `retryOnUnavailable` (`Unavailable`/`DeadlineExceeded` are only retried when explicitly idempotent).
+- `rail-agent` uses `LeaderPool` with comma-separated `-master` addresses; `railctl` generates a single per-invocation UUIDv4 in `create` when `-idempotency-key` is omitted, reconnects `events -follow` seamlessly with `SinceSeq=lastSeq`, exposes `cluster -output table|json`, and surfaces explicit disconnect notices on `exec` leader loss without silently replaying commands.
+
+### 9.3 Zero-Dependency mTLS & Role/NodeID Authorization (`internal/tlsx`)
+- `tlsx.Config` enforces fail-closed validation (TLS 1.2+, paired cert/key, CA required when `RequireClientCert` or `AllowedClientOUs` is set, no bare `ServerName` fallback to system roots).
+- Control Plane gRPC interceptors bind verified leaf certificate OUs and identities per service prefix:
+  - `/provisioner.v1.RaftService/` -> `OU=master` only.
+  - `/provisioner.v1.AgentControlService/` -> `OU=agent` (with CN/SAN NodeID matching) or `OU=master`.
+  - `/provisioner.v1.ControlPlaneService/` -> `OU=cli` or `OU=master`.
+- Agent `NodeAgentService` mTLS restricts callers to `OU=master`.
+- Web UI optional HTTPS/mTLS (`-http-tls-cert`, `-http-tls-key`, `-http-tls-client-ca`) serves `409 Conflict` JSON with `leader_id`/`leader_addr` on Follower log requests, exposes Raft state in `/api/v1/overview` and `/metrics`, and restricts client certificates to `cli`/`master` OUs via `RequireClientCertOU` (valid CA `agent` certs receive HTTP `403 Forbidden`).

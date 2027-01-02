@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -20,9 +21,12 @@ import (
 
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -30,6 +34,9 @@ const (
 	defaultRPCTimeout         = 10 * time.Second
 	defaultFollowEventsReplay = 20
 	execStdinBufSize          = 32 * 1024
+	followBaseBackoff         = 50 * time.Millisecond
+	followMaxBackoff          = 500 * time.Millisecond
+	maxFollowIdleRetries      = 20
 )
 
 // exitError 将远端容器 exec 的非零退出码透传至 main() 统一调用 os.Exit，
@@ -72,15 +79,28 @@ func main() {
 	}
 }
 
-// clientDialer 封装按需延迟拨号控制面的回调函数，返回 gRPC 客户端与连接关闭函数。
-// 将拨号延后到子命令分发、flag 解析和本地参数校验均通过之后执行，
-// 避免在控制面不可达时因 typo、-h 帮助查询或缺参/错参白白阻塞 5s 拨号超时。
-type clientDialer func() (apiv1.ControlPlaneServiceClient, func(), error)
+// poolDialer 封装按需延迟构造多主 LeaderPool 的闭包（仅校验地址与 TLS 参数，不立即建立连接）。
+// 将其延后到子命令分发、flag 解析和本地参数校验均通过之后执行，
+// 避免 typo、-h 帮助查询或缺参/错参触发无效 TLS 文件读取或远程拨号。
+type poolDialer func() (*apiv1.LeaderPool, error)
+
+// nonRetryableStreamErr 用于在日志流已经向 stdout 输出内容后中断 LeaderPool 重试，
+// 防止重连回放导致终端出现重复日志行；因未实现 GRPCStatus，LeaderPool 会将其视为不可重试错误立即透传。
+type nonRetryableStreamErr struct {
+	err error
+}
+
+func (e nonRetryableStreamErr) Error() string { return e.err.Error() }
+func (e nonRetryableStreamErr) Unwrap() error { return e.err }
 
 func run(args []string, stdout, stderr io.Writer) error {
 	root := flag.NewFlagSet("railctl", flag.ContinueOnError)
 	root.SetOutput(stderr)
-	masterAddr := root.String("master", defaultMasterAddr, "控制面 rail-master gRPC 地址")
+	masterAddr := root.String("master", defaultMasterAddr, "控制面 rail-master gRPC 地址（支持逗号分隔多节点列表）")
+	tlsCA := root.String("tls-ca", "", "mTLS 根 CA 证书文件路径")
+	tlsCert := root.String("tls-cert", "", "客户端 mTLS 证书文件路径")
+	tlsKey := root.String("tls-key", "", "客户端 mTLS 私钥文件路径")
+	tlsServerName := root.String("tls-server-name", "", "可选覆盖控制面证书 SAN 校验名")
 	if err := root.Parse(args); err != nil {
 		return err
 	}
@@ -95,69 +115,115 @@ func run(args []string, stdout, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// 延迟构造拨号闭包：先让各子命令完成 flag 解析与参数合法性检查，
-	// 仅在真正准备发起 RPC 请求时才建立 gRPC 连接。
-	dial := func() (apiv1.ControlPlaneServiceClient, func(), error) {
-		dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer dialCancel()
-		cc, err := apiv1.Dial(dialCtx, *masterAddr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
+	// 延迟解析多主地址与 TLS 配置并构造 LeaderPool：保证先完成子命令本地参数与 -h 校验，
+	// 同时保证半配置/非法 TLS 参数在任何拨号动作前 fail-closed 报错。
+	buildPool := func() (*apiv1.LeaderPool, error) {
+		addrs, err := apiv1.ParseMasterAddrs(*masterAddr)
 		if err != nil {
-			return nil, nil, fmt.Errorf("dial master %s: %w", *masterAddr, err)
+			return nil, fmt.Errorf("invalid -master: %w", err)
 		}
-		return apiv1.NewControlPlaneServiceClient(cc), func() { _ = cc.Close() }, nil
+		tlsCfg, err := buildClientTLSConfig(*tlsCA, *tlsCert, *tlsKey, *tlsServerName)
+		if err != nil {
+			return nil, err
+		}
+		return apiv1.NewLeaderPool(addrs, tlsCfg, nil, nil)
+	}
+	buildSinglePool := func(targetAddr string) (*apiv1.LeaderPool, error) {
+		tlsCfg, err := buildClientTLSConfig(*tlsCA, *tlsCert, *tlsKey, *tlsServerName)
+		if err != nil {
+			return nil, err
+		}
+		return apiv1.NewLeaderPool([]string{targetAddr}, tlsCfg, nil, nil)
 	}
 
 	switch sub {
 	case "create":
-		return cmdCreate(ctx, dial, subArgs, stdout, stderr)
+		return cmdCreate(ctx, buildPool, subArgs, stdout, stderr)
 	case "get":
-		return cmdGet(ctx, dial, subArgs, stdout, stderr)
+		return cmdGet(ctx, buildPool, subArgs, stdout, stderr)
 	case "list":
-		return cmdList(ctx, dial, subArgs, stdout, stderr)
+		return cmdList(ctx, buildPool, subArgs, stdout, stderr)
 	case "stop":
-		return cmdStop(ctx, dial, subArgs, stdout, stderr)
+		return cmdStop(ctx, buildPool, subArgs, stdout, stderr)
 	case "start":
-		return cmdStart(ctx, dial, subArgs, stdout, stderr)
+		return cmdStart(ctx, buildPool, subArgs, stdout, stderr)
 	case "delete":
-		return cmdDelete(ctx, dial, subArgs, stdout, stderr)
+		return cmdDelete(ctx, buildPool, subArgs, stdout, stderr)
 	case "logs":
-		return cmdLogs(ctx, dial, subArgs, stdout, stderr)
+		return cmdLogs(ctx, buildPool, subArgs, stdout, stderr)
 	case "nodes":
-		return cmdNodes(ctx, dial, subArgs, stdout, stderr)
+		return cmdNodes(ctx, buildPool, subArgs, stdout, stderr)
 	case "drain":
-		return cmdDrain(ctx, dial, subArgs, stdout, stderr)
+		return cmdDrain(ctx, buildPool, subArgs, stdout, stderr)
 	case "uncordon":
-		return cmdUncordon(ctx, dial, subArgs, stdout, stderr)
+		return cmdUncordon(ctx, buildPool, subArgs, stdout, stderr)
 	case "events":
-		return cmdEvents(ctx, dial, subArgs, stdout, stderr)
+		return cmdEvents(ctx, buildPool, subArgs, stdout, stderr)
 	case "exec":
-		return cmdExec(ctx, dial, subArgs, os.Stdin, stdout, stderr)
+		return cmdExec(ctx, buildPool, buildSinglePool, subArgs, os.Stdin, stdout, stderr)
 	case "top":
-		return cmdTop(ctx, dial, subArgs, stdout, stderr)
+		return cmdTop(ctx, buildPool, subArgs, stdout, stderr)
+	case "cluster":
+		return cmdCluster(ctx, buildPool, subArgs, stdout, stderr)
 	default:
 		printUsage(stderr)
 		return fmt.Errorf("unknown subcommand %q", sub)
 	}
 }
 
-// withControlPlaneClient 在本地校验通过后执行延迟拨号，并在回调返回后释放 gRPC 连接。
-func withControlPlaneClient(dial clientDialer, fn func(apiv1.ControlPlaneServiceClient) error) error {
-	client, cleanup, err := dial()
+// buildClientTLSConfig 对 CLI TLS 参数执行 fail-closed 校验：
+// 全空时返回 nil（明文模式）；一旦传入任一 -tls-* 标志，则必须齐备 CA、证书与私钥并通过 PEM 校验。
+func buildClientTLSConfig(caFile, certFile, keyFile, serverName string) (*tlsx.Config, error) {
+	caFile = strings.TrimSpace(caFile)
+	certFile = strings.TrimSpace(certFile)
+	keyFile = strings.TrimSpace(keyFile)
+	serverName = strings.TrimSpace(serverName)
+	if caFile == "" && certFile == "" && keyFile == "" && serverName == "" {
+		return nil, nil
+	}
+	if caFile == "" || certFile == "" || keyFile == "" {
+		return nil, errors.New("TLS enabled: -tls-ca, -tls-cert and -tls-key must all be provided")
+	}
+	cfg := &tlsx.Config{
+		CAFile:     caFile,
+		CertFile:   certFile,
+		KeyFile:    keyFile,
+		ServerName: serverName,
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid tls config: %w", err)
+	}
+	return cfg, nil
+}
+
+// withControlPlanePool 在本地校验通过后延迟构造 LeaderPool，并在回调结束时关闭缓存连接。
+func withControlPlanePool(dial poolDialer, fn func(*apiv1.LeaderPool) error) error {
+	pool, err := dial()
 	if err != nil {
 		return err
 	}
-	if cleanup != nil {
-		defer cleanup()
-	}
-	return fn(client)
+	defer func() { _ = pool.Close() }()
+	return fn(pool)
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "用法: railctl [-master host:port] <subcommand> [flags/args]")
-	fmt.Fprintln(w, "子命令: create, get, list, stop, start, delete, logs, nodes, drain, uncordon, events, exec, top")
+	fmt.Fprintln(w, "用法: railctl [-master host1:port,host2:port] [-tls-ca ca -tls-cert cert -tls-key key] <subcommand> [flags/args]")
+	fmt.Fprintln(w, "子命令: create, get, list, stop, start, delete, logs, nodes, drain, uncordon, events, exec, top, cluster")
 }
 
-func cmdCreate(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+// newUUIDv4 使用加密安全随机源生成 RFC 4122 v4 UUID，作为 create 未指定 -idempotency-key 时的单次调用幂等键。
+func newUUIDv4() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate idempotency key: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func cmdCreate(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	image := fs.String("image", "", "镜像名称（必填）")
@@ -247,33 +313,47 @@ func cmdCreate(ctx context.Context, dial clientDialer, args []string, stdout, st
 		resolvedMaxRestarts = 0
 	}
 
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
+		// 未显式传 -idempotency-key 时，单次 create 调用自动生成唯一 UUIDv4，
+		// 并在 LeaderPool 的 NotLeader 重定向与 Unavailable 故障重试间复用同一幂等键以杜绝重复创建。
+		resolvedKey := strings.TrimSpace(*idempotencyKey)
+		if resolvedKey == "" {
+			var genErr error
+			resolvedKey, genErr = newUUIDv4()
+			if genErr != nil {
+				return genErr
+			}
+		}
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := client.CreateContainer(rpcCtx, &apiv1.CreateContainerReq{
-			IdempotencyKey: *idempotencyKey,
-			Name:           *name,
-			FailFast:       *failFast,
-			Spec: domain.ContainerSpec{
-				Image:          *image,
-				Command:        cmdSlice,
-				Resources:      domain.ResourceSpec{CPUMillis: *cpu, MemoryMB: *mem, DiskMB: *disk},
-				Ports:          ports,
-				NodeSelector:   selector,
-				RestartPolicy:  policy,
-				MaxRestarts:    resolvedMaxRestarts,
-				LivenessProbe:  livenessProbe,
-				ReadinessProbe: readinessProbe,
-			},
-		})
-		if err != nil {
+		var resp *apiv1.CreateContainerResp
+		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = client.CreateContainer(callCtx, &apiv1.CreateContainerReq{
+				IdempotencyKey: resolvedKey,
+				Name:           *name,
+				FailFast:       *failFast,
+				Spec: domain.ContainerSpec{
+					Image:          *image,
+					Command:        cmdSlice,
+					Resources:      domain.ResourceSpec{CPUMillis: *cpu, MemoryMB: *mem, DiskMB: *disk},
+					Ports:          ports,
+					NodeSelector:   selector,
+					RestartPolicy:  policy,
+					MaxRestarts:    resolvedMaxRestarts,
+					LivenessProbe:  livenessProbe,
+					ReadinessProbe: readinessProbe,
+				},
+			}, opts...)
+			return e
+		}); err != nil {
 			return err
 		}
 		return printJSON(stdout, resp.Container)
 	})
 }
 
-func cmdGet(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+func cmdGet(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("get", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	output := fs.String("output", "json", "输出格式: json 或 table")
@@ -285,11 +365,15 @@ func cmdGet(ctx context.Context, dial clientDialer, args []string, stdout, stder
 	if err != nil {
 		return err
 	}
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := client.GetContainer(rpcCtx, &apiv1.GetContainerReq{ID: id})
-		if err != nil {
+		var resp *apiv1.ContainerResp
+		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = client.GetContainer(callCtx, &apiv1.GetContainerReq{ID: id}, opts...)
+			return e
+		}); err != nil {
 			return err
 		}
 		if format == "table" {
@@ -299,7 +383,7 @@ func cmdGet(ctx context.Context, dial clientDialer, args []string, stdout, stder
 	})
 }
 
-func cmdList(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+func cmdList(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	nodeID := fs.String("node", "", "按节点 ID 过滤")
@@ -314,15 +398,19 @@ func cmdList(ctx context.Context, dial clientDialer, args []string, stdout, stde
 		return err
 	}
 
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := client.ListContainers(rpcCtx, &apiv1.ListContainersReq{
-			NodeID:       *nodeID,
-			DesiredState: domain.DesiredState(*desired),
-			ActualState:  domain.ActualState(*actual),
-		})
-		if err != nil {
+		var resp *apiv1.ListContainersResp
+		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = client.ListContainers(callCtx, &apiv1.ListContainersReq{
+				NodeID:       *nodeID,
+				DesiredState: domain.DesiredState(*desired),
+				ActualState:  domain.ActualState(*actual),
+			}, opts...)
+			return e
+		}); err != nil {
 			return err
 		}
 		items := resp.Containers
@@ -336,7 +424,7 @@ func cmdList(ctx context.Context, dial clientDialer, args []string, stdout, stde
 	})
 }
 
-func cmdStop(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+func cmdStop(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	grace := fs.Int64("grace", 0, "优雅停止超时秒数（<=0 使用服务端默认值）")
@@ -345,50 +433,62 @@ func cmdStop(ctx context.Context, dial clientDialer, args []string, stdout, stde
 		return err
 	}
 
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := client.StopContainer(rpcCtx, &apiv1.StopContainerReq{ID: id, GracePeriodSec: *grace})
-		if err != nil {
+		var resp *apiv1.ContainerResp
+		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = client.StopContainer(callCtx, &apiv1.StopContainerReq{ID: id, GracePeriodSec: *grace}, opts...)
+			return e
+		}); err != nil {
 			return err
 		}
 		return printJSON(stdout, resp.Container)
 	})
 }
 
-func cmdStart(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+func cmdStart(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	id, err := parseSingleIDSubcommand("start", args, "usage: railctl start <container-id>", stderr)
 	if err != nil {
 		return err
 	}
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := client.StartContainer(rpcCtx, &apiv1.StartContainerReq{ID: id})
-		if err != nil {
+		var resp *apiv1.ContainerResp
+		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = client.StartContainer(callCtx, &apiv1.StartContainerReq{ID: id}, opts...)
+			return e
+		}); err != nil {
 			return err
 		}
 		return printJSON(stdout, resp.Container)
 	})
 }
 
-func cmdDelete(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+func cmdDelete(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	id, err := parseSingleIDSubcommand("delete", args, "usage: railctl delete <container-id>", stderr)
 	if err != nil {
 		return err
 	}
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := client.DeleteContainer(rpcCtx, &apiv1.DeleteContainerReq{ID: id})
-		if err != nil {
+		var resp *apiv1.ContainerResp
+		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = client.DeleteContainer(callCtx, &apiv1.DeleteContainerReq{ID: id}, opts...)
+			return e
+		}); err != nil {
 			return err
 		}
 		return printJSON(stdout, resp.Container)
 	})
 }
 
-func cmdLogs(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+func cmdLogs(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	follow := fs.Bool("f", false, "实时追尾日志")
@@ -398,7 +498,7 @@ func cmdLogs(ctx context.Context, dial clientDialer, args []string, stdout, stde
 		return err
 	}
 
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		// follow=true 时绑定可被 SIGINT/SIGTERM 取消的父上下文，避免人为超时截断实时日志流。
 		streamCtx := ctx
 		var cancel context.CancelFunc
@@ -407,42 +507,65 @@ func cmdLogs(ctx context.Context, dial clientDialer, args []string, stdout, stde
 			defer cancel()
 		}
 
-		stream, err := client.StreamContainerLogs(streamCtx, &apiv1.StreamLogsReq{
-			ContainerID: id,
-			Follow:      *follow,
-			Tail:        *tail,
-		})
-		if err != nil {
-			return err
-		}
-		for {
-			entry, recvErr := stream.Recv()
-			if errors.Is(recvErr, io.EOF) {
-				return nil
+		emitted := false
+		err := pool.Invoke(streamCtx, !*follow, func(callCtx context.Context, cc *grpc.ClientConn, setHeaderTrailer func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+			var hdr, trl metadata.MD
+			setHeaderTrailer(&hdr, &trl)
+			client := apiv1.NewControlPlaneServiceClient(cc)
+			stream, err := client.StreamContainerLogs(callCtx, &apiv1.StreamLogsReq{
+				ContainerID: id,
+				Follow:      *follow,
+				Tail:        *tail,
+			})
+			if err != nil {
+				return err
 			}
-			if recvErr != nil {
-				if ctx.Err() != nil {
+			for {
+				entry, recvErr := stream.Recv()
+				if errors.Is(recvErr, io.EOF) {
 					return nil
 				}
-				return recvErr
+				if recvErr != nil {
+					if ctx.Err() != nil {
+						return nil
+					}
+					if h, hErr := stream.Header(); hErr == nil {
+						hdr = h
+					}
+					trl = stream.Trailer()
+					if emitted {
+						return nonRetryableStreamErr{err: recvErr}
+					}
+					return recvErr
+				}
+				emitted = true
+				fmt.Fprintf(stdout, "[%s] [%s] %s\n", entry.Timestamp.Format(time.RFC3339), entry.Stream, entry.Line)
 			}
-			fmt.Fprintf(stdout, "[%s] [%s] %s\n", entry.Timestamp.Format(time.RFC3339), entry.Stream, entry.Line)
+		})
+		var nrErr nonRetryableStreamErr
+		if errors.As(err, &nrErr) {
+			return nrErr.err
 		}
+		return err
 	})
 }
 
-func cmdNodes(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+func cmdNodes(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("nodes", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := client.ListNodes(rpcCtx, &apiv1.ListNodesReq{})
-		if err != nil {
+		var resp *apiv1.ListNodesResp
+		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = client.ListNodes(callCtx, &apiv1.ListNodesReq{}, opts...)
+			return e
+		}); err != nil {
 			return err
 		}
 
@@ -465,7 +588,76 @@ func cmdNodes(ctx context.Context, dial clientDialer, args []string, stdout, std
 	})
 }
 
-func cmdDrain(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+func cmdCluster(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("cluster", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	output := fs.String("output", "table", "输出格式: table 或 json")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: railctl cluster [-output table|json]")
+	}
+	format, err := validateOutputFormat(*output)
+	if err != nil {
+		return err
+	}
+
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
+		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
+		defer cancel()
+		var resp *apiv1.ClusterStatusResp
+		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = client.GetClusterStatus(callCtx, &apiv1.ClusterStatusReq{}, opts...)
+			return e
+		}); err != nil {
+			return err
+		}
+		if format == "json" {
+			return printJSON(stdout, resp)
+		}
+		return renderClusterTable(stdout, resp)
+	})
+}
+
+func renderClusterTable(w io.Writer, st *apiv1.ClusterStatusResp) error {
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NODE_ID\tROLE\tTERM\tLEADER_ID\tLEADER_ADDR\tCOMMIT\tAPPLIED\tLAST_LOG\tSNAPSHOT")
+	leaderID := st.LeaderID
+	if leaderID == "" {
+		leaderID = "-"
+	}
+	leaderAddr := st.LeaderAddr
+	if leaderAddr == "" {
+		leaderAddr = "-"
+	}
+	fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%d\t%d\t%d\t%d\n",
+		st.NodeID, st.Role, st.Term, leaderID, leaderAddr,
+		st.CommitIndex, st.AppliedIndex, st.LastLogIndex, st.SnapshotIndex,
+	)
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if len(st.Peers) == 0 {
+		return nil
+	}
+	fmt.Fprintln(w)
+	pw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(pw, "PEER_ID\tADDRESS\tMATCH_INDEX\tNEXT_INDEX\tHEALTHY\tLAST_ACK")
+	for _, p := range st.Peers {
+		lastAck := "-"
+		if !p.LastAckAt.IsZero() {
+			lastAck = p.LastAckAt.Format(time.RFC3339)
+		}
+		fmt.Fprintf(pw, "%s\t%s\t%d\t%d\t%t\t%s\n",
+			p.ID, p.Address, p.MatchIndex, p.NextIndex, p.Healthy, lastAck,
+		)
+	}
+	return pw.Flush()
+}
+
+func cmdDrain(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("drain", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	evict := fs.Bool("evict", true, "是否立即驱逐节点上的运行容器并触发迁移重调度")
@@ -474,34 +666,42 @@ func cmdDrain(ctx context.Context, dial clientDialer, args []string, stdout, std
 		return err
 	}
 
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := client.DrainNode(rpcCtx, &apiv1.DrainNodeReq{NodeID: nodeID, Evict: *evict})
-		if err != nil {
+		var resp *apiv1.NodeResp
+		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = client.DrainNode(callCtx, &apiv1.DrainNodeReq{NodeID: nodeID, Evict: *evict}, opts...)
+			return e
+		}); err != nil {
 			return err
 		}
 		return printJSON(stdout, resp.Node)
 	})
 }
 
-func cmdUncordon(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+func cmdUncordon(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	nodeID, err := parseSingleIDSubcommand("uncordon", args, "usage: railctl uncordon <node-id>", stderr)
 	if err != nil {
 		return err
 	}
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := client.UncordonNode(rpcCtx, &apiv1.UncordonNodeReq{NodeID: nodeID})
-		if err != nil {
+		var resp *apiv1.NodeResp
+		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			resp, e = client.UncordonNode(callCtx, &apiv1.UncordonNodeReq{NodeID: nodeID}, opts...)
+			return e
+		}); err != nil {
 			return err
 		}
 		return printJSON(stdout, resp.Node)
 	})
 }
 
-func cmdEvents(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+func cmdEvents(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("events", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	resourceID := fs.String("resource-id", "", "按资源 ID（容器或节点）过滤")
@@ -543,12 +743,16 @@ func cmdEvents(ctx context.Context, dial clientDialer, args []string, stdout, st
 		Limit:        resolvedLimit,
 	}
 
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		if !*follow {
 			rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 			defer cancel()
-			resp, err := client.ListEvents(rpcCtx, req)
-			if err != nil {
+			var resp *apiv1.ListEventsResp
+			if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+				var e error
+				resp, e = client.ListEvents(callCtx, req, opts...)
+				return e
+			}); err != nil {
 				return err
 			}
 			for _, ev := range resp.Events {
@@ -557,25 +761,123 @@ func cmdEvents(ctx context.Context, dial clientDialer, args []string, stdout, st
 			return nil
 		}
 
-		// follow=true 绑定可由 SIGINT/SIGTERM 取消的父上下文，防止默认 RPC 超时截断实时事件流。
-		stream, err := client.StreamEvents(ctx, req)
-		if err != nil {
-			return err
-		}
-		for {
-			ev, recvErr := stream.Recv()
-			if errors.Is(recvErr, io.EOF) {
-				return nil
+		// follow=true 绑定可被 SIGINT/SIGTERM 取消的父上下文，并在 Leader 切换/失联后携 lastSeq 无缝续订。
+		return followEvents(ctx, pool, req, stdout, stderr)
+	})
+}
+
+// followEvents 驱动跨 Leader 故障转移的持续事件订阅：
+// 服务端 StreamEvents 对 SinceSeq > 0 严格按 Seq > SinceSeq 前向无缺口回放，
+// 因此每次断流重连均携带 SinceSeq = lastSeq 且清空 Limit，并叠加本地 ev.Seq <= lastSeq 防重守卫。
+func followEvents(ctx context.Context, pool *apiv1.LeaderPool, baseReq *apiv1.ListEventsReq, stdout, stderr io.Writer) error {
+	lastSeq := baseReq.SinceSeq
+	initialLimit := baseReq.Limit
+	idleFailures := 0
+
+	for ctx.Err() == nil {
+		receivedInRound := false
+		sawEOF := false
+		sawLeaderHint := false
+
+		err := pool.Invoke(ctx, true, func(callCtx context.Context, cc *grpc.ClientConn, setHeaderTrailer func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+			// 每轮尝试重置，确保返回的 sawLeaderHint 严格对应本次最终失败的节点而非前序已重定向节点。
+			sawLeaderHint = false
+			var hdr, trl metadata.MD
+			setHeaderTrailer(&hdr, &trl)
+
+			curReq := *baseReq
+			curReq.SinceSeq = lastSeq
+			if lastSeq > 0 {
+				curReq.Limit = 0
+			} else {
+				curReq.Limit = initialLimit
 			}
-			if recvErr != nil {
-				if ctx.Err() != nil {
+
+			client := apiv1.NewControlPlaneServiceClient(cc)
+			stream, err := client.StreamEvents(callCtx, &curReq)
+			if err != nil {
+				return err
+			}
+			for {
+				ev, recvErr := stream.Recv()
+				if errors.Is(recvErr, io.EOF) {
+					sawEOF = true
 					return nil
 				}
-				return recvErr
+				if recvErr != nil {
+					if ctx.Err() != nil {
+						return nil
+					}
+					if h, hErr := stream.Header(); hErr == nil {
+						hdr = h
+					}
+					trl = stream.Trailer()
+					if _, _, ok := apiv1.ExtractLeaderHint(hdr, trl); ok {
+						sawLeaderHint = true
+					}
+					return recvErr
+				}
+				receivedInRound = true
+				if ev.Seq > 0 && ev.Seq <= lastSeq {
+					continue
+				}
+				if ev.Seq > lastSeq {
+					lastSeq = ev.Seq
+				}
+				printEventLine(stdout, *ev)
 			}
-			printEventLine(stdout, *ev)
+		})
+
+		if ctx.Err() != nil || sawEOF || err == nil {
+			return nil
 		}
-	})
+		if !isLeaderReconnectableErr(err, sawLeaderHint) {
+			return err
+		}
+		if receivedInRound {
+			idleFailures = 0
+		} else {
+			idleFailures++
+			if idleFailures >= maxFollowIdleRetries {
+				return err
+			}
+		}
+
+		fmt.Fprintf(stderr, "railctl: events stream disconnected (%v), reconnecting from seq=%d...\n", err, lastSeq)
+		backoff := followBaseBackoff << minInt(idleFailures, 4)
+		if backoff > followMaxBackoff {
+			backoff = followMaxBackoff
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+	}
+	return nil
+}
+
+func isLeaderReconnectableErr(err error, sawLeaderHint bool) bool {
+	code := status.Code(err)
+	if code == codes.Unavailable || code == codes.DeadlineExceeded {
+		return true
+	}
+	if code == codes.FailedPrecondition {
+		if sawLeaderHint {
+			return true
+		}
+		return strings.Contains(strings.ToLower(status.Convert(err).Message()), "not leader")
+	}
+	return false
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func printEventLine(w io.Writer, ev domain.EventRecord) {
@@ -605,13 +907,43 @@ type execArgs struct {
 	tty         bool
 }
 
-func cmdExec(ctx context.Context, dial clientDialer, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+func cmdExec(ctx context.Context, dial poolDialer, dialSingle func(string) (*apiv1.LeaderPool, error), args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	cfg, err := parseExecArgsWithOutput(args, stderr)
 	if err != nil {
 		return err
 	}
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
-		return runExecSession(ctx, client, cfg, stdin, stdout, stderr)
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
+		// 预先通过只读 GetClusterStatus 探明当前 Leader 地址，避免把 ExecInit 直接发往 Follower；
+		// 一旦 Exec 会话启动后遇到 Leader 失联或切换，绝不静默重放命令。
+		targetPool := pool
+		var cleanupTarget func()
+		preCtx, cancelPre := context.WithTimeout(ctx, defaultRPCTimeout)
+		var stResp *apiv1.ClusterStatusResp
+		preErr := pool.CallControlPlane(preCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			stResp, e = client.GetClusterStatus(callCtx, &apiv1.ClusterStatusReq{}, opts...)
+			return e
+		})
+		cancelPre()
+		if preErr != nil && status.Code(preErr) != codes.Unimplemented {
+			return preErr
+		}
+		if preErr == nil && stResp != nil && stResp.Role != "Leader" && strings.TrimSpace(stResp.LeaderAddr) != "" {
+			lp, lpErr := dialSingle(strings.TrimSpace(stResp.LeaderAddr))
+			if lpErr != nil {
+				return lpErr
+			}
+			targetPool = lp
+			cleanupTarget = func() { _ = lp.Close() }
+		}
+		if cleanupTarget != nil {
+			defer cleanupTarget()
+		}
+
+		// retryOnUnavailable=false 且不自动跟随 FailedPrecondition 重定向，确保 Exec 永不静默重跑命令。
+		return targetPool.Invoke(ctx, false, func(callCtx context.Context, cc *grpc.ClientConn, _ func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+			return runExecSessionWithLeaderNotice(callCtx, apiv1.NewControlPlaneServiceClient(cc), cfg, stdin, stdout, stderr)
+		})
 	})
 }
 
@@ -708,6 +1040,16 @@ func runExecSession(
 	stdin io.Reader,
 	stdout, stderr io.Writer,
 ) error {
+	return runExecSessionWithLeaderNotice(ctx, client, cfg, stdin, stdout, stderr)
+}
+
+func runExecSessionWithLeaderNotice(
+	ctx context.Context,
+	client apiv1.ControlPlaneServiceClient,
+	cfg execArgs,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+) error {
 	var (
 		ttyFile   *os.File
 		isRealTTY bool
@@ -762,10 +1104,9 @@ func runExecSession(
 			Cols:        cols,
 		},
 		CloseStdin: !hasStdin,
-	}); err != nil {
+	}); err != nil && !errors.Is(err, io.EOF) {
 		return err
-	}
-	if !hasStdin {
+	} else if err == nil && !hasStdin {
 		_ = closeSend()
 	}
 
@@ -839,6 +1180,15 @@ func runExecSession(
 			if ctx.Err() != nil {
 				return nil
 			}
+			var hdr metadata.MD
+			if h, hErr := stream.Header(); hErr == nil {
+				hdr = h
+			}
+			trl := stream.Trailer()
+			hintAddr, hintID, hasHint := apiv1.ExtractLeaderHint(hdr, trl)
+			if isLeaderReconnectableErr(recvErr, hasHint) {
+				return formatExecDisconnectError(recvErr, hintAddr, hintID, hasHint)
+			}
 			return recvErr
 		}
 		if len(frame.Data) > 0 {
@@ -872,6 +1222,18 @@ func runExecSession(
 		return errors.New("exec stream closed before exit status received")
 	}
 	return nil
+}
+
+// formatExecDisconnectError 在 Exec 流因 Leader 失联或切换中断时返回显式断开说明，
+// 携带已知的新 Leader 提示并明确告知命令未被自动重执行，防止运维误判。
+func formatExecDisconnectError(err error, hintAddr, hintID string, hasHint bool) error {
+	if hasHint {
+		if hintID != "" {
+			return fmt.Errorf("exec disconnected due to control-plane leader change (current leader: %s (%s)); command was NOT re-executed automatically: %w", hintID, hintAddr, err)
+		}
+		return fmt.Errorf("exec disconnected due to control-plane leader change (current leader: %s); command was NOT re-executed automatically: %w", hintAddr, err)
+	}
+	return fmt.Errorf("exec disconnected due to control-plane leader loss; command was NOT re-executed automatically: %w", err)
 }
 
 // setupRawTTY 仅在 stdin 为真实终端设备时切换 raw 模式并返回恢复闭包；
@@ -951,7 +1313,7 @@ func makeRawTermios(orig unix.Termios) unix.Termios {
 	return raw
 }
 
-func cmdTop(ctx context.Context, dial clientDialer, args []string, stdout, stderr io.Writer) error {
+func cmdTop(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("top", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	nodeID := fs.String("node", "", "按节点 ID 过滤")
@@ -964,16 +1326,24 @@ func cmdTop(ctx context.Context, dial clientDialer, args []string, stdout, stder
 		return fmt.Errorf("invalid -interval %v (must be > 0)", *interval)
 	}
 
-	return withControlPlaneClient(dial, func(client apiv1.ControlPlaneServiceClient) error {
+	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		renderOnce := func() error {
 			rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 			defer cancel()
-			ctrsResp, err := client.ListContainers(rpcCtx, &apiv1.ListContainersReq{NodeID: *nodeID})
-			if err != nil {
+			var ctrsResp *apiv1.ListContainersResp
+			if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+				var e error
+				ctrsResp, e = client.ListContainers(callCtx, &apiv1.ListContainersReq{NodeID: *nodeID}, opts...)
+				return e
+			}); err != nil {
 				return err
 			}
-			statsResp, err := client.GetContainerStats(rpcCtx, &apiv1.GetContainerStatsReq{NodeID: *nodeID})
-			if err != nil {
+			var statsResp *apiv1.GetContainerStatsResp
+			if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+				var e error
+				statsResp, e = client.GetContainerStats(callCtx, &apiv1.GetContainerStatsReq{NodeID: *nodeID}, opts...)
+				return e
+			}); err != nil {
 				return err
 			}
 			return renderTopTable(stdout, ctrsResp.Containers, statsResp.Stats)

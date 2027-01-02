@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,7 +23,9 @@ import (
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // TestRunFailsFastWithoutDialingMaster 验证在控制面不可达（-master 127.0.0.1:1）时，
@@ -503,6 +506,9 @@ func (f *fakeExecControlPlane) StreamEvents(*apiv1.ListEventsReq, apiv1.ControlP
 func (f *fakeExecControlPlane) GetContainerStats(context.Context, *apiv1.GetContainerStatsReq) (*apiv1.GetContainerStatsResp, error) {
 	return nil, errors.New("unused")
 }
+func (f *fakeExecControlPlane) GetClusterStatus(context.Context, *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
+	return nil, errors.New("unused")
+}
 
 func (f *fakeExecControlPlane) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
 	first, err := stream.Recv()
@@ -829,5 +835,461 @@ func TestRunExecSessionCancelsBlockedWinchSendBeforeWait(t *testing.T) {
 	}
 	if restoredTerm.Lflag&unix.ECHO == 0 || restoredTerm.Lflag&unix.ICANON == 0 {
 		t.Fatalf("expected termios ECHO|ICANON restored after exit, got Lflag=%#x", restoredTerm.Lflag)
+	}
+}
+
+// fakeClusterNode 模拟多 Master 场景下的单个控制面节点，支持按需脚本化 CreateContainer、
+// StreamEvents、ExecContainer 与 GetClusterStatus 响应以验证 railctl 寻主与续传行为。
+type fakeClusterNode struct {
+	fakeExecControlPlane
+	createFn  func(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
+	streamFn  func(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error
+	execFn    func(stream apiv1.ControlPlaneService_ExecContainerServer) error
+	clusterFn func(ctx context.Context, req *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error)
+}
+
+func (n *fakeClusterNode) CreateContainer(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+	if n.createFn != nil {
+		return n.createFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "CreateContainer unimplemented")
+}
+
+func (n *fakeClusterNode) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error {
+	if n.streamFn != nil {
+		return n.streamFn(req, stream)
+	}
+	return status.Error(codes.Unimplemented, "StreamEvents unimplemented")
+}
+
+func (n *fakeClusterNode) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
+	if n.execFn != nil {
+		return n.execFn(stream)
+	}
+	return status.Error(codes.Unimplemented, "ExecContainer unimplemented")
+}
+
+func (n *fakeClusterNode) GetClusterStatus(ctx context.Context, req *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
+	if n.clusterFn != nil {
+		return n.clusterFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "GetClusterStatus unimplemented")
+}
+
+func startFakeClusterNode(t *testing.T, node *fakeClusterNode) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake cluster node: %v", err)
+	}
+	gs := apiv1.NewServer()
+	apiv1.RegisterControlPlaneServiceServer(gs, node)
+	go func() { _ = gs.Serve(lis) }()
+	t.Cleanup(func() {
+		gs.Stop()
+		_ = lis.Close()
+	})
+	return lis.Addr().String()
+}
+
+var uuidv4Re = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+// TestRailctlCreateAutoIdempotencyKeyAcrossFailover 验证：
+// 1) 未显式传 -idempotency-key 时，railctl 会生成单次 UUIDv4 并在 NotLeader 重定向与 Unavailable 故障重试间复用完全相同的幂等键；
+// 2) 显式传 -idempotency-key 时原样透传；
+// 3) 底层 LeaderPool 在 retryOnUnavailable=false 时遇 Unavailable 绝不重试。
+func TestRailctlCreateAutoIdempotencyKeyAcrossFailover(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		keys     []string
+		m2Calls  int
+		m2Addr   string
+		rawCalls atomic.Int32
+	)
+
+	m1 := &fakeClusterNode{
+		createFn: func(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+			mu.Lock()
+			keys = append(keys, req.IdempotencyKey)
+			mu.Unlock()
+			apiv1.AttachLeaderHint(ctx, "m2", m2Addr)
+			return nil, apiv1.NewNotLeaderError("m2", m2Addr)
+		},
+	}
+	m2 := &fakeClusterNode{
+		createFn: func(_ context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+			mu.Lock()
+			keys = append(keys, req.IdempotencyKey)
+			m2Calls++
+			call := m2Calls
+			mu.Unlock()
+			if call == 1 {
+				return nil, status.Error(codes.Unavailable, "transient leader loss")
+			}
+			return &apiv1.CreateContainerResp{
+				Container: domain.ContainerRecord{
+					ID:           "ctr-auto-uuid",
+					DesiredState: domain.DesiredRunning,
+					ActualState:  domain.ActualPending,
+				},
+			}, nil
+		},
+	}
+	m1Addr := startFakeClusterNode(t, m1)
+	m2Addr = startFakeClusterNode(t, m2)
+
+	var stdout, stderr bytes.Buffer
+	err := run([]string{"-master", m1Addr + "," + m2Addr, "create", "-image", "busybox"}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("expected auto-UUID create failover to succeed, got err=%v stderr=%s", err, stderr.String())
+	}
+
+	mu.Lock()
+	gotKeys := append([]string(nil), keys...)
+	mu.Unlock()
+	// 预期链路：m1(NotLeader->m2) -> m2(Unavailable，无提示清空偏好并切回候选 m1) -> m1(NotLeader->m2) -> m2(成功)。
+	if len(gotKeys) != 4 {
+		t.Fatalf("expected 4 CreateContainer attempts (m1 redirect -> m2 unavailable -> m1 redirect -> m2 success), got %d (%v)", len(gotKeys), gotKeys)
+	}
+	for i, k := range gotKeys {
+		if !uuidv4Re.MatchString(k) {
+			t.Fatalf("attempt %d key %q is not a valid UUIDv4", i, k)
+		}
+		if k != gotKeys[0] {
+			t.Fatalf("attempt %d key %q differs from initial key %q", i, k, gotKeys[0])
+		}
+	}
+
+	// 验证显式传入 -idempotency-key 时保持原值透传。
+	mu.Lock()
+	keys = nil
+	mu.Unlock()
+	stdout.Reset()
+	stderr.Reset()
+	err = run([]string{"-master", m1Addr + "," + m2Addr, "create", "-image", "busybox", "-idempotency-key", "custom-key-42"}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("expected explicit idempotency-key create to succeed, got err=%v", err)
+	}
+	mu.Lock()
+	if len(keys) == 0 || keys[len(keys)-1] != "custom-key-42" {
+		mu.Unlock()
+		t.Fatalf("expected explicit key custom-key-42, got %v", keys)
+	}
+	mu.Unlock()
+
+	// 验证底层 LeaderPool 在 retryOnUnavailable=false 时遇到 Unavailable 绝不重试。
+	rawNode1 := &fakeClusterNode{
+		createFn: func(context.Context, *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+			rawCalls.Add(1)
+			return nil, status.Error(codes.Unavailable, "leader dropped mid-flight")
+		},
+	}
+	rawNode2 := &fakeClusterNode{
+		createFn: func(context.Context, *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+			rawCalls.Add(1)
+			return &apiv1.CreateContainerResp{}, nil
+		},
+	}
+	rawAddr1 := startFakeClusterNode(t, rawNode1)
+	rawAddr2 := startFakeClusterNode(t, rawNode2)
+	pool, err := apiv1.NewLeaderPool([]string{rawAddr1, rawAddr2}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewLeaderPool: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	callErr := pool.CallControlPlane(context.Background(), false, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, e := client.CreateContainer(ctx, &apiv1.CreateContainerReq{Spec: domain.ContainerSpec{Image: "busybox"}}, opts...)
+		return e
+	})
+	if status.Code(callErr) != codes.Unavailable {
+		t.Fatalf("expected Unavailable from raw LeaderPool with retryOnUnavailable=false, got %v", callErr)
+	}
+	if got := rawCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 call with retryOnUnavailable=false, got %d", got)
+	}
+}
+
+// TestRailctlEventsFollowReconnectsOnLeaderChange 验证 events -follow 在流中途因
+// FailedPrecondition（带 Leader 提示）或 Unavailable 中断时，会携 SinceSeq=lastSeq 无缝重连且不丢不重。
+func TestRailctlEventsFollowReconnectsOnLeaderChange(t *testing.T) {
+	t.Run("redirect on FailedPrecondition with leader hint", func(t *testing.T) {
+		var (
+			mu     sync.Mutex
+			m2Reqs []*apiv1.ListEventsReq
+			m2Addr string
+		)
+		baseTime := time.Date(2027, 1, 2, 3, 0, 0, 0, time.UTC)
+		m1 := &fakeClusterNode{
+			streamFn: func(_ *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error {
+				for _, seq := range []uint64{1, 2} {
+					if err := stream.Send(&domain.EventRecord{
+						Seq:          seq,
+						Timestamp:    baseTime,
+						Type:         domain.EventNormal,
+						Reason:       "Ev",
+						ResourceKind: "Container",
+						ResourceID:   "ctr-1",
+						Message:      fmt.Sprintf("msg-%d", seq),
+					}); err != nil {
+						return err
+					}
+				}
+				apiv1.AttachLeaderHint(stream.Context(), "m2", m2Addr)
+				return apiv1.NewNotLeaderError("m2", m2Addr)
+			},
+		}
+		m2 := &fakeClusterNode{
+			streamFn: func(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error {
+				mu.Lock()
+				copied := *req
+				m2Reqs = append(m2Reqs, &copied)
+				mu.Unlock()
+				// 故意重复下发 seq=2 以同时验证客户端游标去重防御。
+				for _, seq := range []uint64{2, 3, 4} {
+					if err := stream.Send(&domain.EventRecord{
+						Seq:          seq,
+						Timestamp:    baseTime,
+						Type:         domain.EventNormal,
+						Reason:       "Ev",
+						ResourceKind: "Container",
+						ResourceID:   "ctr-1",
+						Message:      fmt.Sprintf("msg-%d", seq),
+					}); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		}
+		m1Addr := startFakeClusterNode(t, m1)
+		m2Addr = startFakeClusterNode(t, m2)
+
+		var stdout, stderr bytes.Buffer
+		err := run([]string{"-master", m1Addr + "," + m2Addr, "events", "-follow"}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("events -follow failed: %v (stderr=%s)", err, stderr.String())
+		}
+		mu.Lock()
+		if len(m2Reqs) != 1 || m2Reqs[0].SinceSeq != 2 || m2Reqs[0].Limit != 0 {
+			mu.Unlock()
+			t.Fatalf("expected m2 reconnect with SinceSeq=2 Limit=0, got %+v", m2Reqs)
+		}
+		mu.Unlock()
+
+		lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+		if len(lines) != 4 {
+			t.Fatalf("expected exactly 4 deduplicated event lines, got %d:\n%s", len(lines), stdout.String())
+		}
+		for i, wantSeq := range []string{"seq=1", "seq=2", "seq=3", "seq=4"} {
+			if !strings.Contains(lines[i], wantSeq) {
+				t.Fatalf("line %d = %q, want containing %q", i, lines[i], wantSeq)
+			}
+		}
+	})
+
+	t.Run("failover on Unavailable without leader hint", func(t *testing.T) {
+		var (
+			mu     sync.Mutex
+			m2Reqs []*apiv1.ListEventsReq
+		)
+		baseTime := time.Date(2027, 1, 2, 3, 5, 0, 0, time.UTC)
+		m1 := &fakeClusterNode{
+			streamFn: func(_ *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error {
+				if err := stream.Send(&domain.EventRecord{
+					Seq:          10,
+					Timestamp:    baseTime,
+					Type:         domain.EventNormal,
+					Reason:       "Ev",
+					ResourceKind: "Container",
+					ResourceID:   "ctr-2",
+					Message:      "msg-10",
+				}); err != nil {
+					return err
+				}
+				return status.Error(codes.Unavailable, "leader connection lost")
+			},
+		}
+		m2 := &fakeClusterNode{
+			streamFn: func(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error {
+				mu.Lock()
+				copied := *req
+				m2Reqs = append(m2Reqs, &copied)
+				mu.Unlock()
+				for _, seq := range []uint64{11, 12} {
+					if err := stream.Send(&domain.EventRecord{
+						Seq:          seq,
+						Timestamp:    baseTime,
+						Type:         domain.EventNormal,
+						Reason:       "Ev",
+						ResourceKind: "Container",
+						ResourceID:   "ctr-2",
+						Message:      fmt.Sprintf("msg-%d", seq),
+					}); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		}
+		m1Addr := startFakeClusterNode(t, m1)
+		m2Addr := startFakeClusterNode(t, m2)
+
+		var stdout, stderr bytes.Buffer
+		err := run([]string{"-master", m1Addr + "," + m2Addr, "events", "-follow"}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("events -follow failed on Unavailable failover: %v (stderr=%s)", err, stderr.String())
+		}
+		mu.Lock()
+		if len(m2Reqs) != 1 || m2Reqs[0].SinceSeq != 10 {
+			mu.Unlock()
+			t.Fatalf("expected m2 reconnect with SinceSeq=10, got %+v", m2Reqs)
+		}
+		mu.Unlock()
+
+		lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+		if len(lines) != 3 {
+			t.Fatalf("expected 3 event lines, got %d:\n%s", len(lines), stdout.String())
+		}
+		for i, wantSeq := range []string{"seq=10", "seq=11", "seq=12"} {
+			if !strings.Contains(lines[i], wantSeq) {
+				t.Fatalf("line %d = %q, want containing %q", i, lines[i], wantSeq)
+			}
+		}
+	})
+}
+
+// TestRailctlExecDisconnectOnLeaderLossNoReplay 验证 exec 流中途因 Leader 切换或失联断开时，
+// railctl 输出明确的断开提示（包含新 Leader 提示）且绝不静默向新 Leader 重放命令。
+func TestRailctlExecDisconnectOnLeaderLossNoReplay(t *testing.T) {
+	var (
+		m1Addr    string
+		m2Addr    string
+		m2ExecCnt atomic.Int32
+	)
+	m1 := &fakeClusterNode{
+		clusterFn: func(context.Context, *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
+			return &apiv1.ClusterStatusResp{NodeID: "m1", Role: "Leader", LeaderID: "m1", LeaderAddr: m1Addr}, nil
+		},
+		execFn: func(stream apiv1.ControlPlaneService_ExecContainerServer) error {
+			if _, err := stream.Recv(); err != nil {
+				return err
+			}
+			_ = stream.Send(&apiv1.ExecFrame{Stream: "stdout", Data: []byte("partial\n")})
+			apiv1.AttachLeaderHint(stream.Context(), "m2", m2Addr)
+			return apiv1.NewNotLeaderError("m2", m2Addr)
+		},
+	}
+	m2 := &fakeClusterNode{
+		clusterFn: func(context.Context, *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
+			return &apiv1.ClusterStatusResp{NodeID: "m2", Role: "Leader", LeaderID: "m2", LeaderAddr: m2Addr}, nil
+		},
+		execFn: func(apiv1.ControlPlaneService_ExecContainerServer) error {
+			m2ExecCnt.Add(1)
+			return status.Error(codes.Internal, "should never be replayed")
+		},
+	}
+	m1Addr = startFakeClusterNode(t, m1)
+	m2Addr = startFakeClusterNode(t, m2)
+
+	var stdout, stderr bytes.Buffer
+	err := run([]string{"-master", m1Addr + "," + m2Addr, "exec", "ctr-1", "--", "/bin/echo", "hi"}, &stdout, &stderr)
+	if err == nil {
+		t.Fatal("expected exec disconnect error on leader loss, got nil")
+	}
+	if !strings.Contains(err.Error(), "disconnected") || !strings.Contains(err.Error(), m2Addr) || !strings.Contains(err.Error(), "NOT re-executed") {
+		t.Fatalf("unexpected disconnect message: %v", err)
+	}
+	if got := m2ExecCnt.Load(); got != 0 {
+		t.Fatalf("expected 0 replayed exec calls on m2, got %d", got)
+	}
+}
+
+// TestRailctlClusterCommandAndTLSValidation 验证 cluster 子命令的 table/json 输出，
+// 以及半配置/非法 -tls-* 参数在任何拨号前被 fail-closed 立即拒绝。
+func TestRailctlClusterCommandAndTLSValidation(t *testing.T) {
+	node := &fakeClusterNode{
+		clusterFn: func(context.Context, *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
+			return &apiv1.ClusterStatusResp{
+				NodeID:        "master-1",
+				Role:          "Leader",
+				Term:          4,
+				LeaderID:      "master-1",
+				LeaderAddr:    "127.0.0.1:9090",
+				CommitIndex:   42,
+				AppliedIndex:  42,
+				LastLogIndex:  43,
+				SnapshotIndex: 16,
+				Peers: []apiv1.RaftPeerStatus{
+					{ID: "master-2", Address: "127.0.0.1:9091", MatchIndex: 42, NextIndex: 43, Healthy: true},
+					{ID: "master-3", Address: "127.0.0.1:9092", MatchIndex: 38, NextIndex: 39, Healthy: false},
+				},
+			}, nil
+		},
+	}
+	addr := startFakeClusterNode(t, node)
+
+	// 验证 cluster -output table。
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"-master", addr, "cluster", "-output", "table"}, &stdout, &stderr); err != nil {
+		t.Fatalf("cluster table failed: %v (stderr=%s)", err, stderr.String())
+	}
+	tableOut := stdout.String()
+	for _, want := range []string{"master-1", "Leader", "4", "42", "43", "16", "master-2", "true", "master-3", "false"} {
+		if !strings.Contains(tableOut, want) {
+			t.Fatalf("cluster table output missing %q:\n%s", want, tableOut)
+		}
+	}
+
+	// 验证 cluster -output json。
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"-master", addr, "cluster", "-output", "json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("cluster json failed: %v (stderr=%s)", err, stderr.String())
+	}
+	jsonOut := stdout.String()
+	for _, want := range []string{`"node_id": "master-1"`, `"role": "Leader"`, `"term": 4`, `"commit_index": 42`, `"snapshot_index": 16`, `"master-2"`} {
+		if !strings.Contains(jsonOut, want) {
+			t.Fatalf("cluster json output missing %q:\n%s", want, jsonOut)
+		}
+	}
+
+	// 验证无效输出格式在拨号前立即失败。
+	stdout.Reset()
+	stderr.Reset()
+	start := time.Now()
+	err := run([]string{"-master", "127.0.0.1:1", "cluster", "-output", "yaml"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "invalid -output") || time.Since(start) >= 500*time.Millisecond {
+		t.Fatalf("expected fast invalid -output error, got err=%v elapsed=%v", err, time.Since(start))
+	}
+
+	// 验证任意半配置或无效 TLS 参数均在拨号前立即 fail-closed 拒绝。
+	badTLSCases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"only ca", []string{"-master", "127.0.0.1:1", "-tls-ca", "/tmp/ca.crt", "cluster"}, "must all be provided"},
+		{"only cert", []string{"-master", "127.0.0.1:1", "-tls-cert", "/tmp/c.crt", "cluster"}, "must all be provided"},
+		{"only key", []string{"-master", "127.0.0.1:1", "-tls-key", "/tmp/c.key", "cluster"}, "must all be provided"},
+		{"only server name", []string{"-master", "127.0.0.1:1", "-tls-server-name", "master-1", "cluster"}, "must all be provided"},
+		{"missing key", []string{"-master", "127.0.0.1:1", "-tls-ca", "/tmp/ca.crt", "-tls-cert", "/tmp/c.crt", "list"}, "must all be provided"},
+		{"missing cert", []string{"-master", "127.0.0.1:1", "-tls-ca", "/tmp/ca.crt", "-tls-key", "/tmp/c.key", "nodes"}, "must all be provided"},
+		{"nonexistent ca file", []string{"-master", "127.0.0.1:1", "-tls-ca", "/nonexistent/ca.crt", "-tls-cert", "/nonexistent/c.crt", "-tls-key", "/nonexistent/c.key", "cluster"}, "invalid tls config"},
+		{"empty master list", []string{"-master", " , ", "cluster"}, "master address list"},
+	}
+	for _, tc := range badTLSCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout.Reset()
+			stderr.Reset()
+			st := time.Now()
+			gotErr := run(tc.args, &stdout, &stderr)
+			if time.Since(st) >= 500*time.Millisecond {
+				t.Fatalf("expected fail-fast TLS/master validation <500ms, took %v (err=%v)", time.Since(st), gotErr)
+			}
+			if gotErr == nil || strings.Contains(gotErr.Error(), "dial master") || !strings.Contains(gotErr.Error(), tc.want) {
+				t.Fatalf("expected error containing %q without dialing, got %v", tc.want, gotErr)
+			}
+		})
 	}
 }
