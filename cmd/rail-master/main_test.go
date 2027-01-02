@@ -206,3 +206,79 @@ func TestParseMasterClusterAndTLSFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestParseMasterRBACFlags(t *testing.T) {
+	pki := tlsx.GenerateTestPKI(t, []string{"m1"}, nil, []string{"127.0.0.1"})
+	m1 := pki.MasterCerts["m1"]
+
+	// 默认关闭 RBAC，兼容既有 Phase 1~7 部署与单测。
+	defCfg, err := parseMasterFlags(nil)
+	if err != nil {
+		t.Fatalf("parseMasterFlags(default): %v", err)
+	}
+	if defCfg.RBACEnabled {
+		t.Fatalf("default RBACEnabled = true, want false")
+	}
+	if len(defCfg.RBACAdmins) != 0 {
+		t.Fatalf("default RBACAdmins = %v, want empty", defCfg.RBACAdmins)
+	}
+
+	// 启用 RBAC 但未配置 gRPC mTLS 必须 fail-closed，避免启动后所有 RPC 全部返回 Unauthenticated。
+	_, err = parseMasterFlags([]string{"-rbac-enabled"})
+	if err == nil {
+		t.Fatalf("expected error when -rbac-enabled is set without TLS")
+	}
+	wantErr := "-rbac-enabled requires gRPC mTLS (-tls-ca, -tls-cert, -tls-key)"
+	if err.Error() != wantErr {
+		t.Fatalf("unexpected error = %q, want %q", err.Error(), wantErr)
+	}
+
+	// 启用 RBAC + gRPC mTLS + 多管理员 CN 白名单（含首尾空白）应精确解析并去重保序。
+	cfg, err := parseMasterFlags([]string{
+		"-tls-ca", pki.CACertPath,
+		"-tls-cert", m1.CertPath,
+		"-tls-key", m1.KeyPath,
+		"-rbac-enabled",
+		"-rbac-admins", " cluster-admin , ops-admin, cluster-admin ",
+	})
+	if err != nil {
+		t.Fatalf("parseMasterFlags(rbac+tls): %v", err)
+	}
+	if !cfg.RBACEnabled {
+		t.Fatalf("RBACEnabled = false, want true")
+	}
+	if len(cfg.RBACAdmins) != 2 || cfg.RBACAdmins[0] != "cluster-admin" || cfg.RBACAdmins[1] != "ops-admin" {
+		t.Fatalf("unexpected RBACAdmins = %v, want [cluster-admin ops-admin]", cfg.RBACAdmins)
+	}
+
+	// 允许开启 RBAC 而不传 -rbac-admins（可仅依靠 OU=master 或已持久化的 RBAC 策略）。
+	emptyAdminCfg, err := parseMasterFlags([]string{
+		"-tls-ca", pki.CACertPath,
+		"-tls-cert", m1.CertPath,
+		"-tls-key", m1.KeyPath,
+		"-rbac-enabled",
+	})
+	if err != nil {
+		t.Fatalf("parseMasterFlags(rbac without admins): %v", err)
+	}
+	if !emptyAdminCfg.RBACEnabled || len(emptyAdminCfg.RBACAdmins) != 0 {
+		t.Fatalf("unexpected emptyAdminCfg: enabled=%v admins=%v", emptyAdminCfg.RBACEnabled, emptyAdminCfg.RBACAdmins)
+	}
+
+	invalidCases := []struct {
+		name string
+		args []string
+	}{
+		{name: "empty item in middle", args: []string{"-rbac-admins", "alice,,bob"}},
+		{name: "trailing comma empty item", args: []string{"-rbac-admins", "alice,"}},
+		{name: "leading comma empty item", args: []string{"-rbac-admins", ",alice"}},
+		{name: "only comma", args: []string{"-rbac-admins", ","}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseMasterFlags(tc.args); err == nil {
+				t.Fatalf("expected error for args %v, got nil", tc.args)
+			}
+		})
+	}
+}

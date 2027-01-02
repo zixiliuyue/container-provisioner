@@ -925,7 +925,13 @@ func TestControlPlaneHeartbeatAppendEventErrorAndLockDiscipline(t *testing.T) {
 		srv.mu.Lock()
 		active := srv.leaderActive
 		srv.mu.Unlock()
-		return srv.raftBackend != nil && srv.raftBackend.IsLeader() && active
+		if srv.raftBackend == nil || !srv.raftBackend.IsLeader() || !active {
+			return false
+		}
+		// 仅检查 leaderActive 会早于 onLeaderChange 完成 s.emitEvent("LeaderElected") 退出，
+		// 导致后续直接替换 srv.store 桩与 async 回调读取 s.store 产生竞态；
+		// 必须等 LeaderElected 事件已提交可见后再加锁替换 store。
+		return len(srv.store.ListEvents(store.EventFilter{Reason: "LeaderElected"})) > 0
 	})
 
 	// 持有 reconcileMu 避免测试期间对账协程与替换 srv.store 桩发生数据竞争；LIFO cleanup 先还原并解锁再 cancel/Stop。
