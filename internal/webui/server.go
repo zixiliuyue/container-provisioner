@@ -63,7 +63,14 @@ type NamespaceInspector interface {
 	ListNamespaces() []domain.NamespaceRecord
 }
 
-// ControlPlaneAdapter 将 *controlplane.Server 适配为 ClusterInspector、RaftInspector、DeploymentInspector 与 NamespaceInspector。
+// ServiceInspector 为可选接口，供支持四层服务发现的控制面适配器向监控看板与指标暴露 Service 与 Endpoints 列表。
+// 通过类型断言接入以保持既有 ClusterInspector 实现与只读单测夹具向后兼容，避免强制改动旧夹具。
+type ServiceInspector interface {
+	ListServices() []domain.ServiceRecord
+	ListEndpoints() []domain.EndpointsRecord
+}
+
+// ControlPlaneAdapter 将 *controlplane.Server 适配为 ClusterInspector 及各可选只读 Inspector 接口。
 // 直接复用控制面本地只读快照方法与日志代理流，避免在进程内额外建立本地 gRPC loopback 连接，
 // 同时确保 Follower 节点上的 /api/v1/overview 与 /metrics 仍能展示已复制的集群状态。
 type ControlPlaneAdapter struct {
@@ -107,6 +114,24 @@ func (a *ControlPlaneAdapter) ListNamespaces() []domain.NamespaceRecord {
 		return nil
 	}
 	return a.srv.SnapshotNamespaces()
+}
+
+// ListServices 读取控制面本地状态机视图下的全部 Service 记录，
+// 确保 Follower 节点上的只读看板与 /metrics 仍能无阻塞展示已复制的服务定义。
+func (a *ControlPlaneAdapter) ListServices() []domain.ServiceRecord {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	return a.srv.SnapshotServices()
+}
+
+// ListEndpoints 读取控制面本地状态机视图下的全部 Endpoints 记录，
+// 与 ListServices 搭配提供只读后端就绪状态快照。
+func (a *ControlPlaneAdapter) ListEndpoints() []domain.EndpointsRecord {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	return a.srv.SnapshotEndpoints()
 }
 
 // RaftStatus 返回控制面当前的 Raft 共识状态快照；未注入控制面实例时返回零值状态。
@@ -172,22 +197,24 @@ func (s *logStreamCallbackServer) Send(entry *apiv1.LogEntry) error {
 
 // OverviewSummary 汇总控制台顶部 KPI 指标，避免前端重复遍历计算。
 type OverviewSummary struct {
-	NodesTotal         int   `json:"nodes_total"`
-	NodesReady         int   `json:"nodes_ready"`
-	NodesDraining      int   `json:"nodes_draining"`
-	ContainersTotal    int   `json:"containers_total"`
-	ContainersRunning  int   `json:"containers_running"`
-	ContainersReady    int   `json:"containers_ready"`
-	ContainersPending  int   `json:"containers_pending"`
-	ContainersFailed   int   `json:"containers_failed"`
-	DeploymentsTotal   int   `json:"deployments_total"`
-	CPUCapacityMillis  int64 `json:"cpu_capacity_millis"`
-	CPUAllocatedMillis int64 `json:"cpu_allocated_millis"`
-	MemoryCapacityMB   int64 `json:"memory_capacity_mb"`
-	MemoryAllocatedMB  int64 `json:"memory_allocated_mb"`
-	DiskCapacityMB     int64 `json:"disk_capacity_mb"`
-	DiskAllocatedMB    int64 `json:"disk_allocated_mb"`
-	TotalRestarts      int   `json:"total_restarts"`
+	NodesTotal          int   `json:"nodes_total"`
+	NodesReady          int   `json:"nodes_ready"`
+	NodesDraining       int   `json:"nodes_draining"`
+	ContainersTotal     int   `json:"containers_total"`
+	ContainersRunning   int   `json:"containers_running"`
+	ContainersReady     int   `json:"containers_ready"`
+	ContainersPending   int   `json:"containers_pending"`
+	ContainersFailed    int   `json:"containers_failed"`
+	DeploymentsTotal    int   `json:"deployments_total"`
+	ServicesTotal       int   `json:"services_total"`
+	EndpointsReadyTotal int   `json:"endpoints_ready_total"`
+	CPUCapacityMillis   int64 `json:"cpu_capacity_millis"`
+	CPUAllocatedMillis  int64 `json:"cpu_allocated_millis"`
+	MemoryCapacityMB    int64 `json:"memory_capacity_mb"`
+	MemoryAllocatedMB   int64 `json:"memory_allocated_mb"`
+	DiskCapacityMB      int64 `json:"disk_capacity_mb"`
+	DiskAllocatedMB     int64 `json:"disk_allocated_mb"`
+	TotalRestarts       int   `json:"total_restarts"`
 }
 
 // RaftPeerSummary 汇总单个 Raft 成员的复制进度与健康态，供监控看板展示。
@@ -222,6 +249,8 @@ type OverviewResponse struct {
 	Nodes       []domain.NodeRecord              `json:"nodes"`
 	Containers  []domain.ContainerRecord         `json:"containers"`
 	Deployments []domain.DeploymentRecord        `json:"deployments"`
+	Services    []domain.ServiceRecord           `json:"services"`
+	Endpoints   []domain.EndpointsRecord         `json:"endpoints"`
 	Stats       map[string]domain.ContainerStats `json:"stats"`
 	Events      []domain.EventRecord             `json:"events"`
 	LatestSeq   uint64                           `json:"latest_seq"`
@@ -295,6 +324,8 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	namespaces := s.sortedNamespaces()
 	containers := s.sortedContainers()
 	deployments := s.sortedDeployments()
+	services := s.sortedServices()
+	endpoints := s.sortedEndpoints()
 	stats := s.snapshotStatsNonNil()
 
 	if nsFilter != "" {
@@ -306,6 +337,22 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		deployments = filteredDeployments
+
+		filteredServices := make([]domain.ServiceRecord, 0, len(services))
+		for _, svc := range services {
+			if domain.NormalizeNamespace(svc.Namespace) == nsFilter {
+				filteredServices = append(filteredServices, svc)
+			}
+		}
+		services = filteredServices
+
+		filteredEndpoints := make([]domain.EndpointsRecord, 0, len(endpoints))
+		for _, ep := range endpoints {
+			if domain.NormalizeNamespace(ep.Namespace) == nsFilter {
+				filteredEndpoints = append(filteredEndpoints, ep)
+			}
+		}
+		endpoints = filteredEndpoints
 
 		filteredContainers := make([]domain.ContainerRecord, 0, len(containers))
 		filteredStats := make(map[string]domain.ContainerStats)
@@ -364,6 +411,10 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		summary.TotalRestarts += c.RestartCount
 	}
 	summary.DeploymentsTotal = len(deployments)
+	summary.ServicesTotal = len(services)
+	for _, ep := range endpoints {
+		summary.EndpointsReadyTotal += len(ep.ReadyAddresses)
+	}
 
 	var latestSeq uint64
 	if len(events) > 0 {
@@ -381,6 +432,8 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		Nodes:       nodes,
 		Containers:  containers,
 		Deployments: deployments,
+		Services:    services,
+		Endpoints:   endpoints,
 		Stats:       stats,
 		Events:      events,
 		LatestSeq:   latestSeq,
@@ -649,6 +702,8 @@ func (s *server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	namespaces := s.sortedNamespaces()
 	containers := s.sortedContainers()
 	deployments := s.sortedDeployments()
+	services := s.sortedServices()
+	endpoints := s.sortedEndpoints()
 	stats := s.snapshotStatsNonNil()
 	// 控制面事件账本上限默认 1000，与 store 最大查询页保持一致以统计当前保留窗口。
 	events := s.inspector.SnapshotEvents(store.EventFilter{Limit: eventReplayPageSize})
@@ -834,6 +889,21 @@ func (s *server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	for _, d := range deployments {
 		fmt.Fprintf(&b, "rail_deployment_replicas_updated{deployment_id=\"%s\",name=\"%s\"} %d\n",
 			escapePromLabel(d.ID), escapePromLabel(d.Name), d.Status.UpdatedReplicas)
+	}
+
+	// 即便未实现 ServiceInspector 或当前无 Service，也显式输出 0 值总数与指标头，便于告警表达式稳定求值；
+	// 逐项指标以已排序 services 为基准回查 ready 数量，避免缺 Endpoints 记录的 Headless/新创建服务丢失 0 值序列。
+	readyByServiceID := make(map[string]int, len(endpoints))
+	for _, ep := range endpoints {
+		readyByServiceID[ep.ServiceID] = len(ep.ReadyAddresses)
+	}
+	writeMetricHeader(&b, "rail_services_total", "Total number of services.", "gauge")
+	fmt.Fprintf(&b, "rail_services_total %d\n", len(services))
+
+	writeMetricHeader(&b, "rail_service_endpoints_ready", "Number of ready backend endpoints per service.", "gauge")
+	for _, svc := range services {
+		fmt.Fprintf(&b, "rail_service_endpoints_ready{service_id=\"%s\",namespace=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(svc.ID), escapePromLabel(domain.NormalizeNamespace(svc.Namespace)), escapePromLabel(svc.Name), readyByServiceID[svc.ID])
 	}
 
 	// 新增独立命名空间级聚合指标，保持既有容器/部署/事件指标标签集合不变，避免破坏 Phase 1-7 既有告警规则。
@@ -1044,6 +1114,42 @@ func (s *server) sortedNamespaces() []domain.NamespaceRecord {
 	copy(out, namespaces)
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func (s *server) sortedServices() []domain.ServiceRecord {
+	si, ok := s.inspector.(ServiceInspector)
+	if !ok || si == nil {
+		// 兼容未实现 ServiceInspector 的旧桩对象，始终返回非 nil 空切片以便 JSON 输出 []。
+		return []domain.ServiceRecord{}
+	}
+	services := si.ListServices()
+	if len(services) == 0 {
+		return []domain.ServiceRecord{}
+	}
+	out := make([]domain.ServiceRecord, len(services))
+	copy(out, services)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *server) sortedEndpoints() []domain.EndpointsRecord {
+	si, ok := s.inspector.(ServiceInspector)
+	if !ok || si == nil {
+		// 兼容未实现 ServiceInspector 的旧桩对象，始终返回非 nil 空切片以便 JSON 输出 []。
+		return []domain.EndpointsRecord{}
+	}
+	endpoints := si.ListEndpoints()
+	if len(endpoints) == 0 {
+		return []domain.EndpointsRecord{}
+	}
+	out := make([]domain.EndpointsRecord, len(endpoints))
+	copy(out, endpoints)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ServiceID < out[j].ServiceID
 	})
 	return out
 }

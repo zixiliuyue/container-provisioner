@@ -83,7 +83,7 @@
 
     .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(7, minmax(0, 1fr));
+      grid-template-columns: repeat(8, minmax(0, 1fr));
       gap: 10px;
     }
 
@@ -461,6 +461,11 @@
         <div id="kpi-deployments-sub" class="kpi-sub">-</div>
       </div>
       <div class="kpi-card">
+        <div class="kpi-label">Services</div>
+        <div id="kpi-services" class="kpi-value">-</div>
+        <div id="kpi-services-sub" class="kpi-sub">-</div>
+      </div>
+      <div class="kpi-card">
         <div class="kpi-label">CPU 分配</div>
         <div id="kpi-cpu" class="kpi-value">-</div>
         <div id="kpi-cpu-sub" class="kpi-sub">-</div>
@@ -527,6 +532,28 @@
       </div>
     </section>
 
+    <section class="panel" id="services-panel" aria-label="Services">
+      <div class="panel-head">
+        <div class="panel-title">Services <span id="services-count" class="panel-count">0</span></div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Namespace</th>
+              <th>Name</th>
+              <th>ClusterIP</th>
+              <th>Ports</th>
+              <th>Endpoints (Ready / NotReady)</th>
+              <th>Selector</th>
+              <th>状态</th>
+            </tr>
+          </thead>
+          <tbody id="services-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="panel">
       <div class="panel-head">
         <div class="panel-title">容器 <span id="containers-count" class="panel-count">0</span></div>
@@ -561,6 +588,8 @@
           <select id="filter-kind" class="select" aria-label="资源类型">
             <option value="">全部类型</option>
             <option value="Container">Container</option>
+            <option value="Deployment">Deployment</option>
+            <option value="Service">Service</option>
             <option value="Node">Node</option>
             <option value="Cluster">Cluster</option>
           </select>
@@ -654,6 +683,8 @@
         kpiContainersSub: document.getElementById("kpi-containers-sub"),
         kpiDeployments: document.getElementById("kpi-deployments"),
         kpiDeploymentsSub: document.getElementById("kpi-deployments-sub"),
+        kpiServices: document.getElementById("kpi-services"),
+        kpiServicesSub: document.getElementById("kpi-services-sub"),
         kpiCPU: document.getElementById("kpi-cpu"),
         kpiCPUSub: document.getElementById("kpi-cpu-sub"),
         kpiMem: document.getElementById("kpi-mem"),
@@ -666,6 +697,8 @@
         nodesBody: document.getElementById("nodes-tbody"),
         deploymentsCount: document.getElementById("deployments-count"),
         deploymentsBody: document.getElementById("deployments-tbody"),
+        servicesCount: document.getElementById("services-count"),
+        servicesBody: document.getElementById("services-tbody"),
         containersCount: document.getElementById("containers-count"),
         containersBody: document.getElementById("containers-tbody"),
         eventsCount: document.getElementById("events-count"),
@@ -819,8 +852,10 @@
         el.followerBanner.className = "warn-banner visible";
       }
 
-      function renderSummary(summary, latestSeq, deployments) {
+      function renderSummary(summary, latestSeq, deployments, services, endpoints) {
         const depList = Array.isArray(deployments) ? deployments : [];
+        const svcList = Array.isArray(services) ? services : [];
+        const epList = Array.isArray(endpoints) ? endpoints : [];
         let pausedCount = 0;
         let deletingCount = 0;
         for (const dep of depList) {
@@ -829,6 +864,16 @@
         }
         const deploymentsTotal =
           typeof summary.deployments_total === "number" ? summary.deployments_total : depList.length;
+        const servicesTotal =
+          typeof summary.services_total === "number" ? summary.services_total : svcList.length;
+        let readyEndpointsFallback = 0;
+        for (const ep of epList) {
+          if (ep && Array.isArray(ep.ready_addresses)) {
+            readyEndpointsFallback += ep.ready_addresses.length;
+          }
+        }
+        const endpointsReadyTotal =
+          typeof summary.endpoints_ready_total === "number" ? summary.endpoints_ready_total : readyEndpointsFallback;
 
         el.kpiNodes.textContent = summary.nodes_ready + " / " + summary.nodes_total;
         el.kpiNodesSub.textContent = "Draining: " + summary.nodes_draining;
@@ -837,6 +882,8 @@
           "Ready " + summary.containers_ready + " · Pending " + summary.containers_pending + " · Failed " + summary.containers_failed;
         el.kpiDeployments.textContent = String(deploymentsTotal);
         el.kpiDeploymentsSub.textContent = "Paused " + pausedCount + " · Deleting " + deletingCount;
+        el.kpiServices.textContent = String(servicesTotal);
+        el.kpiServicesSub.textContent = "就绪端点 " + endpointsReadyTotal;
         el.kpiCPU.textContent = summary.cpu_allocated_millis + " / " + summary.cpu_capacity_millis + " m";
         el.kpiCPUSub.textContent = "利用率 " + formatPct(summary.cpu_allocated_millis, summary.cpu_capacity_millis);
         el.kpiMem.textContent = summary.memory_allocated_mb + " / " + summary.memory_capacity_mb + " MB";
@@ -963,6 +1010,79 @@
         el.deploymentsBody.replaceChildren(frag);
       }
 
+      // 严格只读展示 Service 与对应 Endpoints 就绪状态；全部动态字段仅经 makeCell/makeBadge 以 textContent 写入，杜绝 XSS。
+      function renderServices(services, endpoints) {
+        const svcList = Array.isArray(services) ? services : [];
+        const epList = Array.isArray(endpoints) ? endpoints : [];
+        const epByServiceID = new Map();
+        for (const ep of epList) {
+          if (ep && ep.service_id) {
+            epByServiceID.set(ep.service_id, ep);
+          }
+        }
+        el.servicesCount.textContent = String(svcList.length);
+        if (svcList.length === 0) {
+          el.servicesBody.replaceChildren(makeEmptyRow(7, "暂无 Service"));
+          return;
+        }
+        const frag = document.createDocumentFragment();
+        for (const svc of svcList) {
+          const tr = document.createElement("tr");
+          tr.appendChild(makeCell(svc.namespace || "default", "mono"));
+          const svcName = svc.name || svc.id || "-";
+          const svcID = svc.id || "";
+          tr.appendChild(makeCell(svcName, "mono truncate-cell", svcID ? svcName + " (" + svcID + ")" : svcName));
+
+          if (svc.cluster_ip === "None") {
+            const cipTd = document.createElement("td");
+            cipTd.appendChild(makeBadge("None", "", "Headless Service"));
+            tr.appendChild(cipTd);
+          } else {
+            tr.appendChild(makeCell(svc.cluster_ip || "-", "mono"));
+          }
+
+          const ports = Array.isArray(svc.ports) ? svc.ports : [];
+          const portItems = [];
+          const portTitles = [];
+          for (const p of ports) {
+            if (!p || !p.port) continue;
+            const targetPort = p.target_port || p.port;
+            const proto = (p.protocol || "tcp").toLowerCase();
+            const label = p.port + "->" + targetPort + "/" + proto;
+            portItems.push(label);
+            portTitles.push(p.name ? p.name + ":" + label : label);
+          }
+          const portsText = portItems.length > 0 ? portItems.join(", ") : "-";
+          tr.appendChild(makeCell(portsText, "mono truncate-cell", portTitles.length > 0 ? portTitles.join(", ") : ""));
+
+          const ep = epByServiceID.get(svc.id) || null;
+          const readyCount = ep && Array.isArray(ep.ready_addresses) ? ep.ready_addresses.length : 0;
+          const notReadyCount = ep && Array.isArray(ep.not_ready_addresses) ? ep.not_ready_addresses.length : 0;
+          tr.appendChild(makeCell(readyCount + " / " + notReadyCount, "num"));
+
+          const sel = svc.selector && typeof svc.selector === "object" ? svc.selector : null;
+          const selKeys = sel ? Object.keys(sel).sort() : [];
+          const selText = selKeys.length > 0
+            ? selKeys.map(function (k) { return k + "=" + sel[k]; }).join(", ")
+            : "-";
+          tr.appendChild(makeCell(selText, "mono truncate-cell", selText !== "-" ? selText : ""));
+
+          const stateTd = document.createElement("td");
+          if (svc.deleting) {
+            stateTd.appendChild(makeBadge("Deleting", "badge-err"));
+          } else if (readyCount > 0) {
+            stateTd.appendChild(makeBadge("Active", "badge-ok"));
+          } else {
+            // 尚未就绪后端或无选择器 Headless 占位时显式提示，避免运维误以为已可接收流量。
+            stateTd.appendChild(makeBadge("NoEndpoints", "badge-warn", "无就绪后端端点"));
+          }
+          tr.appendChild(stateTd);
+
+          frag.appendChild(tr);
+        }
+        el.servicesBody.replaceChildren(frag);
+      }
+
       function renderContainers(containers, statsMap) {
         el.containersCount.textContent = String(containers.length);
         if (containers.length === 0) {
@@ -1035,9 +1155,9 @@
         el.eventsBody.replaceChildren(frag);
       }
 
-      // 合并 data.namespaces、default 与当前数据中观测到的命名空间；
+      // 合并 data.namespaces、default 与当前数据（容器/部署/服务）中观测到的命名空间；
       // 当服务端未提供 namespaces 列表且处于单租户筛选态时保留既有选项，避免其他租户在下拉框中短暂消失。
-      function renderNamespaceOptions(namespaces, containers, deployments) {
+      function renderNamespaceOptions(namespaces, containers, deployments, services) {
         const nsSet = new Set();
         nsSet.add("default");
         const hasAuthoritative = Array.isArray(namespaces) && namespaces.length > 0;
@@ -1055,6 +1175,10 @@
         }
         for (const d of deployments) {
           nsSet.add((d && d.namespace) ? String(d.namespace) : "default");
+        }
+        const svcList = Array.isArray(services) ? services : [];
+        for (const s of svcList) {
+          nsSet.add((s && s.namespace) ? String(s.namespace) : "default");
         }
         if (state.selectedNamespace) {
           nsSet.add(state.selectedNamespace);
@@ -1272,17 +1396,20 @@
           const namespaces = Array.isArray(data.namespaces) ? data.namespaces : [];
           const nodes = Array.isArray(data.nodes) ? data.nodes : [];
           const deployments = Array.isArray(data.deployments) ? data.deployments : [];
+          const services = Array.isArray(data.services) ? data.services : [];
+          const endpoints = Array.isArray(data.endpoints) ? data.endpoints : [];
           const containers = Array.isArray(data.containers) ? data.containers : [];
           const stats = data.stats || {};
           const latestSeq = typeof data.latest_seq === "number" ? data.latest_seq : 0;
 
           // overview 的 latest_seq 仅更新 KPI 展示游标，绝不提前抬高 SSE 去重游标 state.sseCursorSeq。
           state.overviewSeq = latestSeq;
-          renderNamespaceOptions(namespaces, containers, deployments);
+          renderNamespaceOptions(namespaces, containers, deployments, services);
           renderRaft(data.raft);
-          renderSummary(summary, displaySeq(), deployments);
+          renderSummary(summary, displaySeq(), deployments, services, endpoints);
           renderNodes(nodes);
           renderDeployments(deployments);
+          renderServices(services, endpoints);
           renderContainers(containers, stats);
 
           if (!hasEventFilter()) {
