@@ -388,6 +388,35 @@ func (r *RaftStore) UpdateNode(nodeID string, expectedVersion uint64, mutate fun
 	return res.Node, nil
 }
 
+// HeartbeatNode 通过 Raft 提交独立租约续期命令，仅递增 LeaseVersion 而保持管理版本 Version 不变。
+func (r *RaftStore) HeartbeatNode(nodeID string, now, leaseExpiresAt time.Time) (domain.NodeRecord, bool, error) {
+	res, _, err := r.propose(Command{
+		Op:             OpHeartbeatNode,
+		Now:            now.UTC(),
+		NodeID:         nodeID,
+		LeaseExpiresAt: leaseExpiresAt.UTC(),
+	})
+	if err != nil {
+		return domain.NodeRecord{}, false, err
+	}
+	return res.Node, res.Reclaimed, nil
+}
+
+// MarkNodeUnreachable 通过 Raft 按预期 LeaseVersion 原子判定节点失联，仅递增 LeaseVersion。
+func (r *RaftStore) MarkNodeUnreachable(nodeID string, expectedLeaseVersion uint64, now time.Time) (domain.NodeRecord, bool, error) {
+	expVer := expectedLeaseVersion
+	res, noOp, err := r.propose(Command{
+		Op:                   OpMarkNodeUnreachable,
+		Now:                  now.UTC(),
+		NodeID:               nodeID,
+		ExpectedLeaseVersion: &expVer,
+	})
+	if err != nil {
+		return domain.NodeRecord{}, false, err
+	}
+	return res.Node, !noOp, nil
+}
+
 func (r *RaftStore) checkLeader() error {
 	if r.node.IsLeader() {
 		return nil

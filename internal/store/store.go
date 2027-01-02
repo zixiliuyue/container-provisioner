@@ -27,6 +27,8 @@ var (
 	ErrPortConflict = errors.New("host port conflict on node")
 	// ErrNodeNotSchedulable 表示目标节点处于非 Ready 或 Draining 状态，拒绝新调度分配。
 	ErrNodeNotSchedulable = errors.New("node is not schedulable")
+	// ErrNodeOffline 表示节点已通过 DeregisterNode 优雅下线，拒绝延迟心跳将其复活为 Ready。
+	ErrNodeOffline = errors.New("node is offline")
 	// ErrDuplicateName 表示同一活跃资源命名空间内已存在相同名称的记录。
 	ErrDuplicateName = errors.New("duplicate active name")
 	// ErrDeploymentDeleting 表示目标 Deployment 已进入级联删除状态，拒绝继续创建托管容器。
@@ -367,6 +369,63 @@ func (s *Store) UpdateNode(nodeID string, expectedVersion uint64, mutate func(*d
 		return domain.NodeRecord{}, err
 	}
 	return res.Node, compactErr
+}
+
+// HeartbeatNode 续期节点租约并仅递增独立 LeaseVersion，不修改管理版本 Version。
+// 若节点由 NodeUnreachable 恢复为 NodeReady（保留 Draining），返回 recovered=true；
+// 若节点处于 NodeOffline，则返回 ErrNodeOffline。
+// 若返回 errors.Is(err, ErrCompactFailed)，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
+func (s *Store) HeartbeatNode(nodeID string, now, leaseExpiresAt time.Time) (domain.NodeRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.NodeRecord{}, false, errStoreClosed
+	}
+
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:             OpHeartbeatNode,
+		Now:            now.UTC(),
+		NodeID:         nodeID,
+		LeaseExpiresAt: leaseExpiresAt.UTC(),
+	})
+	if err != nil {
+		return domain.NodeRecord{}, false, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.NodeRecord{}, false, err
+	}
+	return res.Node, res.Reclaimed, compactErr
+}
+
+// MarkNodeUnreachable 按预期 LeaseVersion 原子判定租约过期节点失联，仅递增 LeaseVersion。
+// 节点已非 Ready 或租约未过期时返回 changed=false；租约版本不匹配时返回 ErrVersionConflict。
+// 若返回 errors.Is(err, ErrCompactFailed) 且 changed=true，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
+func (s *Store) MarkNodeUnreachable(nodeID string, expectedLeaseVersion uint64, now time.Time) (domain.NodeRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.NodeRecord{}, false, errStoreClosed
+	}
+
+	expVer := expectedLeaseVersion
+	res, walRec, noOp, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:                   OpMarkNodeUnreachable,
+		Now:                  now.UTC(),
+		NodeID:               nodeID,
+		ExpectedLeaseVersion: &expVer,
+	})
+	if err != nil {
+		return domain.NodeRecord{}, false, err
+	}
+	if noOp {
+		return res.Node, false, nil
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.NodeRecord{}, false, err
+	}
+	return res.Node, true, compactErr
 }
 
 // GetContainer 返回指定容器的深拷贝副本；不存在时返回 ErrNotFound。

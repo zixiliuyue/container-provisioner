@@ -27,6 +27,7 @@ type walRecordType string
 
 const (
 	walOpUpsertNode        walRecordType = "upsert_node"
+	walOpHeartbeatNode     walRecordType = "heartbeat_node"
 	walOpCreateContainer   walRecordType = "create_container"
 	walOpUpdateContainer   walRecordType = "update_container"
 	walOpDeleteContainer   walRecordType = "delete_container"

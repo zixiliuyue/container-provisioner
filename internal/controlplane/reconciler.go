@@ -107,20 +107,20 @@ func (s *Server) reconcileOnceWithContext(ctx context.Context) {
 				// 避免选主耗尽原租约余量时误判失联并触发无效迁移风暴。
 				continue
 			}
-			_, transitioned, err := s.updateNodeCAS(n.ID, func(cur *domain.NodeRecord) error {
-				// 写前复核，防止列表快照与 CAS 更新之间刚好有心跳续约成功或进入宽限窗口导致误判失联。
-				if cur.Connectivity != domain.NodeReady || cur.LeaseExpiresAt.IsZero() || !now.After(cur.LeaseExpiresAt) || s.inNodeGraceWindow(cur.ID, now) {
-					return errNoOp
-				}
-				cur.Connectivity = domain.NodeUnreachable
-				return nil
-			})
+			_, transitioned, err := s.store.MarkNodeUnreachable(n.ID, n.LeaseVersion, now)
 			if err != nil {
-				if errors.Is(err, raft.ErrNotLeader) || (ctx != nil && ctx.Err() != nil) {
+				if errors.Is(err, store.ErrCompactFailed) {
+					// 失联状态已落盘提交，仅自动压缩失败，记录日志后继续发出事件与释放容器。
+					log.Printf("controlplane: auto compact failed after marking node %s unreachable: %v", n.ID, err)
+				} else if errors.Is(err, store.ErrVersionConflict) || errors.Is(err, store.ErrNotFound) {
+					// 并发心跳或重新注册已推进 LeaseVersion（或节点已移除），跳过过期失联判定待下轮复核。
+					continue
+				} else if errors.Is(err, raft.ErrNotLeader) || (ctx != nil && ctx.Err() != nil) {
 					return
+				} else {
+					log.Printf("controlplane: mark node %s unreachable failed: %v", n.ID, err)
+					continue
 				}
-				log.Printf("controlplane: mark node %s unreachable failed: %v", n.ID, err)
-				continue
 			}
 			if transitioned {
 				log.Printf("controlplane: node %s lease expired (expired_at=%s), marked Unreachable",

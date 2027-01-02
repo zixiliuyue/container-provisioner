@@ -1391,3 +1391,183 @@ func TestPhase6HANodeAffinityAndTaintCLIWorkflow(t *testing.T) {
 		t.Fatalf("expected rail_deployments_total 0 after delete, got:\n%s", afterMetrics)
 	}
 }
+
+// TestHeartbeatNeverStarvesAdminNodeMutations 验证 3 节点 Raft + mTLS 集群下高频心跳持续冲刷时，
+// 10 个并发 SetNodeTaints(ExpectedVersion=0) 与 DrainNode/UncordonNode 运维写不会遭遇 Aborted 饥饿，
+// 且所有污点变更均能完整收敛、租约版本 LeaseVersion 与管理版本 Version 保持解耦。
+func TestHeartbeatNeverStarvesAdminNodeMutations(t *testing.T) {
+	cluster := newPhase6HACluster(t, []string{"node-1"}, 5*time.Second, 200*time.Millisecond, 300*time.Millisecond)
+	_ = cluster.waitLeader("", 5*time.Second)
+
+	// 创建携带 node-1 OU=agent 证书的直连心跳池，以高于常规频率持续发送 Heartbeat 制造极高租约写压力。
+	pair := cluster.pki.AgentCerts["node-1"]
+	agentPool, err := apiv1.NewLeaderPool(cluster.addrs, &tlsx.Config{
+		CAFile:   cluster.pki.CACertPath,
+		CertFile: pair.CertPath,
+		KeyFile:  pair.KeyPath,
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewLeaderPool(agent): %v", err)
+	}
+	t.Cleanup(func() { _ = agentPool.Close() })
+
+	ctx := context.Background()
+	regErr := agentPool.Invoke(ctx, true, func(callCtx context.Context, cc *grpc.ClientConn, setHT func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+		var hdr, trl metadata.MD
+		_, e := apiv1.NewAgentControlServiceClient(cc).RegisterNode(callCtx, &apiv1.RegisterNodeReq{
+			NodeID:         "node-1",
+			Address:        "127.0.0.1:29001",
+			Capacity:       domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4096},
+			PortRangeStart: 20000,
+			PortRangeEnd:   20100,
+		}, setHT(&hdr, &trl)...)
+		return e
+	})
+	if regErr != nil {
+		t.Fatalf("RegisterNode node-1 failed: %v", regErr)
+	}
+
+	hbCtx, hbCancel := context.WithCancel(context.Background())
+	var hbCount atomic.Int64
+	var hbWG sync.WaitGroup
+	hbWG.Add(1)
+	go func() {
+		defer hbWG.Done()
+		for {
+			if hbCtx.Err() != nil {
+				return
+			}
+			callCtx, cancel := context.WithTimeout(hbCtx, time.Second)
+			err := agentPool.Invoke(callCtx, true, func(c context.Context, cc *grpc.ClientConn, setHT func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+				var hdr, trl metadata.MD
+				_, e := apiv1.NewAgentControlServiceClient(cc).Heartbeat(c, &apiv1.HeartbeatReq{
+					NodeID: "node-1",
+				}, setHT(&hdr, &trl)...)
+				return e
+			})
+			cancel()
+			if err == nil {
+				hbCount.Add(1)
+			}
+			// 保持 1ms 极短间隔持续施压，复现旧版共用 Version 时的 CAS 饥饿窗口。
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}()
+	defer func() {
+		hbCancel()
+		hbWG.Wait()
+	}()
+
+	// 等待高频心跳至少成功提交数次，确保测试开始时已处于持续竞争状态。
+	waitPhase6(t, 3*time.Second, "rapid heartbeat loop active", func() bool {
+		return hbCount.Load() >= 5
+	})
+
+	cliPool := cluster.newCLIPool()
+	var beforeNode domain.NodeRecord
+	var listResp *apiv1.ListNodesResp
+	err = cliPool.Invoke(ctx, false, func(callCtx context.Context, cc *grpc.ClientConn, setHT func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+		var hdr, trl metadata.MD
+		var e error
+		listResp, e = apiv1.NewControlPlaneServiceClient(cc).ListNodes(callCtx, &apiv1.ListNodesReq{}, setHT(&hdr, &trl)...)
+		return e
+	})
+	if err != nil || listResp == nil || len(listResp.Nodes) != 1 {
+		t.Fatalf("ListNodes before mutations failed: nodes=%+v err=%v", listResp, err)
+	}
+	beforeNode = listResp.Nodes[0]
+
+	const taintWorkers = 10
+	errCh := make(chan error, taintWorkers+2)
+	var wg sync.WaitGroup
+
+	// 10 个并发 SetNodeTaints(ExpectedVersion=0) 分别写入独立 key，验证零 Aborted 且无丢写。
+	for i := 0; i < taintWorkers; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			key := fmt.Sprintf("k-%d", i)
+			val := fmt.Sprintf("v-%d", i)
+			callErr := cliPool.Invoke(ctx, true, func(callCtx context.Context, cc *grpc.ClientConn, setHT func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+				var hdr, trl metadata.MD
+				_, e := apiv1.NewControlPlaneServiceClient(cc).SetNodeTaints(callCtx, &apiv1.SetNodeTaintsReq{
+					NodeID: "node-1",
+					Upsert: []domain.Taint{{Key: key, Value: val, Effect: domain.TaintEffectNoSchedule}},
+				}, setHT(&hdr, &trl)...)
+				return e
+			})
+			if callErr != nil {
+				errCh <- fmt.Errorf("SetNodeTaints(%s) failed (code=%s): %w", key, status.Code(callErr), callErr)
+			}
+		}()
+	}
+
+	// 并发穿插 DrainNode 与 UncordonNode，验证所有管理面写之间也能经退避重试收敛成功。
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if callErr := cliPool.Invoke(ctx, true, func(callCtx context.Context, cc *grpc.ClientConn, setHT func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+			var hdr, trl metadata.MD
+			_, e := apiv1.NewControlPlaneServiceClient(cc).DrainNode(callCtx, &apiv1.DrainNodeReq{NodeID: "node-1"}, setHT(&hdr, &trl)...)
+			return e
+		}); callErr != nil {
+			errCh <- fmt.Errorf("DrainNode failed (code=%s): %w", status.Code(callErr), callErr)
+		}
+		if callErr := cliPool.Invoke(ctx, true, func(callCtx context.Context, cc *grpc.ClientConn, setHT func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+			var hdr, trl metadata.MD
+			_, e := apiv1.NewControlPlaneServiceClient(cc).UncordonNode(callCtx, &apiv1.UncordonNodeReq{NodeID: "node-1"}, setHT(&hdr, &trl)...)
+			return e
+		}); callErr != nil {
+			errCh <- fmt.Errorf("UncordonNode failed (code=%s): %w", status.Code(callErr), callErr)
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	hbCancel()
+	hbWG.Wait()
+
+	var errs []error
+	for e := range errCh {
+		errs = append(errs, e)
+	}
+	if len(errs) > 0 {
+		t.Fatalf("expected 0 errors (0 Aborted) under rapid heartbeats (hb=%d), got %v", hbCount.Load(), errs)
+	}
+
+	var afterResp *apiv1.ListNodesResp
+	err = cliPool.Invoke(ctx, false, func(callCtx context.Context, cc *grpc.ClientConn, setHT func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+		var hdr, trl metadata.MD
+		var e error
+		afterResp, e = apiv1.NewControlPlaneServiceClient(cc).ListNodes(callCtx, &apiv1.ListNodesReq{}, setHT(&hdr, &trl)...)
+		return e
+	})
+	if err != nil || afterResp == nil || len(afterResp.Nodes) != 1 {
+		t.Fatalf("ListNodes after mutations failed: nodes=%+v err=%v", afterResp, err)
+	}
+	afterNode := afterResp.Nodes[0]
+	if len(afterNode.Taints) != taintWorkers {
+		t.Fatalf("expected %d distinct taints persisted without lost updates, got %d: %+v",
+			taintWorkers, len(afterNode.Taints), afterNode.Taints)
+	}
+	taintMap := make(map[string]string, len(afterNode.Taints))
+	for _, tk := range afterNode.Taints {
+		taintMap[tk.Key] = tk.Value
+	}
+	for i := 0; i < taintWorkers; i++ {
+		wantK := fmt.Sprintf("k-%d", i)
+		wantV := fmt.Sprintf("v-%d", i)
+		if gotV, ok := taintMap[wantK]; !ok || gotV != wantV {
+			t.Fatalf("missing or mismatched taint %s=%s in %+v", wantK, wantV, afterNode.Taints)
+		}
+	}
+	if afterNode.LeaseVersion <= afterNode.Version {
+		t.Fatalf("expected LeaseVersion (%d) > Version (%d) after %d heartbeats (before=%+v)",
+			afterNode.LeaseVersion, afterNode.Version, hbCount.Load(), beforeNode)
+	}
+}

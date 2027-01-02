@@ -24,6 +24,10 @@ const (
 	OpUpsertNode CommandOp = "upsert_node"
 	// OpUpdateNode 在 CAS 乐观锁下更新既有节点记录。
 	OpUpdateNode CommandOp = "update_node"
+	// OpHeartbeatNode 仅续期节点租约并推进 LeaseVersion，不修改管理版本 Version。
+	OpHeartbeatNode CommandOp = "heartbeat_node"
+	// OpMarkNodeUnreachable 按预期 LeaseVersion 原子判定租约过期节点失联，不修改管理版本 Version。
+	OpMarkNodeUnreachable CommandOp = "mark_node_unreachable"
 	// OpCreateDeployment 创建 Deployment 记录并按 "dep:" 前缀校验/登记独立命名空间幂等键。
 	OpCreateDeployment CommandOp = "create_deployment"
 	// OpUpdateDeployment 在 CAS 乐观锁下更新既有 Deployment 记录。
@@ -38,19 +42,21 @@ const (
 // 时间戳（Now）与新容器 ID 必须由调用方或 Raft Leader 在提交前生成并填入；
 // StateEngine 禁止读取墙钟或随机源，以保证跨副本回放字节级一致。
 type Command struct {
-	Op              CommandOp                `json:"op"`
-	Now             time.Time                `json:"now"`
-	Container       *domain.ContainerRecord  `json:"container,omitempty"`
-	IdempotencyKey  string                   `json:"idempotency_key,omitempty"`
-	SpecHash        string                   `json:"spec_hash,omitempty"`
-	ContainerID     string                   `json:"container_id,omitempty"`
-	NodeID          string                   `json:"node_id,omitempty"`
-	DeploymentID    string                   `json:"deployment_id,omitempty"`
-	ExpectedVersion uint64                   `json:"expected_version,omitempty"`
-	NextContainer   *domain.ContainerRecord  `json:"next_container,omitempty"`
-	Node            *domain.NodeRecord       `json:"node,omitempty"`
-	Deployment      *domain.DeploymentRecord `json:"deployment,omitempty"`
-	Event           *domain.EventRecord      `json:"event,omitempty"`
+	Op                   CommandOp                `json:"op"`
+	Now                  time.Time                `json:"now"`
+	Container            *domain.ContainerRecord  `json:"container,omitempty"`
+	IdempotencyKey       string                   `json:"idempotency_key,omitempty"`
+	SpecHash             string                   `json:"spec_hash,omitempty"`
+	ContainerID          string                   `json:"container_id,omitempty"`
+	NodeID               string                   `json:"node_id,omitempty"`
+	DeploymentID         string                   `json:"deployment_id,omitempty"`
+	ExpectedVersion      uint64                   `json:"expected_version,omitempty"`
+	ExpectedLeaseVersion *uint64                  `json:"expected_lease_version,omitempty"`
+	LeaseExpiresAt       time.Time                `json:"lease_expires_at,omitempty"`
+	NextContainer        *domain.ContainerRecord  `json:"next_container,omitempty"`
+	Node                 *domain.NodeRecord       `json:"node,omitempty"`
+	Deployment           *domain.DeploymentRecord `json:"deployment,omitempty"`
+	Event                *domain.EventRecord      `json:"event,omitempty"`
 }
 
 // ApplyResult 保存单次 Command 校验或应用后的确定性输出结果。

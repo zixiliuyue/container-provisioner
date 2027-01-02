@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	randv2 "math/rand/v2"
 	"net"
 	"sort"
 	"strings"
@@ -37,6 +38,9 @@ const (
 	defaultAgentPushTimeout  = 2 * time.Second
 	defaultStopGracePeriod   = 2 * time.Second
 	maxCASRetries            = 8
+	maxNodeCASRetries        = 12
+	nodeCASBackoffMin        = 5 * time.Millisecond
+	nodeCASBackoffMax        = 25 * time.Millisecond
 	maxSeenAgentEvents       = 2048
 	eventStreamBufSize       = 128
 	eventReplayPageSize      = 1000
@@ -49,8 +53,6 @@ var (
 	errFenced = errors.New("report fenced by newer placement")
 	// errDeleted 表示 CAS 重读最新记录后发现容器已处于 DesiredDeleted，需转为下发 deleted 围栏指令。
 	errDeleted = errors.New("container is marked deleted")
-	// errNodeOffline 表示节点已优雅下线，拒绝在途延迟心跳将其复活为 NodeReady。
-	errNodeOffline = errors.New("node is offline")
 	// errPrecondition 用于将领域前置条件违例统一映射为 gRPC FailedPrecondition。
 	errPrecondition = errors.New("precondition failed")
 
@@ -1753,28 +1755,16 @@ func (s *Server) Heartbeat(ctx context.Context, req *apiv1.HeartbeatReq) (*apiv1
 	now := time.Now().UTC()
 	leaseExp := now.Add(s.cfg.LeaseTTL)
 
-	var recovered bool
-	node, _, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
-		recovered = false
-		// 拒绝被在途延迟心跳把已优雅下线的节点复活为 NodeReady；若进程实际仍存活重启，
-		// Agent 收到 NotFound 后会自动重走幂等 RegisterNode 重新上线。
-		if n.Connectivity == domain.NodeOffline {
-			return errNodeOffline
-		}
-		n.LastHeartbeat = now
-		n.LeaseExpiresAt = leaseExp
-		// 仅恢复连通性为 Ready，绝不能在重连时清除运维人工设置的 Draining 标记。
-		if n.Connectivity == domain.NodeUnreachable {
-			n.Connectivity = domain.NodeReady
-			recovered = true
-		}
-		return nil
-	})
+	node, recovered, err := s.store.HeartbeatNode(req.NodeID, now, leaseExp)
 	if err != nil {
-		if errors.Is(err, errNodeOffline) {
+		if errors.Is(err, store.ErrCompactFailed) {
+			log.Printf("controlplane: auto compact failed after heartbeat node %s: %v", req.NodeID, err)
+		} else if errors.Is(err, store.ErrNodeOffline) {
+			// 拒绝在途延迟心跳将已优雅下线节点复活为 Ready；沿用 NotFound 契约触发存活 Agent 重走 RegisterNode。
 			return nil, status.Errorf(codes.NotFound, "node %s is offline", req.NodeID)
+		} else {
+			return nil, s.mapMutationErr(ctx, err, "heartbeat node", req.NodeID)
 		}
-		return nil, s.mapMutationErr(ctx, err, "heartbeat node", req.NodeID)
 	}
 	s.markNodeRefreshed(req.NodeID)
 	if recovered {
@@ -2307,7 +2297,7 @@ func (s *Server) updateContainerCAS(id string, mutate func(*domain.ContainerReco
 }
 
 func (s *Server) updateNodeCAS(id string, mutate func(*domain.NodeRecord) error) (domain.NodeRecord, bool, error) {
-	for i := 0; i < maxCASRetries; i++ {
+	for i := 0; i < maxNodeCASRetries; i++ {
 		cur, err := s.store.GetNode(id)
 		if err != nil {
 			return domain.NodeRecord{}, false, err
@@ -2324,6 +2314,11 @@ func (s *Server) updateNodeCAS(id string, mutate func(*domain.NodeRecord) error)
 			return cur, false, nil
 		}
 		if errors.Is(err, store.ErrVersionConflict) {
+			// 在并发运维写（Drain/Uncordon/SetNodeTaints）争用同一管理 Version 时加入 5~25ms 抖动退避，
+			// 避免多协程齐步重试反复撞车耗尽重试次数。
+			if i < maxNodeCASRetries-1 {
+				time.Sleep(nodeCASBackoffMin + randv2.N(nodeCASBackoffMax-nodeCASBackoffMin+1))
+			}
 			continue
 		}
 		return cur, false, err

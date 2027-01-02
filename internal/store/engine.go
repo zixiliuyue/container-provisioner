@@ -77,6 +77,10 @@ func (e *StateEngine) PrepareCommand(seq uint64, cmd Command) (ApplyResult, walR
 		return e.prepareUpsertNode(seq, cmd)
 	case OpUpdateNode:
 		return e.prepareUpdateNode(seq, cmd)
+	case OpHeartbeatNode:
+		return e.prepareHeartbeatNode(seq, cmd)
+	case OpMarkNodeUnreachable:
+		return e.prepareMarkNodeUnreachable(seq, cmd)
 	case OpCreateDeployment:
 		return e.prepareCreateDeployment(seq, cmd)
 	case OpUpdateDeployment:
@@ -758,8 +762,14 @@ func (e *StateEngine) prepareUpsertNode(seq uint64, cmd Command) (ApplyResult, w
 	next := cloneNode(*cmd.Node)
 	if existing, exists := e.nodes[next.ID]; exists {
 		next.Version = existing.Version + 1
-	} else if next.Version == 0 {
-		next.Version = 1
+		next.LeaseVersion = existing.LeaseVersion + 1
+	} else {
+		if next.Version == 0 {
+			next.Version = 1
+		}
+		if next.LeaseVersion == 0 {
+			next.LeaseVersion = 1
+		}
 	}
 
 	walRec := walRecord{
@@ -786,11 +796,98 @@ func (e *StateEngine) prepareUpdateNode(seq uint64, cmd Command) (ApplyResult, w
 	if nextN.ID != oldN.ID {
 		return ApplyResult{}, walRecord{}, false, errors.New("node id is immutable")
 	}
+	if !nextN.LastHeartbeat.After(oldN.LastHeartbeat) {
+		// 调用方未推进心跳（如 Drain/Uncordon/SetNodeTaints，或并发落后的 RegisterNode）：
+		// 保留在途 OpHeartbeatNode / OpMarkNodeUnreachable 写入的租约字段、LeaseVersion 及连通性跃迁，
+		// 防止运维管理写基于旧快照静默回滚心跳续期或失联判定。
+		nextN.LastHeartbeat = oldN.LastHeartbeat
+		if oldN.LeaseExpiresAt.After(nextN.LeaseExpiresAt) {
+			nextN.LeaseExpiresAt = oldN.LeaseExpiresAt
+		}
+		nextN.LeaseVersion = oldN.LeaseVersion
+		if (nextN.Connectivity == domain.NodeUnreachable && oldN.Connectivity == domain.NodeReady) ||
+			(nextN.Connectivity == domain.NodeReady && oldN.Connectivity == domain.NodeUnreachable) {
+			nextN.Connectivity = oldN.Connectivity
+		}
+	} else {
+		// 调用方显式推进了 LastHeartbeat（典型如 RegisterNode 刷新租约）：同步递增独立租约版本。
+		nextN.LeaseVersion = max(oldN.LeaseVersion, nextN.LeaseVersion) + 1
+	}
 	nextN.Version = oldN.Version + 1
 
 	walRec := walRecord{
 		Seq:   seq,
 		Type:  walOpUpsertNode,
+		Nodes: []domain.NodeRecord{cloneNode(nextN)},
+	}
+	return ApplyResult{Node: cloneNode(nextN)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareHeartbeatNode(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldN, ok := e.nodes[cmd.NodeID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	// 已优雅下线的节点拒绝延迟心跳复活，必须由存活节点重新执行 RegisterNode 上线。
+	if oldN.Connectivity == domain.NodeOffline {
+		return ApplyResult{}, walRecord{}, false, ErrNodeOffline
+	}
+
+	nextN := cloneNode(oldN)
+	nextHB := cmd.Now.UTC()
+	// 防御 NTP 回调或乱序提议导致的租约时间倒拨。
+	if oldN.LastHeartbeat.After(nextHB) {
+		nextHB = oldN.LastHeartbeat
+	}
+	nextExp := cmd.LeaseExpiresAt.UTC()
+	if oldN.LeaseExpiresAt.After(nextExp) {
+		nextExp = oldN.LeaseExpiresAt
+	}
+	nextN.LastHeartbeat = nextHB
+	nextN.LeaseExpiresAt = nextExp
+
+	recovered := false
+	// 仅恢复连通性为 Ready，绝不清除运维人工设置的 Draining 标记。
+	if oldN.Connectivity == domain.NodeUnreachable {
+		nextN.Connectivity = domain.NodeReady
+		recovered = true
+	}
+	// 仅递增独立租约版本 LeaseVersion，保持管理版本 Version 不变，消除与运维 CAS 写的互相饥饿。
+	nextN.LeaseVersion = oldN.LeaseVersion + 1
+
+	walRec := walRecord{
+		Seq:   seq,
+		Type:  walOpHeartbeatNode,
+		Nodes: []domain.NodeRecord{cloneNode(nextN)},
+	}
+	return ApplyResult{Node: cloneNode(nextN), Reclaimed: recovered}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareMarkNodeUnreachable(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldN, ok := e.nodes[cmd.NodeID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if cmd.ExpectedLeaseVersion == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("mark node unreachable requires expected_lease_version")
+	}
+	if oldN.LeaseVersion != *cmd.ExpectedLeaseVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	now := cmd.Now.UTC()
+	// 复核节点仍为 Ready 且租约已真实过期，避免无租约记录或临界续约被误判失联。
+	if oldN.Connectivity != domain.NodeReady || oldN.LeaseExpiresAt.IsZero() || !now.After(oldN.LeaseExpiresAt) {
+		return ApplyResult{Node: cloneNode(oldN)}, walRecord{}, true, nil
+	}
+
+	nextN := cloneNode(oldN)
+	nextN.Connectivity = domain.NodeUnreachable
+	// 失联判定仅推进 LeaseVersion，保持管理版本 Version 不变。
+	nextN.LeaseVersion = oldN.LeaseVersion + 1
+
+	walRec := walRecord{
+		Seq:   seq,
+		Type:  walOpHeartbeatNode,
 		Nodes: []domain.NodeRecord{cloneNode(nextN)},
 	}
 	return ApplyResult{Node: cloneNode(nextN)}, walRec, false, nil

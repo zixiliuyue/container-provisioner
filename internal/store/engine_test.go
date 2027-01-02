@@ -1168,3 +1168,270 @@ func TestEngineAssignEnforcesHardConstraintsAndClearsTaintEvictAfter(t *testing.
 			cPendingRes.Container.NodeID, cPendingRes.Container.TaintEvictAfter, err)
 	}
 }
+
+// TestStoreMigrateLegacyNodeLeaseAndDecoupledCAS 验证节点租约版本 LeaseVersion 与管理版本 Version 解耦：
+// 1. 不含 lease_version 字段的历史快照可无损反序列化为 0；
+// 2. OpHeartbeatNode 仅推进 LeaseVersion、保持 Version 不变，具备时钟回退保护、Offline 拒绝及 Unreachable 恢复（保留 Draining）；
+// 3. OpUpdateNode 持心跳前的旧 Version 仍可提交，且不覆盖并发心跳/失联判定写入的租约字段与连通性；
+// 4. OpMarkNodeUnreachable 严格校验 ExpectedLeaseVersion，且不修改管理版本 Version；
+// 5. WAL 回放 walOpHeartbeatNode 后 LeaseVersion 与 Version 在重启后保持一致。
+func TestStoreMigrateLegacyNodeLeaseAndDecoupledCAS(t *testing.T) {
+	base := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	// 1. 构造不含 lease_version 字段的历史 V1 快照 JSON 并恢复。
+	legacySnapJSON := `{
+		"last_seq": 5,
+		"nodes": {
+			"node-legacy": {
+				"id": "node-legacy",
+				"address": "127.0.0.1:9001",
+				"connectivity": "Ready",
+				"draining": false,
+				"capacity": {"cpu_millis": 4000, "memory_mb": 4096, "disk_mb": 4096},
+				"allocated": {"cpu_millis": 0, "memory_mb": 0, "disk_mb": 0},
+				"port_range_start": 20000,
+				"port_range_end": 20100,
+				"lease_ttl": 5000000000,
+				"last_heartbeat": "2027-01-02T12:00:00Z",
+				"lease_expires_at": "2027-01-02T12:00:05Z",
+				"version": 3
+			}
+		},
+		"containers": {},
+		"idempotency": {}
+	}`
+	var snap StateSnapshot
+	if err := json.Unmarshal([]byte(legacySnapJSON), &snap); err != nil {
+		t.Fatalf("unmarshal legacy snapshot: %v", err)
+	}
+	eng := NewStateEngine(32)
+	eng.RestoreSnapshot(snap)
+
+	legacyNode, err := eng.GetNode("node-legacy")
+	if err != nil {
+		t.Fatalf("GetNode node-legacy: %v", err)
+	}
+	if legacyNode.LeaseVersion != 0 || legacyNode.Version != 3 {
+		t.Fatalf("expected legacy lease_version=0 version=3, got lease=%d version=%d",
+			legacyNode.LeaseVersion, legacyNode.Version)
+	}
+
+	seq := eng.LastSeq()
+	nextSeq := func() uint64 {
+		seq++
+		return seq
+	}
+
+	// 2. OpUpsertNode：新节点 LeaseVersion=0 归一化为 1；既有节点递增 LeaseVersion。
+	newNode := makeTestNode("node-new", 2000, 2048, 1024)
+	newNode.LastHeartbeat = base
+	newNode.LeaseExpiresAt = base.Add(5 * time.Second)
+	upRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpUpsertNode, Now: base, Node: &newNode})
+	if err != nil {
+		t.Fatalf("upsert node-new: %v", err)
+	}
+	if upRes.Node.Version != 1 || upRes.Node.LeaseVersion != 1 {
+		t.Fatalf("expected new node version=1 lease_version=1, got v=%d l=%d",
+			upRes.Node.Version, upRes.Node.LeaseVersion)
+	}
+	upRes2, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpUpsertNode, Now: base.Add(time.Second), Node: &newNode})
+	if err != nil {
+		t.Fatalf("re-upsert node-new: %v", err)
+	}
+	if upRes2.Node.Version != 2 || upRes2.Node.LeaseVersion != 2 {
+		t.Fatalf("expected re-upserted node version=2 lease_version=2, got v=%d l=%d",
+			upRes2.Node.Version, upRes2.Node.LeaseVersion)
+	}
+
+	// 3. OpHeartbeatNode 仅递增 LeaseVersion，不修改 Version，且抵御时钟回退。
+	preHB := legacyNode
+	hb1Time := base.Add(2 * time.Second)
+	hb1Exp := base.Add(7 * time.Second)
+	hbRes1, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpHeartbeatNode, Now: hb1Time, NodeID: "node-legacy", LeaseExpiresAt: hb1Exp,
+	})
+	if err != nil {
+		t.Fatalf("heartbeat 1: %v", err)
+	}
+	if hbRes1.Node.Version != preHB.Version || hbRes1.Node.LeaseVersion != 1 {
+		t.Fatalf("heartbeat must keep Version=%d and bump LeaseVersion=1, got v=%d l=%d",
+			preHB.Version, hbRes1.Node.Version, hbRes1.Node.LeaseVersion)
+	}
+	if hbRes1.Reclaimed {
+		t.Fatalf("heartbeat on Ready node must not report Reclaimed=true")
+	}
+
+	// 时钟回退心跳不得将 LastHeartbeat / LeaseExpiresAt 倒拨。
+	hbRes2, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpHeartbeatNode, Now: base.Add(1 * time.Second), NodeID: "node-legacy", LeaseExpiresAt: base.Add(4 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("regressed heartbeat: %v", err)
+	}
+	if !hbRes2.Node.LastHeartbeat.Equal(hb1Time) || !hbRes2.Node.LeaseExpiresAt.Equal(hb1Exp) {
+		t.Fatalf("expected clock regression defense to retain %s/%s, got %s/%s",
+			hb1Time, hb1Exp, hbRes2.Node.LastHeartbeat, hbRes2.Node.LeaseExpiresAt)
+	}
+	if hbRes2.Node.Version != preHB.Version || hbRes2.Node.LeaseVersion != 2 {
+		t.Fatalf("expected v=%d l=2 after heartbeat 2, got v=%d l=%d",
+			preHB.Version, hbRes2.Node.Version, hbRes2.Node.LeaseVersion)
+	}
+
+	// 4. OpUpdateNode 持心跳前旧 Version 提交运维排空时必须成功，且不得覆盖更新后的心跳时间戳与 LeaseVersion。
+	staleAdmin := cloneNode(preHB)
+	staleAdmin.Draining = true
+	admRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpUpdateNode, Now: base.Add(3 * time.Second),
+		NodeID: "node-legacy", ExpectedVersion: preHB.Version, Node: &staleAdmin,
+	})
+	if err != nil {
+		t.Fatalf("update node with pre-heartbeat Version should succeed: %v", err)
+	}
+	if !admRes.Node.Draining || admRes.Node.Version != preHB.Version+1 || admRes.Node.LeaseVersion != 2 {
+		t.Fatalf("unexpected node after admin update: draining=%v v=%d l=%d",
+			admRes.Node.Draining, admRes.Node.Version, admRes.Node.LeaseVersion)
+	}
+	if !admRes.Node.LastHeartbeat.Equal(hb1Time) || !admRes.Node.LeaseExpiresAt.Equal(hb1Exp) {
+		t.Fatalf("admin update clobbered heartbeat timestamps: got %s/%s want %s/%s",
+			admRes.Node.LastHeartbeat, admRes.Node.LeaseExpiresAt, hb1Time, hb1Exp)
+	}
+
+	// 5. OpMarkNodeUnreachable：过期前 no-op；过期版本拒绝；匹配版本标记失联且不动 Version。
+	curLeaseVer := admRes.Node.LeaseVersion
+	staleLeaseVer := curLeaseVer - 1
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpMarkNodeUnreachable, Now: hb1Exp.Add(time.Second),
+		NodeID: "node-legacy", ExpectedLeaseVersion: &staleLeaseVer,
+	}); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("expected ErrVersionConflict for stale ExpectedLeaseVersion, got %v", err)
+	}
+	if _, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpMarkNodeUnreachable, Now: hb1Exp,
+		NodeID: "node-legacy", ExpectedLeaseVersion: &curLeaseVer,
+	}); err != nil || !noOp {
+		t.Fatalf("expected noOp when lease not yet expired, got noOp=%v err=%v", noOp, err)
+	}
+	unreachRes, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpMarkNodeUnreachable, Now: hb1Exp.Add(time.Second),
+		NodeID: "node-legacy", ExpectedLeaseVersion: &curLeaseVer,
+	})
+	if err != nil || noOp {
+		t.Fatalf("mark node unreachable failed: noOp=%v err=%v", noOp, err)
+	}
+	if unreachRes.Node.Connectivity != domain.NodeUnreachable || unreachRes.Node.Version != admRes.Node.Version || unreachRes.Node.LeaseVersion != curLeaseVer+1 {
+		t.Fatalf("unexpected unreachable node: conn=%s v=%d (want %d) l=%d (want %d)",
+			unreachRes.Node.Connectivity, unreachRes.Node.Version, admRes.Node.Version, unreachRes.Node.LeaseVersion, curLeaseVer+1)
+	}
+
+	// 5b. 模拟运维写在失联判定前读到 Ready，随后提交 UpdateNode：不得把 NodeUnreachable 误复活回 Ready。
+	staleReadyAdmin := cloneNode(admRes.Node)
+	staleReadyAdmin.Taints = []domain.Taint{{Key: "maint", Effect: domain.TaintEffectNoSchedule}}
+	admAfterUnreach, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpUpdateNode, Now: hb1Exp.Add(2 * time.Second),
+		NodeID: "node-legacy", ExpectedVersion: admRes.Node.Version, Node: &staleReadyAdmin,
+	})
+	if err != nil {
+		t.Fatalf("admin taint update after unreachable should succeed: %v", err)
+	}
+	if admAfterUnreach.Node.Connectivity != domain.NodeUnreachable || len(admAfterUnreach.Node.Taints) != 1 || admAfterUnreach.Node.LeaseVersion != unreachRes.Node.LeaseVersion {
+		t.Fatalf("admin update clobbered unreachable state: %+v", admAfterUnreach.Node)
+	}
+
+	// 6. 并发心跳将 Unreachable 恢复 Ready（保留 Draining）后，持有旧 Unreachable 快照的 UpdateNode 不得覆写回 Unreachable。
+	staleUnreachAdmin := cloneNode(admAfterUnreach.Node)
+	recRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpHeartbeatNode, Now: hb1Exp.Add(3 * time.Second),
+		NodeID: "node-legacy", LeaseExpiresAt: hb1Exp.Add(8 * time.Second),
+	})
+	if err != nil || !recRes.Reclaimed || recRes.Node.Connectivity != domain.NodeReady || !recRes.Node.Draining {
+		t.Fatalf("expected heartbeat recovery preserving Draining, got reclaimed=%v node=%+v err=%v",
+			recRes.Reclaimed, recRes.Node, err)
+	}
+	staleUnreachAdmin.Taints = append(staleUnreachAdmin.Taints, domain.Taint{Key: "gpu", Value: "1", Effect: domain.TaintEffectNoSchedule})
+	admAfterRec, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpUpdateNode, Now: hb1Exp.Add(4 * time.Second),
+		NodeID: "node-legacy", ExpectedVersion: staleUnreachAdmin.Version, Node: &staleUnreachAdmin,
+	})
+	if err != nil {
+		t.Fatalf("admin update with stale Unreachable snapshot should succeed: %v", err)
+	}
+	if admAfterRec.Node.Connectivity != domain.NodeReady || !admAfterRec.Node.LastHeartbeat.Equal(hb1Exp.Add(3*time.Second)) || admAfterRec.Node.LeaseVersion != recRes.Node.LeaseVersion {
+		t.Fatalf("admin update clobbered recovered Ready heartbeat state: %+v", admAfterRec.Node)
+	}
+
+	// 7. RegisterNode 等显式推进 LastHeartbeat 的 UpdateNode 应同步推进 LeaseVersion。
+	regRefresh := cloneNode(admAfterRec.Node)
+	regRefresh.LastHeartbeat = hb1Exp.Add(10 * time.Second)
+	regRefresh.LeaseExpiresAt = hb1Exp.Add(15 * time.Second)
+	regRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpUpdateNode, Now: hb1Exp.Add(10 * time.Second),
+		NodeID: "node-legacy", ExpectedVersion: admAfterRec.Node.Version, Node: &regRefresh,
+	})
+	if err != nil {
+		t.Fatalf("register refresh update failed: %v", err)
+	}
+	if regRes.Node.LeaseVersion != admAfterRec.Node.LeaseVersion+1 || regRes.Node.Version != admAfterRec.Node.Version+1 {
+		t.Fatalf("expected both LeaseVersion and Version incremented on register refresh, got v=%d l=%d",
+			regRes.Node.Version, regRes.Node.LeaseVersion)
+	}
+
+	// 8. NodeOffline 拒绝心跳复活；未知节点返回 ErrNotFound。
+	offlineNode := cloneNode(regRes.Node)
+	offlineNode.Connectivity = domain.NodeOffline
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpUpdateNode, Now: hb1Exp.Add(11 * time.Second),
+		NodeID: "node-legacy", ExpectedVersion: regRes.Node.Version, Node: &offlineNode,
+	}); err != nil {
+		t.Fatalf("mark offline: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpHeartbeatNode, Now: hb1Exp.Add(12 * time.Second),
+		NodeID: "node-legacy", LeaseExpiresAt: hb1Exp.Add(17 * time.Second),
+	}); !errors.Is(err, ErrNodeOffline) {
+		t.Fatalf("expected ErrNodeOffline on offline heartbeat, got %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpHeartbeatNode, Now: hb1Exp.Add(12 * time.Second),
+		NodeID: "missing-node", LeaseExpiresAt: hb1Exp.Add(17 * time.Second),
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on missing node heartbeat, got %v", err)
+	}
+
+	// 9. 通过 *Store 验证 HeartbeatNode / MarkNodeUnreachable WAL 落盘与重启回放一致性。
+	dir := t.TempDir()
+	st, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 64})
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	n := makeTestNode("w-wal", 1000, 1024, 1024)
+	n.LastHeartbeat = base
+	n.LeaseExpiresAt = base.Add(5 * time.Second)
+	n, err = st.UpsertNode(n)
+	if err != nil {
+		t.Fatalf("UpsertNode w-wal: %v", err)
+	}
+	nHB, _, err := st.HeartbeatNode("w-wal", base.Add(2*time.Second), base.Add(7*time.Second))
+	if err != nil {
+		t.Fatalf("HeartbeatNode w-wal: %v", err)
+	}
+	if nHB.Version != n.Version || nHB.LeaseVersion != n.LeaseVersion+1 {
+		t.Fatalf("store HeartbeatNode unexpected versions: before=(%d,%d) after=(%d,%d)",
+			n.Version, n.LeaseVersion, nHB.Version, nHB.LeaseVersion)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close store: %v", err)
+	}
+	st2, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 64})
+	if err != nil {
+		t.Fatalf("Reopen store: %v", err)
+	}
+	defer st2.Close()
+	got, err := st2.GetNode("w-wal")
+	if err != nil {
+		t.Fatalf("GetNode after reopen: %v", err)
+	}
+	if got.Version != nHB.Version || got.LeaseVersion != nHB.LeaseVersion {
+		t.Fatalf("replayed node versions mismatch: got=(%d,%d) want=(%d,%d)",
+			got.Version, got.LeaseVersion, nHB.Version, nHB.LeaseVersion)
+	}
+}

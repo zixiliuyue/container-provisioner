@@ -1,6 +1,10 @@
 package store
 
-import "github.com/zixiliuyue/container-provisioner/internal/domain"
+import (
+	"time"
+
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+)
 
 // Backend 抽象单机 WAL 存储（*Store）与多副本 Raft 状态机存储（*RaftStore）的统一契约，
 // 使控制面与调度器可以在不感知底层复制机制的前提下复用相同的读写、订阅与生命周期接口。
@@ -12,6 +16,8 @@ type Backend interface {
 	RollbackUnscheduledContainer(containerID string, expectedVersion uint64) (bool, error)
 	UpsertNode(node domain.NodeRecord) (domain.NodeRecord, error)
 	UpdateNode(nodeID string, expectedVersion uint64, mutate func(*domain.NodeRecord) error) (domain.NodeRecord, error)
+	HeartbeatNode(nodeID string, now, leaseExpiresAt time.Time) (node domain.NodeRecord, recovered bool, err error)
+	MarkNodeUnreachable(nodeID string, expectedLeaseVersion uint64, now time.Time) (node domain.NodeRecord, changed bool, err error)
 	CreateDeployment(rec domain.DeploymentRecord, idempotencyKey, specHash string) (domain.DeploymentRecord, bool, error)
 	UpdateDeployment(id string, expectedVersion uint64, mutate func(*domain.DeploymentRecord) error) (domain.DeploymentRecord, error)
 	FinalizeDeleteDeployment(id string, expectedVersion uint64) error

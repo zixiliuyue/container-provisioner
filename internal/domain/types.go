@@ -303,7 +303,10 @@ type NodeRecord struct {
 	LeaseTTL       time.Duration     `json:"lease_ttl"`
 	LastHeartbeat  time.Time         `json:"last_heartbeat"`
 	LeaseExpiresAt time.Time         `json:"lease_expires_at"`
-	Version        uint64            `json:"version"`
+	// LeaseVersion 仅由节点租约续期、失联判定与注册刷新推进，与运维管理字段的 Version 解耦，
+	// 避免高频心跳持续递增 Version 而饿死并发的 Drain/Uncordon/SetNodeTaints CAS 写。
+	LeaseVersion uint64 `json:"lease_version,omitempty"`
+	Version      uint64 `json:"version"`
 }
 
 // ContainerRecord 表示控制面持久化的容器完整状态与调度围栏信息。
