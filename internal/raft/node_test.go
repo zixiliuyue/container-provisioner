@@ -557,3 +557,236 @@ func TestRaftInstallSnapshotChunkedAndRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestRaftHeartbeatBeforeBaseIndexDoesNotCommitConflictingSuffix(t *testing.T) {
+	dir := t.TempDir()
+	// 预置快照基线 (5, term=2) 以及未提交的 Term 2 分叉后缀 6, 7。
+	st, err := openRaftStorage(dir)
+	if err != nil {
+		t.Fatalf("openRaftStorage: %v", err)
+	}
+	snapBytes, err := json.Marshal(map[string]string{"base": "ok"})
+	if err != nil {
+		t.Fatalf("marshal snap: %v", err)
+	}
+	if err := st.SaveHardState(HardState{CurrentTerm: 2, VotedFor: "A"}); err != nil {
+		t.Fatalf("SaveHardState: %v", err)
+	}
+	if err := st.Compact(5, 2, snapBytes); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if err := st.AppendEntries([]apiv1.RaftLogEntry{
+		{Index: 6, Term: 2, Type: EntryCommand, Data: []byte("put:fork=bad6")},
+		{Index: 7, Term: 2, Type: EntryCommand, Data: []byte("put:fork=bad7")},
+	}); err != nil {
+		t.Fatalf("AppendEntries fork suffix: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close seed storage: %v", err)
+	}
+
+	sm := newKVStateMachine()
+	n, err := NewNode(Config{
+		NodeID:  "F",
+		Peers:   []Peer{{ID: "A", Address: "127.0.0.1:1"}, {ID: "B", Address: "127.0.0.1:2"}, {ID: "F", Address: "127.0.0.1:3"}},
+		DataDir: dir,
+	}, sm)
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer n.Stop()
+
+	// 场景 1：常规路径（Term 2 -> Term 3），新 Leader 以 PrevLogIndex=0, LeaderCommit=7 发空心跳。
+	resp, err := n.AppendEntries(context.Background(), &apiv1.AppendEntriesReq{
+		Term:         3,
+		LeaderID:     "B",
+		PrevLogIndex: 0,
+		PrevLogTerm:  0,
+		LeaderCommit: 7,
+	})
+	if err != nil || !resp.Success || resp.Term != 3 {
+		t.Fatalf("unexpected regular heartbeat resp: resp=%+v err=%v", resp, err)
+	}
+	if got := n.Status().CommitIndex; got != 5 {
+		t.Fatalf("regular heartbeat advanced commitIndex past baseIndex: got %d want 5", got)
+	}
+
+	// 场景 2：同任期快路径（Term 3），再次发 PrevLogIndex=0, LeaderCommit=7 空心跳，CommitIndex 仍须钳位在 5。
+	resp, err = n.AppendEntries(context.Background(), &apiv1.AppendEntriesReq{
+		Term:         3,
+		LeaderID:     "B",
+		PrevLogIndex: 0,
+		PrevLogTerm:  0,
+		LeaderCommit: 7,
+	})
+	if err != nil || !resp.Success || resp.Term != 3 {
+		t.Fatalf("unexpected fast-path heartbeat resp: resp=%+v err=%v", resp, err)
+	}
+	if got := n.Status().CommitIndex; got != 5 {
+		t.Fatalf("fast-path heartbeat advanced commitIndex past baseIndex: got %d want 5", got)
+	}
+
+	// 场景 3：PrevLogIndex < baseIndex 且携带条目时必须拒绝并提示 ConflictIndex=baseIndex+1。
+	resp, err = n.AppendEntries(context.Background(), &apiv1.AppendEntriesReq{
+		Term:         3,
+		LeaderID:     "B",
+		PrevLogIndex: 0,
+		PrevLogTerm:  0,
+		Entries:      []apiv1.RaftLogEntry{{Index: 6, Term: 3, Type: EntryCommand, Data: []byte("put:fork=good6")}},
+		LeaderCommit: 7,
+	})
+	if err != nil || resp.Success || resp.ConflictIndex != 6 {
+		t.Fatalf("expected reject with ConflictIndex=6, got resp=%+v err=%v", resp, err)
+	}
+}
+
+func TestRaftBecomeFollowerPersistFailureStillStepsDownLeader(t *testing.T) {
+	changeCh := make(chan leaderEvent, 8)
+	sm := newKVStateMachine()
+	n, err := NewNode(Config{
+		NodeID:            "solo",
+		DataDir:           t.TempDir(),
+		ElectionTimeout:   120 * time.Millisecond,
+		HeartbeatInterval: 25 * time.Millisecond,
+		OnLeaderChange: func(isLeader bool, term uint64) {
+			changeCh <- leaderEvent{isLeader: isLeader, term: term}
+		},
+	}, sm)
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer n.Stop()
+
+	if err := n.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "solo node becomes active leader", n.IsLeader)
+	// 消费激活回调。
+	select {
+	case ev := <-changeCh:
+		if !ev.isLeader {
+			t.Fatalf("expected initial leader activation callback, got %+v", ev)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for leader activation callback")
+	}
+
+	curTerm := n.Status().Term
+
+	// 注入持久 Sync 失败，模拟磁盘损坏导致 SaveHardState 失败。
+	n.persistMu.Lock()
+	n.storage.file = &faultWALFile{
+		walFile:           n.storage.file,
+		failSyncRemaining: 10,
+		syncErr:           errors.New("disk read-only"),
+	}
+	n.persistMu.Unlock()
+
+	_, err = n.AppendEntries(context.Background(), &apiv1.AppendEntriesReq{
+		Term:         curTerm + 1,
+		LeaderID:     "other",
+		PrevLogIndex: 0,
+		PrevLogTerm:  0,
+	})
+	if err == nil {
+		t.Fatal("expected AppendEntries error when SaveHardState fails")
+	}
+	if n.IsLeader() {
+		t.Fatal("leader remained active despite observing higher term and persist failure")
+	}
+	if st := n.Status(); st.Role != RoleFollower || st.Term != curTerm {
+		t.Fatalf("unexpected state after persist failure: role=%s term=%d (want follower, term=%d)",
+			st.Role, st.Term, curTerm)
+	}
+	if _, err := n.Propose(context.Background(), []byte("put:a=1")); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("expected ErrNotLeader after forced step-down, got %v", err)
+	}
+	select {
+	case ev := <-changeCh:
+		if ev.isLeader {
+			t.Fatalf("expected step-down callback false, got %+v", ev)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for forced step-down callback")
+	}
+}
+
+type failingSnapshotSM struct {
+	*kvStateMachine
+	mu            sync.Mutex
+	fail          bool
+	snapshotCalls int
+}
+
+func (f *failingSnapshotSM) Snapshot() ([]byte, error) {
+	f.mu.Lock()
+	f.snapshotCalls++
+	shouldFail := f.fail
+	f.mu.Unlock()
+	if shouldFail {
+		return nil, errors.New("injected snapshot error")
+	}
+	return f.kvStateMachine.Snapshot()
+}
+
+func (f *failingSnapshotSM) calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.snapshotCalls
+}
+
+func (f *failingSnapshotSM) setFail(v bool) {
+	f.mu.Lock()
+	f.fail = v
+	f.mu.Unlock()
+}
+
+func TestRaftDrainCommittedSnapshotFailureBacksOff(t *testing.T) {
+	sm := &failingSnapshotSM{kvStateMachine: newKVStateMachine(), fail: true}
+	n, err := NewNode(Config{
+		NodeID:            "solo",
+		DataDir:           t.TempDir(),
+		ElectionTimeout:   200 * time.Millisecond,
+		HeartbeatInterval: 40 * time.Millisecond,
+		SnapshotThreshold: 3,
+	}, sm)
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer n.Stop()
+
+	if err := n.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "solo node becomes active leader", n.IsLeader)
+
+	// 初始 noop 为索引 1，再提议 4 条（总计 appliedIndex=5）：
+	// 索引 3 触发第 1 次压缩失败后退避至 6，因此索引 4、5 不应反复重试 Snapshot。
+	for i := 1; i <= 4; i++ {
+		if _, err := n.Propose(context.Background(), []byte(fmt.Sprintf("put:k%d=v%d", i, i))); err != nil {
+			t.Fatalf("Propose %d failed: %v", i, err)
+		}
+	}
+	if got := sm.calls(); got != 1 {
+		t.Fatalf("expected exactly 1 snapshot attempt before backoff index 6, got %d", got)
+	}
+
+	// 第 5 条使 appliedIndex=6，到达退避水位后触发第 2 次重试（compactAt 在 waiter 发送后执行，使用 waitUntil 等待）。
+	if _, err := n.Propose(context.Background(), []byte("put:k5=v5")); err != nil {
+		t.Fatalf("Propose 5 failed: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "2nd snapshot attempt at index 6", func() bool {
+		return sm.calls() == 2
+	})
+
+	// 恢复快照成功后再提议 3 条到达索引 9，应成功推进 SnapshotIndex 并清空退避水位。
+	sm.setFail(false)
+	for i := 6; i <= 8; i++ {
+		if _, err := n.Propose(context.Background(), []byte(fmt.Sprintf("put:k%d=v%d", i, i))); err != nil {
+			t.Fatalf("Propose %d failed: %v", i, err)
+		}
+	}
+	waitUntil(t, 2*time.Second, "snapshot succeeds after recovery", func() bool {
+		return n.Status().SnapshotIndex >= 9
+	})
+}

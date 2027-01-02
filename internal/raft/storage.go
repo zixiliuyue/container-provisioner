@@ -236,17 +236,31 @@ func (s *raftStorage) replayLocked() error {
 	}
 	s.offset = offset
 
-	// 剔除已被快照覆盖的旧日志前缀，确保与 Compact 时快照先落盘、WAL 后重写的崩溃边界一致。
+	// 若快照已先于 WAL 重写落盘并发生崩溃，WAL 中可能仍残留快照点条目：
+	// 若该条目任期与快照基线冲突，必须丢弃全部旧后缀以防止拼接分叉日志破坏 Log Matching。
 	var suffix []apiv1.RaftLogEntry
-	for _, e := range replayed {
-		if e.Index > s.baseIndex {
-			if len(suffix) == 0 && e.Index != s.baseIndex+1 {
-				return fmt.Errorf("%w: log gap after snapshot baseIndex=%d first=%d", ErrCorruptedWAL, s.baseIndex, e.Index)
+	snapConflict := false
+	if s.baseIndex > 0 {
+		for _, e := range replayed {
+			if e.Index == s.baseIndex {
+				if e.Term != s.baseTerm {
+					snapConflict = true
+				}
+				break
 			}
-			if len(suffix) > 0 && e.Index != suffix[len(suffix)-1].Index+1 {
-				return fmt.Errorf("%w: non-contiguous log entry %d after %d", ErrCorruptedWAL, e.Index, suffix[len(suffix)-1].Index)
+		}
+	}
+	if !snapConflict {
+		for _, e := range replayed {
+			if e.Index > s.baseIndex {
+				if len(suffix) == 0 && e.Index != s.baseIndex+1 {
+					return fmt.Errorf("%w: log gap after snapshot baseIndex=%d first=%d", ErrCorruptedWAL, s.baseIndex, e.Index)
+				}
+				if len(suffix) > 0 && e.Index != suffix[len(suffix)-1].Index+1 {
+					return fmt.Errorf("%w: non-contiguous log entry %d after %d", ErrCorruptedWAL, e.Index, suffix[len(suffix)-1].Index)
+				}
+				suffix = append(suffix, e)
 			}
-			suffix = append(suffix, e)
 		}
 	}
 

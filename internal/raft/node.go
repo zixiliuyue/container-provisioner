@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"hash/fnv"
+	"log"
 	"math/rand"
 	"sort"
 	"sync"
@@ -79,21 +80,24 @@ type Node struct {
 	snapRecvMu sync.Mutex
 	snapRecv   snapshotStaging
 
-	mu                sync.Mutex
-	started           bool
-	stopped           bool
-	role              Role
-	term              uint64
-	votedFor          string
-	leaderID          string
-	leaderAddr        string
-	leaderActive      bool
-	noopIndex         uint64
-	commitIndex       uint64
-	appliedIndex      uint64
-	snapshotIndex     uint64
-	snapshotTerm      uint64
+	mu            sync.Mutex
+	started       bool
+	stopped       bool
+	role          Role
+	term          uint64
+	votedFor      string
+	leaderID      string
+	leaderAddr    string
+	leaderActive  bool
+	noopIndex     uint64
+	commitIndex   uint64
+	appliedIndex  uint64
+	snapshotIndex uint64
+	snapshotTerm  uint64
+	// nextCompactAt 记录自动压缩失败后的退避水位，避免 WAL 故障时每应用一条日志都同步刷盘重试。
+	nextCompactAt     uint64
 	lastLeaderContact time.Time
+	lastVoteGrantedAt time.Time
 	lastElectionReset time.Time
 	peers             map[string]*peerState
 	pendingProposals  map[uint64]*proposalWaiter
@@ -506,11 +510,15 @@ func (n *Node) RequestVote(_ context.Context, req *apiv1.RequestVoteReq) (*apiv1
 		curRole := n.role
 		curLeader := n.leaderID
 		lastContact := n.lastLeaderContact
+		lastVoteGranted := n.lastVoteGrantedAt
 		n.mu.Unlock()
 
 		hasLeaderLease := curRole == RoleLeader ||
 			(curLeader != "" && !lastContact.IsZero() && now.Sub(lastContact) < n.cfg.ElectionTimeout)
-		if req.Term < curTerm || hasLeaderLease {
+		// 刚投出正式选票后的 ElectionTimeout 宽限期内同样拒绝 PreVote，
+		// 避免新当选 Leader 正在 fsync NoOp 时被另一节点提前抢占抬高 Term。
+		inVoteGrace := !lastVoteGranted.IsZero() && now.Sub(lastVoteGranted) < n.cfg.ElectionTimeout
+		if req.Term < curTerm || hasLeaderLease || inVoteGrace {
 			return &apiv1.RequestVoteResp{Term: curTerm, VoteGranted: false}, nil
 		}
 		upToDate := n.isCandidateLogUpToDate(req.LastLogIndex, req.LastLogTerm)
@@ -565,7 +573,9 @@ func (n *Node) RequestVote(_ context.Context, req *apiv1.RequestVoteReq) (*apiv1
 		}
 		n.mu.Lock()
 		n.votedFor = req.CandidateID
-		n.lastElectionReset = time.Now()
+		now := time.Now()
+		n.lastVoteGrantedAt = now
+		n.lastElectionReset = now
 		n.mu.Unlock()
 		return &apiv1.RequestVoteResp{Term: curTerm, VoteGranted: true}, nil
 	}
@@ -589,7 +599,12 @@ func (n *Node) AppendEntries(_ context.Context, req *apiv1.AppendEntriesReq) (*a
 			n.lastLeaderContact = now
 			n.lastElectionReset = now
 			n.mu.Unlock()
-			return n.matchAppendEntriesHeartbeat(req), nil
+			failResp, _, commitLimit, ok := n.matchAppendEntriesPrevLog(req, req.Term)
+			if !ok {
+				return failResp, nil
+			}
+			n.advanceFollowerCommit(req.LeaderCommit, commitLimit, true, req.Term)
+			return &apiv1.AppendEntriesResp{Term: req.Term, Success: true}, nil
 		}
 		n.mu.Unlock()
 	}
@@ -625,47 +640,9 @@ func (n *Node) AppendEntries(_ context.Context, req *apiv1.AppendEntriesReq) (*a
 	n.lastElectionReset = now
 	n.mu.Unlock()
 
-	baseIndex := n.storage.BaseIndex()
-	lastIndex := n.storage.LastIndex()
-
-	// 若 PrevLogIndex 已落入本地快照基线之前，且携带新日志无法直接比对前序任期，
-	// 提示 Leader 回到 baseIndex+1，避免重复应用或分叉覆盖。
-	if req.PrevLogIndex < baseIndex {
-		if len(req.Entries) == 0 {
-			n.advanceFollowerCommit(req.LeaderCommit, lastIndex)
-			return &apiv1.AppendEntriesResp{Term: curTerm, Success: true}, nil
-		}
-		return &apiv1.AppendEntriesResp{
-			Term:          curTerm,
-			Success:       false,
-			ConflictIndex: baseIndex + 1,
-		}, nil
-	}
-
-	if req.PrevLogIndex > lastIndex {
-		return &apiv1.AppendEntriesResp{
-			Term:          curTerm,
-			Success:       false,
-			ConflictIndex: lastIndex + 1,
-		}, nil
-	}
-
-	prevTerm, err := n.storage.Term(req.PrevLogIndex)
-	if err != nil {
-		return &apiv1.AppendEntriesResp{
-			Term:          curTerm,
-			Success:       false,
-			ConflictIndex: baseIndex + 1,
-		}, nil
-	}
-	if prevTerm != req.PrevLogTerm {
-		conflictIdx := n.storage.FirstIndexOfTerm(req.PrevLogIndex, prevTerm)
-		return &apiv1.AppendEntriesResp{
-			Term:          curTerm,
-			Success:       false,
-			ConflictTerm:  prevTerm,
-			ConflictIndex: conflictIdx,
-		}, nil
+	failResp, baseIndex, commitLimit, ok := n.matchAppendEntriesPrevLog(req, curTerm)
+	if !ok {
+		return failResp, nil
 	}
 
 	// 逐条比对：仅在发现首个任期冲突时才截断后缀并追加剩余条目，
@@ -698,11 +675,11 @@ func (n *Node) AppendEntries(_ context.Context, req *apiv1.AppendEntriesReq) (*a
 		}
 	}
 
-	matchIdx := req.PrevLogIndex
+	matchIdx := commitLimit
 	if len(req.Entries) > 0 {
 		matchIdx = req.Entries[len(req.Entries)-1].Index
 	}
-	n.advanceFollowerCommit(req.LeaderCommit, matchIdx)
+	n.advanceFollowerCommit(req.LeaderCommit, matchIdx, false, 0)
 	return &apiv1.AppendEntriesResp{Term: curTerm, Success: true}, nil
 }
 
@@ -821,6 +798,7 @@ func (n *Node) InstallSnapshot(_ context.Context, req *apiv1.InstallSnapshotReq)
 	if req.LastIncludedIndex > n.snapshotIndex {
 		n.snapshotIndex = req.LastIncludedIndex
 		n.snapshotTerm = req.LastIncludedTerm
+		n.nextCompactAt = 0
 	}
 	if req.LastIncludedIndex > n.commitIndex {
 		n.commitIndex = req.LastIncludedIndex
@@ -843,44 +821,58 @@ func (n *Node) isCandidateLogUpToDate(candIdx, candTerm uint64) bool {
 	return candIdx >= lastIdx
 }
 
-func (n *Node) matchAppendEntriesHeartbeat(req *apiv1.AppendEntriesReq) *apiv1.AppendEntriesResp {
-	baseIndex := n.storage.BaseIndex()
+// matchAppendEntriesPrevLog 统一校验 AppendEntries 的 PrevLogIndex/PrevLogTerm，
+// 供常规复制路径与空心跳快路径共用，避免两处语义漂移。
+// 当 PrevLogIndex < baseIndex 且为纯心跳时，仅允许提交水位钳位至 baseIndex（已由快照保证提交），
+// 绝不可按未校验的 lastIndex 推进，防止分叉旧后缀被误应用。
+func (n *Node) matchAppendEntriesPrevLog(req *apiv1.AppendEntriesReq, term uint64) (failResp *apiv1.AppendEntriesResp, baseIndex, commitLimit uint64, ok bool) {
+	baseIndex = n.storage.BaseIndex()
 	lastIndex := n.storage.LastIndex()
 	if req.PrevLogIndex < baseIndex {
-		n.advanceFollowerCommitForTerm(req.Term, req.LeaderCommit, lastIndex)
-		return &apiv1.AppendEntriesResp{Term: req.Term, Success: true}
+		if len(req.Entries) == 0 {
+			return nil, baseIndex, baseIndex, true
+		}
+		return &apiv1.AppendEntriesResp{
+			Term:          term,
+			Success:       false,
+			ConflictIndex: baseIndex + 1,
+		}, baseIndex, 0, false
 	}
 	if req.PrevLogIndex > lastIndex {
 		return &apiv1.AppendEntriesResp{
-			Term:          req.Term,
+			Term:          term,
 			Success:       false,
 			ConflictIndex: lastIndex + 1,
-		}
+		}, baseIndex, 0, false
 	}
 	prevTerm, err := n.storage.Term(req.PrevLogIndex)
 	if err != nil {
 		return &apiv1.AppendEntriesResp{
-			Term:          req.Term,
+			Term:          term,
 			Success:       false,
 			ConflictIndex: baseIndex + 1,
-		}
+		}, baseIndex, 0, false
 	}
 	if prevTerm != req.PrevLogTerm {
 		conflictIdx := n.storage.FirstIndexOfTerm(req.PrevLogIndex, prevTerm)
 		return &apiv1.AppendEntriesResp{
-			Term:          req.Term,
+			Term:          term,
 			Success:       false,
 			ConflictTerm:  prevTerm,
 			ConflictIndex: conflictIdx,
-		}
+		}, baseIndex, 0, false
 	}
-	n.advanceFollowerCommitForTerm(req.Term, req.LeaderCommit, req.PrevLogIndex)
-	return &apiv1.AppendEntriesResp{Term: req.Term, Success: true}
+	return nil, baseIndex, req.PrevLogIndex, true
 }
 
-func (n *Node) advanceFollowerCommit(leaderCommit, matchIdx uint64) {
+// advanceFollowerCommit 统一钳位并推进 Follower commitIndex。
+// checkTerm 为 true 时在 mu 内复核当前节点仍为该任期 Follower，供无 persistMu 的空心跳快路径防越界推进。
+func (n *Node) advanceFollowerCommit(leaderCommit, matchIdx uint64, checkTerm bool, expectedTerm uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if checkTerm && (n.stopped || n.role != RoleFollower || n.term != expectedTerm) {
+		return
+	}
 	if leaderCommit <= n.commitIndex {
 		return
 	}
@@ -895,26 +887,9 @@ func (n *Node) advanceFollowerCommit(leaderCommit, matchIdx uint64) {
 	}
 }
 
-func (n *Node) advanceFollowerCommitForTerm(term, leaderCommit, matchIdx uint64) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	// 快路径心跳在推进 commitIndex 前必须复核任期与角色未变更，避免旧任期心跳越界推进。
-	if n.stopped || n.role != RoleFollower || n.term != term || leaderCommit <= n.commitIndex {
-		return
-	}
-	last := n.storage.LastIndex()
-	limit := matchIdx
-	if limit > last {
-		limit = last
-	}
-	if limit > n.commitIndex {
-		n.commitIndex = limit
-		n.signalApply()
-	}
-}
-
 // becomeFollowerLocked 必须在持有 n.persistMu 时调用。
-// 仅当 term 或 votedFor 发生变化时同步写 WAL，并在必要时触发退位回调与清理等待队列。
+// 仅当 term 或 votedFor 发生变化时同步写 WAL；若落盘失败，不抬高内存 n.term（避免重启回退双投），
+// 但仍强制非 Follower（尤其激活态 Leader）立即退位停写，防止已知更高任期继续受理读写。
 func (n *Node) becomeFollowerLocked(newTerm uint64, leaderID, leaderAddr string) error {
 	n.mu.Lock()
 	curTerm := n.term
@@ -932,6 +907,12 @@ func (n *Node) becomeFollowerLocked(newTerm uint64, leaderID, leaderAddr string)
 			CurrentTerm: newTerm,
 			VotedFor:    targetVoted,
 		}); err != nil {
+			n.mu.Lock()
+			if !n.stopped && (n.role != RoleFollower || n.leaderActive) {
+				n.stepDownLocked(n.term, "", "")
+			}
+			n.mu.Unlock()
+			log.Printf("raft node=%s: persist hardState term=%d failed (forced step-down): %v", n.cfg.NodeID, newTerm, err)
 			return err
 		}
 	}
@@ -944,6 +925,15 @@ func (n *Node) becomeFollowerLocked(newTerm uint64, leaderID, leaderAddr string)
 	n.stepDownLocked(n.term, leaderID, leaderAddr)
 	n.mu.Unlock()
 	return nil
+}
+
+// stepDownOnHigherTerm 在后台协程收到更高任期响应时串行执行退位并记录持久化失败。
+// becomeFollowerLocked 内部已保证落盘失败时仍强制退位停写且不抬高内存任期。
+func (n *Node) stepDownOnHigherTerm(newTerm uint64) error {
+	n.persistMu.Lock()
+	err := n.becomeFollowerLocked(newTerm, "", "")
+	n.persistMu.Unlock()
+	return err
 }
 
 // stepDownLocked 必须在持有 n.mu 时调用。
@@ -1137,9 +1127,7 @@ func (n *Node) runElectionRound() {
 	if n.quorum > 1 {
 		granted, maxTerm, _ := n.collectVotes(preTerm, lastIdx, lastTerm, true)
 		if maxTerm > preTerm {
-			n.persistMu.Lock()
-			_ = n.becomeFollowerLocked(maxTerm, "", "")
-			n.persistMu.Unlock()
+			_ = n.stepDownOnHigherTerm(maxTerm)
 			return
 		}
 		if granted < n.quorum {
@@ -1190,9 +1178,7 @@ func (n *Node) runElectionRound() {
 		)
 		granted, maxTerm, voters = n.collectVotes(candTerm, lastIdx, lastTerm, false)
 		if maxTerm > candTerm {
-			n.persistMu.Lock()
-			_ = n.becomeFollowerLocked(maxTerm, "", "")
-			n.persistMu.Unlock()
+			_ = n.stepDownOnHigherTerm(maxTerm)
 			return
 		}
 		if granted < n.quorum {
@@ -1402,9 +1388,7 @@ func (n *Node) heartbeatWorker(ps *peerState) {
 				continue
 			}
 			if resp.Term > term {
-				n.persistMu.Lock()
-				_ = n.becomeFollowerLocked(resp.Term, "", "")
-				n.persistMu.Unlock()
+				_ = n.stepDownOnHigherTerm(resp.Term)
 				continue
 			}
 			if resp.Term == term {
@@ -1478,9 +1462,7 @@ func (n *Node) replicateToPeer(ps *peerState) {
 		}
 
 		if resp.Term > term {
-			n.persistMu.Lock()
-			_ = n.becomeFollowerLocked(resp.Term, "", "")
-			n.persistMu.Unlock()
+			_ = n.stepDownOnHigherTerm(resp.Term)
 			return
 		}
 
@@ -1591,9 +1573,7 @@ func (n *Node) sendSnapshotToPeer(ps *peerState, term uint64) {
 			return
 		}
 		if resp.Term > term {
-			n.persistMu.Lock()
-			_ = n.becomeFollowerLocked(resp.Term, "", "")
-			n.persistMu.Unlock()
+			_ = n.stepDownOnHigherTerm(resp.Term)
 			return
 		}
 		if !resp.Accepted {
@@ -1771,10 +1751,11 @@ func (n *Node) processReadBatch() {
 		rpcWG.Wait()
 
 		if higherTerm > roundTerm {
-			n.persistMu.Lock()
-			_ = n.becomeFollowerLocked(higherTerm, "", "")
-			n.persistMu.Unlock()
+			stepErr := n.stepDownOnHigherTerm(higherTerm)
 			err := &NotLeaderError{}
+			if stepErr != nil {
+				log.Printf("raft node=%s: readIndex step-down to term=%d persist failed: %v", n.cfg.NodeID, higherTerm, stepErr)
+			}
 			for _, r := range batch {
 				r.done <- err
 			}
@@ -1866,7 +1847,12 @@ func (n *Node) drainCommitted() {
 		}
 		n.broadcastApplyLocked()
 
-		if n.appliedIndex-n.snapshotIndex >= uint64(n.cfg.SnapshotThreshold) {
+		threshold := uint64(n.cfg.SnapshotThreshold)
+		targetMin := n.snapshotIndex + threshold
+		if n.nextCompactAt > targetMin {
+			targetMin = n.nextCompactAt
+		}
+		if n.appliedIndex >= targetMin {
 			snapIdx = n.appliedIndex
 			if t, tErr := n.storage.Term(snapIdx); tErr == nil {
 				snapTerm = t
@@ -1883,24 +1869,38 @@ func (n *Node) drainCommitted() {
 		}
 
 		// 在持有 applyMu 且不持有 mu/persistMu 的前提下生成快照并写入 raft.snap，
-		// 仅在裁剪旧 WAL 前缀阶段短暂持有 persistMu，最大限度降低对复制 RPC 的阻塞。
+		// 仅在裁剪旧 WAL 前缀阶段短暂持有 persistMu，最大限度降低对复制 RPC 的阻塞；
+		// 任意阶段失败时记录日志并按 SnapshotThreshold 退避，防止每条日志都同步刷盘重试拖垮应用链路。
 		if shouldCompact {
-			if snapData, sErr := n.sm.Snapshot(); sErr == nil {
-				if wErr := n.storage.saveSnapshotAtomic(snapIdx, snapTerm, snapData); wErr == nil {
-					n.persistMu.Lock()
-					cErr := n.storage.commitCompactWAL(snapIdx, snapTerm)
-					n.persistMu.Unlock()
-					if cErr == nil {
-						n.mu.Lock()
-						if snapIdx > n.snapshotIndex {
-							n.snapshotIndex = snapIdx
-							n.snapshotTerm = snapTerm
-						}
-						n.mu.Unlock()
-					}
+			if err := n.compactAt(snapIdx, snapTerm); err != nil {
+				log.Printf("raft node=%s: compact snapshot at index=%d term=%d failed: %v", n.cfg.NodeID, snapIdx, snapTerm, err)
+				n.mu.Lock()
+				n.nextCompactAt = snapIdx + threshold
+				n.mu.Unlock()
+			} else {
+				n.mu.Lock()
+				if snapIdx > n.snapshotIndex {
+					n.snapshotIndex = snapIdx
+					n.snapshotTerm = snapTerm
 				}
+				n.nextCompactAt = 0
+				n.mu.Unlock()
 			}
 		}
 		n.applyMu.Unlock()
 	}
+}
+
+func (n *Node) compactAt(snapIdx, snapTerm uint64) error {
+	snapData, err := n.sm.Snapshot()
+	if err != nil {
+		return err
+	}
+	if err := n.storage.saveSnapshotAtomic(snapIdx, snapTerm, snapData); err != nil {
+		return err
+	}
+	n.persistMu.Lock()
+	err = n.storage.commitCompactWAL(snapIdx, snapTerm)
+	n.persistMu.Unlock()
+	return err
 }

@@ -280,6 +280,83 @@ func TestRaftStorageInjectedSyncFailureRollsBack(t *testing.T) {
 	}
 }
 
+func TestRaftStorageReplayDropsConflictingSuffixAfterSnapshotCrash(t *testing.T) {
+	// 场景 A：raft.snap(5, term=3) 先落盘后在重写 WAL 前崩溃，WAL 仍残留 term=2 的 1..8；
+	// 重启后必须丢弃冲突旧后缀 6..8，防止拼接分叉日志破坏 Log Matching。
+	conflictDir := t.TempDir()
+	s, err := openRaftStorage(conflictDir)
+	if err != nil {
+		t.Fatalf("open conflictDir: %v", err)
+	}
+	hs := HardState{CurrentTerm: 2, VotedFor: "A"}
+	if err := s.SaveHardState(hs); err != nil {
+		t.Fatalf("SaveHardState: %v", err)
+	}
+	var entries []apiv1.RaftLogEntry
+	for i := uint64(1); i <= 8; i++ {
+		entries = append(entries, apiv1.RaftLogEntry{Index: i, Term: 2, Type: EntryCommand, Data: []byte("old")})
+	}
+	if err := s.AppendEntries(entries); err != nil {
+		t.Fatalf("AppendEntries: %v", err)
+	}
+	if err := s.saveSnapshotAtomic(5, 3, []byte("snap-5-term-3")); err != nil {
+		t.Fatalf("saveSnapshotAtomic: %v", err)
+	}
+	// 故意跳过 commitCompactWAL 模拟在快照 rename 后、WAL rename 前崩溃。
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := openRaftStorage(conflictDir)
+	if err != nil {
+		t.Fatalf("reopen conflictDir: %v", err)
+	}
+	defer reopened.Close()
+	if reopened.BaseIndex() != 5 || reopened.BaseTerm() != 3 {
+		t.Fatalf("unexpected base after conflict crash: (%d, %d)", reopened.BaseIndex(), reopened.BaseTerm())
+	}
+	if reopened.LastIndex() != 5 {
+		t.Fatalf("expected conflicting suffix 6..8 dropped, got lastIndex=%d", reopened.LastIndex())
+	}
+	if reopened.HardState() != hs {
+		t.Fatalf("hardState lost across crash recovery: got %+v want %+v", reopened.HardState(), hs)
+	}
+	idx, term, snapData, err := reopened.LoadSnapshot()
+	if err != nil || idx != 5 || term != 3 || string(snapData) != "snap-5-term-3" {
+		t.Fatalf("unexpected snapshot after conflict crash: idx=%d term=%d data=%q err=%v", idx, term, snapData, err)
+	}
+
+	// 场景 B：相同崩溃窗口下，若 raft.snap(5, term=2) 与 WAL 中索引 5 的任期一致，
+	// 重启后应保留合法后缀 6..8。
+	matchDir := t.TempDir()
+	ms, err := openRaftStorage(matchDir)
+	if err != nil {
+		t.Fatalf("open matchDir: %v", err)
+	}
+	if err := ms.SaveHardState(hs); err != nil {
+		t.Fatalf("SaveHardState matchDir: %v", err)
+	}
+	if err := ms.AppendEntries(entries); err != nil {
+		t.Fatalf("AppendEntries matchDir: %v", err)
+	}
+	if err := ms.saveSnapshotAtomic(5, 2, []byte("snap-5-term-2")); err != nil {
+		t.Fatalf("saveSnapshotAtomic matchDir: %v", err)
+	}
+	if err := ms.Close(); err != nil {
+		t.Fatalf("Close matchDir: %v", err)
+	}
+
+	matchReopened, err := openRaftStorage(matchDir)
+	if err != nil {
+		t.Fatalf("reopen matchDir: %v", err)
+	}
+	defer matchReopened.Close()
+	if matchReopened.BaseIndex() != 5 || matchReopened.BaseTerm() != 2 || matchReopened.LastIndex() != 8 {
+		t.Fatalf("expected matching suffix 6..8 preserved: base=(%d,%d) last=%d",
+			matchReopened.BaseIndex(), matchReopened.BaseTerm(), matchReopened.LastIndex())
+	}
+}
+
 func mustFileSize(t *testing.T, path string) int64 {
 	t.Helper()
 	info, err := os.Stat(path)
