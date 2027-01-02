@@ -619,11 +619,13 @@ type ListServicesResp struct {
 
 // UpdateServiceReq 更新 Service 端口、标签选择器或会话亲和性配置；
 // ExpectedVersion > 0 时启用 CAS 版本锁，此时 LeaderPool 可在 Unavailable 后安全重试而不会覆盖并发变更。
+// Selector 不带 omitempty：nil 会序列化为 JSON null（控制面视为保留原选择器），
+// 而显式空 map{} 会序列化为 JSON {}（触发清空既有选择器语义，避免被 omitempty 静默剥离）。
 type UpdateServiceReq struct {
 	Namespace       string               `json:"namespace,omitempty"`
 	ID              string               `json:"id"`
 	Ports           []domain.ServicePort `json:"ports,omitempty"`
-	Selector        map[string]string    `json:"selector,omitempty"`
+	Selector        map[string]string    `json:"selector"`
 	SessionAffinity string               `json:"session_affinity,omitempty"`
 	ExpectedVersion uint64               `json:"expected_version,omitempty"`
 }

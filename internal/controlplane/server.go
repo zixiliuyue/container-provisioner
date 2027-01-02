@@ -69,9 +69,11 @@ type RBACConfig struct {
 
 // Config 定义控制面服务的监听地址、持久化目录、调度策略、租约/对账周期及可选 Raft/mTLS/RBAC 配置。
 type Config struct {
-	ListenAddr            string
-	DataDir               string
-	Strategy              domain.ScheduleStrategy
+	ListenAddr string
+	DataDir    string
+	Strategy   domain.ScheduleStrategy
+	// ServiceCIDR 定义 Service ClusterIP 分配网段；为空时回落至 domain.DefaultServiceCIDR，非法值在启动期 fail-closed。
+	ServiceCIDR           string
 	HeartbeatInterval     time.Duration
 	LeaseTTL              time.Duration
 	ReconcileInterval     time.Duration
@@ -199,6 +201,7 @@ func New(cfg Config) (*Server, error) {
 			NodeID:            cfg.NodeID,
 			Peers:             cfg.Peers,
 			DataDir:           cfg.DataDir,
+			ServiceCIDR:       cfg.ServiceCIDR,
 			ElectionTimeout:   cfg.RaftElectionTimeout,
 			HeartbeatInterval: cfg.RaftHeartbeatInterval,
 			SnapshotThreshold: cfg.SnapshotThreshold,
@@ -220,6 +223,7 @@ func New(cfg Config) (*Server, error) {
 	st, err := store.Open(store.StoreConfig{
 		DataDir:          cfg.DataDir,
 		CompactThreshold: cfg.CompactThreshold,
+		ServiceCIDR:      cfg.ServiceCIDR,
 	})
 	if err != nil {
 		baseCancel()

@@ -318,11 +318,6 @@ func TestSvcPreDialValidation(t *testing.T) {
 			wantErrSub: "invalid character",
 		},
 		{
-			name:       "update empty selector rejected due to omitempty",
-			args:       []string{"update", "web", "-selector", ""},
-			wantErrSub: "omitempty",
-		},
-		{
 			name:       "update empty session affinity",
 			args:       []string{"update", "web", "-session-affinity", ""},
 			wantErrSub: "session_affinity",
@@ -771,6 +766,73 @@ func TestSvcRoundTripWithControlPlane(t *testing.T) {
 		return len(ep.ReadyAddresses) == 0 && len(ep.NotReadyAddresses) == 0
 	})
 
+	// 8b) 先将容器与 Service 重新对齐并确认 Ready=1，再验证 svc update -selector "" 通过 JSON {} 真正清空选择器。
+	if _, err := srv.Heartbeat(ctx, &apiv1.HeartbeatReq{
+		NodeID: "n1",
+		Containers: []apiv1.ContainerStatusReport{{
+			ContainerID:   ctrResp.Container.ID,
+			Epoch:         ctrResp.Container.PlacementEpoch,
+			ActualState:   domain.ActualRunning,
+			Ready:         true,
+			IPAddress:     "10.244.1.9",
+			AssignedPorts: ctrResp.Container.AssignedPorts,
+		}},
+	}); err != nil {
+		t.Fatalf("Heartbeat ready before clear selector failed: %v", err)
+	}
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "svc", "update", "api", "-selector", "app=api", "-output", "json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("svc update selector back to app=api failed: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, func() bool {
+		stdout.Reset()
+		if err := run([]string{"-master", addr, "svc", "endpoints", "api", "-output", "json"}, &stdout, &stderr); err != nil {
+			return false
+		}
+		var ep domain.EndpointsRecord
+		if err := json.Unmarshal(stdout.Bytes(), &ep); err != nil {
+			return false
+		}
+		return len(ep.ReadyAddresses) == 1
+	})
+
+	// 仅更新 session-affinity 时（不传 -selector），JSON 必须序列化为 null 而不清空既有 selector。
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "svc", "update", "api", "-session-affinity", "ClientIP", "-output", "json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("svc update affinity only failed: %v", err)
+	}
+	var keptSelSvc domain.ServiceRecord
+	if err := json.Unmarshal(stdout.Bytes(), &keptSelSvc); err != nil {
+		t.Fatalf("unmarshal keptSelSvc failed: %v", err)
+	}
+	if len(keptSelSvc.Selector) != 1 || keptSelSvc.Selector["app"] != "api" {
+		t.Fatalf("expected selector preserved when -selector omitted, got %+v", keptSelSvc.Selector)
+	}
+
+	// 显式传入 -selector "" 必须通过 gRPC JSON {} 清空 svc.Selector 并排空 ReadyAddresses。
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "svc", "update", "api", "-selector", "", "-output", "json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("svc update clear selector failed: %v (stderr=%s)", err, stderr.String())
+	}
+	var clearedSelSvc domain.ServiceRecord
+	if err := json.Unmarshal(stdout.Bytes(), &clearedSelSvc); err != nil {
+		t.Fatalf("unmarshal clearedSelSvc failed: %v", err)
+	}
+	if len(clearedSelSvc.Selector) != 0 {
+		t.Fatalf("expected cleared empty selector, got %+v", clearedSelSvc.Selector)
+	}
+	waitForCondition(t, 3*time.Second, func() bool {
+		stdout.Reset()
+		if err := run([]string{"-master", addr, "svc", "endpoints", "api", "-output", "json"}, &stdout, &stderr); err != nil {
+			return false
+		}
+		var ep domain.EndpointsRecord
+		if err := json.Unmarshal(stdout.Bytes(), &ep); err != nil {
+			return false
+		}
+		return len(ep.ReadyAddresses) == 0 && len(ep.NotReadyAddresses) == 0
+	})
+
 	// 9) delete: 标记进入 Deleting 态并验证 table/json 输出（随后可能被后台对账回收）。
 	stdout.Reset()
 	if err := run([]string{"-master", addr, "svc", "delete", "api", "-output", "table"}, &stdout, &stderr); err != nil {
@@ -924,6 +986,32 @@ func TestSvcCreateAutoIdempotencyAndRetrySemantics(t *testing.T) {
 	mu.Unlock()
 	if hitsWithEV != 2 || ev != 2 {
 		t.Fatalf("expected 2 update attempts with expected-version=2, got hits=%d ev=%d", hitsWithEV, ev)
+	}
+	// 4) 拨号前确认 -selector "" 不会被预校验拒绝，并实际构造空 map 发起 RPC。
+	var gotClearReq *apiv1.UpdateServiceReq
+	var clearDialed atomic.Int32
+	clearAddr := startFakeServiceServer(t, &fakeServiceServer{
+		updateFn: func(_ context.Context, req *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error) {
+			clearDialed.Add(1)
+			gotClearReq = req
+			return &apiv1.ServiceResp{
+				Service: domain.ServiceRecord{
+					ID:        "svc-auto",
+					Namespace: "default",
+					Name:      req.ID,
+					Ports:     []domain.ServicePort{{Name: "http", Protocol: "tcp", Port: 80, TargetPort: 80}},
+					Selector:  req.Selector,
+					Version:   3,
+				},
+			}, nil
+		},
+	})
+	stdout.Reset()
+	if err := run([]string{"-master", clearAddr, "svc", "update", "web", "-selector", ""}, &stdout, &stderr); err != nil {
+		t.Fatalf("expected svc update -selector \"\" to pass pre-dial check and succeed, got %v", err)
+	}
+	if clearDialed.Load() != 1 || gotClearReq == nil || gotClearReq.Selector == nil || len(gotClearReq.Selector) != 0 {
+		t.Fatalf("expected RPC with non-nil empty selector map, got dialed=%d req=%+v", clearDialed.Load(), gotClearReq)
 	}
 }
 

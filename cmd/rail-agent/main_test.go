@@ -291,3 +291,103 @@ func TestParseAgentFlagsTLSFailClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestParseAgentFlagsDNSAndServiceProxy(t *testing.T) {
+	// 默认关闭 DNS 与 ServiceProxy，兼容现有部署路径。
+	defCfg, err := parseAgentFlags([]string{"-node-id", "node-def"})
+	if err != nil {
+		t.Fatalf("parseAgentFlags(default) failed: %v", err)
+	}
+	if defCfg.DNSEnabled || defCfg.DNSListen != "" || len(defCfg.DNSUpstreams) != 0 ||
+		defCfg.DNSClusterDomain != "cluster.local" || defCfg.ServiceProxyEnabled || defCfg.ServiceProxyListenHost != "" {
+		t.Fatalf("unexpected default DNS/ServiceProxy flags: %+v", defCfg)
+	}
+	defAgentCfg := buildAgentConfig(defCfg)
+	if defAgentCfg.DNS != nil || defAgentCfg.ServiceProxy != nil {
+		t.Fatalf("expected nil DNS/ServiceProxy agent configs when disabled, got dns=%+v proxy=%+v", defAgentCfg.DNS, defAgentCfg.ServiceProxy)
+	}
+	defLinuxCfg := buildLinuxConfig(defCfg, t.TempDir(), runtime.NewPortAllocator(20000, 20010, false))
+	if defLinuxCfg.DNSServerIP != "" || len(defLinuxCfg.DNSUpstream) != 0 {
+		t.Fatalf("expected empty linux DNS fields when disabled, got ip=%q upstreams=%v", defLinuxCfg.DNSServerIP, defLinuxCfg.DNSUpstream)
+	}
+
+	// 启用 DNS 但未指定 -dns-listen 时应默认回填 10.88.0.1:53，并映射到 linux.Config.DNSServerIP。
+	defaultListenCfg, err := parseAgentFlags([]string{"-node-id", "node-dns", "-dns-enabled"})
+	if err != nil {
+		t.Fatalf("parseAgentFlags(-dns-enabled) failed: %v", err)
+	}
+	if defaultListenCfg.DNSListen != "10.88.0.1:53" {
+		t.Fatalf("default DNSListen = %q, want 10.88.0.1:53", defaultListenCfg.DNSListen)
+	}
+	defaultListenLinux := buildLinuxConfig(defaultListenCfg, t.TempDir(), runtime.NewPortAllocator(20000, 20010, false))
+	if defaultListenLinux.DNSServerIP != "10.88.0.1" {
+		t.Fatalf("default linux DNSServerIP = %q, want 10.88.0.1", defaultListenLinux.DNSServerIP)
+	}
+
+	// 全量启用 DNS 与 ServiceProxy 并自定义上游、根域和监听地址。
+	fullCfg, err := parseAgentFlags([]string{
+		"-node-id", "node-full",
+		"-dns-enabled",
+		"-dns-listen", "10.88.0.53:5353",
+		"-dns-upstreams", " 8.8.8.8 , 1.1.1.1:5353 , ",
+		"-dns-cluster-domain", "mesh.local",
+		"-service-proxy-enabled",
+		"-service-proxy-listen-host", "10.88.0.1",
+	})
+	if err != nil {
+		t.Fatalf("parseAgentFlags(full dns+proxy) failed: %v", err)
+	}
+	wantUpstreams := []string{"8.8.8.8", "1.1.1.1:5353"}
+	if !fullCfg.DNSEnabled || fullCfg.DNSListen != "10.88.0.53:5353" ||
+		!reflect.DeepEqual(fullCfg.DNSUpstreams, wantUpstreams) ||
+		fullCfg.DNSClusterDomain != "mesh.local" ||
+		!fullCfg.ServiceProxyEnabled || fullCfg.ServiceProxyListenHost != "10.88.0.1" {
+		t.Fatalf("unexpected full DNS/ServiceProxy cfg: %+v", fullCfg)
+	}
+	agCfg := buildAgentConfig(fullCfg)
+	if agCfg.DNS == nil || !agCfg.DNS.Enabled || agCfg.DNS.ListenAddr != "10.88.0.53:5353" ||
+		!reflect.DeepEqual(agCfg.DNS.UpstreamServers, wantUpstreams) || agCfg.DNS.ClusterDomain != "mesh.local" {
+		t.Fatalf("unexpected agent.Config.DNS: %+v", agCfg.DNS)
+	}
+	if agCfg.ServiceProxy == nil || !agCfg.ServiceProxy.Enabled || agCfg.ServiceProxy.NodeID != "node-full" ||
+		agCfg.ServiceProxy.ListenHost != "10.88.0.1" {
+		t.Fatalf("unexpected agent.Config.ServiceProxy: %+v", agCfg.ServiceProxy)
+	}
+	linuxCfg := buildLinuxConfig(fullCfg, t.TempDir(), runtime.NewPortAllocator(20000, 20010, false))
+	if linuxCfg.DNSServerIP != "10.88.0.53" || !reflect.DeepEqual(linuxCfg.DNSUpstream, wantUpstreams) {
+		t.Fatalf("unexpected linuxCfg DNS fields: ip=%q upstreams=%v", linuxCfg.DNSServerIP, linuxCfg.DNSUpstream)
+	}
+
+	// 监听 0.0.0.0:53 或 :53 时 linux.Config.DNSServerIP 必须留空以回退网桥网关 IP。
+	for _, listenAddr := range []string{"0.0.0.0:53", ":53"} {
+		wildCfg, err := parseAgentFlags([]string{"-node-id", "node-wild", "-dns-enabled", "-dns-listen", listenAddr})
+		if err != nil {
+			t.Fatalf("parseAgentFlags(%s) failed: %v", listenAddr, err)
+		}
+		wildLinux := buildLinuxConfig(wildCfg, t.TempDir(), runtime.NewPortAllocator(20000, 20010, false))
+		if wildLinux.DNSServerIP != "" {
+			t.Fatalf("listen=%s: expected empty linux DNSServerIP fallback, got %q", listenAddr, wildLinux.DNSServerIP)
+		}
+	}
+
+	// Fail-Closed：无论是否显式开启 -dns-enabled，非空非法监听地址、端口、上游 DNS 或代理监听 IP 都必须拒绝。
+	invalidCases := []struct {
+		name string
+		args []string
+	}{
+		{"invalid_dns_listen_no_port", []string{"-node-id", "n1", "-dns-enabled", "-dns-listen", "10.88.0.1"}},
+		{"invalid_dns_listen_bad_port", []string{"-node-id", "n1", "-dns-enabled", "-dns-listen", "10.88.0.1:99999"}},
+		{"invalid_dns_listen_non_numeric_port", []string{"-node-id", "n1", "-dns-listen", "10.88.0.1:dns"}},
+		{"invalid_dns_upstream_enabled", []string{"-node-id", "n1", "-dns-enabled", "-dns-upstreams", "not-an-ip"}},
+		{"invalid_dns_upstream_disabled_explicit", []string{"-node-id", "n1", "-dns-upstreams", "8.8.8.8,bad-upstream"}},
+		{"invalid_service_proxy_listen_host", []string{"-node-id", "n1", "-service-proxy-listen-host", "not-an-ip"}},
+		{"invalid_service_proxy_listen_host_enabled", []string{"-node-id", "n1", "-service-proxy-enabled", "-service-proxy-listen-host", "10.88.0.1:80"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseAgentFlags(tc.args); err == nil {
+				t.Fatalf("expected parseAgentFlags to fail closed for %s", tc.name)
+			}
+		})
+	}
+}

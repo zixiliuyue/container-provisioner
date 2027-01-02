@@ -6,9 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -24,27 +26,35 @@ import (
 	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 )
 
+const defaultAgentDNSListen = "10.88.0.1:53"
+
 type agentFlags struct {
-	NodeID                string
-	MasterRaw             string
-	MasterAddrs           []string
-	ListenAddr            string
-	AdvertiseAddr         string
-	DriverName            string
-	StateDir              string
-	StorageDriver         string
-	VolumeAllowedPrefixes []string
-	OCIInsecureRegistries []string
-	OCITLSCAFile          string
-	OCIAuthFile           string
-	Capacity              domain.ResourceSpec
-	PortStart             int32
-	PortEnd               int32
-	Labels                map[string]string
-	BackoffBase           time.Duration
-	BackoffMax            time.Duration
-	ServerTLS             *tlsx.Config
-	ClientTLS             *tlsx.Config
+	NodeID                 string
+	MasterRaw              string
+	MasterAddrs            []string
+	ListenAddr             string
+	AdvertiseAddr          string
+	DriverName             string
+	StateDir               string
+	StorageDriver          string
+	VolumeAllowedPrefixes  []string
+	OCIInsecureRegistries  []string
+	OCITLSCAFile           string
+	OCIAuthFile            string
+	Capacity               domain.ResourceSpec
+	PortStart              int32
+	PortEnd                int32
+	Labels                 map[string]string
+	BackoffBase            time.Duration
+	BackoffMax             time.Duration
+	ServerTLS              *tlsx.Config
+	ClientTLS              *tlsx.Config
+	DNSEnabled             bool
+	DNSListen              string
+	DNSUpstreams           []string
+	DNSClusterDomain       string
+	ServiceProxyEnabled    bool
+	ServiceProxyListenHost string
 }
 
 func main() {
@@ -72,21 +82,7 @@ func main() {
 		log.Fatalf("rail-agent: %v", err)
 	}
 
-	ag, err := agent.New(agent.Config{
-		NodeID:         cfg.NodeID,
-		MasterAddr:     cfg.MasterRaw,
-		MasterAddrs:    cfg.MasterAddrs,
-		ListenAddr:     cfg.ListenAddr,
-		AdvertiseAddr:  cfg.AdvertiseAddr,
-		Capacity:       cfg.Capacity,
-		PortRangeStart: cfg.PortStart,
-		PortRangeEnd:   cfg.PortEnd,
-		Labels:         cfg.Labels,
-		BackoffBase:    cfg.BackoffBase,
-		BackoffMax:     cfg.BackoffMax,
-		ServerTLS:      cfg.ServerTLS,
-		ClientTLS:      cfg.ClientTLS,
-	}, drv)
+	ag, err := agent.New(buildAgentConfig(cfg), drv)
 	if err != nil {
 		log.Fatalf("rail-agent: init failed: %v", err)
 	}
@@ -95,9 +91,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("rail-agent[%s]: starting (masters=%v, listen=%s, driver=%s, storage=%s, state_dir=%s, cpu=%d, mem=%d, disk=%d, ports=%d-%d, tls=%v)",
+	log.Printf("rail-agent[%s]: starting (masters=%v, listen=%s, driver=%s, storage=%s, state_dir=%s, cpu=%d, mem=%d, disk=%d, ports=%d-%d, tls=%v, dns_enabled=%v, dns_listen=%s, svc_proxy_enabled=%v)",
 		cfg.NodeID, cfg.MasterAddrs, cfg.ListenAddr, drv.Name(), cfg.StorageDriver, resolvedStateDir,
-		cfg.Capacity.CPUMillis, cfg.Capacity.MemoryMB, cfg.Capacity.DiskMB, cfg.PortStart, cfg.PortEnd, cfg.ServerTLS != nil)
+		cfg.Capacity.CPUMillis, cfg.Capacity.MemoryMB, cfg.Capacity.DiskMB, cfg.PortStart, cfg.PortEnd, cfg.ServerTLS != nil,
+		cfg.DNSEnabled, cfg.DNSListen, cfg.ServiceProxyEnabled)
 
 	if err := ag.Run(ctx); err != nil {
 		log.Fatalf("rail-agent[%s]: run failed: %v", cfg.NodeID, err)
@@ -131,6 +128,12 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 	tlsCert := fs.String("tls-cert", "", "Agent 证书文件路径（同时用于服务端与客户端 mTLS）")
 	tlsKey := fs.String("tls-key", "", "Agent 私钥文件路径")
 	tlsServerName := fs.String("tls-server-name", "", "可选覆盖连接控制面时的证书 SAN 校验名")
+	dnsEnabledFlag := fs.Bool("dns-enabled", false, "启用节点本地 Cluster DNS 服务（UDP/TCP）")
+	dnsListenFlag := fs.String("dns-listen", "", "Cluster DNS 监听地址 ip:port（启用 -dns-enabled 且留空时默认 10.88.0.1:53）")
+	dnsUpstreamsFlag := fs.String("dns-upstreams", "", "可选的非集群域名上游 DNS 列表（逗号分隔 ip 或 ip:port）")
+	dnsClusterDomainFlag := fs.String("dns-cluster-domain", domain.ClusterDomain, "Cluster DNS 权威根域名后缀")
+	serviceProxyEnabledFlag := fs.Bool("service-proxy-enabled", false, "启用节点本地四层 ClusterIP ServiceProxy")
+	serviceProxyListenHostFlag := fs.String("service-proxy-listen-host", "", "可选覆盖 ServiceProxy 监听 IP（留空则绑定各 Service ClusterIP）")
 	if err := fs.Parse(args); err != nil {
 		return agentFlags{}, err
 	}
@@ -214,32 +217,143 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 		}
 	}
 
+	dnsListen := strings.TrimSpace(*dnsListenFlag)
+	if *dnsEnabledFlag && dnsListen == "" {
+		dnsListen = defaultAgentDNSListen
+	}
+	dnsUpstreams := parseCSVList(*dnsUpstreamsFlag)
+	dnsClusterDomain := strings.TrimSpace(*dnsClusterDomainFlag)
+	if dnsClusterDomain == "" {
+		dnsClusterDomain = domain.ClusterDomain
+	}
+	if dnsListen != "" {
+		if err := validateDNSListenAddr(dnsListen); err != nil {
+			return agentFlags{}, fmt.Errorf("invalid -dns-listen: %w", err)
+		}
+	}
+	// 无论 -dns-enabled 是否开启，只要显式传入监听地址或上游列表即复用 agent.NewDNSServer 执行 dry 校验（不绑定端口），
+	// 避免错误配置潜伏至后续开启时才暴露。
+	if *dnsEnabledFlag || dnsListen != "" || len(dnsUpstreams) > 0 {
+		dryListen := dnsListen
+		if dryListen == "" {
+			dryListen = defaultAgentDNSListen
+		}
+		if _, err := agent.NewDNSServer(agent.DNSConfig{
+			Enabled:         true,
+			ListenAddr:      dryListen,
+			UpstreamServers: dnsUpstreams,
+			ClusterDomain:   dnsClusterDomain,
+		}); err != nil {
+			return agentFlags{}, fmt.Errorf("invalid DNS config: %w", err)
+		}
+	}
+
+	serviceProxyListenHost := strings.TrimSpace(*serviceProxyListenHostFlag)
+	if serviceProxyListenHost != "" && net.ParseIP(serviceProxyListenHost) == nil {
+		return agentFlags{}, fmt.Errorf("invalid -service-proxy-listen-host %q: must be a valid IP address", *serviceProxyListenHostFlag)
+	}
+
 	return agentFlags{
-		NodeID:                resolvedNodeID,
-		MasterRaw:             *masterAddr,
-		MasterAddrs:           masterAddrs,
-		ListenAddr:            *listenAddr,
-		AdvertiseAddr:         *advertiseAddr,
-		DriverName:            *driverName,
-		StateDir:              *stateDir,
-		StorageDriver:         storageDriver,
-		VolumeAllowedPrefixes: volumePrefixes,
-		OCIInsecureRegistries: insecureRegistries,
-		OCITLSCAFile:          ociCAFile,
-		OCIAuthFile:           ociAuthFile,
-		Capacity:              domain.ResourceSpec{CPUMillis: *cpuMillis, MemoryMB: *memMB, DiskMB: *diskMB},
-		PortStart:             int32(*portStart),
-		PortEnd:               int32(*portEnd),
-		Labels:                labels,
-		BackoffBase:           *backoffBase,
-		BackoffMax:            *backoffMax,
-		ServerTLS:             serverTLS,
-		ClientTLS:             clientTLS,
+		NodeID:                 resolvedNodeID,
+		MasterRaw:              *masterAddr,
+		MasterAddrs:            masterAddrs,
+		ListenAddr:             *listenAddr,
+		AdvertiseAddr:          *advertiseAddr,
+		DriverName:             *driverName,
+		StateDir:               *stateDir,
+		StorageDriver:          storageDriver,
+		VolumeAllowedPrefixes:  volumePrefixes,
+		OCIInsecureRegistries:  insecureRegistries,
+		OCITLSCAFile:           ociCAFile,
+		OCIAuthFile:            ociAuthFile,
+		Capacity:               domain.ResourceSpec{CPUMillis: *cpuMillis, MemoryMB: *memMB, DiskMB: *diskMB},
+		PortStart:              int32(*portStart),
+		PortEnd:                int32(*portEnd),
+		Labels:                 labels,
+		BackoffBase:            *backoffBase,
+		BackoffMax:             *backoffMax,
+		ServerTLS:              serverTLS,
+		ClientTLS:              clientTLS,
+		DNSEnabled:             *dnsEnabledFlag,
+		DNSListen:              dnsListen,
+		DNSUpstreams:           dnsUpstreams,
+		DNSClusterDomain:       dnsClusterDomain,
+		ServiceProxyEnabled:    *serviceProxyEnabledFlag,
+		ServiceProxyListenHost: serviceProxyListenHost,
 	}, nil
+}
+
+// buildAgentConfig 将已校验的启动参数转换为 agent.Config；仅在对应开关开启时注入 DNS / ServiceProxy 配置。
+func buildAgentConfig(cfg agentFlags) agent.Config {
+	agCfg := agent.Config{
+		NodeID:         cfg.NodeID,
+		MasterAddr:     cfg.MasterRaw,
+		MasterAddrs:    cfg.MasterAddrs,
+		ListenAddr:     cfg.ListenAddr,
+		AdvertiseAddr:  cfg.AdvertiseAddr,
+		Capacity:       cfg.Capacity,
+		PortRangeStart: cfg.PortStart,
+		PortRangeEnd:   cfg.PortEnd,
+		Labels:         cfg.Labels,
+		BackoffBase:    cfg.BackoffBase,
+		BackoffMax:     cfg.BackoffMax,
+		ServerTLS:      cfg.ServerTLS,
+		ClientTLS:      cfg.ClientTLS,
+	}
+	if cfg.DNSEnabled {
+		agCfg.DNS = &agent.DNSConfig{
+			Enabled:         true,
+			ListenAddr:      cfg.DNSListen,
+			UpstreamServers: append([]string(nil), cfg.DNSUpstreams...),
+			ClusterDomain:   cfg.DNSClusterDomain,
+		}
+	}
+	if cfg.ServiceProxyEnabled {
+		agCfg.ServiceProxy = &agent.ServiceProxyConfig{
+			Enabled:    true,
+			NodeID:     cfg.NodeID,
+			ListenHost: cfg.ServiceProxyListenHost,
+		}
+	}
+	return agCfg
+}
+
+// validateDNSListenAddr 校验 host:port 格式及端口号范围 [0, 65535]，弥补 net.SplitHostPort 不校验数值端口的缺口。
+func validateDNSListenAddr(addr string) error {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("port %q out of range [0, 65535]", portStr)
+	}
+	return nil
+}
+
+// resolveLinuxDNSServerIP 从 -dns-listen 提取具体的单播监听 IP 写入容器 /etc/resolv.conf；
+// 未启用 DNS、监听通配地址（0.0.0.0 / ::）或省略 host 时返回空字符串，交由 LinuxDriver 回退至网桥网关 IP。
+func resolveLinuxDNSServerIP(cfg agentFlags) string {
+	if !cfg.DNSEnabled || cfg.DNSListen == "" {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(cfg.DNSListen)
+	if err != nil || host == "" {
+		return ""
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || ip.IsUnspecified() {
+		return ""
+	}
+	return host
 }
 
 // buildLinuxConfig 将已解析校验的 Agent 启动参数完整映射为 linux.Config。
 func buildLinuxConfig(cfg agentFlags, resolvedDir string, alloc *runtime.PortAllocator) linux.Config {
+	var dnsUpstream []string
+	if len(cfg.DNSUpstreams) > 0 {
+		dnsUpstream = append([]string(nil), cfg.DNSUpstreams...)
+	}
 	return linux.Config{
 		StateDir:              resolvedDir,
 		PortAllocator:         alloc,
@@ -248,6 +362,8 @@ func buildLinuxConfig(cfg agentFlags, resolvedDir string, alloc *runtime.PortAll
 		OCIInsecureRegistries: cfg.OCIInsecureRegistries,
 		OCITLSCAFile:          cfg.OCITLSCAFile,
 		OCIAuthFile:           cfg.OCIAuthFile,
+		DNSServerIP:           resolveLinuxDNSServerIP(cfg),
+		DNSUpstream:           dnsUpstream,
 	}
 }
 

@@ -237,7 +237,7 @@ func cmdSvcUpdate(ctx context.Context, dial poolDialer, args []string, stdout, s
 	)
 	registerNamespaceFlag(fs, &ns)
 	fs.Var(&portsRaw, "port", "替换全部服务端口映射，支持 [name:]port[:targetPort][/tcp|udp]（可重复或逗号分隔）")
-	fs.Var(&selectors, "selector", "替换非空标签选择器，格式 k=v（当前 api/v1 JSON omitempty 不支持清空选择器）")
+	fs.Var(&selectors, "selector", "替换全部标签选择器，格式 k=v（可重复或逗号分隔；传入 \"\" 清空选择器）")
 	sessionAffinity := fs.String("session-affinity", "", "会话亲和性: None 或 ClientIP")
 	expectedVersion := fs.Uint64("expected-version", 0, "可选 CAS 期望版本号（>0 时启用并发保护与安全切主重试）")
 	output := fs.String("output", "json", "输出格式: json 或 table")
@@ -284,12 +284,8 @@ func cmdSvcUpdate(ctx context.Context, dial poolDialer, args []string, stdout, s
 		if err != nil {
 			return fmt.Errorf("parse -selector: %w", err)
 		}
-		// api/v1.UpdateServiceReq.Selector 当前带有 json:"selector,omitempty"，
-		// Go encoding/json 会省略非 nil 空 map {}，导致清空语义经 gRPC 传输后退化为静默 no-op；
-		// 在协议层去掉 omitempty 前于拨号前显式拒绝空选择器更新。
-		if len(selector) == 0 {
-			return errors.New("clearing -selector is not supported while api/v1.UpdateServiceReq.Selector uses json omitempty; provide at least one k=v pair")
-		}
+		// parseServiceSelector 在显式传入 -selector "" 时返回非 nil 空 map{}，
+		// 配合 UpdateServiceReq.Selector 去掉 omitempty 后序列化为 JSON {} 以清空现有选择器。
 		req.Selector = selector
 	}
 	if visited["session-affinity"] {
