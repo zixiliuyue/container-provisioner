@@ -39,6 +39,7 @@ const (
 )
 
 // Config 定义 gRPC/HTTP 服务端与客户端共用的 TLS/mTLS 文件与策略配置。
+// 当 Reloader 非空时优先走动态热轮换凭据，静态路径字段可留空或按需保留以继续参与校验。
 type Config struct {
 	CAFile            string
 	CertFile          string
@@ -46,12 +47,14 @@ type Config struct {
 	ServerName        string
 	RequireClientCert bool
 	AllowedClientOUs  []string
+	Reloader          *CertReloader
 }
 
 // Enabled 判断配置是否显式启用了任一 TLS/mTLS 项。
-// 将 ServerName 和 AllowedClientOUs 一并纳入判断，确保半配置不会静默退化为明文传输。
+// 将 ServerName、AllowedClientOUs 与 Reloader 一并纳入判断，确保半配置或动态模式不会静默退化为明文传输。
 func (c Config) Enabled() bool {
-	return strings.TrimSpace(c.CAFile) != "" ||
+	return c.Reloader != nil ||
+		strings.TrimSpace(c.CAFile) != "" ||
 		strings.TrimSpace(c.CertFile) != "" ||
 		strings.TrimSpace(c.KeyFile) != "" ||
 		strings.TrimSpace(c.ServerName) != "" ||
@@ -61,7 +64,7 @@ func (c Config) Enabled() bool {
 
 // Validate 对 TLS/mTLS 配置执行 fail-closed 校验：
 // 空配置允许明文模式；一旦配置任意字段，则校验成对性、CA/RequireClientCert/AllowedClientOUs 约束、
-// 禁止仅配 ServerName 回退系统根 CA，并校验 PEM 可解析性。
+// 禁止仅配 ServerName 回退系统根 CA（未提供 Reloader 时），并校验 PEM 可解析性。
 func (c Config) Validate() error {
 	if !c.Enabled() {
 		return nil
@@ -70,6 +73,13 @@ func (c Config) Validate() error {
 	keyFile := strings.TrimSpace(c.KeyFile)
 	caFile := strings.TrimSpace(c.CAFile)
 	serverName := strings.TrimSpace(c.ServerName)
+
+	// Reloader 已完成底层 PEM 校验；若调用方未附加任何静态路径/策略字段则直接放行，
+	// 附加了非空字段时继续执行下方的严格校验以防半配置被忽略。
+	if c.Reloader != nil && caFile == "" && certFile == "" && keyFile == "" &&
+		serverName == "" && !c.RequireClientCert && len(c.AllowedClientOUs) == 0 {
+		return nil
+	}
 
 	// 证书与私钥必须同时提供，防止半配置启动后运行期握手失败或误以为已启用 TLS。
 	if (certFile == "") != (keyFile == "") {
@@ -87,7 +97,7 @@ func (c Config) Validate() error {
 		return errors.New("tlsx: 配置 AllowedClientOUs 时必须启用 RequireClientCert")
 	}
 	// 私有 CA 模型下禁止仅设置 ServerName 而缺失全部证书/CA 路径，防止静默回退到系统根 CA。
-	if serverName != "" && caFile == "" && certFile == "" && keyFile == "" {
+	if c.Reloader == nil && serverName != "" && caFile == "" && certFile == "" && keyFile == "" {
 		return errors.New("tlsx: 仅配置 ServerName 而未提供 ca_file/cert_file/key_file")
 	}
 	if caFile != "" {
@@ -104,13 +114,16 @@ func (c Config) Validate() error {
 }
 
 // NewServerTLSConfig 构建服务端 *tls.Config（最低 TLS 1.2）。
-// 全空配置返回 (nil, nil) 以显式放行明文模式；启用时强制校验服务端证书私钥及可选客户端 mTLS/OU 白名单。
+// 全空配置返回 (nil, nil) 以显式放行明文模式；设置 Reloader 时直接委托动态 GetConfigForClient 配置。
 func NewServerTLSConfig(cfg Config) (*tls.Config, error) {
 	if !cfg.Enabled() {
 		return nil, nil
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
+	}
+	if cfg.Reloader != nil {
+		return cfg.Reloader.ServerTLSConfig(), nil
 	}
 	certFile := strings.TrimSpace(cfg.CertFile)
 	keyFile := strings.TrimSpace(cfg.KeyFile)
@@ -139,15 +152,7 @@ func NewServerTLSConfig(cfg Config) (*tls.Config, error) {
 		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
 		if len(allowedOUs) > 0 {
 			// 使用 VerifyConnection 而非仅依赖首次握手的回调，确保会话恢复场景同样校验客户端 OU。
-			tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
-				if len(cs.VerifiedChains) == 0 || len(cs.VerifiedChains[0]) == 0 {
-					return errors.New("tlsx: 缺少经 CA 验证的客户端证书链")
-				}
-				if !CertHasAnyOU(cs.VerifiedChains[0][0], allowedOUs...) {
-					return errors.New("tlsx: 客户端证书 OU 不在允许列表中")
-				}
-				return nil
-			}
+			tlsCfg.VerifyConnection = verifyAllowedClientOUs(allowedOUs)
 		}
 	}
 	return tlsCfg, nil
@@ -155,12 +160,16 @@ func NewServerTLSConfig(cfg Config) (*tls.Config, error) {
 
 // NewClientTLSConfig 构建客户端 *tls.Config（最低 TLS 1.2）。
 // 全空配置返回 (nil, nil)；ServerName 优先取 cfg.ServerName，否则从 targetAddr 提取主机或 IP 以校验 SAN。
+// 若设置 Reloader，此函数返回调用时刻的凭据快照；gRPC 需每次重连热切换时请使用 NewGRPCDialOption 或 ClientTransportCredentials。
 func NewClientTLSConfig(cfg Config, targetAddr string) (*tls.Config, error) {
 	if !cfg.Enabled() {
 		return nil, nil
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
+	}
+	if cfg.Reloader != nil {
+		return cfg.Reloader.buildClientTLSConfig(cfg.ServerName, targetAddr)
 	}
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -218,7 +227,20 @@ func NewGRPCServerOption(cfg Config) (grpc.ServerOption, error) {
 }
 
 // NewGRPCDialOption 构建 gRPC 客户端 TLS 拨号选项；未启用 TLS 时返回 (nil, nil)。
+// 设置 Reloader 时委托动态 TransportCredentials，保证每次建连/重连自动读取最新凭据与根 CA。
 func NewGRPCDialOption(cfg Config, targetAddr string) (grpc.DialOption, error) {
+	if cfg.Reloader != nil {
+		if err := cfg.Validate(); err != nil {
+			return nil, err
+		}
+		creds := cfg.Reloader.ClientTransportCredentials(targetAddr)
+		if sn := strings.TrimSpace(cfg.ServerName); sn != "" {
+			if err := creds.OverrideServerName(sn); err != nil {
+				return nil, err
+			}
+		}
+		return grpc.WithTransportCredentials(creds), nil
+	}
 	tlsCfg, err := NewClientTLSConfig(cfg, targetAddr)
 	if err != nil || tlsCfg == nil {
 		return nil, err
@@ -478,6 +500,13 @@ type TestPKI struct {
 // 叶子证书均默认包含 127.0.0.1、localhost 及自定义 hosts SAN，并同时启用 ServerAuth/ClientAuth 扩展用途。
 func GenerateTestPKI(t testing.TB, masterIDs, agentIDs []string, hosts []string) *TestPKI {
 	t.Helper()
+	return GenerateRotatedTestPKI(t, "provisioner-test-ca", masterIDs, agentIDs, hosts)
+}
+
+// GenerateRotatedTestPKI 使用指定 CA CommonName 生成全新的自签根 CA 与对应角色叶子证书，
+// 供证书与根 CA 热轮换、混沌测试直接签发互不信任的新信任根，避免重复编写 x509 模板代码。
+func GenerateRotatedTestPKI(t testing.TB, caCommonName string, masterIDs, agentIDs []string, hosts []string) *TestPKI {
+	t.Helper()
 	dir := t.TempDir()
 
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -489,10 +518,14 @@ func GenerateTestPKI(t testing.TB, masterIDs, agentIDs []string, hosts []string)
 		t.Fatalf("tlsx: 生成测试 CA 序列号失败: %v", err)
 	}
 	now := time.Now()
+	cn := strings.TrimSpace(caCommonName)
+	if cn == "" {
+		cn = "provisioner-test-ca"
+	}
 	caTmpl := &x509.Certificate{
 		SerialNumber: caSerial,
 		Subject: pkix.Name{
-			CommonName:   "provisioner-test-ca",
+			CommonName:   cn,
 			Organization: []string{"container-provisioner-test"},
 		},
 		NotBefore:             now.Add(-time.Hour),
@@ -540,6 +573,32 @@ func GenerateTestPKI(t testing.TB, masterIDs, agentIDs []string, hosts []string)
 	}
 	pki.CLICert = issueLeaf("cli", RoleCLI, nil)
 	return pki
+}
+
+// ReissueLeaf 使用当前 TestPKI 的 CA 在独立临时目录重新签发携带自定义 SAN、OU 与 O 的叶子证书，
+// 方便热轮换测试在不覆盖初始凭据文件的前提下生成新版本证书对。
+func (p *TestPKI) ReissueLeaf(t testing.TB, name string, sanHosts, ous, orgs []string) CertKeyPair {
+	t.Helper()
+	if p == nil || p.caCert == nil || p.caKey == nil {
+		t.Fatalf("tlsx: ReissueLeaf 需要由 GenerateTestPKI 生成的有效 TestPKI")
+	}
+	safeName := sanitizeFilename(name)
+	if safeName == "" {
+		safeName = "empty"
+	}
+	return issueTestLeafCert(
+		t,
+		t.TempDir(),
+		p.caCert,
+		p.caKey,
+		time.Now(),
+		"leaf-"+safeName,
+		name,
+		orgs,
+		ous,
+		sanHosts,
+		fmt.Sprintf("leaf(%s)", name),
+	)
 }
 
 // IssueTenantTestCert 使用已有 TestPKI 的 CA 签发携带自定义 O(groups) 与 OU(roleOUs) 的测试叶子证书。
@@ -632,11 +691,30 @@ func loadCertPool(caFile string) (*x509.CertPool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tlsx: 读取 CA 文件失败: %w", err)
 	}
+	return parseCertPool(data, caFile)
+}
+
+func parseCertPool(data []byte, source string) (*x509.CertPool, error) {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(data) {
-		return nil, fmt.Errorf("tlsx: CA 文件 %s 不包含有效 PEM 证书", caFile)
+		return nil, fmt.Errorf("tlsx: CA 文件 %s 不包含有效 PEM 证书", source)
 	}
 	return pool, nil
+}
+
+// verifyAllowedClientOUs 统一构造基于 VerifiedChains[0][0] 的 OU 白名单校验器，
+// 供静态与动态热轮换服务端复用，避免鉴权语义分叉。
+func verifyAllowedClientOUs(allowedOUs []string) func(tls.ConnectionState) error {
+	allowed := append([]string(nil), allowedOUs...)
+	return func(cs tls.ConnectionState) error {
+		if len(cs.VerifiedChains) == 0 || len(cs.VerifiedChains[0]) == 0 {
+			return errors.New("tlsx: 缺少经 CA 验证的客户端证书链")
+		}
+		if !CertHasAnyOU(cs.VerifiedChains[0][0], allowed...) {
+			return errors.New("tlsx: 客户端证书 OU 不在允许列表中")
+		}
+		return nil
+	}
 }
 
 func normalizeOUs(raw []string) ([]string, error) {
