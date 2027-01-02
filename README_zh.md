@@ -6,12 +6,14 @@
 
 [English](README.md) | 简体中文
 
-基于 Go 与 gRPC 的分布式容器供应引擎，采用**控制面与执行面通过 `RuntimeDriver` 严格解耦**的双阶段架构：
+基于 Go 与 gRPC 的分布式容器供应引擎，采用**控制面与执行面通过 `RuntimeDriver` 严格解耦**的分层架构：
 
 - **Phase 1（已完成）**：纯 Go 控制面（强一致 WAL/Snapshot 存储、多维资源与端口调度器、节点租约心跳、期望/实际双状态机对账、`PlacementEpoch` 脑裂围栏）、Node Agent（局部指数退避重启与 Fence 清理）、`SimDriver` / `ProcDriver` 双执行驱动、`rail-master` / `rail-agent` / `railctl` 三大 CLI 与端到端混沌验收套件。
 - **Phase 2（已完成核心实现与验收套件）**：在完全不变更控制面与 `RuntimeDriver` 契约的前提下，挂载原生 Linux 隔离执行驱动 `LinuxDriver`（`PID/UTS/IPC/Mount/Net` Namespaces、三管道自举、`pivot_root`、cgroup v1/v2 自适应限额、`vishvananda/netlink` `rail0` 网桥/IPAM/纯 Go TCP 端口代理）；真实隔离验证需在具备 `CAP_SYS_ADMIN`/`CAP_NET_ADMIN` 的特权 Linux 主机执行。
 - **Phase 3（已完成）**：健康探针（`http`/`tcp`/`exec` `LivenessProbe` 与 `ReadinessProbe`）、有界集群事件账本（`ListEvents` / `StreamEvents`）、三驱动统一 `Stats` 指标采集（`Sim` / `/proc` / cgroup v1&v2）与内存态汇总缓存（零 WAL 写放大）、双向流式 `Exec`（PTY 伪终端 + CGO `nsexec` / `!cgo` `nsenter`）、可选内置零构建 Web 监控看板与 Prometheus `/metrics`（`-http-listen`），以及 `railctl` `events` / `exec` / `top` / 探针参数与 `-output table` 输出。
 - **Phase 4（已完成）**：纯 Go Raft 共识高可用（`PreVote`、`CheckQuorum`、`ReadIndex`、CRC32 WAL、分块快照）与 `store.RaftStore` 复制状态机、Leader 选举租约宽限窗口、`GetClusterStatus` 与 `x-rail-leader-addr` 寻主提示、零依赖全链路 mTLS 角色/NodeID 鉴权（`internal/tlsx`）、`api/v1.LeaderPool` 自动故障转移、Follower 日志 HTTP `409 Conflict` 拦截与 HTTPS/mTLS Web UI（`-http-tls-*`）、`railctl cluster` / `create` 自动 UUID / `events -follow` 无缝续订 / `exec` 失主断开提示，以及 3 节点 mTLS 故障转移与 `PreVote` 分区混沌测试。
+- **Phase 5（已完成）**：纯 Go OCI Distribution v2 镜像拉取客户端（`internal/oci`，支持 TLS/CA/`auth.json`/Bearer 鉴权）、本地 CAS 缓存（`images/blobs`、`layers/<hex>.meta.json` whiteout 侧车、`refs`）、Single-Flight 去重拉取与 `ImageConfig` 继承；Agent `ImageDriver` 锁外异步拉取与 `domain.ErrPermanent` 永久失败快速短路；OverlayFS（`-storage-driver=auto|overlay|vfs`，不静默回退 VFS）、白名单宿主机 Bind 挂载（`-volume-allowed-prefixes`）与持久化命名卷（`PinnedNodeID` 调度亲和）、`ReadOnlyRootfs`；以及零 CGO cBPF Seccomp-BPF（`amd64`/`arm64`）、最小特权/非根用户降权链与 `SimDriver`/`ProcDriver` Fail-Closed 拦截。
+- **Phase 6（已完成）**：一等公民多副本 `DeploymentRecord` 与有界 `Revisions`（`RollingUpdate`/`Recreate`、`MaxSurge`/`MaxUnavailable`、`Paused`、`Deleting`、回滚时按 `SpecHash` 复用健康副本）、节点 `Node.Taints` 与容器 `ContainerSpec.Tolerations`（`NoSchedule`、`PreferNoSchedule`、`NoExecute` 及跨切主崩溃安全的 `TaintEvictAfter` 宽限驱逐）、`NodeAffinity`/`ContainerAffinity`/`ContainerAntiAffinity`（自定义 `TopologyKey` 与 `node`/`hostname` 回退）、`schedMu` + `StateEngine` 硬约束双保险校验、`ControlPlaneService` 10 项新增 RPC 与 `LeaderPool` 重试矩阵、`railctl deploy`/`railctl taint`、只读 Web UI 与 Prometheus `rail_deployment*` 指标，以及 3 节点 Raft HA + mTLS 故障转移集成测试。
 
 ---
 
@@ -23,12 +25,13 @@
       ▼                                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Control Plane (cmd/rail-master -> internal/controlplane + webui)        │
-│  ├─ API Server   规格校验、幂等重放/墓碑、事件/Stats 查询、Exec 代理     │
-│  ├─ Store        CRC32 WAL + 原子快照 + 有界 EventRecord 事件账本       │
+│  ├─ API Server   Create/Get/List/Start/Stop/Delete/Logs/Nodes/Drain     │
+│  │               Events/Stats/Exec/Cluster, SetNodeTaints, Deployments  │
+│  ├─ Store        CRC32 WAL / RaftStore + 原子快照 + 有界 EventRecord    │
 │  ├─ Telemetry    内存态 Stats 缓存（仅随心跳更新，不写 WAL）             │
-│  ├─ Scheduler    Filter(Ready/!Draining/资源/端口/Labels) -> Score      │
-│  ├─ Reconciler   周期对账、租约超时重调度、Drain 驱逐、Fence 下发       │
-│  └─ Web UI       go:embed 只读看板、SSE 事件与日志流、/metrics          │
+│  ├─ Scheduler    资源/端口/Labels/Taints/Affinity/AntiAffinity 过滤评分 │
+│  ├─ Reconciler   租约重调度、NoExecute 驱逐、Deployments、Drain、Fence  │
+│  └─ Web UI       go:embed 只读看板、SSE /api/v1/events & logs、/metrics │
 └──────────────▲──────────────────────────────────▲───────────────────────┘
                │ gRPC (AgentControlService)       │ gRPC (NodeAgentService)
      Register / Heartbeat(Stats+Events)     Dispatch / Stop / Logs / Exec / Stats
@@ -44,6 +47,29 @@
 │       └─ [Phase 2/3] LinuxDriver Namespaces + cgroup v1/v2 + nsexec     │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
+
+### 仓库目录结构
+
+| 路径 | 说明 |
+| --- | --- |
+| `api/proto/v1`, `api/v1` | 规范 `.proto` IDL 与零 `protoc` HTTP/2 JSON gRPC 编解码及 `ServiceDesc` |
+| `cmd/rail-master` | 控制面守护进程入口（支持可选 `-http-listen` 监控看板与 `/metrics`） |
+| `cmd/rail-agent` | Node Agent 入口（`-driver=sim\|proc\|linux`，含 `__container-init__`/`__container-exec__` 哨兵） |
+| `cmd/railctl` | 统一 CLI，覆盖容器、`deploy`、`taint`、探针、日志、事件、交互式 `exec`、`top`、`nodes`、`drain`、`uncordon` 与 `cluster` |
+| `cmd/testworkload` | 零 CGO 静态测试靶程序（`info`、`serve`、`exit`、`alloc`、`echo`） |
+| `internal/domain` | 核心领域类型（`DeploymentRecord`、`Taint`、`Toleration`、`AffinitySpec`、`ProbeSpec`、`EventRecord`、`ContainerStats`、`VolumeMount`、`SecuritySpec`、`ErrPermanent`）、匹配原语与双状态机 |
+| `internal/oci` | 纯 Go OCI Distribution v2 客户端、镜像引用解析、本地 CAS 缓存、Single-Flight 拉取、`.wh.*` whiteout 提取与 `ImageConfig` 继承解析 |
+| `internal/raft` | 纯 Go Raft 共识引擎（`PreVote`、`CheckQuorum`、`ReadIndex`、CRC32 WAL、分块快照） |
+| `internal/tlsx` | 零依赖 TLS 1.2+ / mTLS 构造器、角色/NodeID gRPC 拦截器与 `GenerateTestPKI` |
+| `internal/store` | `StateEngine`、`Backend` 接口、单机 WAL 存储、`RaftStore`、Deployments/Taints 持久化与有界事件账本 |
+| `internal/scheduler` | `BinPack` / `Spread` 调度放置，端口/标签/污点/亲和性/反亲和性过滤与分层评分 |
+| `internal/controlplane` | gRPC API 处理器、`Deployment` 与 `NoExecute` 对账器、`schedMu`、事件流、Stats 缓存与双向 `Exec` 代理 |
+| `internal/agent` | 心跳/对账循环、探针执行器、Stats 采样器、事件缓冲与 `Exec` 服务端 |
+| `internal/webui` | 内嵌零构建 HTML/CSS/JS 监控看板（含只读 Deployments 与节点污点视图）、JSON/SSE API 与 Prometheus `/metrics` |
+| `internal/runtime/...` | `RuntimeDriver`（`Stats`/`Exec`/`ImageDriver`）、`PortAllocator`、`pty_linux`、`sim`、`proc`、`linux`（OverlayFS、持久卷、Seccomp-BPF） |
+| `test/chaos` | 资源超卖、分区脑裂围栏、WAL 恢复、CLI 冒烟、Phase 3 与 Phase 4 Raft HA/mTLS 故障转移混沌测试 |
+| `test/linux_e2e` | 全栈 `LinuxDriver` E2E 测试套件（含 `Exec`、cgroup 指标与 OCI/卷/安全测试，非特权环境自动跳过） |
+| `docs/architecture.md` | 完整架构规范、WAL 格式、探针/事件/Exec/WebUI、Raft HA、Phase 5 OCI/OverlayFS/Seccomp-BPF 与 Phase 6 Deployment/Affinity/Taints 设计 |
 
 完整架构与设计取舍详见 [docs/architecture.md](docs/architecture.md)。
 
@@ -106,6 +132,14 @@
 | `ControlPlaneService` | `GetContainerStats` | 查询控制面内存态汇总的容器 CPU/内存/PID 指标 |
 | `ControlPlaneService` | `ExecContainer` | 双向流式透明代理到目标节点 `NodeAgentService.Exec` |
 | `ControlPlaneService` | `GetClusterStatus` | 查询节点 Raft 角色、Term、提交/应用水位与 Peer 健康状态（Leader/Follower 均可用） |
+| `ControlPlaneService` | `SetNodeTaints` | 原子“先 `Remove` 后 `Upsert`”维护节点污点，支持可选 `ExpectedVersion` CAS |
+| `ControlPlaneService` | `CreateDeployment` | 创建多副本 Deployment（初始 `Revision=1`），支持 `IdempotencyKey` 与模板校验 |
+| `ControlPlaneService` | `GetDeployment` / `ListDeployments` | 按 ID 或唯一活跃名称查询单个 Deployment，或按 ID 升序列出全部 Deployment |
+| `ControlPlaneService` | `UpdateDeployment` | 更新模板、策略或历史修订上限（支持 `ExpectedVersion` CAS；仅模板哈希变化时递增 `CurrentRevision`） |
+| `ControlPlaneService` | `ScaleDeployment` | 仅修改绝对目标副本数 `Replicas`（不变更 `SpecHash` 或 `CurrentRevision`） |
+| `ControlPlaneService` | `RollbackDeployment` | 回退至指定或上一历史修订（`Revision=0`），支持 `ExpectedVersion` CAS 并递增生成新代次 |
+| `ControlPlaneService` | `PauseDeployment` / `ResumeDeployment` | 幂等暂停或恢复对账扩缩容与滚动替换 |
+| `ControlPlaneService` | `DeleteDeployment` | 幂等置位 `Deleting=true`，触发托管子容器级联停删与终结清理 |
 | `RaftService` | `RequestVote` / `AppendEntries` / `InstallSnapshot` | Raft 选主（含 `PreVote`）、心跳与日志复制、分块快照安装（仅放行 `OU=master`） |
 | `AgentControlService` | `RegisterNode` / `Heartbeat` / `DeregisterNode` | 节点注册、心跳上报（含 `Ready`/`RestartCount`/`Stats`/`Events`）与下发 `FenceStops`、优雅下线 |
 | `NodeAgentService` | `DispatchContainer` / `StopContainer` / `StreamLogs` | 控制面主动推送容器分配、停止清理与拉取日志流 |
@@ -188,12 +222,16 @@ make demo-cluster-ha
 
 `railctl create` 现支持健康探针参数：`-liveness-http`、`-liveness-tcp`、`-liveness-cmd`、`-readiness-http`、`-readiness-tcp`、`-readiness-cmd`（支持 `:8080/healthz`、`8080/healthz`、`:8080`、`8080` 及引号命令字符串），以及 `-probe-initial-delay`、`-probe-period`、`-probe-timeout`、`-probe-failure-threshold`、`-probe-success-threshold`。
 
+针对 `LinuxDriver` Phase 5 工作负载（未显式传入任何安全标志时 `Spec.Security` 保持 `nil`，确保向后兼容 `sim`/`proc` 与历史 `SpecHash`）：
+- **存储与卷（`rail-agent`）**：`-storage-driver`（`auto|overlay|vfs`，`auto` 解析为 `overlay` 且 Fail-Closed 不静默降级）、`-volume-allowed-prefixes`（逗号分隔宿主机 bind 挂载白名单前缀；留空默认 Fail-Closed 禁用 bind）、`-oci-insecure-registries`、`-oci-tls-ca`、`-oci-auth-file`。
+- **卷与安全隔离（`railctl create`）**：`-cmd` 对 OCI 镜像为可选项（留空自动继承 `Entrypoint`/`Cmd`、`Env`、`WorkingDir` 与纯数值 `User`）、`-volume`（`vol-name:/path[:ro|rw]` 或 `/host/path:/path:bind[:ro|rw]`）、`-seccomp`（`default|unconfined`）、`-read-only-rootfs`、`-user`（`uid` 或 `uid:gid`）、`-cap-drop`、`-cap-add`、`-no-new-privs`（`default` seccomp 要求为 `true`）。
+
 内置 Web 监控看板与指标端点（`rail-master -http-listen 127.0.0.1:8080`，默认禁用）：
-- `GET /`：零构建嵌入的单页监控看板（节点容量、容器就绪态、CPU/内存/PID 实时指标、事件过滤与日志抽屉）。
-- `GET /api/v1/overview`：一次返回 `summary`、`nodes`、`containers`、`stats`、`events`、`latest_seq` 与 `raft` 集群状态摘要。
+- `GET /`：零构建嵌入的单页监控看板（`go:embed`），展示集群 KPI 卡片（含 `Deployments`）、节点与污点（`Taints`）徽章、只读 `Deployments` 表格、容器就绪态、CPU/内存/PID 实时指标、事件过滤与日志抽屉。
+- `GET /api/v1/overview`：一次返回 `summary`（含 `deployments_total`）、`nodes`（含 `taints`）、`containers`、`deployments`、`stats`、`events`、`latest_seq` 与 `raft` 集群状态摘要。
 - `GET /api/v1/events`：支持 `resource_kind`、`resource_id`、`node_id`、`reason`、`since_seq`、`limit` 及 SSE `?follow=1`。
 - `GET /api/v1/containers/{id}/logs`：支持 `tail` 与 SSE `?follow=1`（在 Raft Follower 上直接返回 HTTP `409 Conflict` JSON，附带 `leader_id` 与 `leader_addr`）。
-- `GET /metrics`：Prometheus v0.0.4 文本指标导出（新增 `rail_raft_role`、`rail_raft_term`、`rail_raft_commit_index`、`rail_raft_applied_index`）。
+- `GET /metrics`：Prometheus v0.0.4 文本指标导出（`rail_nodes_total`、`rail_node_{cpu,memory,disk}_{capacity,allocated}_*`、`rail_containers_total`、`rail_container_cpu_percent`、`rail_container_memory_bytes`、`rail_container_restarts_total`、`rail_events_total`、`rail_deployments_total`、`rail_deployment_replicas_desired`、`rail_deployment_replicas_ready`、`rail_deployment_replicas_updated`、`rail_raft_role`、`rail_raft_term`、`rail_raft_commit_index`、`rail_raft_applied_index`）。
 
 ### 5.2.1 多主 Raft HA 与全链路 mTLS 集群（Phase 4）
 
@@ -225,6 +263,53 @@ CERT_DIR=/tmp/rail-pki # 需含 ca.crt、master-{1,2,3}.{crt,key}、agent-{1,2}.
 - `rail-master`：支持 `-node-id`、`-peers`、`-raft-snapshot-threshold`、`-raft-heartbeat-interval`、`-raft-election-timeout`、`-tls-ca`、`-tls-cert`、`-tls-key`、`-tls-server-name`、`-tls-agent-server-name`、`-http-tls-cert`、`-http-tls-key`、`-http-tls-client-ca`。任一 `-tls-*` 参数启用后必须齐备 CA、证书与私钥；HTTP mTLS 仅放行 `cli`/`master` OU（合法 CA 签发的 `agent` 证书收到 HTTP `403 Forbidden`）。
 - `rail-agent`：`-master` 支持逗号分隔多节点列表，并支持 `-tls-ca`、`-tls-cert`、`-tls-key`、`-tls-server-name`。
 - `railctl`：`-master` 支持多主故障转移连接池；任一 `-tls-*` 启用时 fail-closed 要求齐备三件套；新增 `cluster -output table|json`；`create` 未传 `-idempotency-key` 时自动生成单次 UUIDv4 并在重定向/故障重试间复用；`events -follow` 在 Leader 切换/失联后携 `SinceSeq=lastSeq` 无缝续订；`exec` 预先通过 `GetClusterStatus` 寻主，会话断开时明确提示新 Leader 且绝不静默重放命令。
+
+### 5.2.2 Phase 6 多副本 Deployment、亲和/反亲和与污点容忍（Deployments, Affinity & Taints）
+
+```bash
+# 管理节点污点（原子执行“先 Remove 后 Upsert”；单条命令内拒绝互相矛盾或重复的操作）
+./bin/railctl -master "$MASTERS" taint node-3 gpu=true:NoSchedule -output table
+./bin/railctl -master "$MASTERS" taint node-3 drain=true:NoSchedule drain=true:NoExecute
+./bin/railctl -master "$MASTERS" taint node-3 gpu:NoSchedule-   # 精确移除 (key, effect)
+./bin/railctl -master "$MASTERS" taint node-3 drain-            # 移除该 key 下全部 effect
+
+# 创建 3 副本 Deployment，配置反亲和、节点亲和与污点容忍
+./bin/railctl -master "$MASTERS" deploy create \
+  -name web \
+  -image busybox \
+  -cmd "/bin/sh -c 'echo web-v1; sleep 300'" \
+  -replicas 3 \
+  -strategy RollingUpdate -max-surge 1 -max-unavailable 0 \
+  -revision-history-limit 10 \
+  -label tier=frontend \
+  -node-affinity "required:zone In a,b" \
+  -node-affinity "preferred:80:disk Exists" \
+  -anti-affinity "required:node:app=web" \
+  -toleration "gpu=true:NoSchedule" \
+  -toleration "drain=true:NoExecute:30" \
+  -output table
+
+# Day-2 全生命周期管理（支持传 Deployment ID 或唯一活跃 Name）
+./bin/railctl -master "$MASTERS" deploy list -output table
+./bin/railctl -master "$MASTERS" deploy get web -output table
+./bin/railctl -master "$MASTERS" deploy update web -cmd "/bin/sh -c 'echo web-v2; sleep 300'" -change-reason "upgrade v2"
+./bin/railctl -master "$MASTERS" deploy scale web -replicas 4
+./bin/railctl -master "$MASTERS" deploy pause web
+./bin/railctl -master "$MASTERS" deploy resume web
+./bin/railctl -master "$MASTERS" deploy history web -output table
+./bin/railctl -master "$MASTERS" deploy rollback web -revision 1
+./bin/railctl -master "$MASTERS" deploy delete web
+```
+
+关键 CLI 与调度语义说明：
+- **子命令与 CAS 保护**：`railctl deploy` 支持 `create`、`get`、`list`、`update`、`scale`、`pause`、`resume`、`history`、`rollback`（`-revision 0` 回退至上一历史修订）与 `delete`。`update` 会先查询当前记录，仅把本次传入的旗标增量合入模板（修改副本数请使用 `scale`，`update` 显式拒绝 `-replicas`；另支持 `-clear-affinity`、`-clear-tolerations`、`-change-reason`）并携带 `ExpectedVersion` 执行 CAS；`rollback` 同样携带 `ExpectedVersion` 执行 CAS。`create` 在省略 `-idempotency-key` 时自动生成单次 UUIDv4，空 `-restart` 交由服务端默认补全为 `Always`。
+- **调度表达式语法**：
+  - `-node-affinity`：`[required|preferred:<weight>:]<key> <In|NotIn|Exists|DoesNotExist>[ <v1,v2>]`（多条 `required` 表达式合并为单个 `NodeSelectorTerm` 的 AND 条件）。
+  - `-affinity` / `-anti-affinity`：`[required|preferred:<weight>:]<topoKey>:<k1=v1,k2=v2>`（`topoKey` 为 `node` 或 `hostname` 且节点缺少对应标签时回退为 `node.ID`）。
+  - `-toleration`：`*[:Effect][:tolSec]`（通配 `Key=""` + `Exists`）、`key=val[:Effect][:tolSec]`（`Equal`）或 `key[:Effect][:tolSec]`（`Exists`）。
+- **`TolerationSeconds` 与排空配对约定**：`*TolerationSeconds == 0` 会在调度阶段直接禁止落点，防止容器一落地即被驱逐引发调度活锁；`*TolerationSeconds > 0` 允许调度落点，同时持久化跨 Leader 故障切换崩溃安全的 `TaintEvictAfter` 到期驱逐时间。执行节点排空或禁止被驱逐容器重新落回原污点节点时，应成对配置 `key=val:NoSchedule` 与 `key=val:NoExecute`。
+- **`DeploymentStatus.AvailableReplicas` 语义**：跨修订统计全部处于 `DesiredRunning && ActualRunning && Ready` 状态的活跃副本总数（对齐 Kubernetes 语义），`UpdatedReplicas` 统计匹配当前 `SpecHash` 的活跃副本数，`UnavailableReplicas` 为 `max(0, max(desired, replicas) - ready)`。
+- **mTLS 与 `LeaderPool` 重试规则**：全部 10 个新增 RPC（`SetNodeTaints`、`CreateDeployment`、`GetDeployment`、`ListDeployments`、`UpdateDeployment`、`ScaleDeployment`、`RollbackDeployment`、`PauseDeployment`、`ResumeDeployment`、`DeleteDeployment`）均位于 `/provisioner.v1.ControlPlaneService/`（仅放行 `OU=cli` 或 `OU=master`）。`CreateDeployment` 仅在 `IdempotencyKey` 非空时对 `Unavailable` 自动重试；`UpdateDeployment` 与 `RollbackDeployment` 仅在 `ExpectedVersion > 0` 时对 `Unavailable` 自动重试。完整规范见 [docs/architecture.md](docs/architecture.md) §11。
 
 ### 5.3 混沌验收测试套件
 
@@ -260,6 +345,11 @@ Phase 2 在 `internal/runtime/linux`（`//go:build linux`）中直接基于 Linu
   - 自动幂等创建网桥（默认 `rail0`，子网 `10.88.0.0/16`，网关 `.1`），通过线程安全位图 IPAM 分配唯一容器 IPv4。
   - 基于 `containerID` 的 SHA-256 前缀生成确定性 `veth` 对名称（`vh<10hex>` / `vc<10hex>`，严格满足 `IFNAMSIZ <= 15`），宿主机端挂接网桥，容器端移入目标 netns 后重命名为 `eth0`、启用 `lo` 并配置默认路由。
   - 采用纯 Go 用户态 TCP 转发代理实现宿主机端口映射（不支持 UDP），退出/回滚时逆序关闭代理、删除 `veth` 并归还端口与 IP。
+- **Phase 5 OCI 镜像拉取、OverlayFS、持久化卷与 Seccomp-BPF 隔离（`internal/oci`、`internal/runtime/linux`）**：
+  - **纯 Go OCI Distribution v2 与 CAS 缓存**：基于 Go 标准库实现 OCI v1 / Docker v2 Schema 2 拉取（支持自定义 CA `-oci-tls-ca`、`auth.json` `-oci-auth-file`、Bearer Challenge 与 `-oci-insecure-registries`），落盘 `<StateDir>/images/{blobs,layers,refs}` 并对并发相同引用做 Single-Flight 去重；`.wh.*` whiteout 写入侧车文件 `layers/<hex>.meta.json`，并在启动前继承合并 `ImageConfig`（`Entrypoint`/`Cmd`、`Env`、`WorkingDir`、纯数值 `User`）。
+  - **Agent 锁外异步拉取与永久失败短路**：Agent 通过 `runtime.ImageDriver` 在 `reconcileMu`/`a.mu` 锁外执行 `EnsureImage`，防止慢速拉取阻塞心跳或 `FenceStops`；命中 `domain.ErrPermanent`（如不可重试 `4xx`、摘要不匹配、非法用户、驱动不支持卷/安全配置）时直接收敛至 `ActualFailed` 而不触发 `RestartAlways` 死循环。
+  - **OverlayFS 与持久卷亲和**：`-storage-driver` 支持 `auto`（解析为 `overlay` 且失败不静默降级 VFS）、`overlay`、`vfs`；`-volume-allowed-prefixes` 控制宿主机 Bind 挂载白名单（默认留空禁用），命名卷落盘 `<StateDir>/volumes/<name>` 并由控制面通过 `PinnedNodeID` 锁定原节点调度亲和，配合 `ReadOnlyRootfs` 保证根文件系统只读（`/tmp` 与可写卷仍可写）。
+  - **纯 Go cBPF Seccomp-BPF 与最小权限降权链**：在 `amd64`/`arm64` 上零 CGO 安装默认 Seccomp 白名单并拦截 x32/高位 ABI 绕过；在 `PivotRootAndMount` 之后紧贴 `syscall.Exec` 之前不可逆执行 `capget` 预检 -> `PR_CAPBSET_DROP` -> `Setgroups`/`Setgid`/`Setuid` -> `capset` + `Ambient` 保留 -> `PR_SET_NO_NEW_PRIVS` -> `PR_SET_SECCOMP`。`SimDriver`/`ProcDriver` 在收到卷或安全配置时一律以 `domain.ErrPermanent` Fail-Closed 拒绝。更多细节见 [docs/architecture.md](docs/architecture.md) §10。
 
 ### 6.2 构建靶程序与最小 rootfs
 
@@ -281,7 +371,7 @@ printf 'container\n' > /tmp/rail-rootfs/etc/hostname
 
 ### 6.3 在特权 Linux 主机运行 `rail-agent -driver=linux`
 
-前置内核权限检查（需同时具备 `CAP_NET_ADMIN` 位 12 与 `CAP_SYS_ADMIN` 位 21，例如 `root` 或等效 capability）：
+前置内核权限检查：需同时具备有效 `CAP_NET_ADMIN`（位 12）与 `CAP_SYS_ADMIN`（位 21）；在部分能力受限宿主机上执行 OCI `.wh.*` whiteout 物化以及 UID/Capability 降权时，还必须具备 `CAP_MKNOD`、`CAP_SETPCAP`、`CAP_SETUID` 与 `CAP_SETGID`。生产环境构建 `rail-agent` 应保持默认启用 CGO，使 `Exec` 与 PID 1 一样继承完整的 Seccomp + Capabilities + UID/GID 隔离（`CGO_ENABLED=0` 静态构建会退化为调用 `nsenter`，无法在 Go 侧为 `Exec` 注入 Seccomp/Capability 隔离，但 PID 1 自身仍强制实施完整隔离）。此外，`SYS_CHROOT` 位于安全能力白名单字典中，但默认 Seccomp 策略仍拦截 `chroot` 系统调用，仅在显式配置 `-seccomp=unconfined` 时放行。
 
 ```bash
 # 检查当前会话有效 capability 掩码（CapEff 需同时包含 bit 12 与 bit 21）
@@ -315,7 +405,7 @@ grep '^CapEff:' /proc/self/status
 curl -i http://127.0.0.1:<assigned-host-port>/
 ```
 
-运行原生 Linux 运行时与全栈端到端验收测试（`test/linux_e2e/provision_linux_test.go` 在非特权环境自动 `SKIP` 真实隔离用例，仅执行无特权构建与节点注册预检；特权主机将自动创建隔离网桥 `raile2e1`/`raile2e2`、验证隔离/日志/`DrainNode` 迁移并在 `t.Cleanup` 中自动清理）：
+运行原生 Linux 运行时与全栈端到端验收测试（`internal/runtime/linux` 与 `test/linux_e2e` 中包含 `TestLinuxDriverPrivilegedIsolation`、`TestLinuxDriverExecValidationAndPrivileged`、`TestNetworkSetupPrivileged`、`TestPivotRootAndMountPrivileged`、`TestLinuxE2EFullStackProvisionAndFailover` 等特权测试；非特权环境遇到需要 `CAP_SYS_ADMIN` 的用例会自动 `SKIP`，仅执行无特权构建、OCI/卷/Seccomp 单元测试与节点注册预检；特权主机将自动创建隔离网桥 `raile2e1`/`raile2e2`、验证隔离/日志/`Exec`/cgroup 统计/`DrainNode` 迁移并在 `t.Cleanup` 中自动清理）：
 
 ```bash
 make test-linux-priv
