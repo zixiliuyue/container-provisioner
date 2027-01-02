@@ -6,15 +6,19 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
@@ -133,6 +137,84 @@ func (s *stubControlPlaneServer) GetContainerStats(_ context.Context, req *apiv1
 
 func (s *stubControlPlaneServer) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
 	return handleStubExecStream(stream.Recv, stream.Send)
+}
+
+func (s *stubControlPlaneServer) GetClusterStatus(context.Context, *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
+	return &apiv1.ClusterStatusResp{
+		NodeID:        "m1",
+		Role:          "leader",
+		Term:          5,
+		LeaderID:      "m1",
+		LeaderAddr:    "127.0.0.1:9090",
+		CommitIndex:   42,
+		AppliedIndex:  41,
+		LastLogIndex:  45,
+		SnapshotIndex: 10,
+		Peers: []apiv1.RaftPeerStatus{
+			{
+				ID:         "m2",
+				Address:    "127.0.0.1:9091",
+				MatchIndex: 42,
+				NextIndex:  43,
+				LastAckAt:  time.Date(2027, 1, 2, 1, 0, 0, 0, time.UTC),
+				Healthy:    true,
+			},
+			{
+				ID:      "m3",
+				Address: "127.0.0.1:9092",
+				Healthy: false,
+			},
+		},
+	}, nil
+}
+
+type stubRaftServer struct {
+	mu       sync.Mutex
+	snapData []byte
+	lastVote *apiv1.RequestVoteReq
+	lastAE   *apiv1.AppendEntriesReq
+}
+
+func (s *stubRaftServer) RequestVote(_ context.Context, req *apiv1.RequestVoteReq) (*apiv1.RequestVoteResp, error) {
+	s.mu.Lock()
+	s.lastVote = req
+	s.mu.Unlock()
+	// PreVote 请求返回赞成，非 PreVote 且 LastLogTerm==0 返回拒绝以验证 false 字段不被 omitempty 丢失。
+	return &apiv1.RequestVoteResp{
+		Term:        req.Term,
+		VoteGranted: req.PreVote || req.LastLogTerm > 0,
+	}, nil
+}
+
+func (s *stubRaftServer) AppendEntries(_ context.Context, req *apiv1.AppendEntriesReq) (*apiv1.AppendEntriesResp, error) {
+	s.mu.Lock()
+	s.lastAE = req
+	s.mu.Unlock()
+	if req.PrevLogTerm == 99 {
+		return &apiv1.AppendEntriesResp{
+			Term:          req.Term + 1,
+			Success:       false,
+			ConflictTerm:  7,
+			ConflictIndex: 12,
+		}, nil
+	}
+	return &apiv1.AppendEntriesResp{
+		Term:    req.Term,
+		Success: true,
+	}, nil
+}
+
+func (s *stubRaftServer) InstallSnapshot(_ context.Context, req *apiv1.InstallSnapshotReq) (*apiv1.InstallSnapshotResp, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if req.Offset == 0 {
+		s.snapData = nil
+	}
+	if int(req.Offset) != len(s.snapData) {
+		return &apiv1.InstallSnapshotResp{Term: req.Term, Accepted: false}, nil
+	}
+	s.snapData = append(s.snapData, req.Data...)
+	return &apiv1.InstallSnapshotResp{Term: req.Term, Accepted: true}, nil
 }
 
 func handleStubExecStream(recv func() (*apiv1.ExecFrame, error), send func(*apiv1.ExecFrame) error) error {
@@ -852,4 +934,458 @@ func TestGRPCContractsPhase3EventsStatsAndBidiExec(t *testing.T) {
 		t.Fatalf("NodeAgent.Exec open failed: %v", err)
 	}
 	verifyExec("NodeAgent.Exec", naExec.Send, naExec.Recv)
+}
+
+func TestRaftServiceRoundTripAndBinaryPayload(t *testing.T) {
+	raftStub := &stubRaftServer{}
+	lis := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{})
+		apiv1.RegisterRaftServiceServer(srv, raftStub)
+	})
+	conn := dialBufconn(t, lis, true)
+
+	// 1. 验证 ControlPlaneService.GetClusterStatus 契约往返。
+	cpClient := apiv1.NewControlPlaneServiceClient(conn)
+	csResp, err := cpClient.GetClusterStatus(context.Background(), &apiv1.ClusterStatusReq{})
+	if err != nil {
+		t.Fatalf("GetClusterStatus failed: %v", err)
+	}
+	if csResp.NodeID != "m1" || csResp.Role != "leader" || csResp.Term != 5 || csResp.LeaderAddr != "127.0.0.1:9090" {
+		t.Fatalf("GetClusterStatus header mismatch: %+v", csResp)
+	}
+	if csResp.CommitIndex != 42 || csResp.AppliedIndex != 41 || csResp.LastLogIndex != 45 || csResp.SnapshotIndex != 10 {
+		t.Fatalf("GetClusterStatus indices mismatch: %+v", csResp)
+	}
+	if len(csResp.Peers) != 2 || !csResp.Peers[0].Healthy || csResp.Peers[0].MatchIndex != 42 || csResp.Peers[1].Healthy {
+		t.Fatalf("GetClusterStatus peers mismatch: %+v", csResp.Peers)
+	}
+
+	// 2. 验证 RaftService.RequestVote（含 PreVote）。
+	raftClient := apiv1.NewRaftServiceClient(conn)
+	pvResp, err := raftClient.RequestVote(context.Background(), &apiv1.RequestVoteReq{
+		Term:         8,
+		CandidateID:  "m2",
+		LastLogIndex: 40,
+		LastLogTerm:  7,
+		PreVote:      true,
+	})
+	if err != nil || pvResp.Term != 8 || !pvResp.VoteGranted {
+		t.Fatalf("PreVote RequestVote mismatch: resp=%+v err=%v", pvResp, err)
+	}
+	if !raftStub.lastVote.PreVote || raftStub.lastVote.CandidateID != "m2" {
+		t.Fatalf("server did not receive PreVote fields: %+v", raftStub.lastVote)
+	}
+
+	denyResp, err := raftClient.RequestVote(context.Background(), &apiv1.RequestVoteReq{
+		Term:         9,
+		CandidateID:  "m3",
+		LastLogIndex: 1,
+		LastLogTerm:  0,
+		PreVote:      false,
+	})
+	if err != nil || denyResp.VoteGranted {
+		t.Fatalf("expected vote denied, got resp=%+v err=%v", denyResp, err)
+	}
+
+	// 3. 验证 RaftService.AppendEntries（二进制载荷与 ConflictTerm/ConflictIndex）。
+	binPayload := []byte{0x00, 0x01, 0xfe, 0xff, '{', '}', 0x80, '\n'}
+	aeResp, err := raftClient.AppendEntries(context.Background(), &apiv1.AppendEntriesReq{
+		Term:         9,
+		LeaderID:     "m1",
+		PrevLogIndex: 30,
+		PrevLogTerm:  99,
+		Entries: []apiv1.RaftLogEntry{
+			{Index: 31, Term: 9, Type: "command", Data: binPayload},
+		},
+		LeaderCommit: 29,
+	})
+	if err != nil {
+		t.Fatalf("AppendEntries failed: %v", err)
+	}
+	if aeResp.Success || aeResp.Term != 10 || aeResp.ConflictTerm != 7 || aeResp.ConflictIndex != 12 {
+		t.Fatalf("AppendEntries conflict mismatch: %+v", aeResp)
+	}
+	if len(raftStub.lastAE.Entries) != 1 || !bytes.Equal(raftStub.lastAE.Entries[0].Data, binPayload) {
+		t.Fatalf("AppendEntries binary payload mismatch: %+v", raftStub.lastAE.Entries)
+	}
+	if raftStub.lastAE.Entries[0].Type != "command" || raftStub.lastAE.Entries[0].Index != 31 {
+		t.Fatalf("AppendEntries entry metadata mismatch: %+v", raftStub.lastAE.Entries[0])
+	}
+
+	// 4. 验证 RaftService.InstallSnapshot 分块二进制传输（Offset/Data/Done）。
+	fullSnap := []byte{0x00, 0xde, 0xad, 0xbe, 0xef, 0x10, 0x20, 0x7f, 0xff, 0x42}
+	chunk1 := fullSnap[:4]
+	chunk2 := fullSnap[4:]
+	snapResp1, err := raftClient.InstallSnapshot(context.Background(), &apiv1.InstallSnapshotReq{
+		Term:              10,
+		LeaderID:          "m1",
+		LastIncludedIndex: 100,
+		LastIncludedTerm:  9,
+		Offset:            0,
+		Data:              chunk1,
+		Done:              false,
+	})
+	if err != nil || !snapResp1.Accepted || snapResp1.Term != 10 {
+		t.Fatalf("InstallSnapshot chunk1 mismatch: resp=%+v err=%v", snapResp1, err)
+	}
+	snapResp2, err := raftClient.InstallSnapshot(context.Background(), &apiv1.InstallSnapshotReq{
+		Term:              10,
+		LeaderID:          "m1",
+		LastIncludedIndex: 100,
+		LastIncludedTerm:  9,
+		Offset:            uint64(len(chunk1)),
+		Data:              chunk2,
+		Done:              true,
+	})
+	if err != nil || !snapResp2.Accepted {
+		t.Fatalf("InstallSnapshot chunk2 mismatch: resp=%+v err=%v", snapResp2, err)
+	}
+	if !bytes.Equal(raftStub.snapData, fullSnap) {
+		t.Fatalf("reassembled snapshot mismatch: got %x want %x", raftStub.snapData, fullSnap)
+	}
+}
+
+func TestParseMasterAddrs(t *testing.T) {
+	got, err := apiv1.ParseMasterAddrs(" 127.0.0.1:9090 , , 127.0.0.1:9091,127.0.0.1:9090, 127.0.0.1:9092 ")
+	if err != nil {
+		t.Fatalf("ParseMasterAddrs unexpected error: %v", err)
+	}
+	want := []string{"127.0.0.1:9090", "127.0.0.1:9091", "127.0.0.1:9092"}
+	if len(got) != len(want) {
+		t.Fatalf("ParseMasterAddrs len mismatch: got %v want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ParseMasterAddrs[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	for _, bad := range []string{"", "   ", ",,,", " , , "} {
+		if _, err := apiv1.ParseMasterAddrs(bad); err == nil {
+			t.Fatalf("expected ParseMasterAddrs(%q) to fail", bad)
+		}
+	}
+}
+
+func TestLeaderHintHelpers(t *testing.T) {
+	// trailer 优先于 header，且缺少 addr 时 ok 为 false。
+	hdr := metadata.Pairs(apiv1.HeaderLeaderAddr, "hdr-addr:9090", apiv1.HeaderLeaderID, "hdr-id")
+	trl := metadata.Pairs(apiv1.HeaderLeaderAddr, "trl-addr:9091", apiv1.HeaderLeaderID, "trl-id")
+	addr, id, ok := apiv1.ExtractLeaderHint(hdr, trl)
+	if !ok || addr != "trl-addr:9091" || id != "trl-id" {
+		t.Fatalf("expected trailer precedence, got addr=%q id=%q ok=%v", addr, id, ok)
+	}
+	addr, id, ok = apiv1.ExtractLeaderHint(hdr, nil)
+	if !ok || addr != "hdr-addr:9090" || id != "hdr-id" {
+		t.Fatalf("expected header fallback, got addr=%q id=%q ok=%v", addr, id, ok)
+	}
+	_, _, ok = apiv1.ExtractLeaderHint(metadata.Pairs(apiv1.HeaderLeaderID, "only-id"), nil)
+	if ok {
+		t.Fatal("expected ok=false when leader addr is missing")
+	}
+
+	notLeaderErr := apiv1.NewNotLeaderError("m2", "127.0.0.1:9091")
+	if status.Code(notLeaderErr) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition when addr present, got %v", status.Code(notLeaderErr))
+	}
+	electingErr := apiv1.NewNotLeaderError("", "")
+	if status.Code(electingErr) != codes.Unavailable {
+		t.Fatalf("expected Unavailable during election with empty hint, got %v", status.Code(electingErr))
+	}
+}
+
+func TestLeaderPoolRedirectionAndNonIdempotentGuard(t *testing.T) {
+	var followerHits atomic.Int32
+	var leaderHits atomic.Int32
+	var crashHits atomic.Int32
+
+	followerLis := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+			createFn: func(ctx context.Context, _ *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+				followerHits.Add(1)
+				apiv1.AttachLeaderHint(ctx, "m2", "leader")
+				return nil, apiv1.NewNotLeaderError("m2", "leader")
+			},
+		})
+	})
+	leaderLis := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+			createFn: func(_ context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+				leaderHits.Add(1)
+				if req.Name == "biz-precond" {
+					return nil, status.Error(codes.FailedPrecondition, "business precondition failed")
+				}
+				return &apiv1.CreateContainerResp{
+					Container: domain.ContainerRecord{ID: "ok-" + req.Name},
+				}, nil
+			},
+		})
+	})
+	crashLis := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+			createFn: func(_ context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+				crashHits.Add(1)
+				if req.Name == "deadline" {
+					return nil, status.Error(codes.DeadlineExceeded, "rpc deadline exceeded")
+				}
+				return nil, status.Error(codes.Unavailable, "leader crashed mid-write")
+			},
+		})
+	})
+
+	listeners := map[string]*bufconn.Listener{
+		"follower": followerLis,
+		"leader":   leaderLis,
+		"crash":    crashLis,
+	}
+	makeDialer := func() apiv1.LeaderDialFunc {
+		return func(ctx context.Context, addr string) (*grpc.ClientConn, error) {
+			lis, ok := listeners[addr]
+			if !ok {
+				return nil, status.Errorf(codes.Unavailable, "unknown addr %s", addr)
+			}
+			return apiv1.Dial(
+				ctx,
+				addr,
+				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+					return lis.Dial()
+				}),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			)
+		}
+	}
+
+	// 1. Follower 返回 FailedPrecondition + x-rail-leader-addr 时应透明跳转并缓存 Leader。
+	pool, err := apiv1.NewLeaderPool([]string{"follower", "leader"}, nil, nil, makeDialer())
+	if err != nil {
+		t.Fatalf("NewLeaderPool failed: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	var createdID string
+	err = pool.CallControlPlane(context.Background(), false, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		resp, err := client.CreateContainer(ctx, &apiv1.CreateContainerReq{Name: "first"}, opts...)
+		if err != nil {
+			return err
+		}
+		createdID = resp.Container.ID
+		return nil
+	})
+	if err != nil || createdID != "ok-first" {
+		t.Fatalf("redirected CreateContainer failed: id=%q err=%v", createdID, err)
+	}
+	if pool.PreferredLeader() != "leader" || followerHits.Load() != 1 || leaderHits.Load() != 1 {
+		t.Fatalf("unexpected redirect stats: preferred=%q follower=%d leader=%d", pool.PreferredLeader(), followerHits.Load(), leaderHits.Load())
+	}
+
+	// 第二次调用直接命中缓存的 Leader，且业务 FailedPrecondition（无 hint）绝不重试。
+	err = pool.CallControlPlane(context.Background(), true, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, err := client.CreateContainer(ctx, &apiv1.CreateContainerReq{Name: "biz-precond"}, opts...)
+		return err
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition passthrough, got %v", err)
+	}
+	if followerHits.Load() != 1 || leaderHits.Load() != 2 {
+		t.Fatalf("expected cached leader direct hit without retry: follower=%d leader=%d", followerHits.Load(), leaderHits.Load())
+	}
+
+	// 2. retryOnUnavailable == false 时，遇到 Unavailable 或 DeadlineExceeded 严禁重试。
+	noRetryPool, err := apiv1.NewLeaderPool([]string{"crash", "leader"}, nil, nil, makeDialer())
+	if err != nil {
+		t.Fatalf("NewLeaderPool(noRetry) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = noRetryPool.Close() })
+
+	crashHits.Store(0)
+	leaderHits.Store(0)
+	err = noRetryPool.CallControlPlane(context.Background(), false, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, err := client.CreateContainer(ctx, &apiv1.CreateContainerReq{Name: "unkeyed-unavail"}, opts...)
+		return err
+	})
+	if status.Code(err) != codes.Unavailable || crashHits.Load() != 1 || leaderHits.Load() != 0 {
+		t.Fatalf("unkeyed Unavailable must not retry: err=%v crash=%d leader=%d", err, crashHits.Load(), leaderHits.Load())
+	}
+
+	err = noRetryPool.CallControlPlane(context.Background(), false, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, err := client.CreateContainer(ctx, &apiv1.CreateContainerReq{Name: "deadline"}, opts...)
+		return err
+	})
+	if status.Code(err) != codes.DeadlineExceeded || crashHits.Load() != 2 || leaderHits.Load() != 0 {
+		t.Fatalf("unkeyed DeadlineExceeded must not retry: err=%v crash=%d leader=%d", err, crashHits.Load(), leaderHits.Load())
+	}
+
+	// 2b. 非幂等调用先命中重定向到 crash 的 Follower 时，允许跳转一次，但目标返回 Unavailable 后不得继续轮询。
+	redirectToCrashLis := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+			createFn: func(ctx context.Context, _ *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+				followerHits.Add(1)
+				apiv1.AttachLeaderHint(ctx, "m-crash", "crash")
+				return nil, apiv1.NewNotLeaderError("m-crash", "crash")
+			},
+		})
+	})
+	listeners["follower-crash"] = redirectToCrashLis
+	redirCrashPool, err := apiv1.NewLeaderPool([]string{"follower-crash", "leader"}, nil, nil, makeDialer())
+	if err != nil {
+		t.Fatalf("NewLeaderPool(redirCrash) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = redirCrashPool.Close() })
+	followerHits.Store(0)
+	crashHits.Store(0)
+	leaderHits.Store(0)
+	err = redirCrashPool.CallControlPlane(context.Background(), false, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, err := client.CreateContainer(ctx, &apiv1.CreateContainerReq{Name: "unkeyed-after-redirect"}, opts...)
+		return err
+	})
+	if status.Code(err) != codes.Unavailable || followerHits.Load() != 1 || crashHits.Load() != 1 || leaderHits.Load() != 0 {
+		t.Fatalf("redirect-then-Unavailable must stop without rotating: err=%v follower=%d crash=%d leader=%d",
+			err, followerHits.Load(), crashHits.Load(), leaderHits.Load())
+	}
+
+	// 3. retryOnUnavailable == true 时，遇到 Unavailable / DeadlineExceeded 会轮询切换到健康节点。
+	err = noRetryPool.CallControlPlane(context.Background(), true, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		resp, err := client.CreateContainer(ctx, &apiv1.CreateContainerReq{IdempotencyKey: "k1", Name: "keyed"}, opts...)
+		if err != nil {
+			return err
+		}
+		createdID = resp.Container.ID
+		return nil
+	})
+	if err != nil || createdID != "ok-keyed" || leaderHits.Load() != 1 || noRetryPool.PreferredLeader() != "leader" {
+		t.Fatalf("retryable call did not failover to leader: id=%q err=%v leaderHits=%d preferred=%q",
+			createdID, err, leaderHits.Load(), noRetryPool.PreferredLeader())
+	}
+
+	// 4. 并发调用验证 -race 安全与 Close() 后显式报错。
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = pool.CallControlPlane(context.Background(), true, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+				_, err := client.GetContainer(ctx, &apiv1.GetContainerReq{ID: "c1"}, opts...)
+				return err
+			})
+		}()
+	}
+	wg.Wait()
+
+	if err := pool.Close(); err != nil {
+		t.Fatalf("pool.Close failed: %v", err)
+	}
+	err = pool.CallControlPlane(context.Background(), true, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, err := client.GetContainer(ctx, &apiv1.GetContainerReq{ID: "c1"}, opts...)
+		return err
+	})
+	if err == nil {
+		t.Fatal("expected error after pool.Close()")
+	}
+}
+
+func TestLeaderPoolPerTargetTLSAndFailClosedConfig(t *testing.T) {
+	// 半截 TLS 配置必须在构造阶段 Fail-Closed 拒绝。
+	if _, err := apiv1.NewLeaderPool([]string{"127.0.0.1:9090"}, &tlsx.Config{CertFile: "/nonexistent/cert.pem"}, nil, nil); err == nil {
+		t.Fatal("expected NewLeaderPool to reject half-configured tlsCfg")
+	}
+	if _, err := apiv1.NewLeaderPool(nil, nil, nil, nil); err == nil {
+		t.Fatal("expected NewLeaderPool to reject empty addrs")
+	}
+
+	// 启动两个使用不同 host/SAN 的真实 TLS gRPC 服务端，验证每目标独立 ServerName 校验。
+	pki := tlsx.GenerateTestPKI(t, []string{"m1", "m2"}, nil, nil)
+	startTLSServer := func(id string, addr string) string {
+		srvOpt, err := tlsx.NewGRPCServerOption(tlsx.Config{
+			CAFile:            pki.CACertPath,
+			CertFile:          pki.MasterCerts[id].CertPath,
+			KeyFile:           pki.MasterCerts[id].KeyPath,
+			RequireClientCert: true,
+			AllowedClientOUs:  []string{tlsx.RoleCLI},
+		})
+		if err != nil {
+			t.Fatalf("NewGRPCServerOption(%s): %v", id, err)
+		}
+		lis, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatalf("listen %s: %v", addr, err)
+		}
+		srv := apiv1.NewServer(srvOpt)
+		apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+			createFn: func(ctx context.Context, _ *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+				if id == "m1" {
+					// 首个节点故意引导跳转至另一个主机名，验证跨目标 TLS SAN 独立校验证书。
+					return nil, status.Error(codes.Unavailable, "switch to m2")
+				}
+				return &apiv1.CreateContainerResp{Container: domain.ContainerRecord{ID: "tls-" + id}}, nil
+			},
+		})
+		go func() { _ = srv.Serve(lis) }()
+		t.Cleanup(func() {
+			srv.Stop()
+			_ = lis.Close()
+		})
+		return lis.Addr().String()
+	}
+
+	addr1 := startTLSServer("m1", "127.0.0.1:0")
+	_, port2, err := net.SplitHostPort(startTLSServer("m2", "127.0.0.1:0"))
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	addr2 := net.JoinHostPort("localhost", port2)
+
+	pool, err := apiv1.NewLeaderPool(
+		[]string{addr1, addr2},
+		&tlsx.Config{
+			CAFile:   pki.CACertPath,
+			CertFile: pki.CLICert.CertPath,
+			KeyFile:  pki.CLICert.KeyPath,
+		},
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewLeaderPool(TLS) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	var gotID string
+	err = pool.CallControlPlane(context.Background(), true, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		resp, err := client.CreateContainer(ctx, &apiv1.CreateContainerReq{IdempotencyKey: "tls-k1", Name: "secure"}, opts...)
+		if err != nil {
+			return err
+		}
+		gotID = resp.Container.ID
+		return nil
+	})
+	if err != nil || gotID != "tls-m2" {
+		t.Fatalf("multi-host mTLS failover failed: id=%q err=%v", gotID, err)
+	}
+
+	// 验证 tlsCfg == nil 但 dialOpts 显式传入自定义 TLS 凭据时，不会被默认 insecure 覆盖。
+	customOpt, err := tlsx.NewGRPCDialOption(tlsx.Config{
+		CAFile:   pki.CACertPath,
+		CertFile: pki.CLICert.CertPath,
+		KeyFile:  pki.CLICert.KeyPath,
+	}, addr2)
+	if err != nil {
+		t.Fatalf("NewGRPCDialOption(custom): %v", err)
+	}
+	customCredsPool, err := apiv1.NewLeaderPool([]string{addr2}, nil, []grpc.DialOption{customOpt}, nil)
+	if err != nil {
+		t.Fatalf("NewLeaderPool(customCreds) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = customCredsPool.Close() })
+	var customID string
+	err = customCredsPool.CallControlPlane(context.Background(), false, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		resp, err := client.CreateContainer(ctx, &apiv1.CreateContainerReq{Name: "custom-creds"}, opts...)
+		if err != nil {
+			return err
+		}
+		customID = resp.Container.ID
+		return nil
+	})
+	if err != nil || customID != "tls-m2" {
+		t.Fatalf("custom creds in dialOpts should override default insecure: id=%q err=%v", customID, err)
+	}
 }

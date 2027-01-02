@@ -268,3 +268,89 @@ type ExecFrame struct {
 	ExitCode   int32       `json:"exit_code,omitempty"`
 	Error      string      `json:"error,omitempty"`
 }
+
+// RaftLogEntry 表示 Raft 复制日志中的单条记录；Data 按 JSON base64 编解码以无损承载任意二进制载荷。
+type RaftLogEntry struct {
+	Index uint64 `json:"index"`
+	Term  uint64 `json:"term"`
+	Type  string `json:"type"`
+	Data  []byte `json:"data,omitempty"`
+}
+
+// RequestVoteReq 用于选举拉票；PreVote 为 true 时接收方不得修改本地 CurrentTerm 或 VotedFor，防止孤立节点抬高集群任期。
+type RequestVoteReq struct {
+	Term         uint64 `json:"term"`
+	CandidateID  string `json:"candidate_id"`
+	LastLogIndex uint64 `json:"last_log_index"`
+	LastLogTerm  uint64 `json:"last_log_term"`
+	PreVote      bool   `json:"pre_vote,omitempty"`
+}
+
+// RequestVoteResp 返回接收方当前任期与投票决定；VoteGranted 不带 omitempty 以显式序列化 false。
+type RequestVoteResp struct {
+	Term        uint64 `json:"term"`
+	VoteGranted bool   `json:"vote_granted"`
+}
+
+// AppendEntriesReq 同时承载心跳（Entries 为空）与增量日志复制请求。
+type AppendEntriesReq struct {
+	Term         uint64         `json:"term"`
+	LeaderID     string         `json:"leader_id"`
+	PrevLogIndex uint64         `json:"prev_log_index"`
+	PrevLogTerm  uint64         `json:"prev_log_term"`
+	Entries      []RaftLogEntry `json:"entries,omitempty"`
+	LeaderCommit uint64         `json:"leader_commit"`
+}
+
+// AppendEntriesResp 在匹配失败时携带 ConflictTerm 与 ConflictIndex，供 Leader 按任期整段快速回退而非逐条退回。
+type AppendEntriesResp struct {
+	Term          uint64 `json:"term"`
+	Success       bool   `json:"success"`
+	ConflictTerm  uint64 `json:"conflict_term,omitempty"`
+	ConflictIndex uint64 `json:"conflict_index,omitempty"`
+}
+
+// InstallSnapshotReq 采用分段 Unary RPC 传输状态机快照，便于逐片超时与重试且避免长流泄漏。
+// Done 不带 omitempty，确保非末片 false 语义明确。
+type InstallSnapshotReq struct {
+	Term              uint64 `json:"term"`
+	LeaderID          string `json:"leader_id"`
+	LastIncludedIndex uint64 `json:"last_included_index"`
+	LastIncludedTerm  uint64 `json:"last_included_term"`
+	Offset            uint64 `json:"offset"`
+	Data              []byte `json:"data,omitempty"`
+	Done              bool   `json:"done"`
+}
+
+// InstallSnapshotResp 返回接收方当前任期与分片受理结果；Accepted 不带 omitempty。
+type InstallSnapshotResp struct {
+	Term     uint64 `json:"term"`
+	Accepted bool   `json:"accepted"`
+}
+
+// RaftPeerStatus 描述单个 Raft 集群成员在当前节点视角下的复制水位与心跳健康状态。
+type RaftPeerStatus struct {
+	ID         string    `json:"id"`
+	Address    string    `json:"address"`
+	MatchIndex uint64    `json:"match_index,omitempty"`
+	NextIndex  uint64    `json:"next_index,omitempty"`
+	LastAckAt  time.Time `json:"last_ack_at,omitempty"`
+	Healthy    bool      `json:"healthy"`
+}
+
+// ClusterStatusReq 查询控制面节点当前的 Raft 角色、日志进度与成员健康摘要。
+type ClusterStatusReq struct{}
+
+// ClusterStatusResp 返回单节点或集群模式下的 Raft 运行态快照；数值水位不带 omitempty 以便客户端区分零值。
+type ClusterStatusResp struct {
+	NodeID        string           `json:"node_id"`
+	Role          string           `json:"role"`
+	Term          uint64           `json:"term"`
+	LeaderID      string           `json:"leader_id,omitempty"`
+	LeaderAddr    string           `json:"leader_addr,omitempty"`
+	CommitIndex   uint64           `json:"commit_index"`
+	AppliedIndex  uint64           `json:"applied_index"`
+	LastLogIndex  uint64           `json:"last_log_index"`
+	SnapshotIndex uint64           `json:"snapshot_index"`
+	Peers         []RaftPeerStatus `json:"peers,omitempty"`
+}

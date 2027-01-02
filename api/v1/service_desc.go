@@ -23,6 +23,11 @@ const (
 	ControlPlaneService_StreamEvents_FullMethodName        = "/provisioner.v1.ControlPlaneService/StreamEvents"
 	ControlPlaneService_GetContainerStats_FullMethodName   = "/provisioner.v1.ControlPlaneService/GetContainerStats"
 	ControlPlaneService_ExecContainer_FullMethodName       = "/provisioner.v1.ControlPlaneService/ExecContainer"
+	ControlPlaneService_GetClusterStatus_FullMethodName    = "/provisioner.v1.ControlPlaneService/GetClusterStatus"
+
+	RaftService_RequestVote_FullMethodName     = "/provisioner.v1.RaftService/RequestVote"
+	RaftService_AppendEntries_FullMethodName   = "/provisioner.v1.RaftService/AppendEntries"
+	RaftService_InstallSnapshot_FullMethodName = "/provisioner.v1.RaftService/InstallSnapshot"
 
 	AgentControlService_RegisterNode_FullMethodName   = "/provisioner.v1.AgentControlService/RegisterNode"
 	AgentControlService_Heartbeat_FullMethodName      = "/provisioner.v1.AgentControlService/Heartbeat"
@@ -51,6 +56,7 @@ type ControlPlaneServiceClient interface {
 	StreamEvents(ctx context.Context, in *ListEventsReq, opts ...grpc.CallOption) (ControlPlaneService_StreamEventsClient, error)
 	GetContainerStats(ctx context.Context, in *GetContainerStatsReq, opts ...grpc.CallOption) (*GetContainerStatsResp, error)
 	ExecContainer(ctx context.Context, opts ...grpc.CallOption) (ControlPlaneService_ExecContainerClient, error)
+	GetClusterStatus(ctx context.Context, in *ClusterStatusReq, opts ...grpc.CallOption) (*ClusterStatusResp, error)
 }
 
 type controlPlaneServiceClient struct {
@@ -227,6 +233,14 @@ func (c *controlPlaneServiceClient) ExecContainer(ctx context.Context, opts ...g
 	return &controlPlaneServiceExecContainerClient{stream}, nil
 }
 
+func (c *controlPlaneServiceClient) GetClusterStatus(ctx context.Context, in *ClusterStatusReq, opts ...grpc.CallOption) (*ClusterStatusResp, error) {
+	out := new(ClusterStatusResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetClusterStatus_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ControlPlaneService_ExecContainerClient 封装控制面双向流式 Exec 客户端读写通道。
 type ControlPlaneService_ExecContainerClient interface {
 	Send(*ExecFrame) error
@@ -266,6 +280,7 @@ type ControlPlaneServiceServer interface {
 	StreamEvents(*ListEventsReq, ControlPlaneService_StreamEventsServer) error
 	GetContainerStats(context.Context, *GetContainerStatsReq) (*GetContainerStatsResp, error)
 	ExecContainer(ControlPlaneService_ExecContainerServer) error
+	GetClusterStatus(context.Context, *ClusterStatusReq) (*ClusterStatusResp, error)
 }
 
 // RegisterControlPlaneServiceServer 将 ControlPlaneService 实现注册到 gRPC Server。
@@ -543,6 +558,24 @@ func _ControlPlaneService_ExecContainer_Handler(srv interface{}, stream grpc.Ser
 	return srv.(ControlPlaneServiceServer).ExecContainer(&controlPlaneServiceExecContainerServer{stream})
 }
 
+func _ControlPlaneService_GetClusterStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ClusterStatusReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).GetClusterStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_GetClusterStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).GetClusterStatus(ctx, req.(*ClusterStatusReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ControlPlaneService_ServiceDesc 是 ControlPlaneService 的 gRPC 路由描述表。
 // ServiceName 与方法名同 api/proto/v1/provisioner.proto 保持一致。
 var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
@@ -592,6 +625,10 @@ var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetContainerStats",
 			Handler:    _ControlPlaneService_GetContainerStats_Handler,
+		},
+		{
+			MethodName: "GetClusterStatus",
+			Handler:    _ControlPlaneService_GetClusterStatus_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
@@ -1000,5 +1037,133 @@ var NodeAgentService_ServiceDesc = grpc.ServiceDesc{
 			ServerStreams: true,
 		},
 	},
+	Metadata: "api/proto/v1/provisioner.proto",
+}
+
+// RaftServiceClient 定义控制面 Raft 节点间共识复制与快照传输客户端接口。
+type RaftServiceClient interface {
+	RequestVote(ctx context.Context, in *RequestVoteReq, opts ...grpc.CallOption) (*RequestVoteResp, error)
+	AppendEntries(ctx context.Context, in *AppendEntriesReq, opts ...grpc.CallOption) (*AppendEntriesResp, error)
+	InstallSnapshot(ctx context.Context, in *InstallSnapshotReq, opts ...grpc.CallOption) (*InstallSnapshotResp, error)
+}
+
+type raftServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+// NewRaftServiceClient 基于已有 gRPC 连接构造 RaftService 客户端。
+func NewRaftServiceClient(cc grpc.ClientConnInterface) RaftServiceClient {
+	return &raftServiceClient{cc: cc}
+}
+
+func (c *raftServiceClient) RequestVote(ctx context.Context, in *RequestVoteReq, opts ...grpc.CallOption) (*RequestVoteResp, error) {
+	out := new(RequestVoteResp)
+	if err := c.cc.Invoke(ctx, RaftService_RequestVote_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *raftServiceClient) AppendEntries(ctx context.Context, in *AppendEntriesReq, opts ...grpc.CallOption) (*AppendEntriesResp, error) {
+	out := new(AppendEntriesResp)
+	if err := c.cc.Invoke(ctx, RaftService_AppendEntries_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *raftServiceClient) InstallSnapshot(ctx context.Context, in *InstallSnapshotReq, opts ...grpc.CallOption) (*InstallSnapshotResp, error) {
+	out := new(InstallSnapshotResp)
+	if err := c.cc.Invoke(ctx, RaftService_InstallSnapshot_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RaftServiceServer 定义控制面节点承接 Raft 内部共识 RPC 的接口。
+type RaftServiceServer interface {
+	RequestVote(context.Context, *RequestVoteReq) (*RequestVoteResp, error)
+	AppendEntries(context.Context, *AppendEntriesReq) (*AppendEntriesResp, error)
+	InstallSnapshot(context.Context, *InstallSnapshotReq) (*InstallSnapshotResp, error)
+}
+
+// RegisterRaftServiceServer 将 RaftService 实现注册到 gRPC Server。
+func RegisterRaftServiceServer(s grpc.ServiceRegistrar, srv RaftServiceServer) {
+	s.RegisterService(&RaftService_ServiceDesc, srv)
+}
+
+func _RaftService_RequestVote_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RequestVoteReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftServiceServer).RequestVote(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftService_RequestVote_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftServiceServer).RequestVote(ctx, req.(*RequestVoteReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RaftService_AppendEntries_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AppendEntriesReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftServiceServer).AppendEntries(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftService_AppendEntries_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftServiceServer).AppendEntries(ctx, req.(*AppendEntriesReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RaftService_InstallSnapshot_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InstallSnapshotReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftServiceServer).InstallSnapshot(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftService_InstallSnapshot_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftServiceServer).InstallSnapshot(ctx, req.(*InstallSnapshotReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// RaftService_ServiceDesc 是 RaftService 的 gRPC 路由描述表。
+var RaftService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "provisioner.v1.RaftService",
+	HandlerType: (*RaftServiceServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "RequestVote",
+			Handler:    _RaftService_RequestVote_Handler,
+		},
+		{
+			MethodName: "AppendEntries",
+			Handler:    _RaftService_AppendEntries_Handler,
+		},
+		{
+			MethodName: "InstallSnapshot",
+			Handler:    _RaftService_InstallSnapshot_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
 	Metadata: "api/proto/v1/provisioner.proto",
 }
