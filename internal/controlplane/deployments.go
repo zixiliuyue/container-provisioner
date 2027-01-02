@@ -523,11 +523,12 @@ func (s *Server) DeleteDeployment(ctx context.Context, req *apiv1.DeleteDeployme
 	return &apiv1.DeploymentResp{Deployment: updated}, nil
 }
 
-// reconcileNoExecuteTaintsLocked 在持有 reconcileMu 的前提下对账所有活跃已绑定容器的 NoExecute 污点：
-// - 不被容忍或有效宽限为 0s：立即释放回 Pending（保留 PinnedNodeID 与 PlacementEpoch）并记录 TaintEvicted；
+// reconcileNoExecuteTaintsLocked 在持有 reconcileMu 的前提下对账所有容器的 NoExecute 污点状态：
+// - 不再满足运行中且已绑定可释放条件的容器：若遗留 TaintEvictAfter 则 CAS 清零一次；
+// - 不被容忍或有效宽限为 0s：立即释放回 Pending（保留 PinnedNodeID 与 PlacementEpoch），记录冷却源与 TaintEvicted；
 // - 被限时容忍：仅首次设定或被更短宽限收紧时 CAS 写入 TaintEvictAfter；到期后驱逐并清零；
 // - 污点移除或无限容忍：仅在 TaintEvictAfter 非空时 CAS 清零一次，避免空转写放大。
-func (s *Server) reconcileNoExecuteTaintsLocked(now time.Time) {
+func (s *Server) reconcileNoExecuteTaintsLocked(ctx context.Context, now time.Time) {
 	nodes := s.store.ListNodes()
 	nodesByID := make(map[string]domain.NodeRecord, len(nodes))
 	for _, n := range nodes {
@@ -535,7 +536,30 @@ func (s *Server) reconcileNoExecuteTaintsLocked(now time.Time) {
 	}
 
 	for _, c := range s.store.ListContainers(store.ContainerFilter{}) {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
 		if c.NodeID == "" || c.DesiredState != domain.DesiredRunning || !isReleasableActualState(c.ActualState) {
+			// 对已停机、已脱离或期望非 Running 但仍遗留旧驱逐截止时间的记录执行一次性清理。
+			if c.TaintEvictAfter != nil {
+				_, _, err := s.updateContainerCAS(c.ID, func(cur *domain.ContainerRecord) error {
+					if cur.TaintEvictAfter == nil {
+						return errNoOp
+					}
+					// CAS 重读后若容器已并发重新调度并处于运行态，放弃清零以防误删新定时器。
+					if cur.NodeID != "" && cur.DesiredState == domain.DesiredRunning && isReleasableActualState(cur.ActualState) {
+						return errNoOp
+					}
+					cur.TaintEvictAfter = nil
+					return nil
+				})
+				if errors.Is(err, raft.ErrNotLeader) {
+					return
+				}
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					log.Printf("controlplane: clear stale taint eviction deadline for container %s failed: %v", c.ID, err)
+				}
+			}
 			continue
 		}
 		node, ok := nodesByID[c.NodeID]
@@ -550,7 +574,7 @@ func (s *Server) reconcileNoExecuteTaintsLocked(now time.Time) {
 			if allTolerated && minTolSec != nil && *minTolSec == 0 {
 				reason = "NoExecute taint toleration is 0s"
 			}
-			if err := s.evictContainerForTaintLocked(c.ID, node.ID, reason); errors.Is(err, raft.ErrNotLeader) {
+			if err := s.evictContainerForTaintLocked(c.ID, node.ID, reason, now); errors.Is(err, raft.ErrNotLeader) {
 				return
 			}
 
@@ -558,70 +582,20 @@ func (s *Server) reconcileNoExecuteTaintsLocked(now time.Time) {
 			desiredDeadline := now.Add(clampSecondsToDuration(*minTolSec))
 			switch {
 			case c.TaintEvictAfter == nil:
-				_, updated, err := s.updateContainerCAS(c.ID, func(cur *domain.ContainerRecord) error {
-					if cur.NodeID != node.ID || cur.DesiredState != domain.DesiredRunning || !isReleasableActualState(cur.ActualState) {
-						return errNoOp
-					}
-					if cur.TaintEvictAfter != nil {
-						return errNoOp
-					}
-					dl := desiredDeadline
-					cur.TaintEvictAfter = &dl
-					return nil
-				})
-				if errors.Is(err, raft.ErrNotLeader) {
+				msg := fmt.Sprintf("container %s scheduled for taint eviction at %s (grace=%ds)", c.ID, desiredDeadline.Format(time.RFC3339), *minTolSec)
+				if err := s.setOrTightenTaintEvictDeadlineLocked(c, node.ID, desiredDeadline, msg); errors.Is(err, raft.ErrNotLeader) {
 					return
-				}
-				if err != nil && !errors.Is(err, store.ErrNotFound) {
-					log.Printf("controlplane: schedule taint eviction for container %s failed: %v", c.ID, err)
-					continue
-				}
-				if updated {
-					s.emitEvent(domain.EventRecord{
-						Type:         domain.EventWarning,
-						Reason:       "TaintEvictScheduled",
-						ResourceKind: "Container",
-						ResourceID:   c.ID,
-						NodeID:       node.ID,
-						Epoch:        c.PlacementEpoch,
-						Message:      fmt.Sprintf("container %s scheduled for taint eviction at %s (grace=%ds)", c.ID, desiredDeadline.Format(time.RFC3339), *minTolSec),
-					})
 				}
 
 			case desiredDeadline.Before(*c.TaintEvictAfter):
 				// 节点叠加了更短宽限的 NoExecute 污点，仅向前收紧截止时间，不向后推迟既有驱逐窗口。
-				_, updated, err := s.updateContainerCAS(c.ID, func(cur *domain.ContainerRecord) error {
-					if cur.NodeID != node.ID || cur.DesiredState != domain.DesiredRunning || !isReleasableActualState(cur.ActualState) {
-						return errNoOp
-					}
-					if cur.TaintEvictAfter != nil && !desiredDeadline.Before(*cur.TaintEvictAfter) {
-						return errNoOp
-					}
-					dl := desiredDeadline
-					cur.TaintEvictAfter = &dl
-					return nil
-				})
-				if errors.Is(err, raft.ErrNotLeader) {
+				msg := fmt.Sprintf("container %s taint eviction tightened to %s (grace=%ds)", c.ID, desiredDeadline.Format(time.RFC3339), *minTolSec)
+				if err := s.setOrTightenTaintEvictDeadlineLocked(c, node.ID, desiredDeadline, msg); errors.Is(err, raft.ErrNotLeader) {
 					return
-				}
-				if err != nil && !errors.Is(err, store.ErrNotFound) {
-					log.Printf("controlplane: tighten taint eviction deadline for container %s failed: %v", c.ID, err)
-					continue
-				}
-				if updated {
-					s.emitEvent(domain.EventRecord{
-						Type:         domain.EventWarning,
-						Reason:       "TaintEvictScheduled",
-						ResourceKind: "Container",
-						ResourceID:   c.ID,
-						NodeID:       node.ID,
-						Epoch:        c.PlacementEpoch,
-						Message:      fmt.Sprintf("container %s taint eviction tightened to %s (grace=%ds)", c.ID, desiredDeadline.Format(time.RFC3339), *minTolSec),
-					})
 				}
 
 			case !now.Before(*c.TaintEvictAfter):
-				if err := s.evictContainerForTaintLocked(c.ID, node.ID, "NoExecute taint toleration expired"); errors.Is(err, raft.ErrNotLeader) {
+				if err := s.evictContainerForTaintLocked(c.ID, node.ID, "NoExecute taint toleration expired", now); errors.Is(err, raft.ErrNotLeader) {
 					return
 				}
 			}
@@ -647,7 +621,44 @@ func (s *Server) reconcileNoExecuteTaintsLocked(now time.Time) {
 	}
 }
 
-func (s *Server) evictContainerForTaintLocked(containerID, nodeID, reason string) error {
+// setOrTightenTaintEvictDeadlineLocked 统一处理 NoExecute 截止时间的首次写入与向前收紧，
+// 并发路径若已写入更早或相同的截止时间则短路为 errNoOp，避免向后推迟驱逐窗口或重复告警。
+func (s *Server) setOrTightenTaintEvictDeadlineLocked(c domain.ContainerRecord, nodeID string, desiredDeadline time.Time, msg string) error {
+	_, updated, err := s.updateContainerCAS(c.ID, func(cur *domain.ContainerRecord) error {
+		if cur.NodeID != nodeID || cur.DesiredState != domain.DesiredRunning || !isReleasableActualState(cur.ActualState) {
+			return errNoOp
+		}
+		if cur.TaintEvictAfter != nil && !desiredDeadline.Before(*cur.TaintEvictAfter) {
+			return errNoOp
+		}
+		dl := desiredDeadline
+		cur.TaintEvictAfter = &dl
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, raft.ErrNotLeader) {
+			return err
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			log.Printf("controlplane: set taint eviction deadline for container %s failed: %v", c.ID, err)
+		}
+		return err
+	}
+	if updated {
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventWarning,
+			Reason:       "TaintEvictScheduled",
+			ResourceKind: "Container",
+			ResourceID:   c.ID,
+			NodeID:       nodeID,
+			Epoch:        c.PlacementEpoch,
+			Message:      msg,
+		})
+	}
+	return nil
+}
+
+func (s *Server) evictContainerForTaintLocked(containerID, nodeID, reason string, now time.Time) error {
 	var evictedEpoch uint64
 	_, evicted, err := s.updateContainerCAS(containerID, func(cur *domain.ContainerRecord) error {
 		if cur.NodeID != nodeID || cur.DesiredState != domain.DesiredRunning || !isReleasableActualState(cur.ActualState) {
@@ -658,6 +669,7 @@ func (s *Server) evictContainerForTaintLocked(containerID, nodeID, reason string
 			cur.PinnedNodeID = nodeID
 		}
 		evictedEpoch = cur.PlacementEpoch
+		evictAt := now.UTC()
 		cur.ActualState = domain.ActualPending
 		cur.NodeID = ""
 		cur.AssignedPorts = nil
@@ -665,6 +677,9 @@ func (s *Server) evictContainerForTaintLocked(containerID, nodeID, reason string
 		cur.Ready = false
 		cur.ProbeMessage = ""
 		cur.TaintEvictAfter = nil
+		// 记录最近一次被驱逐节点与时刻，供本轮及后续冷却窗口内调度器避让该节点防乒乓。
+		cur.LastEvictedNodeID = nodeID
+		cur.LastEvictedAt = &evictAt
 		cur.StatusMessage = reason
 		return nil
 	})

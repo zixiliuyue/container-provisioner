@@ -153,7 +153,7 @@ func (s *Server) reconcileOnceWithContext(ctx context.Context) {
 	if ctx != nil && ctx.Err() != nil {
 		return
 	}
-	s.reconcileNoExecuteTaintsLocked(now)
+	s.reconcileNoExecuteTaintsLocked(ctx, now)
 
 	for _, c := range s.store.ListContainers(store.ContainerFilter{DesiredState: domain.DesiredDeleted}) {
 		if ctx != nil && ctx.Err() != nil {

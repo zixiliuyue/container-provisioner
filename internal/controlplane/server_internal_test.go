@@ -524,7 +524,7 @@ func TestReconcilerNoExecuteEvictionTightensAndClears(t *testing.T) {
 	// 先独立验证步骤 2 的驱逐结果：退回 ActualPending、清空 NodeID 与 TaintEvictAfter 并记录 TaintEvicted；
 	// 完整 reconcileOnce 的步骤 5 因 TolerationSeconds(10)>0 允许新落点，可能在同一拍将其重调度并递增 Epoch。
 	srv.reconcileMu.Lock()
-	srv.reconcileNoExecuteTaintsLocked(fakeNow)
+	srv.reconcileNoExecuteTaintsLocked(ctx, fakeNow)
 	srv.reconcileMu.Unlock()
 	bEvicted, _ := srv.store.GetContainer(ctrB.ID)
 	if bEvicted.ActualState != domain.ActualPending || bEvicted.NodeID != "" {
@@ -1004,5 +1004,221 @@ func TestUpdateDeploymentLeaderStepDownDuringWakeupNoDuplicate(t *testing.T) {
 		ExpectedVersion: createResp.Deployment.Version,
 	}); status.Code(err) != codes.Aborted {
 		t.Fatalf("expected Aborted for stale ExpectedVersion, got %v", err)
+	}
+}
+
+// TestReconcilerNoExecuteCooldownPreventsSingleTaintPingPong 验证仅挂单一 NoExecute 污点时，
+// 容器在宽限到期被驱逐后能在同一轮 reconcileOnce 内直接迁往干净节点 node-2（即便 node-1 资源分更高），
+// 并在冷却期内保持稳定不再回弹乒乓。
+func TestReconcilerNoExecuteCooldownPreventsSingleTaintPingPong(t *testing.T) {
+	ctx := context.Background()
+	fakeNow := time.Date(2027, 1, 2, 14, 0, 0, 0, time.UTC)
+	srv := newWhiteBoxServer(t, &fakeNow)
+
+	for _, id := range []string{"node-1", "node-2"} {
+		if _, err := srv.RegisterNode(ctx, &apiv1.RegisterNodeReq{
+			NodeID:   id,
+			Address:  "127.0.0.1:0",
+			Capacity: domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4096},
+		}); err != nil {
+			t.Fatalf("RegisterNode(%s) failed: %v", id, err)
+		}
+	}
+
+	// 先在 node-2 放一个占位容器，使 Spread 策略下 node-1 资源分严格高于 node-2。
+	filler, err := srv.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "filler",
+		Spec: domain.ContainerSpec{
+			Image:        "busybox:1",
+			Command:      []string{"sleep", "60"},
+			Resources:    domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 512},
+			NodeSelector: map[string]string{},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer filler failed: %v", err)
+	}
+	// 如果 filler 落在 node-1，再创建一个确保 node-2 负载更高；或者直接给 node-2 增加已用资源。
+	if filler.Container.NodeID == "node-1" {
+		if _, err := srv.store.UpdateNode("node-2", 1, func(n *domain.NodeRecord) error {
+			n.Allocated = domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed node-2 load failed: %v", err)
+		}
+	}
+
+	resp, err := srv.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "ctr-pingpong",
+		Spec: domain.ContainerSpec{
+			Image:     "busybox:1",
+			Command:   []string{"sleep", "60"},
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 128},
+			Tolerations: []domain.Toleration{{
+				Key:               "maint",
+				Operator:          domain.TolerationOpExists,
+				Effect:            domain.TaintEffectNoExecute,
+				TolerationSeconds: int64Ptr(10),
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer ctr-pingpong failed: %v", err)
+	}
+	ctr := resp.Container
+	if ctr.NodeID != "node-1" {
+		t.Fatalf("expected initial placement on higher-score node-1, got %s", ctr.NodeID)
+	}
+	reportContainerState(t, srv, "node-1", ctr, domain.ActualRunning, true, "")
+
+	// 仅设置单一 NoExecute 污点（无 NoSchedule）。
+	if _, err := srv.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
+		NodeID: "node-1",
+		Upsert: []domain.Taint{{Key: "maint", Value: "true", Effect: domain.TaintEffectNoExecute}},
+	}); err != nil {
+		t.Fatalf("SetNodeTaints failed: %v", err)
+	}
+	srv.reconcileOnce()
+	scheduled, _ := srv.store.GetContainer(ctr.ID)
+	if scheduled.TaintEvictAfter == nil || !scheduled.TaintEvictAfter.Equal(fakeNow.Add(10*time.Second)) {
+		t.Fatalf("expected TaintEvictAfter=%s, got %v", fakeNow.Add(10*time.Second), scheduled.TaintEvictAfter)
+	}
+
+	// 推进伪时钟越过 10s 宽限期，单轮 reconcileOnce 必须完成驱逐并直接迁往干净 node-2。
+	evictTime := fakeNow.Add(11 * time.Second)
+	fakeNow = evictTime
+	srv.reconcileOnce()
+
+	migrated, _ := srv.store.GetContainer(ctr.ID)
+	if migrated.NodeID != "node-2" || migrated.ActualState != domain.ActualScheduled {
+		t.Fatalf("expected same-pass migration to clean node-2 without ping-pong, got node=%q state=%s",
+			migrated.NodeID, migrated.ActualState)
+	}
+	if migrated.TaintEvictAfter != nil {
+		t.Fatalf("expected TaintEvictAfter cleared after migration, got %v", migrated.TaintEvictAfter)
+	}
+	if migrated.LastEvictedNodeID != "node-1" || migrated.LastEvictedAt == nil || !migrated.LastEvictedAt.Equal(evictTime) {
+		t.Fatalf("expected LastEvicted=(node-1, %s), got (%q, %v)",
+			evictTime, migrated.LastEvictedNodeID, migrated.LastEvictedAt)
+	}
+	if migrated.PlacementEpoch <= ctr.PlacementEpoch {
+		t.Fatalf("expected PlacementEpoch bumped (%d -> %d)", ctr.PlacementEpoch, migrated.PlacementEpoch)
+	}
+	if countEventsByReason(srv, ctr.ID, "TaintEvicted") != 1 {
+		t.Fatalf("expected 1 TaintEvicted event, got %d", countEventsByReason(srv, ctr.ID, "TaintEvicted"))
+	}
+
+	// 冷却期内再次对账应保持在 node-2，无额外驱逐或 Epoch 抖动。
+	fakeNow = fakeNow.Add(5 * time.Second)
+	srv.reconcileOnce()
+	stable, _ := srv.store.GetContainer(ctr.ID)
+	if stable.NodeID != "node-2" || stable.PlacementEpoch != migrated.PlacementEpoch {
+		t.Fatalf("expected container stable on node-2 at epoch %d, got node=%q epoch=%d",
+			migrated.PlacementEpoch, stable.NodeID, stable.PlacementEpoch)
+	}
+}
+
+// TestReconcilerClearsTaintEvictAfterOnStoppedContainerAndStopsOnCanceledCtx 验证：
+// 1. 不再满足 DesiredRunning && 已绑定 && 可释放条件的容器若遗留 TaintEvictAfter，对账器必须将其清零；
+// 2. reconcileNoExecuteTaintsLocked 在 ctx 已取消时立即退出，不执行任何驱逐或截止时间写入。
+func TestReconcilerClearsTaintEvictAfterOnStoppedContainerAndStopsOnCanceledCtx(t *testing.T) {
+	ctx := context.Background()
+	fakeNow := time.Date(2027, 1, 2, 14, 30, 0, 0, time.UTC)
+	srv := newWhiteBoxServer(t, &fakeNow)
+
+	if _, err := srv.RegisterNode(ctx, &apiv1.RegisterNodeReq{
+		NodeID:   "node-1",
+		Address:  "127.0.0.1:0",
+		Capacity: domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4096},
+	}); err != nil {
+		t.Fatalf("RegisterNode failed: %v", err)
+	}
+	if _, err := srv.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
+		NodeID: "node-1",
+		Upsert: []domain.Taint{{Key: "maint", Value: "true", Effect: domain.TaintEffectNoExecute}},
+	}); err != nil {
+		t.Fatalf("SetNodeTaints failed: %v", err)
+	}
+
+	resp, err := srv.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "ctr-stop-clear",
+		Spec: domain.ContainerSpec{
+			Image:     "busybox:1",
+			Command:   []string{"sleep", "60"},
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 128},
+			Tolerations: []domain.Toleration{{
+				Key:               "maint",
+				Operator:          domain.TolerationOpExists,
+				Effect:            domain.TaintEffectNoExecute,
+				TolerationSeconds: int64Ptr(10),
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+	ctr := resp.Container
+	reportContainerState(t, srv, "node-1", ctr, domain.ActualRunning, true, "")
+	srv.reconcileOnce()
+
+	withTimer, _ := srv.store.GetContainer(ctr.ID)
+	if withTimer.TaintEvictAfter == nil {
+		t.Fatalf("expected TaintEvictAfter set before stop")
+	}
+
+	// 置为 DesiredStopped（仍处于 ActualRunning 停机过渡态）保留了 TaintEvictAfter，
+	// 随后执行对账必须清理该过期截止时间。
+	if _, err := srv.store.UpdateContainerState(ctr.ID, withTimer.Version, func(cur *domain.ContainerRecord) error {
+		cur.DesiredState = domain.DesiredStopped
+		return nil
+	}); err != nil {
+		t.Fatalf("mark DesiredStopped failed: %v", err)
+	}
+
+	// 先以已取消 ctx 调用，验证立即退出且保留原有状态（不执行清理）。
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	srv.reconcileMu.Lock()
+	srv.reconcileNoExecuteTaintsLocked(canceledCtx, fakeNow)
+	srv.reconcileMu.Unlock()
+	stillDirty, _ := srv.store.GetContainer(ctr.ID)
+	if stillDirty.TaintEvictAfter == nil {
+		t.Fatal("expected canceled ctx to abort reconcileNoExecuteTaintsLocked before clearing deadline")
+	}
+
+	// 正常 ctx 下执行对账，必须清零 TaintEvictAfter。
+	srv.reconcileMu.Lock()
+	srv.reconcileNoExecuteTaintsLocked(ctx, fakeNow)
+	srv.reconcileMu.Unlock()
+	cleared, _ := srv.store.GetContainer(ctr.ID)
+	if cleared.TaintEvictAfter != nil {
+		t.Fatalf("expected TaintEvictAfter cleared for DesiredStopped container, got %v", cleared.TaintEvictAfter)
+	}
+
+	// 额外确认：已取消 ctx 也不会给新的 Running 容器写入截止时间或驱逐。
+	unCtxCtr, err := srv.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "ctr-canceled-no-evict",
+		Spec: domain.ContainerSpec{
+			Image:     "busybox:1",
+			Command:   []string{"sleep", "60"},
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 128},
+			Tolerations: []domain.Toleration{{
+				Key:               "maint",
+				Operator:          domain.TolerationOpExists,
+				Effect:            domain.TaintEffectNoExecute,
+				TolerationSeconds: int64Ptr(10),
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer ctr-canceled-no-evict failed: %v", err)
+	}
+	reportContainerState(t, srv, "node-1", unCtxCtr.Container, domain.ActualRunning, true, "")
+	srv.reconcileMu.Lock()
+	srv.reconcileNoExecuteTaintsLocked(canceledCtx, fakeNow)
+	srv.reconcileMu.Unlock()
+	untouched, _ := srv.store.GetContainer(unCtxCtr.Container.ID)
+	if untouched.TaintEvictAfter != nil || untouched.ActualState != domain.ActualRunning {
+		t.Fatalf("expected canceled ctx not to mutate running container, got %+v", untouched)
 	}
 }

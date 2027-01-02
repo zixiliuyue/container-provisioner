@@ -850,7 +850,7 @@ func normalizeTolerations(in []Toleration) []Toleration {
 	return out
 }
 
-// CloneAffinitySpec 返回 AffinitySpec 的全深度副本（覆盖嵌套切片、Map 与指针）。
+// CloneAffinitySpec 返回 AffinitySpec 的全深度副本（覆盖嵌套切片、Map 与指针），保留空子对象以供校验前使用。
 func CloneAffinitySpec(in *AffinitySpec) *AffinitySpec {
 	if in == nil {
 		return nil
@@ -880,6 +880,34 @@ func CloneAffinitySpec(in *AffinitySpec) *AffinitySpec {
 	}
 	if in.ContainerAntiAffinity != nil {
 		out.ContainerAntiAffinity = cloneContainerAffinityRule(in.ContainerAntiAffinity)
+	}
+	return out
+}
+
+// normalizeAffinitySpec 在深拷贝基础上递归折叠空的亲和子规则与空根对象为 nil，
+// 防止 "affinity":{} 等空结构泄漏进持久化 JSON 或引发 SpecHash 漂移。
+func normalizeAffinitySpec(in *AffinitySpec) *AffinitySpec {
+	out := CloneAffinitySpec(in)
+	if out == nil {
+		return nil
+	}
+	if out.NodeAffinity != nil &&
+		len(out.NodeAffinity.RequiredDuringScheduling) == 0 &&
+		len(out.NodeAffinity.PreferredDuringScheduling) == 0 {
+		out.NodeAffinity = nil
+	}
+	if out.ContainerAffinity != nil &&
+		len(out.ContainerAffinity.RequiredDuringScheduling) == 0 &&
+		len(out.ContainerAffinity.PreferredDuringScheduling) == 0 {
+		out.ContainerAffinity = nil
+	}
+	if out.ContainerAntiAffinity != nil &&
+		len(out.ContainerAntiAffinity.RequiredDuringScheduling) == 0 &&
+		len(out.ContainerAntiAffinity.PreferredDuringScheduling) == 0 {
+		out.ContainerAntiAffinity = nil
+	}
+	if out.NodeAffinity == nil && out.ContainerAffinity == nil && out.ContainerAntiAffinity == nil {
+		return nil
 	}
 	return out
 }

@@ -198,6 +198,8 @@ func New(cfg Config) (*Server, error) {
 		srv.raftBackend = rs
 		srv.store = rs
 		srv.scheduler = scheduler.New(rs, cfg.Strategy)
+		// 统一复用控制面时钟源，确保驱逐冷却窗口在伪时钟单测中保持确定性。
+		srv.scheduler.SetNowFn(srv.now)
 		return srv, nil
 	}
 
@@ -215,6 +217,7 @@ func New(cfg Config) (*Server, error) {
 	srv.selfAddr = cfg.ListenAddr
 	srv.store = st
 	srv.scheduler = scheduler.New(st, cfg.Strategy)
+	srv.scheduler.SetNowFn(srv.now)
 	return srv, nil
 }
 

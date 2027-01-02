@@ -1408,3 +1408,101 @@ func TestSchedulerLegacyScoreNodeUnchanged(t *testing.T) {
 		t.Fatalf("legacy ScoreCandidate expected (0, %.9f), got (%d, %.9f)", wantSpread, untol, total)
 	}
 }
+
+// TestSchedulerDeprioritizesRecentlyTaintEvictedNodeWithinCooldown 验证 NoExecute 驱逐 60s 冷却层级：
+// 1. 冷却期内即使被驱逐节点 node-1 资源分更高，也优先选择干净节点 node-2；
+// 2. 冷却期满后（+61s），node-1 凭借更高资源分重新胜出；
+// 3. 未容忍 PreferNoSchedule 污点层（tier 1）仍高于冷却层（tier 2）；
+// 4. 若仅剩 node-1 单节点，FilterNodes 与 ScheduleOne 仍允许回落至 node-1；
+// 5. 导出的 ScoreNode / ScoreCandidate 保持纯函数，不读时钟也不受冷却字段影响。
+func TestSchedulerDeprioritizesRecentlyTaintEvictedNodeWithinCooldown(t *testing.T) {
+	base := time.Date(2027, 1, 2, 14, 0, 0, 0, time.UTC)
+	fakeNow := base.Add(30 * time.Second)
+	cap3D := domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4000}
+	req := domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 1000}
+
+	makeEvicted := func(id string, evictedAt time.Time) domain.ContainerRecord {
+		c := makePendingContainer(id, req, base)
+		at := evictedAt
+		c.LastEvictedNodeID = "node-1"
+		c.LastEvictedAt = &at
+		return c
+	}
+
+	t.Run("冷却期内避开更高分的被驱逐节点_到期后恢复", func(t *testing.T) {
+		st := newTestStore(t)
+		// BinPack 策略下 node-1（已用 50%）资源分显著高于 node-2（0%）。
+		n1 := mustUpsertNode(t, st, makeReadyNode("node-1", cap3D, domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2000}))
+		n2 := mustUpsertNode(t, st, makeReadyNode("node-2", cap3D, domain.ResourceSpec{}))
+		c := mustCreateContainer(t, st, makeEvicted("c-cool", base))
+
+		sched := New(st, domain.StrategyBinPack)
+		sched.SetNowFn(func() time.Time { return fakeNow })
+
+		// ScoreNode 与 ScoreCandidate 保持纯函数：node-1 资源分仍高于 node-2。
+		s1 := sched.ScoreNode(c, n1)
+		s2 := sched.ScoreNode(c, n2)
+		if !(s1 > s2) {
+			t.Fatalf("expected pure ScoreNode(node-1)=%v > ScoreNode(node-2)=%v", s1, s2)
+		}
+		_, c1Score := sched.ScoreCandidate(c, n1, nil, nil)
+		_, c2Score := sched.ScoreCandidate(c, n2, nil, nil)
+		if c1Score != s1 || c2Score != s2 {
+			t.Fatalf("expected ScoreCandidate to stay pure and match ScoreNode, got (%v,%v) vs (%v,%v)", c1Score, c2Score, s1, s2)
+		}
+
+		got, ok, err := sched.ScheduleOne(c.ID)
+		if err != nil || !ok {
+			t.Fatalf("ScheduleOne within cooldown failed: ok=%v err=%v", ok, err)
+		}
+		if got.NodeID != "node-2" {
+			t.Fatalf("expected clean node-2 within 60s cooldown, got %s", got.NodeID)
+		}
+
+		// 推进伪时钟至 +61s，新待调度容器（同样 LastEvicted=node-1@base）应重新选中更高分的 node-1。
+		fakeNow = base.Add(61 * time.Second)
+		cAfter := mustCreateContainer(t, st, makeEvicted("c-expired", base))
+		gotAfter, ok, err := sched.ScheduleOne(cAfter.ID)
+		if err != nil || !ok {
+			t.Fatalf("ScheduleOne after cooldown failed: ok=%v err=%v", ok, err)
+		}
+		if gotAfter.NodeID != "node-1" {
+			t.Fatalf("expected node-1 to win again after 60s cooldown expired, got %s", gotAfter.NodeID)
+		}
+	})
+
+	t.Run("未容忍PreferNoSchedule污点层严格优先于冷却降权", func(t *testing.T) {
+		st := newTestStore(t)
+		mustUpsertNode(t, st, makeReadyNode("node-1", cap3D, domain.ResourceSpec{}))
+		n2 := makeReadyNode("node-2", cap3D, domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2000})
+		n2.Taints = []domain.Taint{{Key: "spot", Value: "true", Effect: domain.TaintEffectPreferNoSchedule}}
+		mustUpsertNode(t, st, n2)
+		c := mustCreateContainer(t, st, makeEvicted("c-prefer-wins", base))
+
+		sched := New(st, domain.StrategyBinPack)
+		sched.SetNowFn(func() time.Time { return base.Add(10 * time.Second) })
+		got, ok, err := sched.ScheduleOne(c.ID)
+		if err != nil || !ok {
+			t.Fatalf("ScheduleOne failed: ok=%v err=%v", ok, err)
+		}
+		if got.NodeID != "node-1" {
+			t.Fatalf("expected cooldown node-1 (untoleratedPrefer=0) to beat tainted node-2 (untoleratedPrefer=1), got %s", got.NodeID)
+		}
+	})
+
+	t.Run("仅剩被驱逐单节点时仍允许回落调度", func(t *testing.T) {
+		st := newTestStore(t)
+		n1 := mustUpsertNode(t, st, makeReadyNode("node-1", cap3D, domain.ResourceSpec{}))
+		c := mustCreateContainer(t, st, makeEvicted("c-solo", base))
+
+		sched := New(st, domain.StrategyBinPack)
+		sched.SetNowFn(func() time.Time { return base.Add(5 * time.Second) })
+		if filtered := sched.FilterNodes(c, []domain.NodeRecord{n1}); len(filtered) != 1 || filtered[0].ID != "node-1" {
+			t.Fatalf("FilterNodes must NOT reject LastEvictedNodeID, got %+v", filtered)
+		}
+		got, ok, err := sched.ScheduleOne(c.ID)
+		if err != nil || !ok || got.NodeID != "node-1" {
+			t.Fatalf("expected solo fallback to node-1, got node=%q ok=%v err=%v", got.NodeID, ok, err)
+		}
+	})
+}

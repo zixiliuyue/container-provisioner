@@ -675,10 +675,87 @@ func TestValidateDeploymentCreateAndBackwardsCompatJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal legacy container: %v", err)
 	}
-	for _, key := range []string{`"deployment_id"`, `"deployment_revision"`, `"deployment_spec_hash"`, `"taint_evict_after"`} {
+	for _, key := range []string{`"deployment_id"`, `"deployment_revision"`, `"deployment_spec_hash"`, `"taint_evict_after"`, `"last_evicted_node_id"`, `"last_evicted_at"`} {
 		if strings.Contains(string(rawCtr), key) {
 			t.Fatalf("legacy ContainerRecord JSON must omit %s, got %s", key, rawCtr)
 		}
+	}
+}
+
+func TestContainerSpecNormalizedCollapsesEmptyAffinity(t *testing.T) {
+	base := ContainerSpec{
+		Image:         "alpine:3.19",
+		Resources:     ResourceSpec{CPUMillis: 100, MemoryMB: 64},
+		RestartPolicy: RestartOnFailure,
+	}
+	baseJSON, err := json.Marshal(base.Normalized())
+	if err != nil {
+		t.Fatalf("marshal baseline normalized spec: %v", err)
+	}
+
+	emptyCases := []struct {
+		name string
+		aff  *AffinitySpec
+	}{
+		{name: "empty affinity struct", aff: &AffinitySpec{}},
+		{name: "empty node affinity struct", aff: &AffinitySpec{NodeAffinity: &NodeAffinitySpec{}}},
+		{name: "empty slices in all sub rules", aff: &AffinitySpec{
+			NodeAffinity: &NodeAffinitySpec{
+				RequiredDuringScheduling:  []NodeSelectorTerm{},
+				PreferredDuringScheduling: []PreferredSchedulingTerm{},
+			},
+			ContainerAffinity: &ContainerAffinityRule{
+				RequiredDuringScheduling:  []ContainerAffinityTerm{},
+				PreferredDuringScheduling: []WeightedContainerAffinityTerm{},
+			},
+			ContainerAntiAffinity: &ContainerAffinityRule{
+				RequiredDuringScheduling:  []ContainerAffinityTerm{},
+				PreferredDuringScheduling: []WeightedContainerAffinityTerm{},
+			},
+		}},
+	}
+	for _, tc := range emptyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := base
+			spec.Affinity = tc.aff
+			norm := spec.Normalized()
+			if norm.Affinity != nil {
+				t.Fatalf("expected empty Affinity normalized to nil, got %+v", norm.Affinity)
+			}
+			gotJSON, err := json.Marshal(norm)
+			if err != nil {
+				t.Fatalf("marshal normalized spec: %v", err)
+			}
+			if string(gotJSON) != string(baseJSON) {
+				t.Fatalf("expected normalized JSON %s, got %s", baseJSON, gotJSON)
+			}
+		})
+	}
+
+	// 混合场景：仅清空空子规则，保留非空子规则且不修改调用方原始对象。
+	rawMixed := &AffinitySpec{
+		NodeAffinity: &NodeAffinitySpec{},
+		ContainerAffinity: &ContainerAffinityRule{
+			RequiredDuringScheduling: []ContainerAffinityTerm{{
+				LabelSelector: LabelSelector{MatchLabels: map[string]string{"app": "cache"}},
+				TopologyKey:   "zone",
+			}},
+		},
+		ContainerAntiAffinity: &ContainerAffinityRule{},
+	}
+	mixedSpec := base
+	mixedSpec.Affinity = rawMixed
+	normMixed := mixedSpec.Normalized()
+	if normMixed.Affinity == nil || normMixed.Affinity.NodeAffinity != nil || normMixed.Affinity.ContainerAntiAffinity != nil || normMixed.Affinity.ContainerAffinity == nil {
+		t.Fatalf("expected only non-empty ContainerAffinity retained, got %+v", normMixed.Affinity)
+	}
+	if rawMixed.NodeAffinity == nil || rawMixed.ContainerAntiAffinity == nil {
+		t.Fatal("Normalized must not mutate caller raw AffinitySpec")
+	}
+	// CloneAffinitySpec 仍保持纯深拷贝语义，不折叠空子对象。
+	rawClone := CloneAffinitySpec(&AffinitySpec{NodeAffinity: &NodeAffinitySpec{}})
+	if rawClone == nil || rawClone.NodeAffinity == nil {
+		t.Fatalf("expected CloneAffinitySpec to preserve raw empty objects, got %+v", rawClone)
 	}
 }
 

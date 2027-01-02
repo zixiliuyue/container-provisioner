@@ -1435,3 +1435,102 @@ func TestStoreMigrateLegacyNodeLeaseAndDecoupledCAS(t *testing.T) {
 			got.Version, got.LeaseVersion, nHB.Version, nHB.LeaseVersion)
 	}
 }
+
+// TestEngineClearsTaintEvictAfterOnStoppedAndFailedAndIsolatesLastEvictedAt 验证：
+// 1. prepareUpdateContainer 在跃迁至 ActualStopped / ActualFailed 时同样清零 TaintEvictAfter；
+// 2. LastEvictedNodeID / LastEvictedAt 在 Stopped/Failed/Assign/Running 等流转中保持不被清除，便于冷却期内多跳防抖；
+// 3. cloneContainer 对 LastEvictedAt 执行独立深拷贝，修改入参或返回值指针不会污染状态机。
+func TestEngineClearsTaintEvictAfterOnStoppedAndFailedAndIsolatesLastEvictedAt(t *testing.T) {
+	base := time.Date(2027, 1, 2, 14, 0, 0, 0, time.UTC)
+	eng := NewStateEngine(16)
+	var seq uint64
+	nextSeq := func() uint64 {
+		seq++
+		return seq
+	}
+
+	n1 := makeTestNode("node-1", 4000, 4096, 4096)
+	n2 := makeTestNode("node-2", 4000, 4096, 4096)
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpUpsertNode, Now: base, Node: &n1}); err != nil {
+		t.Fatalf("upsert node-1: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpUpsertNode, Now: base, Node: &n2}); err != nil {
+		t.Fatalf("upsert node-2: %v", err)
+	}
+
+	for _, tc := range []struct {
+		id         string
+		finalState domain.ActualState
+	}{
+		{id: "c-stop", finalState: domain.ActualStopped},
+		{id: "c-fail", finalState: domain.ActualFailed},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			c := makeTestContainer(tc.id, 100, 128, 64)
+			res, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &c})
+			if err != nil {
+				t.Fatalf("create %s: %v", tc.id, err)
+			}
+			res, _, _, err = eng.ApplyCommand(nextSeq(), Command{
+				Op: OpAssignContainer, Now: base, ContainerID: tc.id, NodeID: "node-1", ExpectedVersion: res.Container.Version,
+			})
+			if err != nil {
+				t.Fatalf("assign %s: %v", tc.id, err)
+			}
+
+			evictAfter := base.Add(30 * time.Second)
+			lastEvictedAt := base.Add(-5 * time.Second)
+			running := cloneContainer(res.Container)
+			running.ActualState = domain.ActualRunning
+			running.TaintEvictAfter = &evictAfter
+			running.LastEvictedNodeID = "node-2"
+			running.LastEvictedAt = &lastEvictedAt
+			res, _, _, err = eng.ApplyCommand(nextSeq(), Command{
+				Op: OpUpdateContainer, Now: base.Add(time.Second), ContainerID: tc.id, ExpectedVersion: res.Container.Version, NextContainer: &running,
+			})
+			if err != nil {
+				t.Fatalf("update running %s: %v", tc.id, err)
+			}
+			// 篡改入参与返回值指针，确认状态机内部副本完全隔离。
+			lastEvictedAt = lastEvictedAt.Add(time.Hour)
+			*res.Container.LastEvictedAt = res.Container.LastEvictedAt.Add(2 * time.Hour)
+			gotRunning, err := eng.GetContainer(tc.id)
+			if err != nil {
+				t.Fatalf("get running %s: %v", tc.id, err)
+			}
+			wantEvictedAt := base.Add(-5 * time.Second)
+			if gotRunning.LastEvictedAt == nil || !gotRunning.LastEvictedAt.Equal(wantEvictedAt) {
+				t.Fatalf("LastEvictedAt mutated through pointer alias: got=%v want=%v", gotRunning.LastEvictedAt, wantEvictedAt)
+			}
+
+			// 转为 Stopped / Failed 后 TaintEvictAfter 必须清零，LastEvictedNodeID/LastEvictedAt 必须保留。
+			ended := cloneContainer(gotRunning)
+			ended.ActualState = tc.finalState
+			endedRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+				Op: OpUpdateContainer, Now: base.Add(2 * time.Second), ContainerID: tc.id, ExpectedVersion: gotRunning.Version, NextContainer: &ended,
+			})
+			if err != nil {
+				t.Fatalf("transition %s to %s: %v", tc.id, tc.finalState, err)
+			}
+			if endedRes.Container.TaintEvictAfter != nil {
+				t.Fatalf("expected TaintEvictAfter cleared on %s, got %v", tc.finalState, endedRes.Container.TaintEvictAfter)
+			}
+			if endedRes.Container.LastEvictedNodeID != "node-2" || endedRes.Container.LastEvictedAt == nil || !endedRes.Container.LastEvictedAt.Equal(wantEvictedAt) {
+				t.Fatalf("expected LastEvicted metadata preserved on %s, got node=%q at=%v",
+					tc.finalState, endedRes.Container.LastEvictedNodeID, endedRes.Container.LastEvictedAt)
+			}
+
+			// 再次 AssignContainer 后 LastEvicted 元数据仍保持，便于冷却期内多跳防抖。
+			reassigned, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+				Op: OpAssignContainer, Now: base.Add(3 * time.Second), ContainerID: tc.id, NodeID: "node-1", ExpectedVersion: endedRes.Container.Version,
+			})
+			if err != nil {
+				t.Fatalf("reassign %s: %v", tc.id, err)
+			}
+			if reassigned.Container.LastEvictedNodeID != "node-2" || reassigned.Container.LastEvictedAt == nil || !reassigned.Container.LastEvictedAt.Equal(wantEvictedAt) {
+				t.Fatalf("expected LastEvicted metadata preserved after AssignContainer, got node=%q at=%v",
+					reassigned.Container.LastEvictedNodeID, reassigned.Container.LastEvictedAt)
+			}
+		})
+	}
+}

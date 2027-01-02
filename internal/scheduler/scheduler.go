@@ -4,12 +4,17 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
 	"github.com/zixiliuyue/container-provisioner/internal/store"
 )
 
-const insufficientCapacityMessage = "insufficient capacity"
+const (
+	insufficientCapacityMessage = "insufficient capacity"
+	// taintEvictCooldown 定义 NoExecute 驱逐后的节点软性避让窗口，防止单污点场景下刚驱逐即回弹乒乓。
+	taintEvictCooldown = 60 * time.Second
+)
 
 // errSkipStatusUpdate 用于在 UpdateContainerState 回调内短路幂等检查，避免无变化的冗余 WAL 写入。
 var errSkipStatusUpdate = errors.New("skip status message update")
@@ -25,15 +30,17 @@ type schedulerStore interface {
 }
 
 // Scheduler 根据节点健康状态、标签选择器、静态端口冲突及三维资源容量执行容器过滤、打分与原子调度。
-// 自身不持有额外可变状态，并发零超卖由 Store.AssignContainer 在写锁与 WAL 事务内统一保证。
+// 除构造期注入的可选 nowFn 外不持有可变业务状态，并发零超卖由 Store.AssignContainer 在写锁与 WAL 事务内统一保证。
 type Scheduler struct {
 	store    schedulerStore
 	strategy domain.ScheduleStrategy
+	nowFn    func() time.Time
 }
 
 type scoredNode struct {
 	node              domain.NodeRecord
 	untoleratedPrefer int
+	inEvictCooldown   bool
 	score             float64
 }
 
@@ -46,6 +53,19 @@ func New(st store.Backend, strategy domain.ScheduleStrategy) *Scheduler {
 		store:    st,
 		strategy: strategy,
 	}
+}
+
+// SetNowFn 注入可选时钟源（供控制面与确定性单测对齐伪时钟）；传 nil 时回退至 time.Now().UTC()。
+// 必须在调度器开始并发调度前完成配置。
+func (s *Scheduler) SetNowFn(fn func() time.Time) {
+	s.nowFn = fn
+}
+
+func (s *Scheduler) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // FilterNodes 按连通性、排空状态、有效三维容量、静态 HostPort、标签选择器、污点容忍与硬性亲和/反亲和筛选候选节点。
@@ -258,9 +278,10 @@ func (s *Scheduler) SchedulePending() (int, error) {
 	return scheduled, nil
 }
 
-// rankCandidates 过滤节点并按 (untoleratedPrefer 升序, totalScore 降序, preferHome, node.ID 升序) 词典序排序：
-// 这样任何无未容忍 PreferNoSchedule 污点的节点永远严格胜过带软污点的节点，不受资源分或软亲和权重反超；
-// 同层同分决胜时，对仍绑定原节点的 Stopped/Failed 容器优先选择原节点 c.NodeID 以避免无谓迁移与磁盘重建。
+// rankCandidates 过滤节点并按 (untoleratedPrefer 升序, inEvictCooldown 升序, totalScore 降序, preferHome, node.ID 升序) 词典序排序：
+// - 第一层保证任何无未容忍 PreferNoSchedule 污点的节点严格胜过带软污点的节点；
+// - 第二层在 60s 冷却期内软性避让刚执行过 NoExecute 驱逐的节点（不在 FilterNodes 硬拒绝，保留单节点/固定节点兜底能力）；
+// - 同层同分决胜时，对仍绑定原节点的 Stopped/Failed 容器优先选择原节点 c.NodeID 以避免无谓迁移与磁盘重建。
 func (s *Scheduler) rankCandidates(c domain.ContainerRecord, nodes []domain.NodeRecord) []scoredNode {
 	var activePeers []domain.ContainerRecord
 	var nodesByID map[string]domain.NodeRecord
@@ -271,11 +292,19 @@ func (s *Scheduler) rankCandidates(c domain.ContainerRecord, nodes []domain.Node
 
 	candidates := s.filterNodes(c, nodes, activePeers, nodesByID)
 	ranked := make([]scoredNode, len(candidates))
+	// 排序前单次采样时钟，确保全部候选节点基于同一时刻比较冷却窗口且保持 ScoreCandidate 纯函数。
+	now := s.now()
 	for i, n := range candidates {
 		untoleratedPrefer, totalScore := s.ScoreCandidate(c, n, activePeers, nodesByID)
+		inEvictCooldown := c.LastEvictedNodeID != "" &&
+			n.ID == c.LastEvictedNodeID &&
+			c.LastEvictedAt != nil &&
+			!c.LastEvictedAt.IsZero() &&
+			now.Before(c.LastEvictedAt.Add(taintEvictCooldown))
 		ranked[i] = scoredNode{
 			node:              n,
 			untoleratedPrefer: untoleratedPrefer,
+			inEvictCooldown:   inEvictCooldown,
 			score:             totalScore,
 		}
 	}
@@ -283,6 +312,9 @@ func (s *Scheduler) rankCandidates(c domain.ContainerRecord, nodes []domain.Node
 	sort.Slice(ranked, func(i, j int) bool {
 		if ranked[i].untoleratedPrefer != ranked[j].untoleratedPrefer {
 			return ranked[i].untoleratedPrefer < ranked[j].untoleratedPrefer
+		}
+		if ranked[i].inEvictCooldown != ranked[j].inEvictCooldown {
+			return !ranked[i].inEvictCooldown
 		}
 		if ranked[i].score != ranked[j].score {
 			return ranked[i].score > ranked[j].score

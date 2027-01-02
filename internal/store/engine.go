@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
@@ -635,13 +636,15 @@ func (e *StateEngine) prepareUpdateContainer(seq uint64, cmd Command) (ApplyResu
 	nextC.Spec = nextC.Spec.Normalized()
 	nextC.AssignedPorts = normalizePorts(nextC.AssignedPorts)
 	// Pending 表示脱离任何节点等待重调度；Stopped/Failed 表示进程已停止，清理动态端口防账本残留。
+	// 三者均不再参与在运行容器的 NoExecute 倒计时，同步清零 TaintEvictAfter；
+	// 故意保留 LastEvictedNodeID/LastEvictedAt，确保冷却窗口内的多跳重调度仍会避让刚驱逐的节点。
 	if nextC.ActualState == domain.ActualPending {
 		nextC.NodeID = ""
 		nextC.AssignedPorts = nil
-		// 脱离节点等待重调度时强制清零旧节点的 NoExecute 宽限截止时间。
 		nextC.TaintEvictAfter = nil
 	} else if nextC.ActualState == domain.ActualStopped || nextC.ActualState == domain.ActualFailed {
 		nextC.AssignedPorts = nil
+		nextC.TaintEvictAfter = nil
 	}
 
 	modifiedNodes, err := e.reconcileNodesForContainerChange(oldC, nextC)
@@ -1390,11 +1393,17 @@ func cloneContainer(c domain.ContainerRecord) domain.ContainerRecord {
 	if c.AssignedPorts != nil {
 		out.AssignedPorts = append([]domain.PortMapping(nil), c.AssignedPorts...)
 	}
-	if c.TaintEvictAfter != nil {
-		t := *c.TaintEvictAfter
-		out.TaintEvictAfter = &t
-	}
+	out.TaintEvictAfter = cloneTimePtr(c.TaintEvictAfter)
+	out.LastEvictedAt = cloneTimePtr(c.LastEvictedAt)
 	return out
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := *t
+	return &v
 }
 
 // cloneSecuritySpec 执行无损深拷贝（不调用 Normalized 改写原始大小写/空白），

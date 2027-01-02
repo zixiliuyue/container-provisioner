@@ -276,9 +276,7 @@ func (s ContainerSpec) Normalized() ContainerSpec {
 	}
 	// Phase 6 编排字段保持空值归一化为 nil，确保零值规格序列化与既有 SpecHash 字节级一致。
 	out.Labels = cloneStringMap(s.Labels)
-	if s.Affinity != nil {
-		out.Affinity = CloneAffinitySpec(s.Affinity)
-	}
+	out.Affinity = normalizeAffinitySpec(s.Affinity)
 	if len(s.Tolerations) > 0 {
 		out.Tolerations = normalizeTolerations(s.Tolerations)
 	} else {
@@ -333,8 +331,12 @@ type ContainerRecord struct {
 	DeploymentRevision uint64        `json:"deployment_revision,omitempty"`
 	DeploymentSpecHash string        `json:"deployment_spec_hash,omitempty"`
 	TaintEvictAfter    *time.Time    `json:"taint_evict_after,omitempty"`
-	CreatedAt          time.Time     `json:"created_at"`
-	UpdatedAt          time.Time     `json:"updated_at"`
+	// LastEvictedNodeID 与 LastEvictedAt 记录最近一次 NoExecute 污点驱逐源与时刻，
+	// 供调度器在冷却窗口内软性避让以防止单污点乒乓重调度；跨状态流转保留且 omitempty 兼容历史 JSON。
+	LastEvictedNodeID string     `json:"last_evicted_node_id,omitempty"`
+	LastEvictedAt     *time.Time `json:"last_evicted_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 // IdempotencyRecord 持久化创建请求的幂等键与规格指纹。
