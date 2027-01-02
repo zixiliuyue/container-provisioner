@@ -3168,6 +3168,8 @@ func TestWebUIOverviewWorkloadsAndNamespaceFilter(t *testing.T) {
 		statefulSets: []domain.StatefulSetRecord{
 			{ID: "sts-1", Namespace: "", Name: "db", ServiceName: "db-headless", Replicas: 2, CurrentReplicas: 2, ReadyReplicas: 2, PodManagementPolicy: domain.OrderedReady},
 			{ID: "sts-2", Namespace: "team-a", Name: "cache", ServiceName: "cache-headless", Replicas: 3, CurrentReplicas: 2, ReadyReplicas: 1, PodManagementPolicy: domain.Parallel},
+			// Deleting 状态副本不应计入 StatefulSetsReadyReplicas，防止删除中实例虚高就绪统计。
+			{ID: "sts-3", Namespace: "team-a", Name: "old-db", ServiceName: "db-headless", Replicas: 5, CurrentReplicas: 5, ReadyReplicas: 5, Deleting: true, PodManagementPolicy: domain.OrderedReady},
 		},
 	}
 
@@ -3204,7 +3206,7 @@ func TestWebUIOverviewWorkloadsAndNamespaceFilter(t *testing.T) {
 	if all.Summary.HPAsTotal != 2 || all.Summary.DaemonSetsTotal != 2 ||
 		all.Summary.JobsTotal != 3 || all.Summary.JobsActiveTotal != 1 ||
 		all.Summary.CronJobsTotal != 2 || all.Summary.CronJobsActiveTotal != 1 ||
-		all.Summary.StatefulSetsTotal != 2 || all.Summary.StatefulSetsReadyReplicas != 3 {
+		all.Summary.StatefulSetsTotal != 3 || all.Summary.StatefulSetsReadyReplicas != 3 {
 		t.Fatalf("unexpected workload summary: %+v", all.Summary)
 	}
 	if all.HPAs[0].ID != "hpa-1" || all.HPAs[1].ID != "hpa-2" {
@@ -3414,21 +3416,92 @@ func TestWebUIIndexHTMLContainsReadOnlyWorkloadsPanel(t *testing.T) {
 
 func TestControlPlaneAdapterWorkloadsLeaderAndFollower(t *testing.T) {
 	ctx := context.Background()
-	srv, err := controlplane.New(controlplane.Config{
-		NodeID:            "m1",
-		ListenAddr:        "127.0.0.1:0",
-		DataDir:           t.TempDir(),
-		Strategy:          domain.StrategySpread,
-		HeartbeatInterval: 200 * time.Millisecond,
-		LeaseTTL:          3 * time.Second,
-		ReconcileInterval: 200 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("controlplane.New: %v", err)
+	ids := []string{"m1", "m2", "m3"}
+	listeners := make([]net.Listener, len(ids))
+	peers := make([]raft.Peer, len(ids))
+	for i, id := range ids {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen %s: %v", id, err)
+		}
+		listeners[i] = lis
+		peers[i] = raft.Peer{ID: id, Address: lis.Addr().String()}
 	}
-	defer srv.Stop()
 
-	if _, err := srv.CreateDeployment(ctx, &apiv1.CreateDeploymentReq{
+	type node struct {
+		id     string
+		srv    *controlplane.Server
+		cancel context.CancelFunc
+		done   chan error
+	}
+	nodes := make([]*node, len(ids))
+	t.Cleanup(func() {
+		for _, n := range nodes {
+			if n == nil {
+				continue
+			}
+			n.cancel()
+			n.srv.Stop()
+			select {
+			case <-n.done:
+			case <-time.After(5 * time.Second):
+			}
+		}
+	})
+
+	for i, id := range ids {
+		srv, err := controlplane.New(controlplane.Config{
+			NodeID:                id,
+			Peers:                 peers,
+			ListenAddr:            listeners[i].Addr().String(),
+			DataDir:               t.TempDir(),
+			Strategy:              domain.StrategySpread,
+			HeartbeatInterval:     100 * time.Millisecond,
+			LeaseTTL:              5 * time.Second,
+			ReconcileInterval:     100 * time.Millisecond,
+			SnapshotThreshold:     64,
+			RaftElectionTimeout:   600 * time.Millisecond,
+			RaftHeartbeatInterval: 100 * time.Millisecond,
+		})
+		if err != nil {
+			for j := i; j < len(listeners); j++ {
+				_ = listeners[j].Close()
+			}
+			t.Fatalf("controlplane.New(%s): %v", id, err)
+		}
+		nCtx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func(s *controlplane.Server, l net.Listener) {
+			done <- s.ServeListener(nCtx, l)
+		}(srv, listeners[i])
+		nodes[i] = &node{id: id, srv: srv, cancel: cancel, done: done}
+	}
+
+	var leader, follower *node
+	electDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(electDeadline) {
+		var candLeader, candFollower *node
+		for _, n := range nodes {
+			st := n.srv.RaftStatus()
+			if st.Role == raft.RoleLeader {
+				candLeader = n
+			} else if st.LeaderID != "" && st.LeaderAddr != "" {
+				candFollower = n
+			}
+		}
+		if candLeader != nil && candFollower != nil && candLeader.id == candFollower.srv.RaftStatus().LeaderID {
+			if _, err := candLeader.srv.ListNodes(ctx, &apiv1.ListNodesReq{}); err == nil {
+				leader, follower = candLeader, candFollower
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if leader == nil || follower == nil {
+		t.Fatalf("cluster did not elect activated leader + follower in time")
+	}
+
+	if _, err := leader.srv.CreateDeployment(ctx, &apiv1.CreateDeploymentReq{
 		Namespace: "default",
 		Name:      "web",
 		Replicas:  1,
@@ -3439,27 +3512,29 @@ func TestControlPlaneAdapterWorkloadsLeaderAndFollower(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateDeployment: %v", err)
 	}
-	if _, err := srv.CreateHPA(ctx, &apiv1.CreateHPAReq{
+	hpaResp, err := leader.srv.CreateHPA(ctx, &apiv1.CreateHPAReq{
 		Namespace:        "default",
 		Name:             "web-hpa",
 		TargetDeployment: "web",
 		MinReplicas:      1,
 		MaxReplicas:      3,
 		TargetCPUPercent: 60,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateHPA: %v", err)
 	}
-	if _, err := srv.CreateDaemonSet(ctx, &apiv1.CreateDaemonSetReq{
+	dsResp, err := leader.srv.CreateDaemonSet(ctx, &apiv1.CreateDaemonSetReq{
 		Namespace: "default",
 		Name:      "agent-ds",
 		Template: domain.ContainerSpec{
 			Image:     "ds:v1",
 			Resources: domain.ResourceSpec{CPUMillis: 50, MemoryMB: 32, DiskMB: 32},
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateDaemonSet: %v", err)
 	}
-	if _, err := srv.CreateJob(ctx, &apiv1.CreateJobReq{
+	jobResp, err := leader.srv.CreateJob(ctx, &apiv1.CreateJobReq{
 		Namespace: "default",
 		Name:      "init-job",
 		Template: domain.ContainerSpec{
@@ -3467,10 +3542,11 @@ func TestControlPlaneAdapterWorkloadsLeaderAndFollower(t *testing.T) {
 			RestartPolicy: domain.RestartNever,
 			Resources:     domain.ResourceSpec{CPUMillis: 50, MemoryMB: 32, DiskMB: 32},
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateJob: %v", err)
 	}
-	if _, err := srv.CreateCronJob(ctx, &apiv1.CreateCronJobReq{
+	cjResp, err := leader.srv.CreateCronJob(ctx, &apiv1.CreateCronJobReq{
 		Namespace: "default",
 		Name:      "nightly-cj",
 		Schedule:  "0 2 * * *",
@@ -3483,10 +3559,11 @@ func TestControlPlaneAdapterWorkloadsLeaderAndFollower(t *testing.T) {
 				Resources:     domain.ResourceSpec{CPUMillis: 50, MemoryMB: 32, DiskMB: 32},
 			},
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateCronJob: %v", err)
 	}
-	if _, err := srv.CreateStatefulSet(ctx, &apiv1.CreateStatefulSetReq{
+	stsResp, err := leader.srv.CreateStatefulSet(ctx, &apiv1.CreateStatefulSetReq{
 		Namespace: "default",
 		Name:      "db-sts",
 		Replicas:  1,
@@ -3494,21 +3571,49 @@ func TestControlPlaneAdapterWorkloadsLeaderAndFollower(t *testing.T) {
 			Image:     "db:v1",
 			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 64},
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateStatefulSet: %v", err)
 	}
 
-	adapter := webui.NewControlPlaneAdapter(srv)
+	leaderAdapter := webui.NewControlPlaneAdapter(leader.srv)
+	followerAdapter := webui.NewControlPlaneAdapter(follower.srv)
 	var (
-		_ webui.HPAInspector         = adapter
-		_ webui.DaemonSetInspector   = adapter
-		_ webui.JobInspector         = adapter
-		_ webui.CronJobInspector     = adapter
-		_ webui.StatefulSetInspector = adapter
+		_ webui.HPAInspector         = followerAdapter
+		_ webui.DaemonSetInspector   = followerAdapter
+		_ webui.JobInspector         = followerAdapter
+		_ webui.CronJobInspector     = followerAdapter
+		_ webui.StatefulSetInspector = followerAdapter
 	)
-	if len(adapter.ListHPAs()) != 1 || len(adapter.ListDaemonSets()) != 1 ||
-		len(adapter.ListJobs()) != 1 || len(adapter.ListCronJobs()) != 1 ||
-		len(adapter.ListStatefulSets()) != 1 {
-		t.Fatalf("expected 1 record per workload type from ControlPlaneAdapter")
+
+	// 等待 Follower 本地状态机复制完全部 5 类工作负载记录后，通过 Follower ControlPlaneAdapter 断言与 Leader 一致。
+	replDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(replDeadline) {
+		if len(followerAdapter.ListHPAs()) == 1 &&
+			len(followerAdapter.ListDaemonSets()) == 1 &&
+			len(followerAdapter.ListJobs()) == 1 &&
+			len(followerAdapter.ListCronJobs()) == 1 &&
+			len(followerAdapter.ListStatefulSets()) == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if follower.srv.RaftStatus().Role == raft.RoleLeader {
+		t.Fatalf("expected follower node %s to remain non-leader during read check", follower.id)
+	}
+	if len(leaderAdapter.ListHPAs()) != 1 || len(followerAdapter.ListHPAs()) != 1 ||
+		followerAdapter.ListHPAs()[0].ID != hpaResp.HPA.ID ||
+		len(leaderAdapter.ListDaemonSets()) != 1 || len(followerAdapter.ListDaemonSets()) != 1 ||
+		followerAdapter.ListDaemonSets()[0].ID != dsResp.DaemonSet.ID ||
+		len(leaderAdapter.ListJobs()) != 1 || len(followerAdapter.ListJobs()) != 1 ||
+		followerAdapter.ListJobs()[0].ID != jobResp.Job.ID ||
+		len(leaderAdapter.ListCronJobs()) != 1 || len(followerAdapter.ListCronJobs()) != 1 ||
+		followerAdapter.ListCronJobs()[0].ID != cjResp.CronJob.ID ||
+		len(leaderAdapter.ListStatefulSets()) != 1 || len(followerAdapter.ListStatefulSets()) != 1 ||
+		followerAdapter.ListStatefulSets()[0].ID != stsResp.StatefulSet.ID {
+		t.Fatalf("follower workload snapshots did not match leader: hpa=%v ds=%v job=%v cj=%v sts=%v",
+			followerAdapter.ListHPAs(), followerAdapter.ListDaemonSets(), followerAdapter.ListJobs(),
+			followerAdapter.ListCronJobs(), followerAdapter.ListStatefulSets())
 	}
 }

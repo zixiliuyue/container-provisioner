@@ -601,7 +601,7 @@
 
     <section class="panel" id="workloads-panel" aria-label="高级工作负载">
       <div class="panel-head">
-        <div class="panel-title">高级工作负载 <span id="workloads-count" class="panel-count">0</span></div>
+        <div class="panel-title">高级工作负载</div>
         <div class="tab-bar" role="tablist" aria-label="工作负载类型">
           <button type="button" role="tab" class="tab-btn" data-workload-tab="hpas" aria-selected="true" aria-controls="workloads-table-wrap">HPAs</button>
           <button type="button" role="tab" class="tab-btn" data-workload-tab="daemonsets" aria-selected="false" aria-controls="workloads-table-wrap">DaemonSets</button>
@@ -784,7 +784,6 @@
         deploymentsBody: document.getElementById("deployments-tbody"),
         servicesCount: document.getElementById("services-count"),
         servicesBody: document.getElementById("services-tbody"),
-        workloadsCount: document.getElementById("workloads-count"),
         workloadsHead: document.getElementById("workloads-thead"),
         workloadsBody: document.getElementById("workloads-tbody"),
         workloadTabs: Array.from(document.querySelectorAll("[data-workload-tab]")),
@@ -1244,7 +1243,6 @@
           btn.setAttribute("aria-selected", selected ? "true" : "false");
           btn.textContent = (labels[key] || key) + " (" + (counts[key] || 0) + ")";
         }
-        el.workloadsCount.textContent = String(counts[tab] || 0);
 
         const frag = document.createDocumentFragment();
         if (tab === "hpas") {

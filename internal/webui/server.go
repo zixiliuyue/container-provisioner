@@ -557,9 +557,12 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			summary.CronJobsActiveTotal++
 		}
 	}
+	// Minor #1：汇总 StatefulSet 就绪副本时与 dsReady/stsDesired 保持一致，排除 Deleting 状态。
 	summary.StatefulSetsTotal = len(statefulSets)
 	for _, sts := range statefulSets {
-		summary.StatefulSetsReadyReplicas += int(sts.ReadyReplicas)
+		if !sts.Deleting {
+			summary.StatefulSetsReadyReplicas += int(sts.ReadyReplicas)
+		}
 	}
 
 	var latestSeq uint64

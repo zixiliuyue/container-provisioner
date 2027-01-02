@@ -497,8 +497,8 @@ func TestPhase11WorkloadsHAAndHeadlessDNS(t *testing.T) {
 	if pod0.Hostname != "web-0" || pod1.Hostname != "web-1" {
 		t.Fatalf("expected hostnames web-0/web-1, got %q/%q", pod0.Hostname, pod1.Hostname)
 	}
-	if pod1.CreatedAt.Before(pod0.CreatedAt) {
-		t.Fatalf("OrderedReady violation: web-1 created (%s) before web-0 (%s)", pod1.CreatedAt, pod0.CreatedAt)
+	if !pod1.CreatedAt.After(pod0.CreatedAt) {
+		t.Fatalf("OrderedReady violation: expected web-1 created (%s) strictly after web-0 (%s)", pod1.CreatedAt, pod0.CreatedAt)
 	}
 	wantVol0 := domain.StatefulSetVolumeName("default", "web", "data", 0)
 	wantVol1 := domain.StatefulSetVolumeName("default", "web", "data", 1)
@@ -640,11 +640,51 @@ func TestPhase11WorkloadsHAAndHeadlessDNS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateHPA: %v", err)
 	}
+	var firstScaleAt time.Time
 	waitPhase9(t, 12*time.Second, "HPA scales deployment to 2 replicas", func() bool {
 		d, errD := cliPool.GetDeployment(ctx, &apiv1.GetDeploymentReq{Namespace: "default", ID: hpaDepResp.Deployment.ID})
 		h, errH := cliPool.GetHPA(ctx, &apiv1.GetHPAReq{Namespace: "default", ID: hpaResp.HPA.ID})
-		return errD == nil && errH == nil && d.Deployment.Replicas == 2 && h.HPA.LastScaleAt != nil
+		if errD == nil && errH == nil && d.Deployment.Replicas == 2 && h.HPA.LastScaleAt != nil {
+			firstScaleAt = *h.HPA.LastScaleAt
+			return true
+		}
+		return false
 	})
+	// 验证扩容冷却窗口抑制二次扩容：将当前运行副本 CPU 上报拉升至 150%（目标 50%），
+	// 断言 HPA 已观测到新负载并算出 DesiredReplicas=3，但受 60s ScaleUpCooldownSec 限制不推进 Deployment.Replicas 与 LastScaleAt。
+	waitPhase9(t, 10*time.Second, "scaled-app 2 replicas running for cooldown check", func() bool {
+		resp, err := listContainersViaPool(ctx, cliPool, "default")
+		if err != nil {
+			return false
+		}
+		var readyPods []domain.ContainerRecord
+		for _, c := range resp.Containers {
+			if c.DeploymentID == hpaDepResp.Deployment.ID && c.ActualState == domain.ActualRunning && c.Ready {
+				readyPods = append(readyPods, c)
+			}
+		}
+		if len(readyPods) != 2 {
+			return false
+		}
+		for _, p := range readyPods {
+			workersByID[p.NodeID].drv.setCPUForID(p.ID, 150.0)
+		}
+		return true
+	})
+	waitPhase9(t, 10*time.Second, "HPA recomputes DesiredReplicas=3 under cooldown", func() bool {
+		h, errH := cliPool.GetHPA(ctx, &apiv1.GetHPAReq{Namespace: "default", ID: hpaResp.HPA.ID})
+		return errH == nil && h.HPA.DesiredReplicas == 3
+	})
+	time.Sleep(300 * time.Millisecond)
+	dAfterCooldown, errD := cliPool.GetDeployment(ctx, &apiv1.GetDeploymentReq{Namespace: "default", ID: hpaDepResp.Deployment.ID})
+	hAfterCooldown, errH := cliPool.GetHPA(ctx, &apiv1.GetHPAReq{Namespace: "default", ID: hpaResp.HPA.ID})
+	if errD != nil || errH != nil {
+		t.Fatalf("read deployment/hpa after cooldown check failed: depErr=%v hpaErr=%v", errD, errH)
+	}
+	if dAfterCooldown.Deployment.Replicas != 2 || hAfterCooldown.HPA.LastScaleAt == nil || !hAfterCooldown.HPA.LastScaleAt.Equal(firstScaleAt) {
+		t.Fatalf("HPA cooldown failed to suppress secondary scale-up: replicas=%d lastScaleAt=%v (want 2, %v)",
+			dAfterCooldown.Deployment.Replicas, hAfterCooldown.HPA.LastScaleAt, firstScaleAt)
+	}
 
 	// 4. CronJob 触发后执行 Raft Leader 切换，验证新 Leader 持续追踪子 Job 且不丢失状态。
 	farHour := (time.Now().UTC().Hour() + 12) % 24
@@ -900,12 +940,33 @@ func TestPhase11NoExecuteUnreachableFencingAndPinnedNodePreservation(t *testing.
 		return false
 	})
 
-	// 场景 B：停止模拟心跳并重新拉起真实 worker-2，再对在线节点 worker-1 施加 NoExecute 污点；
-	// 验证无卷 StatefulSet 副本被驱逐时保留 PinnedNodeID="worker-1"，不会跨节点漂移至 worker-2。
+	// 场景 B：停止模拟心跳并重新拉起真实 worker-2，先清除场景 A 遗留的 evict:NoExecute 污点并断言 worker-2 真正具备可调度资格，
+	// 再对在线节点 worker-1 施加 NoExecute 污点；验证无卷 StatefulSet 副本驱逐后保留 PinnedNodeID="worker-1" 与既有 Epoch，
+	// 触发 worker-1 FenceStop 且绝不跨节点漂移到健康无污点的 worker-2。
 	hbCancel()
 	<-hbDone
 	cluster.startAgent("worker-2", 43, 26400, 26599)
 	waitNodesReady(t, cliPool, 2)
+	if _, err := cliPool.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
+		NodeID: "worker-2",
+		Remove: []domain.Taint{{Key: "evict"}},
+	}); err != nil {
+		t.Fatalf("clear evict taint on worker-2 before scenario B: %v", err)
+	}
+	waitPhase9(t, 5*time.Second, "worker-2 Ready with zero taints", func() bool {
+		resp, err := listNodesViaPool(ctx, cliPool)
+		if err != nil {
+			return false
+		}
+		for _, n := range resp.Nodes {
+			if n.ID == "worker-2" {
+				return n.Connectivity == domain.NodeReady && !n.Draining && len(n.Taints) == 0
+			}
+		}
+		return false
+	})
+
+	origEpoch := recoveredPod.PlacementEpoch
 	if _, err := cliPool.SetNodeTaints(ctx, &apiv1.SetNodeTaintsReq{
 		NodeID: "worker-1",
 		Upsert: []domain.Taint{{Key: "drain", Value: "true", Effect: domain.TaintEffectNoExecute}},
@@ -916,13 +977,42 @@ func TestPhase11NoExecuteUnreachableFencingAndPinnedNodePreservation(t *testing.
 		resp, err := getContainerViaPool(ctx, cliPool, "default", recoveredPod.ID)
 		return err == nil && resp.Container.ActualState == domain.ActualPending && resp.Container.PinnedNodeID == "worker-1"
 	})
-	time.Sleep(300 * time.Millisecond)
+	// 验证 worker-1 收到 FenceStop 并在本地驱动中移除旧副本，且控制面记录 TaintEvicted 事件。
+	waitPhase9(t, 8*time.Second, "worker-1 executes FenceStop for evicted pod", func() bool {
+		_, err := w1.drv.Inspect(ctx, recoveredPod.ID)
+		return err != nil
+	})
+	waitPhase9(t, 5*time.Second, "TaintEvicted event recorded for recoveredPod", func() bool {
+		var evResp *apiv1.ListEventsResp
+		err := cliPool.CallControlPlane(ctx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+			var e error
+			evResp, e = client.ListEvents(callCtx, &apiv1.ListEventsReq{
+				Namespace:    "default",
+				ResourceKind: "Container",
+				ResourceID:   recoveredPod.ID,
+				Reason:       "TaintEvicted",
+			}, opts...)
+			return e
+		})
+		if err != nil || evResp == nil {
+			return false
+		}
+		for _, ev := range evResp.Events {
+			if ev.NodeID == "worker-1" && ev.Epoch == origEpoch {
+				return true
+			}
+		}
+		return false
+	})
+	// 等待多轮对账确认：在 worker-2 健康且零污点可调度的条件下，无卷 StatefulSet 副本仍钉死在 worker-1 不发生漂移。
+	time.Sleep(500 * time.Millisecond)
 	checkResp, err := getContainerViaPool(ctx, cliPool, "default", recoveredPod.ID)
 	if err != nil {
 		t.Fatalf("GetContainer recoveredPod: %v", err)
 	}
-	if checkResp.Container.NodeID == "worker-2" || checkResp.Container.PinnedNodeID != "worker-1" {
-		t.Fatalf("volumeless StatefulSet pod must stay pinned to worker-1 after NoExecute eviction, got node=%s pinned=%s",
-			checkResp.Container.NodeID, checkResp.Container.PinnedNodeID)
+	if checkResp.Container.NodeID != "" || checkResp.Container.ActualState != domain.ActualPending ||
+		checkResp.Container.PinnedNodeID != "worker-1" || checkResp.Container.PlacementEpoch != origEpoch {
+		t.Fatalf("volumeless StatefulSet pod must stay Pending+pinned to worker-1 with unchanged epoch=%d even when worker-2 is schedulable, got node=%s state=%s pinned=%s epoch=%d",
+			origEpoch, checkResp.Container.NodeID, checkResp.Container.ActualState, checkResp.Container.PinnedNodeID, checkResp.Container.PlacementEpoch)
 	}
 }
