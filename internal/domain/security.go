@@ -49,11 +49,30 @@ type VolumeMount struct {
 	ReadOnly bool       `json:"read_only,omitempty"`
 }
 
+// inferVolumeType 在未显式指定 Type 时按 Name/Source 互斥关系推断默认挂载类型（Spec §3.1.A）：
+// 仅填 Name 推断为 volume，仅填 Source 推断为 bind；两者全空或全填返回空串由校验逻辑拒绝。
+func inferVolumeType(v VolumeMount) VolumeType {
+	vType := VolumeType(strings.ToLower(strings.TrimSpace(string(v.Type))))
+	if vType != "" {
+		return vType
+	}
+	hasName := strings.TrimSpace(v.Name) != ""
+	hasSource := strings.TrimSpace(v.Source) != ""
+	switch {
+	case hasName && !hasSource:
+		return VolumeTypeVolume
+	case hasSource && !hasName:
+		return VolumeTypeBind
+	default:
+		return ""
+	}
+}
+
 // Normalized 返回字段已去空白、类型转为小写且路径已清理的 VolumeMount 副本。
 // 注意：空字符串经 path.Clean 会变成 "."，因此仅在 Source/Target 非空时执行 path.Clean。
 func (v VolumeMount) Normalized() VolumeMount {
 	out := v
-	out.Type = VolumeType(strings.ToLower(strings.TrimSpace(string(v.Type))))
+	out.Type = inferVolumeType(v)
 	out.Name = strings.TrimSpace(v.Name)
 	out.Source = strings.TrimSpace(v.Source)
 	if out.Source != "" {
@@ -275,7 +294,7 @@ func EffectiveCapabilities(sec *SecuritySpec) (uint64, error) {
 func validateVolumes(volumes []VolumeMount) error {
 	seenTargets := make(map[string]struct{}, len(volumes))
 	for i, raw := range volumes {
-		vType := VolumeType(strings.ToLower(strings.TrimSpace(string(raw.Type))))
+		vType := inferVolumeType(raw)
 		name := strings.TrimSpace(raw.Name)
 		src := strings.TrimSpace(raw.Source)
 		target := strings.TrimSpace(raw.Target)

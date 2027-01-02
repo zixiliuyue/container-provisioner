@@ -315,6 +315,10 @@ func parseVolumeAllowedPrefixes(raw string) ([]string, error) {
 		if !filepath.IsAbs(p) || strings.ContainsRune(p, 0) {
 			return nil, fmt.Errorf("prefix %q must be an absolute path without NUL", p)
 		}
+		// 拒绝根路径 "/"（含 "///" 等冗余写法），避免放开整个宿主机根目录 bind 挂载。
+		if filepath.Clean(p) == "/" {
+			return nil, fmt.Errorf("prefix %q must not be root '/'", p)
+		}
 	}
 	return prefixes, nil
 }

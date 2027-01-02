@@ -184,6 +184,9 @@ func TestParseAndBuildDriverOCIAndStorageFlags(t *testing.T) {
 	}{
 		{"invalid_storage_driver", []string{"-node-id", "n1", "-storage-driver", "zfs"}, ""},
 		{"relative_volume_prefix", []string{"-node-id", "n1", "-volume-allowed-prefixes", "relative/dir"}, ""},
+		{"root_volume_prefix", []string{"-node-id", "n1", "-volume-allowed-prefixes", "/"}, ""},
+		{"multi_slash_root_volume_prefix", []string{"-node-id", "n1", "-volume-allowed-prefixes", "///"}, ""},
+		{"list_with_root_volume_prefix", []string{"-node-id", "n1", "-volume-allowed-prefixes", allowA + ", /"}, ""},
 		{"missing_oci_tls_ca", []string{"-node-id", "n1", "-oci-tls-ca", filepath.Join(tmpDir, "missing-ca.pem")}, ""},
 		{"invalid_oci_tls_ca_pem", []string{"-node-id", "n1", "-oci-tls-ca", badCA}, ""},
 		{"missing_oci_auth_file", []string{"-node-id", "n1", "-oci-auth-file", filepath.Join(tmpDir, "missing-auth.json")}, ""},

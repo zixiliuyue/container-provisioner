@@ -3,6 +3,8 @@ package oci
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -134,6 +136,15 @@ func TestExtractTarSafeSecurityRejections(t *testing.T) {
 			name: "decompress byte bomb exceeds MaxTotalBytes",
 			entries: []tarEntrySpec{
 				{name: "big.bin", typeflag: tar.TypeReg, mode: 0o644, body: string(bytes.Repeat([]byte("A"), 2048))},
+			},
+			limits: ArchiveLimits{MaxTotalBytes: 1024},
+		},
+		{
+			name: "cumulative multi-file bytes exceed MaxTotalBytes",
+			entries: []tarEntrySpec{
+				{name: "a.bin", typeflag: tar.TypeReg, mode: 0o644, body: string(bytes.Repeat([]byte("A"), 400))},
+				{name: "b.bin", typeflag: tar.TypeReg, mode: 0o644, body: string(bytes.Repeat([]byte("B"), 400))},
+				{name: "c.bin", typeflag: tar.TypeReg, mode: 0o644, body: string(bytes.Repeat([]byte("C"), 400))},
 			},
 			limits: ArchiveLimits{MaxTotalBytes: 1024},
 		},
@@ -275,5 +286,31 @@ func TestExtractTarSafeWhiteouts(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dstPlain, "etc", ".wh.foo")); err != nil {
 		t.Fatalf("expected .wh.foo to be extracted literally when HandleWhiteouts=false: %v", err)
+	}
+}
+
+func TestComputeStreamLimitAndBoundedReader(t *testing.T) {
+	// 1. defaultMaxEntries(200000) * 1024 (~195 MiB) 不得被旧 64 MiB 上限截断，超大条目数仍封顶 256 MiB。
+	defLimits := ArchiveLimits{}.normalized()
+	wantDefOverhead := int64(defaultMaxEntries) * 1024
+	if got := computeStreamLimit(defLimits); got != defLimits.MaxTotalBytes+wantDefOverhead {
+		t.Fatalf("computeStreamLimit(default) = %d, want %d", got, defLimits.MaxTotalBytes+wantDefOverhead)
+	}
+	hugeLimits := ArchiveLimits{MaxTotalBytes: 1024, MaxEntries: 500000}
+	if got := computeStreamLimit(hugeLimits); got != 1024+(256<<20) {
+		t.Fatalf("computeStreamLimit(huge) = %d, want %d", got, 1024+(256<<20))
+	}
+
+	// 2. boundedReader 恰好读完上限返回 io.EOF；超出哪怕 1 字节返回永久 errArchiveStreamLimitExceeded。
+	exact := &boundedReader{r: bytes.NewReader([]byte("abcd")), remaining: 4}
+	buf, err := io.ReadAll(exact)
+	if err != nil || string(buf) != "abcd" {
+		t.Fatalf("exact boundedReader got (%q, %v), want (\"abcd\", nil)", string(buf), err)
+	}
+
+	over := &boundedReader{r: bytes.NewReader([]byte("abcde")), remaining: 4}
+	_, err = io.ReadAll(over)
+	if !domain.IsPermanent(err) || !errors.Is(err, errArchiveStreamLimitExceeded) {
+		t.Fatalf("over-limit boundedReader err = %v, want permanent errArchiveStreamLimitExceeded", err)
 	}
 }

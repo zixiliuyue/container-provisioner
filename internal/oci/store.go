@@ -410,6 +410,11 @@ func (s *Store) extractLayerBlob(blobPath string, desc Descriptor, dstDir string
 		HandleWhiteouts: true,
 	})
 	if err != nil {
+		// 本地 blob 已在解包前通过 sha256/sha512 摘要校验；此处出现 gzip 校验/头错误或意外 EOF 属确定性损坏载荷，
+		// 标记为永久失败避免无限重试；磁盘 ENOSPC/EIO 等瞬态 I/O 错误保持可重试。
+		if errors.Is(err, gzip.ErrChecksum) || errors.Is(err, gzip.ErrHeader) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return LayerWhiteouts{}, domain.MarkPermanent(err)
+		}
 		return LayerWhiteouts{}, err
 	}
 	return LayerWhiteouts{

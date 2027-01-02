@@ -194,21 +194,21 @@ func buildHTTPClient(cfg ClientConfig, validateURL func(*url.URL) error) (*http.
 		origCheckRedirect = cfg.HTTPClient.CheckRedirect
 		if hc.Transport == nil {
 			hc.Transport = newTLSTransport(rootCAs)
-		} else if rootCAs != nil {
-			if base, ok := hc.Transport.(*http.Transport); ok {
-				cloned := base.Clone()
-				// 禁用透明 gzip 解压，避免 CDN Content-Encoding 破坏内容寻址 SHA-256/SHA-512 校验。
-				cloned.DisableCompression = true
+		} else if base, ok := hc.Transport.(*http.Transport); ok {
+			cloned := base.Clone()
+			// 无论是否配置自定义 CA，均克隆并禁用透明 gzip 解压，避免 CDN Content-Encoding 破坏内容寻址摘要校验或污染调用方 Transport。
+			cloned.DisableCompression = true
+			if rootCAs != nil {
 				if cloned.TLSClientConfig == nil {
 					cloned.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 				} else {
 					cloned.TLSClientConfig = cloned.TLSClientConfig.Clone()
 				}
 				cloned.TLSClientConfig.RootCAs = rootCAs
-				hc.Transport = cloned
-			} else {
-				return nil, errors.New("TLSCAFile cannot be applied to custom non-*http.Transport")
 			}
+			hc.Transport = cloned
+		} else if rootCAs != nil {
+			return nil, errors.New("TLSCAFile cannot be applied to custom non-*http.Transport")
 		}
 	} else {
 		// 不在 http.Client.Timeout 上限制整包响应体下载耗时（以免误杀默认 512 MiB 大层下载）；
@@ -313,6 +313,9 @@ func (c *Client) FetchManifestAndConfig(ctx context.Context, ref Reference) (str
 		}
 		if err := validateDigest(selected.Digest); err != nil {
 			return "", Manifest{}, ImageConfig{}, nil, domain.MarkPermanent(fmt.Errorf("invalid platform manifest digest: %w", err))
+		}
+		if selected.Size < 0 {
+			return "", Manifest{}, ImageConfig{}, nil, domain.MarkPermanent(fmt.Errorf("invalid negative platform manifest size %d", selected.Size))
 		}
 		if selected.Size > c.maxManifestBytes {
 			return "", Manifest{}, ImageConfig{}, nil, domain.MarkPermanent(fmt.Errorf("platform manifest exceeds max bytes (%d > %d)", selected.Size, c.maxManifestBytes))

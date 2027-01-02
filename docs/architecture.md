@@ -235,7 +235,7 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
   - `ResolveLaunchSpec` 按 OCI/K8s 惯例合并 `Entrypoint`/`Cmd`、`Env`、`WorkingDir` 与 `User`；若合并后缺少可执行命令，或 `User` 非纯数值 `uid` / `uid:gid`（范围 `[0, 65534]`），直接以 `domain.ErrPermanent`（`MarkPermanent`）Fail-Closed 拒绝。
 
 ### 10.2 Agent `ImageDriver` 异步拉取与永久错误快速失败 (`internal/agent`, `internal/runtime`)
-- **锁外异步拉取**：`runtime.ImageDriver`（`IsImageReady`、`EnsureImage`）由 `linux.Driver` 实现。Agent `dispatchOrPullLocked` 检查本地镜像未就绪时，仅在锁内登记 `entry.pulling = true` 与 `pullCancel`（派生自 `a.lifeCtx`），随后立即释放 `reconcileMu` 与 `a.mu` 并启动 `runAsyncPull`，避免慢速镜像下载阻塞心跳续租、其他容器调度或 `FenceStops` 清理。
+- **锁外异步拉取**：`runtime.ImageDriver`（`IsImageReady`、`EnsureImage`）由 `linux.Driver` 实现。Agent `dispatchOrPullLocked` 检查本地镜像未就绪时，仅短暂获取并释放 `a.mu` 登记 `entry.pulling = true` 与 `pullCancel`（派生自 `a.lifeCtx`）后立即返回，实际 `EnsureImage` 在 `runAsyncPull` 中完全脱离外层 `reconcileMu` 与内层 `a.mu` 执行，避免慢速镜像下载阻塞心跳续租、其他容器调度或 `FenceStops` 清理。
 - **竞态取消与止重拉保护**：`Stop`、`Fence`、新 `Epoch` 替换或 Agent 优雅停机通过 `cancelPullLocked` 非阻塞取消在途拉取；若取消后底层 `Stop` 临时失败，`deferRestartAfterStopFailure` 将重试推迟至 `defaultRetryInterval`，防止下一拍心跳误触发立即重拉。
 - **永久失败短路 vs. 可重试退避**：`runAsyncPull` 与 `CreateAndStart` 失败统一进入 `handleStartErrorUnderLock`：
   - 命中 `domain.IsPermanent`（如 `4xx` 除 `408`/`429` 外的 HTTP 错误、校验和/大小不匹配、非法用户、空命令、驱动不支持卷/安全配置）时，绕过 `ShouldRestart`（包括 `RestartAlways`）直接收敛至 `ActualFailed`（`PermanentFail = true`）。

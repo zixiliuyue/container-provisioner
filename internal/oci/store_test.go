@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -817,4 +818,69 @@ func TestResolveLaunchSpec(t *testing.T) {
 			t.Fatalf("expected permanent error for empty command/entrypoint/cmd, got %v", err)
 		}
 	})
+}
+
+func TestStoreCorruptDigestValidGzipLayerIsPermanent(t *testing.T) {
+	// 1. 构造不含 tar 尾随双零块的 gzip 流并翻转尾部 CRC32 字节：
+	// tar.Reader 会读至 gzip 流结尾并触发 gzip.ErrChecksum（若带双零块则 tar 会提前返回 io.EOF 漏过 trailer），
+	// 且该损坏字节流本身与 manifest 摘要一致，用来验证摘要通过后的损坏载荷仍被判为永久错误。
+	var rawNoEOF bytes.Buffer
+	tw := tar.NewWriter(&rawNoEOF)
+	body := []byte("hello-corrupt-test")
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "app.txt",
+		Typeflag: tar.TypeReg,
+		Mode:     0o644,
+		Size:     int64(len(body)),
+	}); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatalf("write tar body: %v", err)
+	}
+	if err := tw.Flush(); err != nil {
+		t.Fatalf("flush tar: %v", err)
+	}
+	var noEOFGz bytes.Buffer
+	gw := gzip.NewWriter(&noEOFGz)
+	if _, err := gw.Write(rawNoEOF.Bytes()); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	badChecksumGz := append([]byte(nil), noEOFGz.Bytes()...)
+	badChecksumGz[len(badChecksumGz)-5] ^= 0xff
+
+	// 2. 截断 gzip 流：触发 io.ErrUnexpectedEOF，同样属于摘要通过后的确定性损坏载荷。
+	validGz := buildTarGzBytes(t, []tarEntrySpec{
+		{name: "app.txt", typeflag: tar.TypeReg, mode: 0o644, body: "hello-corrupt-test"},
+	})
+	truncatedGz := append([]byte(nil), validGz[:len(validGz)/2]...)
+
+	for _, tc := range []struct {
+		name    string
+		layer   []byte
+		wantErr error
+	}{
+		{name: "bad_gzip_checksum", layer: badChecksumGz, wantErr: gzip.ErrChecksum},
+		{name: "truncated_gzip_stream", layer: truncatedGz, wantErr: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newFakeOCIRegistry(t, "team/"+tc.name, "v1", ImageConfig{Cmd: []string{"/bin/true"}}, [][]byte{tc.layer}, nil, nil)
+			defer reg.server.Close()
+
+			store := newTestStore(t, t.TempDir(), reg.host)
+			_, err := store.EnsureImage(context.Background(), reg.host+"/team/"+tc.name+":v1")
+			if err == nil {
+				t.Fatalf("expected EnsureImage to fail for %s", tc.name)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected error wrapping %v for %s, got: %v", tc.wantErr, tc.name, err)
+			}
+			if !domain.IsPermanent(err) {
+				t.Fatalf("expected permanent error for digest-valid corrupt layer (%s), got: %v", tc.name, err)
+			}
+		})
+	}
 }

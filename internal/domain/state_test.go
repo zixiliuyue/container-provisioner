@@ -477,12 +477,15 @@ func TestValidateContainerSpecVolumes(t *testing.T) {
 		t.Fatalf("expected empty Command with valid Image to pass, got error: %v", err)
 	}
 
-	// 合法命名卷、只读绑定挂载与 /tmp 子目录均应通过并完成规范化。
+	// 合法命名卷、只读绑定挂载与 /tmp 子目录均应通过并完成规范化；
+	// 空 Type 按 Spec §3.1.A 仅在 Name/Source 互斥时自动推断为 volume/bind。
 	valid := baseSpec()
 	valid.Volumes = []VolumeMount{
 		{Type: VolumeType(" VOLUME "), Name: " data ", Target: "/var/lib/app/"},
 		{Type: VolumeType("BIND"), Source: " /host//data/ ", Target: "/mnt/ro/", ReadOnly: true},
 		{Type: VolumeTypeVolume, Name: "scratch-1.0_a", Target: "/tmp/data"},
+		{Name: "inferred-vol", Target: "/var/lib/inferred"},
+		{Source: "/host/inferred/", Target: "/mnt/inferred"},
 	}
 	if err := ValidateContainerSpec(valid); err != nil {
 		t.Fatalf("expected valid volumes to pass, got error: %v", err)
@@ -494,6 +497,12 @@ func TestValidateContainerSpecVolumes(t *testing.T) {
 	if norm.Volumes[1].Type != VolumeTypeBind || norm.Volumes[1].Source != "/host/data" || norm.Volumes[1].Target != "/mnt/ro" || !norm.Volumes[1].ReadOnly {
 		t.Fatalf("unexpected normalized volume[1]: %+v", norm.Volumes[1])
 	}
+	if norm.Volumes[3].Type != VolumeTypeVolume || norm.Volumes[3].Name != "inferred-vol" {
+		t.Fatalf("expected inferred volume type, got %+v", norm.Volumes[3])
+	}
+	if norm.Volumes[4].Type != VolumeTypeBind || norm.Volumes[4].Source != "/host/inferred" {
+		t.Fatalf("expected inferred bind type, got %+v", norm.Volumes[4])
+	}
 	// 原始切片不得被 Normalized 就地修改。
 	if valid.Volumes[0].Target != "/var/lib/app/" {
 		t.Fatalf("expected Normalized to clone Volumes slice, original mutated to %q", valid.Volumes[0].Target)
@@ -504,6 +513,8 @@ func TestValidateContainerSpecVolumes(t *testing.T) {
 		vols []VolumeMount
 	}{
 		{name: "unknown type", vols: []VolumeMount{{Type: VolumeType("tmpfs"), Target: "/mnt/a"}}},
+		{name: "empty type empty name and source", vols: []VolumeMount{{Target: "/mnt/a"}}},
+		{name: "empty type ambiguous both name and source", vols: []VolumeMount{{Name: "data", Source: "/host/data", Target: "/mnt/a"}}},
 		{name: "volume empty name", vols: []VolumeMount{{Type: VolumeTypeVolume, Target: "/data"}}},
 		{name: "volume dotdot name", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "../bad", Target: "/data"}}},
 		{name: "volume slash name", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "/slash", Target: "/data"}}},

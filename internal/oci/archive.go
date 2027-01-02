@@ -20,7 +20,8 @@ const (
 
 	defaultMaxTotalBytes int64 = 1 << 30 // 1 GiB
 	defaultMaxEntries          = 200000
-	maxStreamOverheadCap int64 = 64 << 20 // 64 MiB，为 tar 头与 EOF 块预留额外字节余量
+	// 256 MiB 足以覆盖 defaultMaxEntries(200000) 条记录的 tar 头、填充块与 EOF 余量（200000 * 1024 ≈ 195 MiB）。
+	maxStreamOverheadCap int64 = 256 << 20
 )
 
 var errArchiveStreamLimitExceeded = errors.New("archive stream exceeds maximum allowed bytes")

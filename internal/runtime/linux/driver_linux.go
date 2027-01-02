@@ -782,6 +782,8 @@ func (d *Driver) removeContainerResources(id string, entry *linuxContainer, cont
 	return errors.Join(errs...)
 }
 
+// prepareOCIStorage 根据存储驱动策略准备容器根文件系统：vfs 模式下直接合并至 <containerDir>/rootfs，
+// overlay 模式下按需物化 whiteout 兼容层并返回 OverlayFS 挂载参数，禁止失败时静默降级。
 func (d *Driver) prepareOCIStorage(containerDir string, img oci.CachedImage) (string, *OverlayMountConfig, error) {
 	if len(img.LayerDirs) == 0 {
 		return "", nil, domain.MarkPermanent(fmt.Errorf("oci image %q contains no layers", img.Ref))
@@ -827,6 +829,7 @@ func (d *Driver) prepareOCIStorage(containerDir string, img oci.CachedImage) (st
 	}, nil
 }
 
+// prepareVolumes 逐条校验并准备命名卷或受控宿主机 bind 挂载，确保目标路径无穿越、无重复且不覆盖受保护系统路径。
 func (d *Driver) prepareVolumes(volumes []domain.VolumeMount, secCfg ProcessSecurityConfig) ([]PreparedMount, error) {
 	if len(volumes) == 0 {
 		return nil, nil

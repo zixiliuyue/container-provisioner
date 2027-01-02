@@ -691,3 +691,64 @@ func TestClientOversizedErrorStatusAndLimitsAndTransport(t *testing.T) {
 		t.Fatalf("expected Authorization stripped on same-host https->http downgrade, got %q", got)
 	}
 }
+
+func TestNewClientForcesDisableCompressionWithoutCAAndRejectsNegativePlatformManifestSize(t *testing.T) {
+	// 1. 即使 TLSCAFile 为空，传入自定义 *http.Transport 也必须克隆并强制 DisableCompression=true，且不污染原对象。
+	origTR := &http.Transport{DisableCompression: false}
+	origClient := &http.Client{Transport: origTR}
+	cli, err := NewClient(ClientConfig{HTTPClient: origClient})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	gotTR, ok := cli.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", cli.httpClient.Transport)
+	}
+	if gotTR == origTR {
+		t.Fatal("expected Transport to be cloned rather than reusing caller pointer")
+	}
+	if !gotTR.DisableCompression {
+		t.Fatal("expected cloned Transport DisableCompression=true even when TLSCAFile is empty")
+	}
+	if origTR.DisableCompression {
+		t.Fatal("caller original Transport must not be mutated")
+	}
+
+	// 2. 多架构 Index 子 manifest 描述符若声明负数 Size，必须以 ErrPermanent 拒绝。
+	indexObj := map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     mediaTypeOCIIndex,
+		"manifests": []map[string]any{
+			{
+				"mediaType": mediaTypeOCIManifest,
+				"digest":    "sha256:" + strings.Repeat("b", 64),
+				"size":      -1,
+				"platform":  map[string]any{"os": "linux", "architecture": runtime.GOARCH},
+			},
+		},
+	}
+	indexBytes, err := json.Marshal(indexObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexDigest := digestOf(indexBytes)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", mediaTypeOCIIndex)
+		w.Header().Set("Docker-Content-Digest", indexDigest)
+		_, _ = w.Write(indexBytes)
+	}))
+	defer ts.Close()
+	parsed, _ := url.Parse(ts.URL)
+	negCli, err := NewClient(ClientConfig{InsecureRegistries: []string{parsed.Host}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := ParseReference(parsed.Host + "/demo/neg:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, err = negCli.FetchManifestAndConfig(context.Background(), ref)
+	if err == nil || !domain.IsPermanent(err) {
+		t.Fatalf("expected permanent error for negative platform manifest size, got %v", err)
+	}
+}

@@ -146,6 +146,10 @@ func ValidateBindSource(rawSrc string, allowedPrefixes []string) (string, error)
 		if !filepath.IsAbs(p) || strings.ContainsRune(p, 0) {
 			return "", domain.MarkPermanent(fmt.Errorf("invalid volume allowed prefix %q", rawPrefix))
 		}
+		// 拦截 "/" 与 "///" 等规整后为根路径的白名单项，防止宿主机根目录被意外放行。
+		if filepath.Clean(p) == "/" {
+			return "", domain.MarkPermanent(fmt.Errorf("volume allowed prefix %q must not be '/'", rawPrefix))
+		}
 		prefixes = append(prefixes, p)
 	}
 	if len(prefixes) == 0 {
@@ -167,15 +171,24 @@ func ValidateBindSource(rawSrc string, allowedPrefixes []string) (string, error)
 		return "", domain.MarkPermanent(errors.New("resolved bind source must not be '/'"))
 	}
 
+	// 先全量解析并校验所有白名单前缀，确保即使列表前部已有合法前缀命中，后续指向 "/" 的符号链接前缀仍会永久拒绝。
+	var resolvedPrefixes []string
 	for _, prefix := range prefixes {
 		resolvedPrefix, err := filepath.EvalSymlinks(filepath.Clean(prefix))
 		if err != nil {
 			continue
 		}
+		// 防止符号链接白名单前缀解析到 "/"（例如 /link-to-root -> /），直接永久失败阻断整宿主机暴露。
+		if resolvedPrefix == "/" {
+			return "", domain.MarkPermanent(fmt.Errorf("resolved volume allowed prefix %q must not be '/'", prefix))
+		}
 		prefixInfo, err := os.Stat(resolvedPrefix)
 		if err != nil || !prefixInfo.IsDir() {
 			continue
 		}
+		resolvedPrefixes = append(resolvedPrefixes, resolvedPrefix)
+	}
+	for _, resolvedPrefix := range resolvedPrefixes {
 		rel, err := filepath.Rel(resolvedPrefix, resolvedSrc)
 		if err != nil {
 			continue

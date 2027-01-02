@@ -38,6 +38,7 @@ func TestValidateBindSourceRejectsSymlinkAndSiblingPrefixBypass(t *testing.T) {
 	regularFile := filepath.Join(allowDir, "file.txt")
 	escapeLink := filepath.Join(allowDir, "link")
 	prefixLink := filepath.Join(base, "allow-sym")
+	rootLink := filepath.Join(base, "root-sym")
 
 	for _, dir := range []string{okDir, siblingDir, outsideDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -53,13 +54,31 @@ func TestValidateBindSourceRejectsSymlinkAndSiblingPrefixBypass(t *testing.T) {
 	if err := os.Symlink(allowDir, prefixLink); err != nil {
 		t.Fatalf("symlink prefix: %v", err)
 	}
+	if err := os.Symlink("/", rootLink); err != nil {
+		t.Fatalf("symlink root prefix: %v", err)
+	}
 
-	// 空 allowedPrefixes 必须拒绝一切 bind 挂载。
+	// 空 allowedPrefixes 以及包含 "/"、"///" 或指向 "/" 符号链接的白名单均必须以 ErrPermanent 拒绝。
 	if _, err := ValidateBindSource(okDir, nil); !domain.IsPermanent(err) {
 		t.Fatalf("empty prefixes err = %v, want ErrPermanent", err)
 	}
 	if _, err := ValidateBindSource(okDir, []string{"  "}); !domain.IsPermanent(err) {
 		t.Fatalf("blank prefixes err = %v, want ErrPermanent", err)
+	}
+	for _, tc := range []struct {
+		name     string
+		prefixes []string
+	}{
+		{name: "root prefix", prefixes: []string{"/"}},
+		{name: "multi slash root prefix", prefixes: []string{"///"}},
+		{name: "symlink to root prefix", prefixes: []string{rootLink}},
+		{name: "symlink to root with valid prefix", prefixes: []string{allowDir, rootLink}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ValidateBindSource(okDir, tc.prefixes); !domain.IsPermanent(err) {
+				t.Fatalf("ValidateBindSource(%q, %v) err = %v, want ErrPermanent", okDir, tc.prefixes, err)
+			}
+		})
 	}
 
 	// 兄弟前缀绕过、不存在路径、普通文件和符号链接逃逸均须以 ErrPermanent 拒绝。
@@ -101,6 +120,44 @@ func TestValidateBindSourceRejectsSymlinkAndSiblingPrefixBypass(t *testing.T) {
 	}
 	if gotViaSymPrefix != wantResolved {
 		t.Fatalf("got %q via symlink prefix, want %q", gotViaSymPrefix, wantResolved)
+	}
+}
+
+func TestParseMountInfoTargetsUnder(t *testing.T) {
+	raw := strings.Join([]string{
+		"100 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw",
+		"101 100 8:2 / /mnt/data rw,relatime - ext4 /dev/sda2 rw",
+		"102 101 8:3 / /mnt/data/sub rw,relatime - ext4 /dev/sda3 rw",
+		"103 102 8:4 / /mnt/data/sub/deep rw,relatime - ext4 /dev/sda4 rw",
+		// 重复挂载点（叠加挂载）应去重。
+		"104 102 8:5 / /mnt/data/sub/deep rw,relatime - ext4 /dev/sda5 rw",
+		// 兄弟前缀不得误命中。
+		"105 100 8:6 / /mnt/data-evil/sub rw,relatime - ext4 /dev/sda6 rw",
+		// 八进制转义：\040 空格、\011 制表符、\012 换行、\134 反斜杠（\134040 应还原为字面 \040 而非空格）。
+		`106 101 0:50 / /mnt/data/dir\040with\011tab\012nl\134back rw - tmpfs tmpfs rw`,
+		`107 101 0:51 / /mnt/data/lit\134040esc rw - tmpfs tmpfs rw`,
+		"malformed short line",
+		"",
+	}, "\n")
+
+	got := parseMountInfoTargetsUnder(raw, "/mnt/data/")
+	want := []string{
+		"/mnt/data/sub/deep",
+		"/mnt/data/dir with\ttab\nnl\\back",
+		"/mnt/data/lit\\040esc",
+		"/mnt/data/sub",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("parseMountInfoTargetsUnder len=%d got=%q want=%q", len(got), got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("parseMountInfoTargetsUnder[%d] = %q, want %q (all=%q)", i, got[i], want[i], got)
+		}
+	}
+
+	if none := parseMountInfoTargetsUnder(raw, "/mnt/nonexistent"); len(none) != 0 {
+		t.Fatalf("expected no child mounts under /mnt/nonexistent, got %q", none)
 	}
 }
 

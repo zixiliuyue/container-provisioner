@@ -1064,6 +1064,10 @@ func (a *Agent) runAsyncPull(pullCtx context.Context, pullCancel context.CancelF
 	defer pullCancel()
 
 	err := imgDrv.EnsureImage(pullCtx, image)
+	if err == nil && pullCtx.Err() == nil && !imgDrv.IsImageReady(image) {
+		// 在锁外复核本地镜像就绪态，防止异常驱动返回 nil 但镜像仍未就绪导致热循环重拉。
+		err = fmt.Errorf("image %q is not ready after EnsureImage completed", image)
+	}
 	now := time.Now()
 
 	a.mu.Lock()

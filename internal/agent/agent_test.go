@@ -4653,9 +4653,11 @@ func TestAgentAsyncImagePullNonBlockingAndWakeup(t *testing.T) {
 		CapAdd:     origCapAdd,
 	}
 	master2.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-sec", Epoch: 1, Spec: secSpec})
-	_, _ = client2.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+	if _, err := client2.DispatchContainer(context.Background(), &apiv1.DispatchReq{
 		Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-sec", Epoch: 1, Spec: secSpec},
-	})
+	}); err != nil {
+		t.Fatalf("DispatchContainer(ctr-sec) failed: %v", err)
+	}
 	// 修改原始调用方切片/指针，确保未污染运行时收到的 spec。
 	origVols[0].Target = "/mutated"
 	origCapDrop[0] = "MUTATED"
@@ -5154,4 +5156,42 @@ func TestAgentStopFailureDuringPullDefersRepull(t *testing.T) {
 			t.Fatalf("old-epoch Stop failure must defer re-pull, got %d EnsureImage calls", got)
 		}
 	})
+}
+
+func TestAgentAsyncPullNotReadyAfterNilEnsureBacksOff(t *testing.T) {
+	master := newFakeMaster(20 * time.Millisecond)
+	drv := newFakeImageDriver(sim.SimConfig{})
+	// 异常驱动：EnsureImage 返回 nil，但 IsImageReady 仍持续返回 false。
+	drv.ensureHook = func(_ context.Context, _ string) error {
+		return nil
+	}
+
+	// 使用 250ms 退避基线配合 20ms 心跳，确保连续多轮心跳均不会热循环重拉。
+	client, cleanup := startAgentWithBufconn(t, master, drv, 250*time.Millisecond, 500*time.Millisecond)
+	defer cleanup()
+
+	spec := baseSpec("repo/ghost:v1", domain.RestartAlways, 0)
+	master.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-ghost", Epoch: 1, Spec: spec})
+	if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+		Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-ghost", Epoch: 1, Spec: spec},
+	}); err != nil {
+		t.Fatalf("DispatchContainer(ctr-ghost) failed: %v", err)
+	}
+
+	waitFor(t, 2*time.Second, "not-ready error reported after EnsureImage returned nil", func() bool {
+		rep, ok := master.latestReport("ctr-ghost")
+		return ok && strings.Contains(rep.Message, "not ready")
+	})
+
+	if master.hasEvent("ctr-ghost", "ImagePulled") {
+		t.Fatal("must not emit ImagePulled when IsImageReady remains false")
+	}
+	if got := drv.StartCount("ctr-ghost"); got != 0 {
+		t.Fatalf("container must not start when image is not ready, got StartCount=%d", got)
+	}
+	// 在 250ms 退避窗口内的多个 20ms 心跳周期中不得重复调用 EnsureImage。
+	time.Sleep(120 * time.Millisecond)
+	if got := drv.ensureCallCount("repo/ghost:v1"); got != 1 {
+		t.Fatalf("expected backoff to prevent hot-loop EnsureImage calls, got %d", got)
+	}
 }

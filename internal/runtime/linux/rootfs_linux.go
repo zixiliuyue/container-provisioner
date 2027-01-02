@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -242,9 +243,19 @@ func PivotRootAndMount(rootfsDir string, diskMB int64, mounts []PreparedMount, o
 			return fmt.Errorf("bind mount %s -> %s: %w", m.Source, target, err)
 		}
 		if m.ReadOnly {
-			// Linux bind 挂载的只读属性必须在绑定后通过二次 remount 生效。
-			if err := syscall.Mount("", target, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_REC, ""); err != nil {
+			// Linux mount(2) 对 MS_BIND|MS_REMOUNT|MS_RDONLY 会忽略 MS_REC，导致递归 bind 带进来的嵌套子挂载仍保持可写；
+			// 因此先对目标本身非递归 remount，再读取 /proc/self/mountinfo 按最深子挂载优先逐一 remount 为只读。
+			if err := syscall.Mount("", target, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, ""); err != nil {
 				return fmt.Errorf("remount %s read-only: %w", target, err)
+			}
+			mountInfoRaw, err := os.ReadFile("/proc/self/mountinfo")
+			if err != nil {
+				return fmt.Errorf("read /proc/self/mountinfo for read-only remount %s: %w", target, err)
+			}
+			for _, subTarget := range parseMountInfoTargetsUnder(string(mountInfoRaw), target) {
+				if err := syscall.Mount("", subTarget, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, ""); err != nil {
+					return fmt.Errorf("remount submount %s read-only: %w", subTarget, err)
+				}
 			}
 		}
 	}
@@ -273,6 +284,73 @@ func PivotRootAndMount(rootfsDir string, diskMB int64, mounts []PreparedMount, o
 		}
 	}
 	return nil
+}
+
+// parseMountInfoTargetsUnder 解析 /proc/self/mountinfo 文本，提取位于 target 之下的全部去重子挂载点，
+// 并按路径深度由深到浅排序，用于补齐 Linux MS_BIND|MS_REMOUNT|MS_RDONLY 忽略 MS_REC 的内核行为缺口。
+func parseMountInfoTargetsUnder(mountinfoRaw, target string) []string {
+	targetClean := filepath.Clean(target)
+	prefix := targetClean + "/"
+	if targetClean == "/" {
+		prefix = "/"
+	}
+	seen := make(map[string]struct{})
+	var subs []string
+	for _, line := range strings.Split(mountinfoRaw, "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, " ")
+		if len(fields) < 5 {
+			continue
+		}
+		mp := filepath.Clean(unescapeMountInfoField(fields[4]))
+		if mp == targetClean || !strings.HasPrefix(mp, prefix) {
+			continue
+		}
+		if _, dup := seen[mp]; dup {
+			continue
+		}
+		seen[mp] = struct{}{}
+		subs = append(subs, mp)
+	}
+	sort.Slice(subs, func(i, j int) bool {
+		di := strings.Count(subs[i], "/")
+		dj := strings.Count(subs[j], "/")
+		if di != dj {
+			return di > dj
+		}
+		if len(subs[i]) != len(subs[j]) {
+			return len(subs[i]) > len(subs[j])
+		}
+		return subs[i] < subs[j]
+	})
+	return subs
+}
+
+// unescapeMountInfoField 按单遍扫描还原 mountinfo 中的八进制转义（如 \040 空格、\011 制表符、\012 换行、\134 反斜杠），
+// 避免多轮替换把字面 \134040 错误二次展开为空格。
+func unescapeMountInfoField(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) &&
+			isOctalDigit(s[i+1]) && isOctalDigit(s[i+2]) && isOctalDigit(s[i+3]) {
+			val := ((s[i+1] - '0') << 6) | ((s[i+2] - '0') << 3) | (s[i+3] - '0')
+			b.WriteByte(val)
+			i += 3
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isOctalDigit(c byte) bool {
+	return c >= '0' && c <= '7'
 }
 
 // CleanupRootfs 按叶子优先顺序尽力卸载残留挂载点后删除 <containerDir>/rootfs 与 <containerDir>/overlay；
