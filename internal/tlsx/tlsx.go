@@ -1,0 +1,619 @@
+// Package tlsx 提供全链路 mTLS 凭据构建、证书角色/NodeID 绑定鉴权拦截器及可复用的测试 PKI 生成工具。
+package tlsx
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+)
+
+// 角色 OU 常量：用于在 X.509 证书 OrganizationalUnit 字段中声明主体最小权限身份。
+const (
+	RoleMaster = "master"
+	RoleAgent  = "agent"
+	RoleCLI    = "cli"
+
+	// roleAdmin 不属于受信默认角色，除非同时持有 master 或 cli OU，否则鉴权拦截器显式拒绝。
+	roleAdmin = "admin"
+)
+
+// Config 定义 gRPC/HTTP 服务端与客户端共用的 TLS/mTLS 文件与策略配置。
+type Config struct {
+	CAFile            string
+	CertFile          string
+	KeyFile           string
+	ServerName        string
+	RequireClientCert bool
+	AllowedClientOUs  []string
+}
+
+// Enabled 判断配置是否显式启用了任一 TLS/mTLS 项。
+// 将 ServerName 和 AllowedClientOUs 一并纳入判断，确保半配置不会静默退化为明文传输。
+func (c Config) Enabled() bool {
+	return strings.TrimSpace(c.CAFile) != "" ||
+		strings.TrimSpace(c.CertFile) != "" ||
+		strings.TrimSpace(c.KeyFile) != "" ||
+		strings.TrimSpace(c.ServerName) != "" ||
+		c.RequireClientCert ||
+		len(c.AllowedClientOUs) > 0
+}
+
+// Validate 对 TLS/mTLS 配置执行 fail-closed 校验：
+// 空配置允许明文模式；一旦配置任意字段，则校验成对性、CA 必填约束、OU 非空与 PEM 可解析性。
+func (c Config) Validate() error {
+	if !c.Enabled() {
+		return nil
+	}
+	certFile := strings.TrimSpace(c.CertFile)
+	keyFile := strings.TrimSpace(c.KeyFile)
+	caFile := strings.TrimSpace(c.CAFile)
+
+	// 证书与私钥必须同时提供，防止半配置启动后运行期握手失败或误以为已启用 TLS。
+	if (certFile == "") != (keyFile == "") {
+		return errors.New("tlsx: cert_file 与 key_file 必须同时配置")
+	}
+	if c.RequireClientCert && caFile == "" {
+		return errors.New("tlsx: 启用 RequireClientCert 时必须配置 ca_file")
+	}
+	if _, err := normalizeOUs(c.AllowedClientOUs); err != nil {
+		return err
+	}
+	if caFile != "" {
+		if _, err := loadCertPool(caFile); err != nil {
+			return err
+		}
+	}
+	if certFile != "" {
+		if _, err := tls.LoadX509KeyPair(certFile, keyFile); err != nil {
+			return fmt.Errorf("tlsx: 加载证书私钥失败: %w", err)
+		}
+	}
+	return nil
+}
+
+// NewServerTLSConfig 构建服务端 *tls.Config（最低 TLS 1.2）。
+// 全空配置返回 (nil, nil) 以显式放行明文模式；启用时强制校验服务端证书私钥及可选客户端 mTLS/OU 白名单。
+func NewServerTLSConfig(cfg Config) (*tls.Config, error) {
+	if !cfg.Enabled() {
+		return nil, nil
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	certFile := strings.TrimSpace(cfg.CertFile)
+	keyFile := strings.TrimSpace(cfg.KeyFile)
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("tlsx: 服务端启用 TLS 时必须同时配置 cert_file 与 key_file")
+	}
+	allowedOUs, err := normalizeOUs(cfg.AllowedClientOUs)
+	if err != nil {
+		return nil, err
+	}
+	// 防止调用方误以为仅设置 AllowedClientOUs 就会生效而实际未要求客户端证书。
+	if len(allowedOUs) > 0 && !cfg.RequireClientCert {
+		return nil, errors.New("tlsx: 配置 AllowedClientOUs 时必须启用 RequireClientCert")
+	}
+
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("tlsx: 加载服务端证书私钥失败: %w", err)
+	}
+	tlsCfg := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
+	if cfg.RequireClientCert {
+		pool, err := loadCertPool(strings.TrimSpace(cfg.CAFile))
+		if err != nil {
+			return nil, err
+		}
+		tlsCfg.ClientCAs = pool
+		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+		if len(allowedOUs) > 0 {
+			// 使用 VerifyConnection 而非仅依赖首次握手的回调，确保会话恢复场景同样校验客户端 OU。
+			tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+				if len(cs.VerifiedChains) == 0 || len(cs.VerifiedChains[0]) == 0 {
+					return errors.New("tlsx: 缺少经 CA 验证的客户端证书链")
+				}
+				if !CertHasAnyOU(cs.VerifiedChains[0][0], allowedOUs...) {
+					return errors.New("tlsx: 客户端证书 OU 不在允许列表中")
+				}
+				return nil
+			}
+		}
+	}
+	return tlsCfg, nil
+}
+
+// NewClientTLSConfig 构建客户端 *tls.Config（最低 TLS 1.2）。
+// 全空配置返回 (nil, nil)；ServerName 优先取 cfg.ServerName，否则从 targetAddr 提取主机或 IP 以校验 SAN。
+func NewClientTLSConfig(cfg Config, targetAddr string) (*tls.Config, error) {
+	if !cfg.Enabled() {
+		return nil, nil
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	if caFile := strings.TrimSpace(cfg.CAFile); caFile != "" {
+		pool, err := loadCertPool(caFile)
+		if err != nil {
+			return nil, err
+		}
+		tlsCfg.RootCAs = pool
+	}
+	if certFile := strings.TrimSpace(cfg.CertFile); certFile != "" {
+		cert, err := tls.LoadX509KeyPair(certFile, strings.TrimSpace(cfg.KeyFile))
+		if err != nil {
+			return nil, fmt.Errorf("tlsx: 加载客户端证书私钥失败: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+	serverName := strings.TrimSpace(cfg.ServerName)
+	if serverName == "" {
+		serverName = resolveServerName(targetAddr)
+	}
+	tlsCfg.ServerName = serverName
+	return tlsCfg, nil
+}
+
+// NewHTTPServerTLSConfig 构建 HTTPS 服务端 *tls.Config；传入 clientCAFile 时启用强制 mTLS 与可选 OU 白名单。
+// 调用此函数代表明确要求 HTTPS，因此缺少服务端证书私钥或未配 clientCA 却传 allowedOUs 均 fail-closed 报错。
+func NewHTTPServerTLSConfig(certFile, keyFile, clientCAFile string, allowedOUs ...string) (*tls.Config, error) {
+	certFile = strings.TrimSpace(certFile)
+	keyFile = strings.TrimSpace(keyFile)
+	clientCAFile = strings.TrimSpace(clientCAFile)
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("tlsx: HTTPS 服务端必须同时配置 cert_file 与 key_file")
+	}
+	if len(allowedOUs) > 0 && clientCAFile == "" {
+		return nil, errors.New("tlsx: 指定 allowedOUs 时必须配置 clientCAFile")
+	}
+	return NewServerTLSConfig(Config{
+		CAFile:            clientCAFile,
+		CertFile:          certFile,
+		KeyFile:           keyFile,
+		RequireClientCert: clientCAFile != "",
+		AllowedClientOUs:  allowedOUs,
+	})
+}
+
+// NewGRPCServerOption 构建 gRPC 服务端 TLS 凭据选项；未启用 TLS 时返回 (nil, nil)。
+func NewGRPCServerOption(cfg Config) (grpc.ServerOption, error) {
+	tlsCfg, err := NewServerTLSConfig(cfg)
+	if err != nil || tlsCfg == nil {
+		return nil, err
+	}
+	return grpc.Creds(credentials.NewTLS(tlsCfg)), nil
+}
+
+// NewGRPCDialOption 构建 gRPC 客户端 TLS 拨号选项；未启用 TLS 时返回 (nil, nil)。
+func NewGRPCDialOption(cfg Config, targetAddr string) (grpc.DialOption, error) {
+	tlsCfg, err := NewClientTLSConfig(cfg, targetAddr)
+	if err != nil || tlsCfg == nil {
+		return nil, err
+	}
+	return grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)), nil
+}
+
+// MethodAuthRule 定义按 gRPC FullMethod 前缀匹配的角色与节点身份绑定规则。
+// AllowedOUs 为空时仅校验客户端证书有效且不含未授权的 admin OU；
+// VerifyNodeID 返回 (nodeID, true) 且对端不具备 master OU 时，强制校验 nodeID 与证书身份一致。
+type MethodAuthRule struct {
+	Prefix       string
+	AllowedOUs   []string
+	VerifyNodeID func(ctx context.Context, req any) (string, bool)
+}
+
+// NewAuthInterceptors 返回覆盖 Unary 与 Stream 的 gRPC mTLS 鉴权拦截器。
+// 规则切片在构造时做防御性拷贝，避免外部后续修改削弱安全策略。
+// 注意：未命中任何 Prefix 规则的方法会被放行，需默认拒绝的调用方应在末尾追加 Prefix: "/" 的规则。
+func NewAuthInterceptors(rules []MethodAuthRule) (grpc.UnaryServerInterceptor, grpc.StreamServerInterceptor) {
+	copied := make([]MethodAuthRule, len(rules))
+	for i, r := range rules {
+		copied[i] = MethodAuthRule{
+			Prefix:       r.Prefix,
+			AllowedOUs:   append([]string(nil), r.AllowedOUs...),
+			VerifyNodeID: r.VerifyNodeID,
+		}
+	}
+
+	unary := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		rule, ok := matchRule(copied, info.FullMethod)
+		if !ok {
+			return handler(ctx, req)
+		}
+		cert, isTLS, err := peerCertForAuth(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if isTLS {
+			if err := authorizeCert(cert, rule); err != nil {
+				return nil, err
+			}
+			if err := authorizeNodeID(ctx, cert, rule, req); err != nil {
+				return nil, err
+			}
+		}
+		return handler(ctx, req)
+	}
+
+	stream := func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		rule, ok := matchRule(copied, info.FullMethod)
+		if !ok {
+			return handler(srv, ss)
+		}
+		cert, isTLS, err := peerCertForAuth(ss.Context())
+		if err != nil {
+			return err
+		}
+		if isTLS {
+			if err := authorizeCert(cert, rule); err != nil {
+				return err
+			}
+			// 对 Stream RPC 包装 RecvMsg，防止流式 AgentControlService 调用绕过 NodeID 绑定校验。
+			if rule.VerifyNodeID != nil && !CertHasAnyOU(cert, RoleMaster) {
+				ss = &authServerStream{
+					ServerStream: ss,
+					cert:         cert,
+					rule:         rule,
+				}
+			}
+		}
+		return handler(srv, ss)
+	}
+
+	return unary, stream
+}
+
+type authServerStream struct {
+	grpc.ServerStream
+	cert *x509.Certificate
+	rule MethodAuthRule
+}
+
+func (s *authServerStream) RecvMsg(m any) error {
+	if err := s.ServerStream.RecvMsg(m); err != nil {
+		return err
+	}
+	return authorizeNodeID(s.Context(), s.cert, s.rule, m)
+}
+
+func matchRule(rules []MethodAuthRule, fullMethod string) (MethodAuthRule, bool) {
+	for _, r := range rules {
+		if strings.HasPrefix(fullMethod, r.Prefix) {
+			return r, true
+		}
+	}
+	return MethodAuthRule{}, false
+}
+
+// peerCertForAuth 区分明文传输与 TLS 传输的安全边界：
+// 仅当 peer 不存在 credentials.TLSInfo 且 AuthInfo 为空或 insecure 时视为未启用 mTLS 而跳过检查；
+// 一旦存在 TLSInfo（包括单向 TLS 服务端），必须携带非空的 VerifiedChains，否则 fail-closed 返回 Unauthenticated。
+func peerCertForAuth(ctx context.Context) (*x509.Certificate, bool, error) {
+	p, ok := peer.FromContext(ctx)
+	if !ok || p == nil || p.AuthInfo == nil {
+		return nil, false, nil
+	}
+	tlsInfo, isTLS := p.AuthInfo.(credentials.TLSInfo)
+	if !isTLS {
+		if p.AuthInfo.AuthType() == "insecure" {
+			return nil, false, nil
+		}
+		return nil, true, status.Error(codes.Unauthenticated, "无法识别的传输层认证信息")
+	}
+	if len(tlsInfo.State.VerifiedChains) == 0 || len(tlsInfo.State.VerifiedChains[0]) == 0 {
+		return nil, true, status.Error(codes.Unauthenticated, "客户端未提供经 CA 校验的 TLS 证书")
+	}
+	return tlsInfo.State.VerifiedChains[0][0], true, nil
+}
+
+func authorizeCert(cert *x509.Certificate, rule MethodAuthRule) error {
+	// 安全边界：显式拒绝仅含 admin OU（缺少 master/cli）的证书，防止非预期或误签证书被隐式信任。
+	if CertHasAnyOU(cert, roleAdmin) && !CertHasAnyOU(cert, RoleMaster, RoleCLI) {
+		return status.Error(codes.PermissionDenied, "admin OU 证书必须同时具备 master 或 cli 角色")
+	}
+	if len(rule.AllowedOUs) > 0 && !CertHasAnyOU(cert, rule.AllowedOUs...) {
+		return status.Errorf(codes.PermissionDenied, "证书角色无权访问 %s", rule.Prefix)
+	}
+	return nil
+}
+
+func authorizeNodeID(ctx context.Context, cert *x509.Certificate, rule MethodAuthRule, req any) error {
+	if rule.VerifyNodeID == nil || CertHasAnyOU(cert, RoleMaster) {
+		return nil
+	}
+	nodeID, hasNodeID := rule.VerifyNodeID(ctx, req)
+	if !hasNodeID {
+		return nil
+	}
+	// 请求声明包含 NodeID 时，必须与对端叶子证书 CN/SAN 精确匹配，避免被攻陷节点冒充其他节点。
+	if !CertMatchesIdentity(cert, nodeID) {
+		return status.Errorf(codes.PermissionDenied, "证书身份与目标节点 %q 不匹配", nodeID)
+	}
+	return nil
+}
+
+// PeerCert 从 gRPC context 中提取经 CA 验证的对端叶子证书。
+// 严禁回退读取未校验的 PeerCertificates，避免信任伪造或过期证书链。
+func PeerCert(ctx context.Context) (*x509.Certificate, error) {
+	p, ok := peer.FromContext(ctx)
+	if !ok || p == nil || p.AuthInfo == nil {
+		return nil, errors.New("tlsx: context 中缺少 peer TLS 信息")
+	}
+	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok {
+		return nil, errors.New("tlsx: 当前连接未使用 TLS 传输")
+	}
+	if len(tlsInfo.State.VerifiedChains) == 0 || len(tlsInfo.State.VerifiedChains[0]) == 0 {
+		return nil, errors.New("tlsx: 对端证书未通过 CA 链校验")
+	}
+	return tlsInfo.State.VerifiedChains[0][0], nil
+}
+
+// CertHasAnyOU 判断证书 Subject.OrganizationalUnit 是否命中 allowed 中的任一角色。
+func CertHasAnyOU(cert *x509.Certificate, allowed ...string) bool {
+	if cert == nil || len(allowed) == 0 {
+		return false
+	}
+	for _, ou := range cert.Subject.OrganizationalUnit {
+		for _, want := range allowed {
+			if ou == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CertMatchesIdentity 判断证书是否精确匹配指定身份（CN 严格区分大小写，DNS SAN 大小写不敏感，IP SAN 按值比较）。
+func CertMatchesIdentity(cert *x509.Certificate, identity string) bool {
+	if cert == nil {
+		return false
+	}
+	id := strings.TrimSpace(identity)
+	if id == "" {
+		return false
+	}
+	if cert.Subject.CommonName == id {
+		return true
+	}
+	for _, dns := range cert.DNSNames {
+		if strings.EqualFold(dns, id) {
+			return true
+		}
+	}
+	if ip := net.ParseIP(id); ip != nil {
+		for _, certIP := range cert.IPAddresses {
+			if ip.Equal(certIP) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CertKeyPair 保存一对落盘的 PEM 证书与私钥文件路径。
+type CertKeyPair struct {
+	CertPath string
+	KeyPath  string
+}
+
+// TestPKI 持有由 GenerateTestPKI 生成的自签 CA 与各角色证书路径，供跨包集成测试直接复用。
+type TestPKI struct {
+	CACertPath  string
+	MasterCerts map[string]CertKeyPair
+	AgentCerts  map[string]CertKeyPair
+	CLICert     CertKeyPair
+
+	caCert *x509.Certificate
+	caKey  *ecdsa.PrivateKey
+}
+
+// GenerateTestPKI 在 t.TempDir() 中生成真实的 ECDSA P-256 自签 CA 与 master/agent/cli 叶子证书。
+// 叶子证书均默认包含 127.0.0.1、localhost 及自定义 hosts SAN，并同时启用 ServerAuth/ClientAuth 扩展用途。
+func GenerateTestPKI(t testing.TB, masterIDs, agentIDs []string, hosts []string) *TestPKI {
+	t.Helper()
+	dir := t.TempDir()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("tlsx: 生成测试 CA 私钥失败: %v", err)
+	}
+	caSerial, err := randSerial()
+	if err != nil {
+		t.Fatalf("tlsx: 生成测试 CA 序列号失败: %v", err)
+	}
+	now := time.Now()
+	caTmpl := &x509.Certificate{
+		SerialNumber: caSerial,
+		Subject: pkix.Name{
+			CommonName:   "provisioner-test-ca",
+			Organization: []string{"container-provisioner-test"},
+		},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("tlsx: 签发测试 CA 证书失败: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("tlsx: 解析测试 CA 证书失败: %v", err)
+	}
+	caCertPath := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(caCertPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o644); err != nil {
+		t.Fatalf("tlsx: 写入测试 CA 证书失败: %v", err)
+	}
+
+	issueLeaf := func(id, role string, extraHosts []string) CertKeyPair {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("tlsx: 生成 %s(%s) 私钥失败: %v", role, id, err)
+		}
+		serial, err := randSerial()
+		if err != nil {
+			t.Fatalf("tlsx: 生成 %s(%s) 序列号失败: %v", role, id, err)
+		}
+		dnsNames, ips := collectSANs(id, extraHosts)
+		tmpl := &x509.Certificate{
+			SerialNumber: serial,
+			Subject: pkix.Name{
+				CommonName:         id,
+				OrganizationalUnit: []string{role},
+			},
+			NotBefore:   now.Add(-time.Hour),
+			NotAfter:    now.Add(24 * time.Hour),
+			KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+			DNSNames:    dnsNames,
+			IPAddresses: ips,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatalf("tlsx: 签发 %s(%s) 证书失败: %v", role, id, err)
+		}
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatalf("tlsx: 序列化 %s(%s) 私钥失败: %v", role, id, err)
+		}
+		// 用 role 前缀隔离文件名，防止 masterIDs 与 agentIDs 同名时相互覆盖。
+		base := role + "-" + sanitizeFilename(id)
+		certPath := filepath.Join(dir, base+".crt")
+		keyPath := filepath.Join(dir, base+".key")
+		if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+			t.Fatalf("tlsx: 写入 %s(%s) 证书失败: %v", role, id, err)
+		}
+		if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+			t.Fatalf("tlsx: 写入 %s(%s) 私钥失败: %v", role, id, err)
+		}
+		return CertKeyPair{CertPath: certPath, KeyPath: keyPath}
+	}
+
+	pki := &TestPKI{
+		CACertPath:  caCertPath,
+		MasterCerts: make(map[string]CertKeyPair, len(masterIDs)),
+		AgentCerts:  make(map[string]CertKeyPair, len(agentIDs)),
+		caCert:      caCert,
+		caKey:       caKey,
+	}
+	for _, id := range masterIDs {
+		pki.MasterCerts[id] = issueLeaf(id, RoleMaster, hosts)
+	}
+	for _, id := range agentIDs {
+		pki.AgentCerts[id] = issueLeaf(id, RoleAgent, hosts)
+	}
+	pki.CLICert = issueLeaf("cli", RoleCLI, nil)
+	return pki
+}
+
+func loadCertPool(caFile string) (*x509.CertPool, error) {
+	data, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("tlsx: 读取 CA 文件失败: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(data) {
+		return nil, fmt.Errorf("tlsx: CA 文件 %s 不包含有效 PEM 证书", caFile)
+	}
+	return pool, nil
+}
+
+func normalizeOUs(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, ou := range raw {
+		trimmed := strings.TrimSpace(ou)
+		if trimmed == "" {
+			return nil, errors.New("tlsx: AllowedClientOUs 不能包含空字符串")
+		}
+		out = append(out, trimmed)
+	}
+	return out, nil
+}
+
+func resolveServerName(targetAddr string) string {
+	addr := strings.TrimSpace(targetAddr)
+	if addr == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(addr, "[]")
+}
+
+func randSerial() (*big.Int, error) {
+	limit := new(big.Int).Lsh(big.NewInt(1), 128)
+	return rand.Int(rand.Reader, limit)
+}
+
+func collectSANs(id string, extraHosts []string) ([]string, []net.IP) {
+	dnsSeen := make(map[string]struct{})
+	ipSeen := make(map[string]struct{})
+	var dnsNames []string
+	var ips []net.IP
+
+	addHost := func(h string) {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			return
+		}
+		if ip := net.ParseIP(h); ip != nil {
+			key := ip.String()
+			if _, ok := ipSeen[key]; !ok {
+				ipSeen[key] = struct{}{}
+				ips = append(ips, ip)
+			}
+			return
+		}
+		lower := strings.ToLower(h)
+		if _, ok := dnsSeen[lower]; !ok {
+			dnsSeen[lower] = struct{}{}
+			dnsNames = append(dnsNames, h)
+		}
+	}
+
+	addHost("127.0.0.1")
+	addHost("localhost")
+	addHost(id)
+	for _, h := range extraHosts {
+		addHost(h)
+	}
+	return dnsNames, ips
+}
+
+func sanitizeFilename(id string) string {
+	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_")
+	return r.Replace(strings.TrimSpace(id))
+}
