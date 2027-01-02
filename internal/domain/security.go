@@ -123,6 +123,7 @@ type SecuritySpec struct {
 	CapDrop        []string `json:"cap_drop,omitempty"`
 	CapAdd         []string `json:"cap_add,omitempty"`
 	SeccompProfile string   `json:"seccomp_profile,omitempty"`
+	ReadOnlyRootfs bool     `json:"read_only_rootfs,omitempty"`
 }
 
 // Normalized 返回深拷贝指针与切片并规整字段大小写/空白后的 SecuritySpec 副本，避免污染调用方对象。
@@ -159,6 +160,9 @@ func (s SecuritySpec) HasOverrides() bool {
 	}
 	profile := strings.ToLower(strings.TrimSpace(s.SeccompProfile))
 	if profile != "" && profile != SeccompDefault {
+		return true
+	}
+	if s.ReadOnlyRootfs {
 		return true
 	}
 	return len(s.CapDrop) > 0 || len(s.CapAdd) > 0

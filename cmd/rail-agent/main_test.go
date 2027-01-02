@@ -8,12 +8,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 )
 
 func TestBuildDriverLinux(t *testing.T) {
 	stateDir := t.TempDir()
-	drv, resolvedDir, err := buildDriver("linux", "node-linux", stateDir, 20000, 20100)
+	drv, resolvedDir, err := buildDriver(agentFlags{
+		DriverName: "linux",
+		NodeID:     "node-linux",
+		StateDir:   stateDir,
+		PortStart:  20000,
+		PortEnd:    20100,
+	})
 	if err != nil {
 		t.Fatalf("buildDriver(linux) failed: %v", err)
 	}
@@ -29,7 +36,12 @@ func TestBuildDriverLinux(t *testing.T) {
 
 	wantDefault := fmt.Sprintf("/tmp/rail-agent-%s", "node-default-test")
 	t.Cleanup(func() { _ = os.RemoveAll(wantDefault) })
-	drvDefault, defaultDir, err := buildDriver("linux", "node-default-test", "", 20000, 20100)
+	drvDefault, defaultDir, err := buildDriver(agentFlags{
+		DriverName: "linux",
+		NodeID:     "node-default-test",
+		PortStart:  20000,
+		PortEnd:    20100,
+	})
 	if err != nil {
 		t.Fatalf("buildDriver(linux, empty stateDir) failed: %v", err)
 	}
@@ -40,9 +52,154 @@ func TestBuildDriverLinux(t *testing.T) {
 		t.Fatalf("defaultDir = %q, want %q", defaultDir, wantDefault)
 	}
 
-	_, _, err = buildDriver("unknown", "n1", stateDir, 20000, 20100)
+	_, _, err = buildDriver(agentFlags{
+		DriverName: "unknown",
+		NodeID:     "n1",
+		StateDir:   stateDir,
+		PortStart:  20000,
+		PortEnd:    20100,
+	})
 	if err == nil || !strings.Contains(err.Error(), "linux") {
 		t.Fatalf("expected invalid driver error mentioning linux, got %v", err)
+	}
+}
+
+func TestParseAndBuildDriverOCIAndStorageFlags(t *testing.T) {
+	pki := tlsx.GenerateTestPKI(t, []string{"m1"}, []string{"node-1"}, []string{"127.0.0.1"})
+	tmpDir := t.TempDir()
+	authFile := filepath.Join(tmpDir, "auth.json")
+	if err := os.WriteFile(authFile, []byte(`{"auths":{"registry.local:5000":{"username":"u","password":"p"}}}`), 0o600); err != nil {
+		t.Fatalf("write auth.json: %v", err)
+	}
+	allowA := filepath.Join(tmpDir, "allow-a")
+	allowB := filepath.Join(tmpDir, "allow-b")
+
+	// 默认参数必须保持 auto 与空列表，以兼容现有 proc/sim 启动路径。
+	defCfg, err := parseAgentFlags([]string{"-node-id", "node-def"})
+	if err != nil {
+		t.Fatalf("parseAgentFlags defaults failed: %v", err)
+	}
+	if defCfg.StorageDriver != "auto" {
+		t.Fatalf("default StorageDriver = %q, want auto", defCfg.StorageDriver)
+	}
+	if len(defCfg.VolumeAllowedPrefixes) != 0 || len(defCfg.OCIInsecureRegistries) != 0 ||
+		defCfg.OCITLSCAFile != "" || defCfg.OCIAuthFile != "" {
+		t.Fatalf("expected empty default volume/OCI flags, got %+v", defCfg)
+	}
+
+	// proc 与 sim 驱动使用默认空 volume prefixes 仍应正常构造。
+	for _, drvName := range []string{"proc", "sim"} {
+		cfg := defCfg
+		cfg.DriverName = drvName
+		cfg.StateDir = filepath.Join(tmpDir, "state-"+drvName)
+		drv, _, err := buildDriver(cfg)
+		if err != nil {
+			t.Fatalf("buildDriver(%s) with default flags failed: %v", drvName, err)
+		}
+		if drv.Name() != drvName {
+			t.Fatalf("drv.Name() = %q, want %s", drv.Name(), drvName)
+		}
+	}
+
+	// 显式传入全部 5 个新参数时应精确解析并完整映射到 linux.Config。
+	fullCfg, err := parseAgentFlags([]string{
+		"-node-id", "node-oci",
+		"-driver", "linux",
+		"-storage-driver", " VFS ",
+		"-volume-allowed-prefixes", fmt.Sprintf(" %s , , %s ", allowA, allowB),
+		"-oci-insecure-registries", " localhost:5000 , registry.internal ",
+		"-oci-tls-ca", pki.CACertPath,
+		"-oci-auth-file", authFile,
+	})
+	if err != nil {
+		t.Fatalf("parseAgentFlags full OCI/storage flags failed: %v", err)
+	}
+	if fullCfg.StorageDriver != "vfs" {
+		t.Fatalf("StorageDriver = %q, want vfs", fullCfg.StorageDriver)
+	}
+	wantPrefixes := []string{allowA, allowB}
+	if !reflect.DeepEqual(fullCfg.VolumeAllowedPrefixes, wantPrefixes) {
+		t.Fatalf("VolumeAllowedPrefixes = %v, want %v", fullCfg.VolumeAllowedPrefixes, wantPrefixes)
+	}
+	wantInsecure := []string{"localhost:5000", "registry.internal"}
+	if !reflect.DeepEqual(fullCfg.OCIInsecureRegistries, wantInsecure) {
+		t.Fatalf("OCIInsecureRegistries = %v, want %v", fullCfg.OCIInsecureRegistries, wantInsecure)
+	}
+	if fullCfg.OCITLSCAFile != pki.CACertPath || fullCfg.OCIAuthFile != authFile {
+		t.Fatalf("unexpected OCI file flags: ca=%q auth=%q", fullCfg.OCITLSCAFile, fullCfg.OCIAuthFile)
+	}
+
+	stateDir := filepath.Join(tmpDir, "linux-state")
+	alloc := runtime.NewPortAllocator(20000, 20010, false)
+	linuxCfg := buildLinuxConfig(fullCfg, stateDir, alloc)
+	if linuxCfg.StateDir != stateDir || linuxCfg.PortAllocator != alloc ||
+		linuxCfg.StorageDriver != "vfs" ||
+		!reflect.DeepEqual(linuxCfg.VolumeAllowedPrefixes, wantPrefixes) ||
+		!reflect.DeepEqual(linuxCfg.OCIInsecureRegistries, wantInsecure) ||
+		linuxCfg.OCITLSCAFile != pki.CACertPath ||
+		linuxCfg.OCIAuthFile != authFile {
+		t.Fatalf("unexpected linux.Config: %+v", linuxCfg)
+	}
+
+	fullCfg.StateDir = stateDir
+	if drv, _, err := buildDriver(fullCfg); err != nil || drv.Name() != "linux" {
+		t.Fatalf("buildDriver(linux) with valid OCI/storage flags failed: drv=%v err=%v", drv, err)
+	}
+
+	// 验证 buildDriver 确实将 StorageDriver/OCITLSCAFile/OCIAuthFile 透传至 linux.NewDriver。
+	for _, tc := range []struct {
+		name string
+		cfg  agentFlags
+	}{
+		{"invalid_storage_in_buildDriver", agentFlags{DriverName: "linux", NodeID: "n1", StateDir: stateDir, PortStart: 20000, PortEnd: 20010, StorageDriver: "zfs"}},
+		{"missing_ca_in_buildDriver", agentFlags{DriverName: "linux", NodeID: "n1", StateDir: stateDir, PortStart: 20000, PortEnd: 20010, OCITLSCAFile: filepath.Join(tmpDir, "missing.pem")}},
+		{"missing_auth_in_buildDriver", agentFlags{DriverName: "linux", NodeID: "n1", StateDir: stateDir, PortStart: 20000, PortEnd: 20010, OCIAuthFile: filepath.Join(tmpDir, "missing-auth.json")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := buildDriver(tc.cfg); err == nil {
+				t.Fatalf("expected buildDriver error for %s", tc.name)
+			}
+		})
+	}
+
+	// Fail-Closed 启动校验：拒绝非法存储驱动、相对挂载前缀、无效 CA 与损坏 auth.json，且不得泄露凭据原文。
+	badCA := filepath.Join(tmpDir, "bad-oci-ca.pem")
+	if err := os.WriteFile(badCA, []byte("not-a-valid-pem"), 0o600); err != nil {
+		t.Fatalf("write bad-oci-ca.pem: %v", err)
+	}
+	const dummySecret = "SUPER_SECRET_TOKEN_SHOULD_NOT_LEAK"
+	badAuthJSON := filepath.Join(tmpDir, "bad-auth.json")
+	if err := os.WriteFile(badAuthJSON, []byte(`{"auths":{"reg":{"password":"`+dummySecret+`"`), 0o600); err != nil {
+		t.Fatalf("write bad-auth.json: %v", err)
+	}
+	badAuthBase64 := filepath.Join(tmpDir, "bad-b64-auth.json")
+	if err := os.WriteFile(badAuthBase64, []byte(`{"auths":{"reg":{"auth":"!!!`+dummySecret+`!!!"}}}`), 0o600); err != nil {
+		t.Fatalf("write bad-b64-auth.json: %v", err)
+	}
+
+	failCases := []struct {
+		name      string
+		args      []string
+		noContain string
+	}{
+		{"invalid_storage_driver", []string{"-node-id", "n1", "-storage-driver", "zfs"}, ""},
+		{"relative_volume_prefix", []string{"-node-id", "n1", "-volume-allowed-prefixes", "relative/dir"}, ""},
+		{"missing_oci_tls_ca", []string{"-node-id", "n1", "-oci-tls-ca", filepath.Join(tmpDir, "missing-ca.pem")}, ""},
+		{"invalid_oci_tls_ca_pem", []string{"-node-id", "n1", "-oci-tls-ca", badCA}, ""},
+		{"missing_oci_auth_file", []string{"-node-id", "n1", "-oci-auth-file", filepath.Join(tmpDir, "missing-auth.json")}, ""},
+		{"malformed_oci_auth_json", []string{"-node-id", "n1", "-oci-auth-file", badAuthJSON}, dummySecret},
+		{"malformed_oci_auth_base64", []string{"-node-id", "n1", "-oci-auth-file", badAuthBase64}, dummySecret},
+	}
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseAgentFlags(tc.args)
+			if err == nil {
+				t.Fatalf("expected parseAgentFlags to fail closed for %s", tc.name)
+			}
+			if tc.noContain != "" && strings.Contains(err.Error(), tc.noContain) {
+				t.Fatalf("error message leaked secret material for %s: %v", tc.name, err)
+			}
+		})
 	}
 }
 

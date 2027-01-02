@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1405,6 +1407,234 @@ func TestRailctlClusterCommandAndTLSValidation(t *testing.T) {
 			}
 			if gotErr == nil || strings.Contains(gotErr.Error(), "dial master") || !strings.Contains(gotErr.Error(), tc.want) {
 				t.Fatalf("expected error containing %q without dialing, got %v", tc.want, gotErr)
+			}
+		})
+	}
+}
+
+func TestParseVolumeFlag(t *testing.T) {
+	valid := []struct {
+		raw  string
+		want domain.VolumeMount
+	}{
+		{
+			raw:  "data:/var/data",
+			want: domain.VolumeMount{Type: domain.VolumeTypeVolume, Name: "data", Target: "/var/data", ReadOnly: false},
+		},
+		{
+			raw:  "data:/var/data:ro",
+			want: domain.VolumeMount{Type: domain.VolumeTypeVolume, Name: "data", Target: "/var/data", ReadOnly: true},
+		},
+		{
+			raw:  "data:/var/data:RW",
+			want: domain.VolumeMount{Type: domain.VolumeTypeVolume, Name: "data", Target: "/var/data", ReadOnly: false},
+		},
+		{
+			raw:  "/host/a:/mnt/rw:bind",
+			want: domain.VolumeMount{Type: domain.VolumeTypeBind, Source: "/host/a", Target: "/mnt/rw", ReadOnly: false},
+		},
+		{
+			raw:  "/host/a:/mnt/ro:bind:ro",
+			want: domain.VolumeMount{Type: domain.VolumeTypeBind, Source: "/host/a", Target: "/mnt/ro", ReadOnly: true},
+		},
+		{
+			raw:  "/host/a:/mnt/rw:BIND:rw",
+			want: domain.VolumeMount{Type: domain.VolumeTypeBind, Source: "/host/a", Target: "/mnt/rw", ReadOnly: false},
+		},
+	}
+	for _, tc := range valid {
+		t.Run(tc.raw, func(t *testing.T) {
+			got, err := parseVolumeFlag(tc.raw)
+			if err != nil {
+				t.Fatalf("parseVolumeFlag(%q) unexpected error: %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("parseVolumeFlag(%q) = %+v, want %+v", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	invalid := []string{
+		"",
+		"data",
+		"data:",
+		":/var/data",
+		"a:b:unknown",
+		"a:b:bind",
+		"host/a:/mnt/ro:bind:ro",
+		"/host/a:/mnt/a",
+		"/host/a:/mnt/a:ro",
+		"/host/a:/mnt/a:unknown",
+		"/host/a:/mnt/a:bind:unknown",
+		"/host/a:/mnt/a:bind:ro:extra",
+		"data:/var/data:ro:extra",
+	}
+	for _, raw := range invalid {
+		t.Run("invalid/"+raw, func(t *testing.T) {
+			if got, err := parseVolumeFlag(raw); err == nil {
+				t.Fatalf("expected parseVolumeFlag(%q) error, got %+v", raw, got)
+			}
+		})
+	}
+}
+
+func TestRailctlCreateVolumesSecurityAndBackwardCompat(t *testing.T) {
+	var mu sync.Mutex
+	var captured *apiv1.CreateContainerReq
+	node := &fakeClusterNode{
+		createFn: func(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+			mu.Lock()
+			copied := *req
+			captured = &copied
+			mu.Unlock()
+			return &apiv1.CreateContainerResp{
+				Container: domain.ContainerRecord{ID: "ctr-cli-test", Spec: req.Spec},
+			}, nil
+		},
+	}
+	addr := startFakeClusterNode(t, node)
+
+	// 1) 向后兼容：未传任何安全或卷参数时，Spec.Security 必须为 nil 且 Spec.Volumes 为空，JSON 不得含对应键。
+	t.Run("legacy create keeps security nil and volumes empty", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := run([]string{"-master", addr, "create", "-image", "busybox", "-cmd", "/bin/sleep 10"}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("legacy create failed: %v (stderr=%s)", err, stderr.String())
+		}
+		mu.Lock()
+		req := captured
+		mu.Unlock()
+		if req == nil {
+			t.Fatal("expected captured CreateContainerReq")
+		}
+		if req.Spec.Security != nil || len(req.Spec.Volumes) != 0 {
+			t.Fatalf("legacy create must keep Security=nil and Volumes empty, got security=%+v volumes=%+v", req.Spec.Security, req.Spec.Volumes)
+		}
+		raw, err := json.Marshal(req.Spec)
+		if err != nil {
+			t.Fatalf("marshal spec: %v", err)
+		}
+		if strings.Contains(string(raw), `"security"`) || strings.Contains(string(raw), `"volumes"`) {
+			t.Fatalf("legacy spec JSON must omit security/volumes, got: %s", raw)
+		}
+	})
+
+	// 2) OCI 镜像允许省略 -cmd。
+	t.Run("create without cmd passes for oci image", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := run([]string{"-master", addr, "create", "-image", "nginx:alpine"}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("create without -cmd failed: %v (stderr=%s)", err, stderr.String())
+		}
+		mu.Lock()
+		req := captured
+		mu.Unlock()
+		if req.Spec.Image != "nginx:alpine" || len(req.Spec.Command) != 0 || req.Spec.Security != nil {
+			t.Fatalf("unexpected spec for create without -cmd: %+v", req.Spec)
+		}
+	})
+
+	// 3) 完整卷挂载与安全参数准确映射进 CreateContainerReq.Spec。
+	t.Run("create parses volumes and security flags", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := run([]string{
+			"-master", addr,
+			"create",
+			"-image", "nginx:alpine",
+			"-volume", "data:/var/data",
+			"-volume", "/host/a:/mnt/ro:bind:ro",
+			"-seccomp", "default",
+			"-read-only-rootfs",
+			"-user", "1000:1000",
+			"-cap-drop", "ALL",
+			"-cap-add", "NET_BIND_SERVICE",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("create with volumes/security failed: %v (stderr=%s)", err, stderr.String())
+		}
+		mu.Lock()
+		req := captured
+		mu.Unlock()
+		wantVols := []domain.VolumeMount{
+			{Type: domain.VolumeTypeVolume, Name: "data", Target: "/var/data"},
+			{Type: domain.VolumeTypeBind, Source: "/host/a", Target: "/mnt/ro", ReadOnly: true},
+		}
+		if !reflect.DeepEqual(req.Spec.Volumes, wantVols) {
+			t.Fatalf("Volumes = %+v, want %+v", req.Spec.Volumes, wantVols)
+		}
+		sec := req.Spec.Security
+		if sec == nil {
+			t.Fatal("expected non-nil SecuritySpec")
+		}
+		if sec.SeccompProfile != domain.SeccompDefault || !sec.ReadOnlyRootfs ||
+			sec.NoNewPrivs == nil || !*sec.NoNewPrivs ||
+			sec.User != "1000:1000" ||
+			!reflect.DeepEqual(sec.CapDrop, []string{"ALL"}) ||
+			!reflect.DeepEqual(sec.CapAdd, []string{"NET_BIND_SERVICE"}) {
+			t.Fatalf("unexpected SecuritySpec: %+v", sec)
+		}
+	})
+
+	// 4) 仅传 -read-only-rootfs 时默认补齐 seccomp=default 与 no_new_privs=true。
+	t.Run("read-only-rootfs alone populates default security baseline", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := run([]string{"-master", addr, "create", "-image", "nginx:alpine", "-read-only-rootfs"}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("create with -read-only-rootfs failed: %v", err)
+		}
+		mu.Lock()
+		sec := captured.Spec.Security
+		mu.Unlock()
+		if sec == nil || !sec.ReadOnlyRootfs || sec.SeccompProfile != domain.SeccompDefault || sec.NoNewPrivs == nil || !*sec.NoNewPrivs {
+			t.Fatalf("unexpected SecuritySpec for -read-only-rootfs: %+v", sec)
+		}
+	})
+
+	// 5) unconfined 允许显式关闭 no-new-privs。
+	t.Run("unconfined allows no-new-privs=false", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := run([]string{"-master", addr, "create", "-image", "nginx:alpine", "-seccomp", "unconfined", "-no-new-privs=false"}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("create with unconfined and no-new-privs=false failed: %v", err)
+		}
+		mu.Lock()
+		sec := captured.Spec.Security
+		mu.Unlock()
+		if sec == nil || sec.SeccompProfile != domain.SeccompUnconfined || sec.NoNewPrivs == nil || *sec.NoNewPrivs {
+			t.Fatalf("unexpected SecuritySpec for unconfined: %+v", sec)
+		}
+	})
+
+	// 6) 本地预校验 fail-fast：非法卷挂载、非法安全参数与非法资源在拨号不可达地址前立即报错。
+	failCases := []struct {
+		name string
+		args []string
+	}{
+		{"invalid volume mode", []string{"-master", "127.0.0.1:1", "create", "-image", "nginx:alpine", "-volume", "a:b:unknown"}},
+		{"relative bind host path", []string{"-master", "127.0.0.1:1", "create", "-image", "nginx:alpine", "-volume", "host/a:/mnt/ro:bind:ro"}},
+		{"bind missing bind keyword", []string{"-master", "127.0.0.1:1", "create", "-image", "nginx:alpine", "-volume", "/host/a:/mnt/ro:ro"}},
+		{"volume dotdot target", []string{"-master", "127.0.0.1:1", "create", "-image", "nginx:alpine", "-volume", "data:/var/../etc"}},
+		{"bind dotdot source", []string{"-master", "127.0.0.1:1", "create", "-image", "nginx:alpine", "-volume", "/host/../etc:/mnt/ro:bind"}},
+		{"duplicate volume target", []string{"-master", "127.0.0.1:1", "create", "-image", "nginx:alpine", "-volume", "v1:/data", "-volume", "v2:/data/"}},
+		{"no-new-privs false with implicit default seccomp", []string{"-master", "127.0.0.1:1", "create", "-image", "nginx:alpine", "-no-new-privs=false"}},
+		{"forbidden cap add", []string{"-master", "127.0.0.1:1", "create", "-image", "nginx:alpine", "-cap-add", "SYS_ADMIN"}},
+		{"non-numeric user", []string{"-master", "127.0.0.1:1", "create", "-image", "nginx:alpine", "-user", "root"}},
+		{"unknown seccomp profile", []string{"-master", "127.0.0.1:1", "create", "-image", "nginx:alpine", "-seccomp", "strict"}},
+		{"zero cpu rejected locally", []string{"-master", "127.0.0.1:1", "create", "-image", "nginx:alpine", "-cpu", "0"}},
+	}
+	for _, tc := range failCases {
+		t.Run("fail-fast/"+tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			start := time.Now()
+			err := run(tc.args, &stdout, &stderr)
+			if time.Since(start) >= 500*time.Millisecond {
+				t.Fatalf("expected fail-fast <500ms, took %v (err=%v)", time.Since(start), err)
+			}
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if strings.Contains(err.Error(), "dial master") {
+				t.Fatalf("unexpected dial attempt before local validation: %v", err)
 			}
 		})
 	}

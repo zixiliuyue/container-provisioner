@@ -76,6 +76,7 @@ message SecuritySpec {
   repeated string cap_drop = 3;
   repeated string cap_add = 4;
   string seccomp_profile = 5;
+  bool read_only_rootfs = 6;
 }
 
 message ProbeSpec {

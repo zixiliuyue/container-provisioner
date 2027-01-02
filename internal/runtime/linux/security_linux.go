@@ -71,6 +71,7 @@ func ResolveProcessSecurity(sec *domain.SecuritySpec, ociUser string) (ProcessSe
 
 	return ProcessSecurityConfig{
 		SeccompProfile:  eff.SeccompProfile,
+		ReadOnlyRootfs:  eff.ReadOnlyRootfs,
 		NoNewPrivs:      noNewPrivs,
 		UID:             uid,
 		GID:             gid,

@@ -588,6 +588,34 @@ func TestSecuritySpecAndCapabilities(t *testing.T) {
 	if !(SecuritySpec{SeccompProfile: SeccompUnconfined}).HasOverrides() {
 		t.Fatal("unconfined seccomp should report HasOverrides()==true")
 	}
+	if !(SecuritySpec{ReadOnlyRootfs: true}).HasOverrides() {
+		t.Fatal("ReadOnlyRootfs=true should report HasOverrides()==true")
+	}
+	if (SecuritySpec{ReadOnlyRootfs: false}).HasOverrides() {
+		t.Fatal("ReadOnlyRootfs=false should report HasOverrides()==false")
+	}
+	roNorm := (SecuritySpec{ReadOnlyRootfs: true}).Normalized()
+	if !roNorm.ReadOnlyRootfs {
+		t.Fatal("Normalized() must preserve ReadOnlyRootfs=true")
+	}
+	roEff := EffectiveSecurity(&SecuritySpec{ReadOnlyRootfs: true})
+	if !roEff.ReadOnlyRootfs || roEff.SeccompProfile != SeccompDefault || roEff.NoNewPrivs == nil || !*roEff.NoNewPrivs {
+		t.Fatalf("EffectiveSecurity must preserve ReadOnlyRootfs=true with defaults, got %+v", roEff)
+	}
+	rawROTrue, err := json.Marshal(SecuritySpec{ReadOnlyRootfs: true})
+	if err != nil {
+		t.Fatalf("marshal ReadOnlyRootfs=true: %v", err)
+	}
+	if !strings.Contains(string(rawROTrue), `"read_only_rootfs":true`) {
+		t.Fatalf("expected JSON to include read_only_rootfs:true, got %s", rawROTrue)
+	}
+	rawROFalse, err := json.Marshal(SecuritySpec{ReadOnlyRootfs: false})
+	if err != nil {
+		t.Fatalf("marshal ReadOnlyRootfs=false: %v", err)
+	}
+	if strings.Contains(string(rawROFalse), `"read_only_rootfs"`) {
+		t.Fatalf("expected JSON to omit read_only_rootfs when false, got %s", rawROFalse)
+	}
 
 	// EffectiveCapabilities 校验：root 默认 10 项安全能力、non-root 默认 0、CapDrop ALL、CapAdd 回加与高危/未知拒绝。
 	wantDefaultMask := uint64(1<<0 | 1<<1 | 1<<3 | 1<<4 | 1<<5 | 1<<6 | 1<<7 | 1<<8 | 1<<10 | 1<<18)

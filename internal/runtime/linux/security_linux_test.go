@@ -387,6 +387,23 @@ func TestResolveProcessSecuritySingleUIDDefaultsGIDAndAmbientCap(t *testing.T) {
 			t.Fatalf("unexpected config: %+v", cfg)
 		}
 	})
+
+	t.Run("read-only rootfs propagates to ProcessSecurityConfig", func(t *testing.T) {
+		cfg, err := ResolveProcessSecurity(&domain.SecuritySpec{ReadOnlyRootfs: true}, "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !cfg.ReadOnlyRootfs {
+			t.Fatalf("expected ReadOnlyRootfs=true, got %+v", cfg)
+		}
+		cfgDefault, err := ResolveProcessSecurity(nil, "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfgDefault.ReadOnlyRootfs {
+			t.Fatalf("expected ReadOnlyRootfs=false for nil spec, got %+v", cfgDefault)
+		}
+	})
 }
 
 func TestApplyProcessSecuritySequenceNonRootWithAmbient(t *testing.T) {

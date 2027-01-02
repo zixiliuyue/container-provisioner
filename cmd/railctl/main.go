@@ -212,7 +212,7 @@ func withControlPlanePool(dial poolDialer, fn func(*apiv1.LeaderPool) error) err
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "用法: railctl [-master host1:port,host2:port] [-tls-ca ca -tls-cert cert -tls-key key] <subcommand> [flags/args]")
-	fmt.Fprintln(w, "子命令: create, get, list, stop, start, delete, logs, nodes, drain, uncordon, events, exec, top, cluster")
+	fmt.Fprintln(w, "子命令: create（支持卷挂载与安全策略）, get, list, stop, start, delete, logs, nodes, drain, uncordon, events, exec, top, cluster")
 }
 
 // newUUIDv4 使用加密安全随机源生成 RFC 4122 v4 UUID，作为 create 未指定 -idempotency-key 时的单次调用幂等键。
@@ -231,12 +231,22 @@ func cmdCreate(ctx context.Context, dial poolDialer, args []string, stdout, stde
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	image := fs.String("image", "", "镜像名称（必填）")
-	cmdRaw := fs.String("cmd", "", "启动命令（支持单/双引号参数切分）")
+	cmdRaw := fs.String("cmd", "", "启动命令（可选，OCI 镜像可留空使用默认 Entrypoint/Cmd；支持单/双引号切分）")
 	cpu := fs.Int64("cpu", 500, "CPU 请求（毫核）")
 	mem := fs.Int64("mem", 256, "内存请求（MB）")
 	disk := fs.Int64("disk", 512, "磁盘请求（MB）")
 	var portFlags multiStringFlag
 	fs.Var(&portFlags, "port", "端口映射，支持 containerPort 或 hostPort:containerPort[/tcp|udp]（可重复或逗号分隔）")
+	var volumeFlags multiStringFlag
+	fs.Var(&volumeFlags, "volume", "卷挂载，格式 vol-name:/container/path[:ro|rw] 或 /host/path:/container/path:bind[:ro|rw]（可重复传入）")
+	seccompProfile := fs.String("seccomp", "", "seccomp 策略: default 或 unconfined（仅在显式指定任一安全参数时生效，默认 default）")
+	readOnlyRootfs := fs.Bool("read-only-rootfs", false, "以只读模式挂载容器根文件系统")
+	userSpec := fs.String("user", "", "容器运行用户（纯数值格式 uid 或 uid:gid）")
+	var capDropFlags multiStringFlag
+	fs.Var(&capDropFlags, "cap-drop", "丢弃 Linux capability，如 ALL、CHOWN（可重复传入）")
+	var capAddFlags multiStringFlag
+	fs.Var(&capAddFlags, "cap-add", "添加允许的安全 Linux capability，如 NET_BIND_SERVICE（可重复传入）")
+	noNewPrivs := fs.Bool("no-new-privs", true, "禁止进程通过 setuid/file capability 提权（default seccomp 要求为 true）")
 	restartRaw := fs.String("restart", string(domain.RestartOnFailure), "重启策略: OnFailure, Always, Never")
 	maxRestarts := fs.Int("max-restarts", 3, "最大重启次数（Always 下 <=0 表示不限）")
 	var selectorFlags multiStringFlag
@@ -270,6 +280,18 @@ func cmdCreate(ctx context.Context, dial poolDialer, args []string, stdout, stde
 	if err != nil {
 		return err
 	}
+	volumes, err := parseVolumes(volumeFlags)
+	if err != nil {
+		return err
+	}
+	capDrop, err := copyNonEmptyTrimmed("cap-drop", capDropFlags)
+	if err != nil {
+		return err
+	}
+	capAdd, err := copyNonEmptyTrimmed("cap-add", capAddFlags)
+	if err != nil {
+		return err
+	}
 	selector, err := parseKVList(selectorFlags)
 	if err != nil {
 		return fmt.Errorf("parse -selector: %w", err)
@@ -298,16 +320,20 @@ func cmdCreate(ctx context.Context, dial poolDialer, args []string, stdout, stde
 	}
 
 	// 若用户选择 RestartAlways 且未显式传入 -max-restarts，则默认按“不封顶”语义设为 0；
-	// 同时记录是否显式传入任一 -probe-* 修饰标志，防止未指定探针类型时被静默忽略。
+	// 同时记录是否显式传入任一 -probe-* 或安全策略标志：
+	// - 未显式指定任何安全参数时必须保持 Spec.Security == nil，确保 Phase 1-4 SpecHash 与 -driver proc 完全向后兼容。
 	resolvedMaxRestarts := *maxRestarts
 	explicitMaxRestarts := false
 	probeFlagsSet := false
+	securityFlagsSet := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "max-restarts":
 			explicitMaxRestarts = true
 		case "probe-initial-delay", "probe-period", "probe-timeout", "probe-failure-threshold", "probe-success-threshold":
 			probeFlagsSet = true
+		case "seccomp", "read-only-rootfs", "user", "cap-drop", "cap-add", "no-new-privs":
+			securityFlagsSet = true
 		}
 	})
 	if probeFlagsSet && livenessProbe == nil && readinessProbe == nil {
@@ -315,6 +341,41 @@ func cmdCreate(ctx context.Context, dial poolDialer, args []string, stdout, stde
 	}
 	if policy == domain.RestartAlways && !explicitMaxRestarts {
 		resolvedMaxRestarts = 0
+	}
+
+	var securitySpec *domain.SecuritySpec
+	if securityFlagsSet {
+		nnp := *noNewPrivs
+		profile := strings.TrimSpace(*seccompProfile)
+		if profile == "" {
+			profile = domain.SeccompDefault
+		}
+		securitySpec = &domain.SecuritySpec{
+			User:           strings.TrimSpace(*userSpec),
+			NoNewPrivs:     &nnp,
+			CapDrop:        capDrop,
+			CapAdd:         capAdd,
+			SeccompProfile: profile,
+			ReadOnlyRootfs: *readOnlyRootfs,
+		}
+	}
+
+	reqSpec := domain.ContainerSpec{
+		Image:          *image,
+		Command:        cmdSlice,
+		Resources:      domain.ResourceSpec{CPUMillis: *cpu, MemoryMB: *mem, DiskMB: *disk},
+		Ports:          ports,
+		NodeSelector:   selector,
+		RestartPolicy:  policy,
+		MaxRestarts:    resolvedMaxRestarts,
+		LivenessProbe:  livenessProbe,
+		ReadinessProbe: readinessProbe,
+		Volumes:        volumes,
+		Security:       securitySpec,
+	}
+	// 拨号控制面前先执行完整的领域契约校验，使非法卷路径、安全策略或资源配额立即 fail-fast。
+	if err := domain.ValidateContainerSpec(reqSpec); err != nil {
+		return err
 	}
 
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
@@ -337,17 +398,7 @@ func cmdCreate(ctx context.Context, dial poolDialer, args []string, stdout, stde
 				IdempotencyKey: resolvedKey,
 				Name:           *name,
 				FailFast:       *failFast,
-				Spec: domain.ContainerSpec{
-					Image:          *image,
-					Command:        cmdSlice,
-					Resources:      domain.ResourceSpec{CPUMillis: *cpu, MemoryMB: *mem, DiskMB: *disk},
-					Ports:          ports,
-					NodeSelector:   selector,
-					RestartPolicy:  policy,
-					MaxRestarts:    resolvedMaxRestarts,
-					LivenessProbe:  livenessProbe,
-					ReadinessProbe: readinessProbe,
-				},
+				Spec:           reqSpec,
 			}, opts...)
 			return e
 		}); err != nil {
@@ -1705,6 +1756,112 @@ func parseRestartPolicy(raw string) (domain.RestartPolicy, error) {
 	default:
 		return "", fmt.Errorf("invalid restart policy %q (supported: OnFailure, Always, Never)", raw)
 	}
+}
+
+// parseVolumes 按单条 -volume 参数逐项解析（不做逗号切分，避免破坏含逗号的路径）。
+func parseVolumes(rawFlags []string) ([]domain.VolumeMount, error) {
+	if len(rawFlags) == 0 {
+		return nil, nil
+	}
+	out := make([]domain.VolumeMount, 0, len(rawFlags))
+	for _, raw := range rawFlags {
+		vm, err := parseVolumeFlag(raw)
+		if err != nil {
+			return nil, fmt.Errorf("parse -volume: %w", err)
+		}
+		out = append(out, vm)
+	}
+	return out, nil
+}
+
+// parseVolumeFlag 解析单条卷挂载参数：
+//   - 命名卷: vol-name:/container/path[:ro|rw]
+//   - Bind 挂载: /host/path:/container/path:bind[:ro|rw]
+//
+// 保留源/目标路径原始字符串交由 domain.ValidateContainerSpec 按原始段拦截 ".." 穿越；
+// 对绝对宿主机路径省略 ":bind" 或使用相对路径声明 ":bind" 的歧义输入立即报错。
+func parseVolumeFlag(raw string) (domain.VolumeMount, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return domain.VolumeMount{}, errors.New("volume spec must not be empty")
+	}
+	parts := strings.Split(s, ":")
+	if len(parts) < 2 || len(parts) > 4 {
+		return domain.VolumeMount{}, fmt.Errorf("invalid volume %q (expected name:/target[:ro|rw] or /host:/target:bind[:ro|rw])", raw)
+	}
+	first := parts[0]
+	target := parts[1]
+	if strings.TrimSpace(first) == "" || strings.TrimSpace(target) == "" {
+		return domain.VolumeMount{}, fmt.Errorf("invalid volume %q: source/name and target must not be empty", raw)
+	}
+
+	if strings.HasPrefix(first, "/") {
+		// 宿主机绝对路径必须显式声明 ":bind"，防止与命名卷简写产生歧义。
+		if len(parts) < 3 || strings.ToLower(strings.TrimSpace(parts[2])) != string(domain.VolumeTypeBind) {
+			return domain.VolumeMount{}, fmt.Errorf("invalid bind volume %q: absolute host path requires ':bind' marker", raw)
+		}
+		readOnly := false
+		if len(parts) == 4 {
+			var err error
+			readOnly, err = parseVolumeMode(parts[3], raw)
+			if err != nil {
+				return domain.VolumeMount{}, err
+			}
+		}
+		return domain.VolumeMount{
+			Type:     domain.VolumeTypeBind,
+			Source:   first,
+			Target:   target,
+			ReadOnly: readOnly,
+		}, nil
+	}
+
+	if len(parts) > 3 {
+		return domain.VolumeMount{}, fmt.Errorf("invalid volume %q: bind source must be an absolute path", raw)
+	}
+	readOnly := false
+	if len(parts) == 3 {
+		if strings.ToLower(strings.TrimSpace(parts[2])) == string(domain.VolumeTypeBind) {
+			return domain.VolumeMount{}, fmt.Errorf("invalid bind volume %q: host source must be an absolute path", raw)
+		}
+		var err error
+		readOnly, err = parseVolumeMode(parts[2], raw)
+		if err != nil {
+			return domain.VolumeMount{}, err
+		}
+	}
+	return domain.VolumeMount{
+		Type:     domain.VolumeTypeVolume,
+		Name:     first,
+		Target:   target,
+		ReadOnly: readOnly,
+	}, nil
+}
+
+func parseVolumeMode(modeRaw, fullRaw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(modeRaw)) {
+	case "ro":
+		return true, nil
+	case "rw":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid volume mode %q in %q (supported: ro, rw)", modeRaw, fullRaw)
+	}
+}
+
+func copyNonEmptyTrimmed(flagName string, rawFlags []string) ([]string, error) {
+	if len(rawFlags) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(rawFlags))
+	for _, raw := range rawFlags {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return nil, fmt.Errorf("-%s value must not be empty", flagName)
+		}
+		out = append(out, v)
+	}
+	return out, nil
 }
 
 func parsePorts(rawFlags []string) ([]domain.PortMapping, error) {
