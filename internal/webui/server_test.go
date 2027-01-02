@@ -1323,17 +1323,18 @@ func TestControlPlaneAdapterRaftFollowerLocalRead(t *testing.T) {
 
 	for i, id := range ids {
 		srv, err := controlplane.New(controlplane.Config{
-			NodeID:                id,
-			Peers:                 peers,
-			ListenAddr:            listeners[i].Addr().String(),
-			DataDir:               t.TempDir(),
-			Strategy:              domain.StrategyBinPack,
-			HeartbeatInterval:     100 * time.Millisecond,
-			LeaseTTL:              5 * time.Second,
-			ReconcileInterval:     100 * time.Millisecond,
-			SnapshotThreshold:     64,
-			RaftElectionTimeout:   300 * time.Millisecond,
-			RaftHeartbeatInterval: 75 * time.Millisecond,
+			NodeID:            id,
+			Peers:             peers,
+			ListenAddr:        listeners[i].Addr().String(),
+			DataDir:           t.TempDir(),
+			Strategy:          domain.StrategyBinPack,
+			HeartbeatInterval: 100 * time.Millisecond,
+			LeaseTTL:          5 * time.Second,
+			ReconcileInterval: 100 * time.Millisecond,
+			SnapshotThreshold: 64,
+			// 在全仓 20 包并行 -race 测试下宿主机磁盘 fsync 偶发超过 300ms，适当放宽选举超时避免频繁触发假性 split-vote。
+			RaftElectionTimeout:   600 * time.Millisecond,
+			RaftHeartbeatInterval: 100 * time.Millisecond,
 		})
 		if err != nil {
 			for j := i; j < len(listeners); j++ {
@@ -1357,7 +1358,7 @@ func TestControlPlaneAdapterRaftFollowerLocalRead(t *testing.T) {
 
 	// 等待集群选出唯一 Leader、完成 NoOp 屏障激活（可受理线性一致读）且至少有一个 Follower 知晓 Leader 地址。
 	var leader, follower *node
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		var candLeader, candFollower *node
 		for _, n := range nodes {
@@ -1429,7 +1430,7 @@ func TestControlPlaneAdapterRaftFollowerLocalRead(t *testing.T) {
 			LeaderAddr string `json:"leader_addr"`
 		} `json:"raft"`
 	}
-	syncDeadline := time.Now().Add(5 * time.Second)
+	syncDeadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(syncDeadline) {
 		resp, err := http.Get(ts.URL + "/api/v1/overview")
 		if err != nil {
