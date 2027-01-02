@@ -35,8 +35,8 @@ type scoredNode struct {
 	score float64
 }
 
-// New 创建绑定指定存储与布局策略的调度器；空策略默认回退为 StrategyBinPack 以降低资源碎片。
-func New(st *store.Store, strategy domain.ScheduleStrategy) *Scheduler {
+// New 创建绑定指定存储后端（*store.Store 或 *store.RaftStore）与布局策略的调度器；空策略默认回退为 StrategyBinPack 以降低资源碎片。
+func New(st store.Backend, strategy domain.ScheduleStrategy) *Scheduler {
 	if strategy == "" {
 		strategy = domain.StrategyBinPack
 	}

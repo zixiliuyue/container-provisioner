@@ -17,6 +17,7 @@ import (
 	"github.com/zixiliuyue/container-provisioner/internal/agent"
 	"github.com/zixiliuyue/container-provisioner/internal/controlplane"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/raft"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime/proc"
 	"github.com/zixiliuyue/container-provisioner/internal/store"
@@ -2822,5 +2823,17 @@ func TestControlPlaneExecProxyAndDisconnect(t *testing.T) {
 	case <-tracker.execExited:
 	case <-time.After(2 * time.Second):
 		t.Fatal("agent Exec #3 did not terminate promptly after client disconnect")
+	}
+}
+
+// TestControlPlaneStandaloneClusterStatus 验证未启用 Raft 时 GetClusterStatus 与 RaftStatus 返回单机 leader 摘要。
+func TestControlPlaneStandaloneClusterStatus(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{Strategy: domain.StrategyBinPack})
+	st, err := env.cpClient.GetClusterStatus(context.Background(), &apiv1.ClusterStatusReq{})
+	if err != nil {
+		t.Fatalf("GetClusterStatus failed: %v", err)
+	}
+	if st.NodeID != "standalone" || st.Role != string(raft.RoleLeader) || st.LeaderID != "standalone" || st.Term != 0 {
+		t.Fatalf("unexpected standalone cluster status: %+v", st)
 	}
 }

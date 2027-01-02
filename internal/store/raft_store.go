@@ -1,0 +1,549 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/raft"
+	"google.golang.org/grpc"
+)
+
+const (
+	raftSubDirName    = "raft"
+	raftWALFileName   = "raft.wal"
+	raftSnapFileName  = "raft.snap"
+	minProposeTimeout = 5 * time.Second
+)
+
+// RaftStoreConfig 定义多副本 Raft 状态机存储的成员拓扑、落盘目录、选举/心跳周期与快照阈值。
+type RaftStoreConfig struct {
+	NodeID             string
+	Peers              []raft.Peer
+	DataDir            string
+	MaxEvents          int
+	ElectionTimeout    time.Duration
+	HeartbeatInterval  time.Duration
+	SnapshotThreshold  int
+	SnapshotChunkBytes int
+	PeerDialOpts       []grpc.DialOption
+	OnLeaderChange     func(isLeader bool, term uint64)
+}
+
+type raftApplyOutcome struct {
+	Result ApplyResult `json:"result"`
+	NoOp   bool        `json:"no_op,omitempty"`
+}
+
+// RaftStore 实现 store.Backend 与 raft.StateMachine，将全部写操作经 Raft 共识日志复制后再应用至内存 StateEngine。
+// 关键不变量：
+//  1. appliedIndex 独立于 engine.LastSeq 维护，因为被拒或 noOp 命令不会推进 engine.LastSeq，但仍消耗 Raft 日志序号；
+//  2. 调用 node.Propose / node.Stop 时绝不持有 r.mu，避免与 applyLoop 回调 Apply/Snapshot/Restore 形成死锁；
+//  3. 所有时间敏感字段与 Event.ID 均在 Leader 提议前确定化，保证跨副本回放状态完全一致。
+type RaftStore struct {
+	node           *raft.Node
+	proposeTimeout time.Duration
+
+	mu           sync.RWMutex
+	engine       *StateEngine
+	appliedIndex uint64
+	closed       bool
+	proposeCtx   context.Context
+	proposeStop  context.CancelFunc
+}
+
+// 编译期断言 *RaftStore 同时满足统一存储接口 Backend 与 Raft 状态机契约 StateMachine。
+var (
+	_ Backend           = (*RaftStore)(nil)
+	_ raft.StateMachine = (*RaftStore)(nil)
+)
+
+// OpenRaft 校验升级安全边界、创建独立 StateEngine 与 Raft 共识节点，并完成启动期快照与 WAL 恢复。
+// Fail-Closed 保护：若 <DataDir>/raft 尚未初始化（缺少 raft.wal 与 raft.snap），而目录中已存在单机
+// state.wal 或 state.snap，则显式拒绝启动，避免静默忽略历史单机状态导致数据丢失。
+func OpenRaft(cfg RaftStoreConfig) (*RaftStore, error) {
+	if cfg.NodeID == "" {
+		return nil, errors.New("store: raft node id must not be empty")
+	}
+	if cfg.DataDir == "" {
+		return nil, errors.New("store: raft data dir must not be empty")
+	}
+	if err := checkLegacyStandaloneUpgrade(cfg.DataDir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("store: create raft data dir %s: %w", cfg.DataDir, err)
+	}
+
+	proposeTimeout := cfg.ElectionTimeout * 10
+	if proposeTimeout < minProposeTimeout {
+		proposeTimeout = minProposeTimeout
+	}
+	proposeCtx, proposeStop := context.WithCancel(context.Background())
+
+	rs := &RaftStore{
+		engine:         NewStateEngine(cfg.MaxEvents),
+		proposeTimeout: proposeTimeout,
+		proposeCtx:     proposeCtx,
+		proposeStop:    proposeStop,
+	}
+
+	node, err := raft.NewNode(raft.Config{
+		NodeID:             cfg.NodeID,
+		Peers:              cfg.Peers,
+		DataDir:            cfg.DataDir,
+		ElectionTimeout:    cfg.ElectionTimeout,
+		HeartbeatInterval:  cfg.HeartbeatInterval,
+		SnapshotThreshold:  cfg.SnapshotThreshold,
+		SnapshotChunkBytes: cfg.SnapshotChunkBytes,
+		DialOpts:           cfg.PeerDialOpts,
+		OnLeaderChange:     cfg.OnLeaderChange,
+	}, rs)
+	if err != nil {
+		proposeStop()
+		return nil, err
+	}
+	rs.node = node
+	return rs, nil
+}
+
+// RegisterOnGRPC 将底层 RaftService RPC 路由注册到共享 gRPC Server。
+func (r *RaftStore) RegisterOnGRPC(s *grpc.Server) {
+	r.node.RegisterOnGRPC(s)
+}
+
+// Start 启动底层 Raft 共识节点的选举、心跳与日志应用循环。
+func (r *RaftStore) Start(ctx context.Context) error {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return errStoreClosed
+	}
+	return r.node.Start(ctx)
+}
+
+// IsLeader 返回当前节点是否处于已激活（NoOp 屏障已应用）的 Leader 状态。
+func (r *RaftStore) IsLeader() bool {
+	return r.node.IsLeader()
+}
+
+// LeaderHint 返回当前已知 Leader 的逻辑 ID 与客户端可达地址。
+func (r *RaftStore) LeaderHint() (id, addr string) {
+	return r.node.LeaderHint()
+}
+
+// RaftStatus 返回底层 Raft 节点的只读运行态快照。
+func (r *RaftStore) RaftStatus() raft.Status {
+	return r.node.Status()
+}
+
+// ReadBarrier 通过多数派心跳 ReadIndex 确认领导权并等待本地应用水位追齐当前提交水位，保证线性一致读。
+func (r *RaftStore) ReadBarrier(ctx context.Context) error {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return errStoreClosed
+	}
+	return r.node.ReadIndex(ctx)
+}
+
+// Apply 实现 raft.StateMachine：将已提交的确定性 Command 按日志序号应用至 StateEngine。
+// 无论命令成功、noOp 还是被领域校验拒绝，都必须同步推进 appliedIndex 以与 Raft 日志水位保持一致。
+func (r *RaftStore) Apply(index uint64, data []byte) ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if index <= r.appliedIndex {
+		return nil, nil
+	}
+
+	var cmd Command
+	if err := json.Unmarshal(data, &cmd); err != nil {
+		// 即使日志载荷损坏也推进 appliedIndex 防止状态机滞留，同时返回显式错误供上层感知。
+		r.appliedIndex = index
+		return nil, fmt.Errorf("store: decode raft command at index=%d: %w", index, err)
+	}
+
+	res, _, noOp, err := r.engine.ApplyCommand(index, cmd)
+	r.appliedIndex = index
+	if err != nil {
+		return nil, err
+	}
+
+	out, marshalErr := json.Marshal(raftApplyOutcome{
+		Result: res,
+		NoOp:   noOp,
+	})
+	if marshalErr != nil {
+		return nil, fmt.Errorf("store: marshal raft apply outcome at index=%d: %w", index, marshalErr)
+	}
+	return out, nil
+}
+
+// Snapshot 实现 raft.StateMachine：导出当前全量内存状态机的确定性 JSON 快照字节流。
+func (r *RaftStore) Snapshot() ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return json.Marshal(r.engine.ExportSnapshot())
+}
+
+// Restore 实现 raft.StateMachine：用快照全量替换内存状态机并同步更新 appliedIndex。
+func (r *RaftStore) Restore(index, _ uint64, data []byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if index > 0 && len(data) == 0 {
+		return fmt.Errorf("store: empty raft snapshot payload for index=%d", index)
+	}
+	snap := newEmptySnapshot()
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &snap); err != nil {
+			return fmt.Errorf("store: decode raft snapshot at index=%d: %w", index, err)
+		}
+		if snap.Nodes == nil {
+			snap.Nodes = make(map[string]domain.NodeRecord)
+		}
+		if snap.Containers == nil {
+			snap.Containers = make(map[string]domain.ContainerRecord)
+		}
+		if snap.Idempotency == nil {
+			snap.Idempotency = make(map[string]domain.IdempotencyRecord)
+		}
+	}
+	r.engine.RestoreSnapshot(snap)
+	r.appliedIndex = index
+	return nil
+}
+
+// CreateContainer 将创建容器命令提交至 Raft 共识层，并在 Leader 上固定时间与归一化规格后复制。
+func (r *RaftStore) CreateContainer(rec domain.ContainerRecord, idempotencyKey, specHash string) (domain.ContainerRecord, bool, error) {
+	recCopy := cloneContainer(rec)
+	res, _, err := r.propose(Command{
+		Op:             OpCreateContainer,
+		Now:            time.Now().UTC(),
+		Container:      &recCopy,
+		IdempotencyKey: idempotencyKey,
+		SpecHash:       specHash,
+	})
+	if err != nil {
+		return domain.ContainerRecord{}, false, err
+	}
+	return res.Container, res.Replayed, nil
+}
+
+// AssignContainer 通过 Raft 原子提交容器调度绑定及关联节点容量/端口预扣。
+func (r *RaftStore) AssignContainer(containerID, nodeID string, expectedContainerVersion uint64) (domain.ContainerRecord, error) {
+	res, _, err := r.propose(Command{
+		Op:              OpAssignContainer,
+		Now:             time.Now().UTC(),
+		ContainerID:     containerID,
+		NodeID:          nodeID,
+		ExpectedVersion: expectedContainerVersion,
+	})
+	if err != nil {
+		return domain.ContainerRecord{}, err
+	}
+	return res.Container, nil
+}
+
+// UpdateContainerState 先在本地无锁执行 mutate 生成确定性目标记录，再通过 Raft 复制 OpUpdateContainer。
+// 若期间发生并发写入，StateEngine 在共识回放时会返回 ErrVersionConflict 交由上层 CAS 循环重试。
+func (r *RaftStore) UpdateContainerState(containerID string, expectedVersion uint64, mutate func(*domain.ContainerRecord) error) (domain.ContainerRecord, error) {
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return domain.ContainerRecord{}, errStoreClosed
+	}
+	oldC, err := r.engine.GetContainer(containerID)
+	r.mu.RUnlock()
+	if err != nil {
+		return domain.ContainerRecord{}, err
+	}
+	if oldC.Version != expectedVersion {
+		return domain.ContainerRecord{}, ErrVersionConflict
+	}
+
+	nextC := oldC
+	if err := mutate(&nextC); err != nil {
+		return domain.ContainerRecord{}, err
+	}
+
+	res, _, err := r.propose(Command{
+		Op:              OpUpdateContainer,
+		Now:             time.Now().UTC(),
+		ContainerID:     containerID,
+		ExpectedVersion: expectedVersion,
+		NextContainer:   &nextC,
+	})
+	if err != nil {
+		return domain.ContainerRecord{}, err
+	}
+	return res.Container, nil
+}
+
+// FinalizeDeleteContainer 通过 Raft 原子提交容器终结删除、资源释放与幂等墓碑写入。
+func (r *RaftStore) FinalizeDeleteContainer(containerID string, expectedVersion uint64) error {
+	_, _, err := r.propose(Command{
+		Op:              OpFinalizeDeleteContainer,
+		Now:             time.Now().UTC(),
+		ContainerID:     containerID,
+		ExpectedVersion: expectedVersion,
+	})
+	return err
+}
+
+// RollbackUnscheduledContainer 通过 Raft 无墓碑撤销未绑定的 Pending 容器及其幂等键。
+func (r *RaftStore) RollbackUnscheduledContainer(containerID string, expectedVersion uint64) (bool, error) {
+	res, _, err := r.propose(Command{
+		Op:              OpRollbackUnscheduledContainer,
+		Now:             time.Now().UTC(),
+		ContainerID:     containerID,
+		ExpectedVersion: expectedVersion,
+	})
+	if err != nil {
+		return false, err
+	}
+	return res.Reclaimed, nil
+}
+
+// UpsertNode 通过 Raft 提交节点新增或替换命令。
+func (r *RaftStore) UpsertNode(node domain.NodeRecord) (domain.NodeRecord, error) {
+	nodeCopy := cloneNode(node)
+	res, _, err := r.propose(Command{
+		Op:   OpUpsertNode,
+		Now:  time.Now().UTC(),
+		Node: &nodeCopy,
+	})
+	if err != nil {
+		return domain.NodeRecord{}, err
+	}
+	return res.Node, nil
+}
+
+// UpdateNode 先在本地无锁执行 mutate 生成确定性目标节点记录，再通过 Raft 复制 OpUpdateNode。
+func (r *RaftStore) UpdateNode(nodeID string, expectedVersion uint64, mutate func(*domain.NodeRecord) error) (domain.NodeRecord, error) {
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return domain.NodeRecord{}, errStoreClosed
+	}
+	oldN, err := r.engine.GetNode(nodeID)
+	r.mu.RUnlock()
+	if err != nil {
+		return domain.NodeRecord{}, err
+	}
+	if oldN.Version != expectedVersion {
+		return domain.NodeRecord{}, ErrVersionConflict
+	}
+
+	nextN := oldN
+	if err := mutate(&nextN); err != nil {
+		return domain.NodeRecord{}, err
+	}
+
+	res, _, err := r.propose(Command{
+		Op:              OpUpdateNode,
+		Now:             time.Now().UTC(),
+		NodeID:          nodeID,
+		ExpectedVersion: expectedVersion,
+		Node:            &nextN,
+	})
+	if err != nil {
+		return domain.NodeRecord{}, err
+	}
+	return res.Node, nil
+}
+
+// GetContainer 返回当前本地状态机中指定容器的深拷贝副本；线性一致读需由上层先调用 ReadBarrier。
+func (r *RaftStore) GetContainer(id string) (domain.ContainerRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetContainer(id)
+}
+
+// ListContainers 按过滤条件返回本地状态机中的容器深拷贝切片。
+func (r *RaftStore) ListContainers(filter ContainerFilter) []domain.ContainerRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListContainers(filter)
+}
+
+// GetNode 返回当前本地状态机中指定节点的深拷贝副本。
+func (r *RaftStore) GetNode(id string) (domain.NodeRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetNode(id)
+}
+
+// ListNodes 返回当前本地状态机中的全部节点深拷贝切片。
+func (r *RaftStore) ListNodes() []domain.NodeRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListNodes()
+}
+
+// AppendEvent 清空调用方传入的 Event.ID 并固定时间戳后经 Raft 复制，
+// 使全部副本在 StateEngine.ApplyCommand 中确定性派生相同的 ev-<Seq>。
+func (r *RaftStore) AppendEvent(ev domain.EventRecord) (domain.EventRecord, error) {
+	now := time.Now().UTC()
+	evCopy := cloneEvent(ev)
+	evCopy.ID = ""
+	if evCopy.Timestamp.IsZero() {
+		evCopy.Timestamp = now
+	}
+	res, _, err := r.propose(Command{
+		Op:    OpAppendEvent,
+		Now:   now,
+		Event: &evCopy,
+	})
+	if err != nil {
+		return domain.EventRecord{}, err
+	}
+	return res.Event, nil
+}
+
+// ListEvents 按过滤条件与游标窗口返回本地状态机中的事件副本切片。
+func (r *RaftStore) ListEvents(filter EventFilter) []domain.EventRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListEvents(filter)
+}
+
+// SubscribeEvents 注册实时事件订阅通道并返回幂等的 unsubscribe 回调。
+func (r *RaftStore) SubscribeEvents(bufSize int) (<-chan domain.EventRecord, func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		closedCh := make(chan domain.EventRecord)
+		close(closedCh)
+		return closedCh, func() {}
+	}
+	id, ch := r.engine.AddSubscriber(bufSize)
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.engine.RemoveSubscriber(id)
+		})
+	}
+	return ch, unsubscribe
+}
+
+// Compact 在 Raft 模式下由底层 Node 按 SnapshotThreshold 自动协调触发以对齐日志截断，此处仅校验关闭状态。
+func (r *RaftStore) Compact() error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed {
+		return errStoreClosed
+	}
+	return nil
+}
+
+// CancelProposals 幂等取消所有在途 Raft Propose 等待（不关闭底层状态机或 WAL），
+// 供控制面 Stop() 在等待 reconciler 与 gRPC handler 收敛前快速打断失联多数派上的挂起提议。
+func (r *RaftStore) CancelProposals() {
+	r.mu.RLock()
+	stopPropose := r.proposeStop
+	r.mu.RUnlock()
+	if stopPropose != nil {
+		stopPropose()
+	}
+}
+
+// Close 幂等取消在途提议、关闭所有事件订阅者，并在释放 r.mu 后停止底层 Raft 节点避免与 Apply 回调死锁。
+func (r *RaftStore) Close() error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	stopPropose := r.proposeStop
+	r.engine.CloseSubscribers()
+	r.mu.Unlock()
+
+	if stopPropose != nil {
+		stopPropose()
+	}
+	r.node.Stop()
+	return nil
+}
+
+func (r *RaftStore) propose(cmd Command) (ApplyResult, bool, error) {
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return ApplyResult{}, false, errStoreClosed
+	}
+	baseCtx := r.proposeCtx
+	timeout := r.proposeTimeout
+	r.mu.RUnlock()
+
+	payload, err := json.Marshal(cmd)
+	if err != nil {
+		return ApplyResult{}, false, fmt.Errorf("store: marshal command %s: %w", cmd.Op, err)
+	}
+
+	ctx, cancel := context.WithTimeout(baseCtx, timeout)
+	defer cancel()
+
+	resp, err := r.node.Propose(ctx, payload)
+	if err != nil {
+		return ApplyResult{}, false, err
+	}
+	if len(resp) == 0 {
+		return ApplyResult{}, false, nil
+	}
+	var outcome raftApplyOutcome
+	if err := json.Unmarshal(resp, &outcome); err != nil {
+		return ApplyResult{}, false, fmt.Errorf("store: decode apply outcome for %s: %w", cmd.Op, err)
+	}
+	return outcome.Result, outcome.NoOp, nil
+}
+
+// checkLegacyStandaloneUpgrade 防止将未迁移的存量单机 WAL/快照目录直接以 Raft 模式打开。
+func checkLegacyStandaloneUpgrade(dataDir string) error {
+	raftDir := filepath.Join(dataDir, raftSubDirName)
+	raftReady, err := anyPathExists(
+		filepath.Join(raftDir, raftWALFileName),
+		filepath.Join(raftDir, raftSnapFileName),
+	)
+	if err != nil {
+		return fmt.Errorf("store: inspect raft directory %s: %w", raftDir, err)
+	}
+	if raftReady {
+		return nil
+	}
+	hasLegacy, err := anyPathExists(
+		filepath.Join(dataDir, walFileName),
+		filepath.Join(dataDir, snapFileName),
+	)
+	if err != nil {
+		return fmt.Errorf("store: inspect legacy standalone files in %s: %w", dataDir, err)
+	}
+	if hasLegacy {
+		return fmt.Errorf("store: refusing to start raft mode on legacy standalone data dir %s: found %s or %s without initialized %s",
+			dataDir, walFileName, snapFileName, raftDir)
+	}
+	return nil
+}
+
+func anyPathExists(paths ...string) (bool, error) {
+	for _, p := range paths {
+		_, err := os.Stat(p)
+		if err == nil {
+			return true, nil
+		}
+		if !os.IsNotExist(err) {
+			return false, err
+		}
+	}
+	return false, nil
+}

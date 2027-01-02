@@ -18,8 +18,10 @@ import (
 
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/raft"
 	"github.com/zixiliuyue/container-provisioner/internal/scheduler"
 	"github.com/zixiliuyue/container-provisioner/internal/store"
+	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -56,26 +58,39 @@ var (
 	_ apiv1.AgentControlServiceServer = (*Server)(nil)
 )
 
-// Config 定义控制面服务的监听地址、持久化目录、调度策略与租约/对账周期参数。
+// Config 定义控制面服务的监听地址、持久化目录、调度策略、租约/对账周期及可选 Raft/mTLS 配置。
 type Config struct {
-	ListenAddr        string
-	DataDir           string
-	Strategy          domain.ScheduleStrategy
-	HeartbeatInterval time.Duration
-	LeaseTTL          time.Duration
-	ReconcileInterval time.Duration
-	CompactThreshold  int
+	ListenAddr            string
+	DataDir               string
+	Strategy              domain.ScheduleStrategy
+	HeartbeatInterval     time.Duration
+	LeaseTTL              time.Duration
+	ReconcileInterval     time.Duration
+	CompactThreshold      int
+	NodeID                string
+	Peers                 []raft.Peer
+	SnapshotThreshold     int
+	RaftElectionTimeout   time.Duration
+	RaftHeartbeatInterval time.Duration
+	// TLS 同时作为 gRPC 服务端 mTLS 与 Raft Peer 客户端 mTLS 配置；nil 表示明文模式。
+	TLS *tlsx.Config
+	// AgentServerName 可选覆盖控制面回连 Agent NodeAgentService 的目标证书 SAN 校验名。
+	AgentServerName string
+	// PeerDialOpts 为可选的 Raft Peer 拨号选项（便于测试注入 bufconn）。
+	PeerDialOpts []grpc.DialOption
 	// AgentDialOpts 为可选的 NodeAgentService 拨号选项（便于测试注入 bufconn/TLS）；
-	// 为空时默认使用 insecure 传输凭据。
+	// 为空且 TLS != nil 时自动按 TLS + AgentServerName 构建，否则默认使用 insecure 凭据。
 	AgentDialOpts []grpc.DialOption
 }
 
 // Server 实现 ControlPlaneService 与 AgentControlService 两个 gRPC 服务，
-// 并持有底层强一致 Store、调度器及后台对账故障转移循环。
+// 并在启用 Raft 时注册 RaftService；底层复用 store.Backend 抽象兼容单机与多副本 HA 模式。
 type Server struct {
-	cfg       Config
-	store     *store.Store
-	scheduler *scheduler.Scheduler
+	cfg         Config
+	store       store.Backend
+	raftBackend *store.RaftStore
+	scheduler   *scheduler.Scheduler
+	selfAddr    string
 
 	mu                sync.Mutex
 	grpcServer        *grpc.Server
@@ -83,10 +98,17 @@ type Server struct {
 	registerMu        sync.Mutex // 串行化 RegisterNode 的查改/首次 UpsertNode，防止并发首次注册互相覆盖账本或 Draining
 	baseCtx           context.Context
 	baseCancel        context.CancelFunc
+	leaderActive      bool
+	leaderTerm        uint64
+	leaderCtx         context.Context
+	leaderCancel      context.CancelFunc
+	leaderElectedAt   time.Time
+	nodeGrace         map[string]time.Time
+	nodeRefreshedTerm map[string]uint64
 	reconcilerStarted bool
 	reconcileCancel   context.CancelFunc
 	reconcileDone     chan struct{}
-	bgWG              sync.WaitGroup // 等待对账循环与所有异步 best-effort 推送结束后再关闭 Store
+	bgWG              sync.WaitGroup // 等待对账循环与所有异步 best-effort 推送结束后再关闭存储
 	stopped           bool
 
 	// statsMu 保护纯内存态容器指标缓存（绝不落 WAL/快照，避免高频指标造成写放大）。
@@ -107,30 +129,82 @@ type Server struct {
 	scheduleOneFn func(containerID string) (domain.ContainerRecord, bool, error)
 }
 
-// New 初始化控制面配置默认值、打开持久化 Store 并构造调度器。
+// New 初始化控制面配置默认值、校验 TLS Fail-Closed 约束、打开底层 Store/RaftStore 并构造调度器。
 // 后台对账循环与 gRPC 监听需通过 Start / ServeListener / StartReconciler 显式启动，
-// 以便单测在 bufconn 模式下灵活控制生命周期并避免 goroutine 泄漏。
+// 以便单测在 bufconn 或多节点模式下灵活控制生命周期并避免 goroutine 泄漏。
 func New(cfg Config) (*Server, error) {
 	cfg = normalizeConfig(cfg)
-	st, err := store.Open(store.StoreConfig{
-		DataDir:          cfg.DataDir,
-		CompactThreshold: cfg.CompactThreshold,
-	})
-	if err != nil {
-		return nil, err
+	if cfg.TLS != nil {
+		if err := cfg.TLS.Validate(); err != nil {
+			return nil, fmt.Errorf("controlplane: invalid tls config: %w", err)
+		}
+		if cfg.TLS.Enabled() {
+			// 在启动期即校验服务端证书与私钥可用性，避免等到监听端口后才 fail-closed 退出。
+			if _, err := tlsx.NewGRPCServerOption(*cfg.TLS); err != nil {
+				return nil, fmt.Errorf("controlplane: build server tls option: %w", err)
+			}
+		}
 	}
+
 	baseCtx, baseCancel := context.WithCancel(context.Background())
-	return &Server{
+	srv := &Server{
 		cfg:                 cfg,
-		store:               st,
-		scheduler:           scheduler.New(st, cfg.Strategy),
 		baseCtx:             baseCtx,
 		baseCancel:          baseCancel,
 		latestStats:         make(map[string]domain.ContainerStats),
 		seenEventSet:        make(map[string]struct{}, maxSeenAgentEvents),
 		seenEventOrder:      make([]string, maxSeenAgentEvents),
 		schedFailedNotified: make(map[string]struct{}),
-	}, nil
+	}
+
+	if len(cfg.Peers) > 0 {
+		// Raft 模式未激活前 leaderCtx 必须处于已取消态，确保任何竞态到达的流式 RPC 会立即退出。
+		lCtx, lCancel := context.WithCancel(baseCtx)
+		lCancel()
+		srv.leaderCtx = lCtx
+		srv.leaderCancel = lCancel
+		srv.selfAddr = resolveSelfAddr(cfg)
+
+		peerDialOpts, err := buildPeerDialOpts(cfg)
+		if err != nil {
+			baseCancel()
+			return nil, err
+		}
+		rs, err := store.OpenRaft(store.RaftStoreConfig{
+			NodeID:            cfg.NodeID,
+			Peers:             cfg.Peers,
+			DataDir:           cfg.DataDir,
+			ElectionTimeout:   cfg.RaftElectionTimeout,
+			HeartbeatInterval: cfg.RaftHeartbeatInterval,
+			SnapshotThreshold: cfg.SnapshotThreshold,
+			PeerDialOpts:      peerDialOpts,
+			OnLeaderChange:    srv.onLeaderChange,
+		})
+		if err != nil {
+			baseCancel()
+			return nil, err
+		}
+		srv.raftBackend = rs
+		srv.store = rs
+		srv.scheduler = scheduler.New(rs, cfg.Strategy)
+		return srv, nil
+	}
+
+	st, err := store.Open(store.StoreConfig{
+		DataDir:          cfg.DataDir,
+		CompactThreshold: cfg.CompactThreshold,
+	})
+	if err != nil {
+		baseCancel()
+		return nil, err
+	}
+	srv.leaderActive = true
+	srv.leaderCtx = baseCtx
+	srv.leaderCancel = baseCancel
+	srv.selfAddr = cfg.ListenAddr
+	srv.store = st
+	srv.scheduler = scheduler.New(st, cfg.Strategy)
+	return srv, nil
 }
 
 func normalizeConfig(cfg Config) Config {
@@ -146,20 +220,120 @@ func normalizeConfig(cfg Config) Config {
 	if cfg.CompactThreshold <= 0 {
 		cfg.CompactThreshold = defaultCompactThreshold
 	}
+	if len(cfg.Peers) > 0 {
+		cfg.Peers = append([]raft.Peer(nil), cfg.Peers...)
+	}
+	if len(cfg.PeerDialOpts) > 0 {
+		cfg.PeerDialOpts = append([]grpc.DialOption(nil), cfg.PeerDialOpts...)
+	}
 	if len(cfg.AgentDialOpts) > 0 {
 		// 深拷贝切片，防止外部调用方后续修改引发并发数据竞态。
 		cfg.AgentDialOpts = append([]grpc.DialOption(nil), cfg.AgentDialOpts...)
 	}
+	if cfg.TLS != nil {
+		copied := *cfg.TLS
+		if len(cfg.TLS.AllowedClientOUs) > 0 {
+			copied.AllowedClientOUs = append([]string(nil), cfg.TLS.AllowedClientOUs...)
+		}
+		cfg.TLS = &copied
+	}
 	return cfg
 }
 
-// RegisterOnGRPC 将控制面全部对外与对 Agent 的 gRPC 服务注册到指定 Server 上。
+func buildPeerDialOpts(cfg Config) ([]grpc.DialOption, error) {
+	opts := append([]grpc.DialOption(nil), cfg.PeerDialOpts...)
+	if cfg.TLS != nil && cfg.TLS.Enabled() {
+		// 传空 targetAddr 使 tls.Config.ServerName 在未显式覆盖时由 gRPC 按各 Peer 的 authority 自动校验 SAN。
+		tlsOpt, err := tlsx.NewGRPCDialOption(*cfg.TLS, "")
+		if err != nil {
+			return nil, fmt.Errorf("controlplane: build raft peer tls dial option: %w", err)
+		}
+		// 启用 TLS 时将 TLS 凭据置后，防止调用方注入的测试 DialOpts 误降级为明文。
+		opts = append(opts, tlsOpt)
+		return opts, nil
+	}
+	if len(opts) == 0 {
+		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	}
+	return opts, nil
+}
+
+func resolveSelfAddr(cfg Config) string {
+	for _, p := range cfg.Peers {
+		if p.ID == cfg.NodeID && p.Address != "" {
+			return p.Address
+		}
+	}
+	return cfg.ListenAddr
+}
+
+func (s *Server) newGRPCServer() (*grpc.Server, error) {
+	if s.cfg.TLS == nil || !s.cfg.TLS.Enabled() {
+		return apiv1.NewServer(), nil
+	}
+	tlsOpt, err := tlsx.NewGRPCServerOption(*s.cfg.TLS)
+	if err != nil {
+		return nil, fmt.Errorf("controlplane: build server tls option: %w", err)
+	}
+	unaryAuth, streamAuth := tlsx.NewAuthInterceptors([]tlsx.MethodAuthRule{
+		{
+			Prefix:     "/provisioner.v1.RaftService/",
+			AllowedOUs: []string{tlsx.RoleMaster},
+		},
+		{
+			Prefix:       "/provisioner.v1.AgentControlService/",
+			AllowedOUs:   []string{tlsx.RoleAgent, tlsx.RoleMaster},
+			VerifyNodeID: extractAgentNodeID,
+		},
+		{
+			Prefix:     "/provisioner.v1.ControlPlaneService/",
+			AllowedOUs: []string{tlsx.RoleCLI, tlsx.RoleMaster},
+		},
+		{
+			// 默认拒绝未登记服务前缀的非 master 证书，保持 fail-closed 安全边界。
+			Prefix:     "/",
+			AllowedOUs: []string{tlsx.RoleMaster},
+		},
+	})
+	return apiv1.NewServer(
+		tlsOpt,
+		grpc.ChainUnaryInterceptor(unaryAuth),
+		grpc.ChainStreamInterceptor(streamAuth),
+	), nil
+}
+
+func extractAgentNodeID(_ context.Context, req any) (string, bool) {
+	switch r := req.(type) {
+	case *apiv1.RegisterNodeReq:
+		if r == nil {
+			return "", false
+		}
+		return r.NodeID, true
+	case *apiv1.HeartbeatReq:
+		if r == nil {
+			return "", false
+		}
+		return r.NodeID, true
+	case *apiv1.DeregisterNodeReq:
+		if r == nil {
+			return "", false
+		}
+		return r.NodeID, true
+	default:
+		return "", false
+	}
+}
+
+// RegisterOnGRPC 将控制面全部对外与对 Agent 的 gRPC 服务（及启用 Raft 时的 RaftService）注册到指定 Server 上。
 func (s *Server) RegisterOnGRPC(gs *grpc.Server) {
 	apiv1.RegisterControlPlaneServiceServer(gs, s)
 	apiv1.RegisterAgentControlServiceServer(gs, s)
+	if s.raftBackend != nil {
+		s.raftBackend.RegisterOnGRPC(gs)
+	}
 }
 
-// Start 在 cfg.ListenAddr 上创建 TCP 监听器并阻塞运行 gRPC 服务与对账循环，直至 ctx 取消或调用 Stop。
+// Start 在 cfg.ListenAddr 上创建 TCP 监听器并阻塞运行 gRPC 服务与对账/Raft 循环，直至 ctx 取消或调用 Stop。
 func (s *Server) Start(ctx context.Context) error {
 	if s.cfg.ListenAddr == "" {
 		return errors.New("controlplane listen address must not be empty")
@@ -171,13 +345,17 @@ func (s *Server) Start(ctx context.Context) error {
 	return s.ServeListener(ctx, lis)
 }
 
-// ServeListener 在给定监听器上阻塞运行 gRPC 服务并启动后台对账循环。
+// ServeListener 在给定监听器上阻塞运行 gRPC 服务：
+// 单机模式直接启动对账循环；Raft 模式启动共识节点并仅在当选激活后由 OnLeaderChange 启动对账循环。
 // 支持传入真实 TCP listener 或 bufconn listener；当 ctx 取消或调用 Stop() 时收敛退出并返回 nil。
 func (s *Server) ServeListener(ctx context.Context, lis net.Listener) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	gs := apiv1.NewServer()
+	gs, err := s.newGRPCServer()
+	if err != nil {
+		return err
+	}
 	// 先完成全部服务注册再写入 s.grpcServer，防止并发 Stop() 调用 gs.Stop() 与 RegisterService 竞态。
 	s.RegisterOnGRPC(gs)
 
@@ -189,7 +367,18 @@ func (s *Server) ServeListener(ctx context.Context, lis net.Listener) error {
 	s.grpcServer = gs
 	s.mu.Unlock()
 
-	s.StartReconciler(ctx)
+	if s.raftBackend != nil {
+		if err := s.raftBackend.Start(ctx); err != nil {
+			s.mu.Lock()
+			if s.grpcServer == gs {
+				s.grpcServer = nil
+			}
+			s.mu.Unlock()
+			return err
+		}
+	} else {
+		s.StartReconciler(ctx)
+	}
 
 	serveDone := make(chan struct{})
 	watcherDone := make(chan struct{})
@@ -197,13 +386,16 @@ func (s *Server) ServeListener(ctx context.Context, lis net.Listener) error {
 		defer close(watcherDone)
 		select {
 		case <-ctx.Done():
+			if s.raftBackend != nil {
+				s.cancelLeaderContext()
+			}
 			gs.Stop()
 			s.stopReconciler()
 		case <-serveDone:
 		}
 	}()
 
-	err := gs.Serve(lis)
+	err = gs.Serve(lis)
 	close(serveDone)
 	<-watcherDone
 	s.stopReconciler()
@@ -220,8 +412,12 @@ func (s *Server) ServeListener(ctx context.Context, lis net.Listener) error {
 	return err
 }
 
-// Stop 幂等停止控制面：先取消后台任务上下文并停止 gRPC 服务，等待全部后台 goroutine 退出后再关闭 Store，
-// 确保关闭期间不会再有对账或异步推送访问已关闭的 WAL。
+// Stop 按确定顺序幂等停止控制面：
+// 1. 置 stopped 并取消 leaderCtx/baseCtx，拒绝后续领导权回调与活跃长流；
+// 2. 等待 Reconciler 退出；
+// 3. 停止 gRPC 服务；
+// 4. 等待全部后台异步任务退出；
+// 5. 关闭底层 RaftStore / Store。
 func (s *Server) Stop() {
 	s.mu.Lock()
 	if s.stopped {
@@ -230,13 +426,26 @@ func (s *Server) Stop() {
 	}
 	s.stopped = true
 	baseCancel := s.baseCancel
+	leaderCancel := s.leaderCancel
 	reconcileCancel := s.reconcileCancel
+	reconcileDone := s.reconcileDone
 	gs := s.grpcServer
 	s.mu.Unlock()
 
-	baseCancel()
+	if leaderCancel != nil {
+		leaderCancel()
+	}
 	if reconcileCancel != nil {
 		reconcileCancel()
+	}
+	baseCancel()
+	if s.raftBackend != nil {
+		// 先打断在途 Raft 提议等待，避免失联多数派下 <-reconcileDone 与 gs.Stop() 长时间阻塞至 proposeTimeout。
+		s.raftBackend.CancelProposals()
+	}
+
+	if reconcileDone != nil {
+		<-reconcileDone
 	}
 	if gs != nil {
 		gs.Stop()
@@ -247,9 +456,263 @@ func (s *Server) Stop() {
 	}
 }
 
+// RaftStatus 返回当前控制面节点的 Raft 运行态快照；单机模式返回模拟 Leader 摘要。
+func (s *Server) RaftStatus() raft.Status {
+	if s.raftBackend != nil {
+		return s.raftBackend.RaftStatus()
+	}
+	nodeID := s.cfg.NodeID
+	if nodeID == "" {
+		nodeID = "standalone"
+	}
+	return raft.Status{
+		NodeID:     nodeID,
+		Role:       raft.RoleLeader,
+		Term:       0,
+		LeaderID:   nodeID,
+		LeaderAddr: s.selfAddr,
+	}
+}
+
+// GetClusterStatus 返回当前节点视角的 Raft 集群角色、日志进度与成员健康摘要（在 Leader 与 Follower 上均可用）。
+func (s *Server) GetClusterStatus(_ context.Context, _ *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
+	st := s.RaftStatus()
+	peers := make([]apiv1.RaftPeerStatus, 0, len(st.Peers))
+	for _, p := range st.Peers {
+		peers = append(peers, apiv1.RaftPeerStatus{
+			ID:         p.ID,
+			Address:    p.Address,
+			MatchIndex: p.MatchIndex,
+			NextIndex:  p.NextIndex,
+			LastAckAt:  p.LastAckAt,
+			Healthy:    p.Healthy,
+		})
+	}
+	return &apiv1.ClusterStatusResp{
+		NodeID:        st.NodeID,
+		Role:          string(st.Role),
+		Term:          st.Term,
+		LeaderID:      st.LeaderID,
+		LeaderAddr:    st.LeaderAddr,
+		CommitIndex:   st.CommitIndex,
+		AppliedIndex:  st.AppliedIndex,
+		LastLogIndex:  st.LastLogIndex,
+		SnapshotIndex: st.SnapshotIndex,
+		Peers:         peers,
+	}, nil
+}
+
+func (s *Server) onLeaderChange(isLeader bool, term uint64) {
+	if isLeader {
+		// 先在 s.mu 外读取当前已完成 NoOp 屏障后的全部节点快照，避免持锁访问存储层。
+		nodes := s.store.ListNodes()
+
+		s.mu.Lock()
+		if s.stopped || term < s.leaderTerm || (s.leaderActive && s.leaderTerm == term) {
+			s.mu.Unlock()
+			return
+		}
+		prevCancel := s.leaderCancel
+		lCtx, lCancel := context.WithCancel(s.baseCtx)
+		electedAt := time.Now().UTC()
+		graceDeadline := electedAt.Add(s.cfg.LeaseTTL)
+		s.leaderActive = true
+		s.leaderTerm = term
+		s.leaderCtx = lCtx
+		s.leaderCancel = lCancel
+		s.leaderElectedAt = electedAt
+		s.nodeGrace = make(map[string]time.Time, len(nodes))
+		for _, n := range nodes {
+			if n.Connectivity != domain.NodeReady {
+				continue
+			}
+			// 若该节点已在当前任期完成过新鲜心跳/注册，不再覆盖为宽限态，确保新租约严格生效。
+			if s.nodeRefreshedTerm[n.ID] == term {
+				continue
+			}
+			s.nodeGrace[n.ID] = graceDeadline
+		}
+		s.mu.Unlock()
+
+		if prevCancel != nil {
+			prevCancel()
+		}
+		s.schedFailMu.Lock()
+		s.schedFailedNotified = make(map[string]struct{})
+		s.schedFailMu.Unlock()
+
+		log.Printf("controlplane: elected leader (node=%s term=%d grace_until=%s)",
+			s.cfg.NodeID, term, graceDeadline.Format(time.RFC3339Nano))
+		s.emitEvent(domain.EventRecord{
+			Type:         domain.EventNormal,
+			Reason:       "LeaderElected",
+			ResourceKind: "Cluster",
+			ResourceID:   s.cfg.NodeID,
+			Message:      fmt.Sprintf("node %s elected leader (term=%d)", s.cfg.NodeID, term),
+		})
+		// 在 nodeGrace 完成初始化后再启动对账器，确保首轮 reconcileOnce 不会抢跑误判健康节点。
+		s.StartReconciler(lCtx)
+		return
+	}
+
+	s.mu.Lock()
+	if s.leaderTerm != 0 && term < s.leaderTerm {
+		s.mu.Unlock()
+		return
+	}
+	s.leaderActive = false
+	s.leaderElectedAt = time.Time{}
+	s.nodeGrace = nil
+	if s.nodeRefreshedTerm != nil {
+		for id, seenTerm := range s.nodeRefreshedTerm {
+			if seenTerm <= term {
+				delete(s.nodeRefreshedTerm, id)
+			}
+		}
+	}
+	lCancel := s.leaderCancel
+	s.leaderCancel = nil
+	s.mu.Unlock()
+
+	if lCancel != nil {
+		lCancel()
+	}
+	s.stopReconciler()
+	s.clearVolatileCaches()
+	log.Printf("controlplane: stepped down from leader (node=%s term=%d)", s.cfg.NodeID, term)
+}
+
+func (s *Server) cancelLeaderContext() {
+	s.mu.Lock()
+	cancel := s.leaderCancel
+	s.leaderCancel = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Server) currentLeaderContext() context.Context {
+	s.mu.Lock()
+	ctx := s.leaderCtx
+	s.mu.Unlock()
+	if ctx == nil {
+		return s.baseCtx
+	}
+	return ctx
+}
+
+// deriveStreamContext 将 RPC 上下文与当前任期 leaderCtx 绑定；
+// 节点失联退位时即使客户端未断开也会立即取消流并返回清理函数避免 AfterFunc 泄漏。
+func (s *Server) deriveStreamContext(rpcCtx context.Context) (context.Context, context.Context, func()) {
+	leaderCtx := s.currentLeaderContext()
+	derivedCtx, cancel := context.WithCancel(rpcCtx)
+	stopAfter := context.AfterFunc(leaderCtx, cancel)
+	return derivedCtx, leaderCtx, func() {
+		stopAfter()
+		cancel()
+	}
+}
+
+func (s *Server) requireLeader(ctx context.Context) error {
+	if s.raftBackend == nil {
+		return nil
+	}
+	if !s.raftBackend.IsLeader() {
+		return s.notLeaderErr(ctx)
+	}
+	return nil
+}
+
+func (s *Server) requireLeaderRead(ctx context.Context) error {
+	if s.raftBackend == nil {
+		return nil
+	}
+	if !s.raftBackend.IsLeader() {
+		return s.notLeaderErr(ctx)
+	}
+	if err := s.raftBackend.ReadBarrier(ctx); err != nil {
+		if errors.Is(err, raft.ErrNotLeader) {
+			return s.notLeaderErrFrom(ctx, err)
+		}
+		if errors.Is(err, raft.ErrTimeout) {
+			return status.Error(codes.DeadlineExceeded, err.Error())
+		}
+		if errors.Is(err, raft.ErrStopped) {
+			return status.Error(codes.Unavailable, err.Error())
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	return nil
+}
+
+func (s *Server) notLeaderErr(ctx context.Context) error {
+	if s.raftBackend == nil {
+		return status.Error(codes.Unavailable, "raft leader unavailable")
+	}
+	leaderID, leaderAddr := s.raftBackend.LeaderHint()
+	apiv1.AttachLeaderHint(ctx, leaderID, leaderAddr)
+	return apiv1.NewNotLeaderError(leaderID, leaderAddr)
+}
+
+func (s *Server) notLeaderErrFrom(ctx context.Context, err error) error {
+	var nlErr *raft.NotLeaderError
+	if errors.As(err, &nlErr) && (nlErr.LeaderAddr != "" || nlErr.LeaderID != "") {
+		apiv1.AttachLeaderHint(ctx, nlErr.LeaderID, nlErr.LeaderAddr)
+		return apiv1.NewNotLeaderError(nlErr.LeaderID, nlErr.LeaderAddr)
+	}
+	return s.notLeaderErr(ctx)
+}
+
+func (s *Server) markNodeRefreshed(nodeID string) {
+	if s.raftBackend == nil {
+		return
+	}
+	curTerm := s.raftBackend.RaftStatus().Term
+	s.mu.Lock()
+	delete(s.nodeGrace, nodeID)
+	if s.nodeRefreshedTerm == nil {
+		s.nodeRefreshedTerm = make(map[string]uint64)
+	}
+	s.nodeRefreshedTerm[nodeID] = curTerm
+	s.mu.Unlock()
+}
+
+func (s *Server) inNodeGraceWindow(nodeID string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.raftBackend == nil || s.nodeGrace == nil {
+		return false
+	}
+	until, ok := s.nodeGrace[nodeID]
+	return ok && now.Before(until)
+}
+
+func (s *Server) clearVolatileCaches() {
+	s.statsMu.Lock()
+	s.latestStats = make(map[string]domain.ContainerStats)
+	s.statsMu.Unlock()
+
+	s.seenEventsMu.Lock()
+	s.seenEventSet = make(map[string]struct{}, maxSeenAgentEvents)
+	s.seenEventOrder = make([]string, maxSeenAgentEvents)
+	s.seenEventHead = 0
+	s.seenEventsMu.Unlock()
+
+	s.schedFailMu.Lock()
+	s.schedFailedNotified = make(map[string]struct{})
+	s.schedFailMu.Unlock()
+}
+
 // CreateContainer 规范化并校验容器规格，按幂等键防重入库后立即触发单容器调度；
 // 若命中相同幂等键与规格哈希则直接重放已有记录，若命中已删除墓碑则拒绝复活。
-func (s *Server) CreateContainer(_ context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+	if err := s.requireLeader(ctx); err != nil {
+		return nil, err
+	}
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request must not be nil")
 	}
@@ -290,6 +753,8 @@ func (s *Server) CreateContainer(_ context.Context, req *apiv1.CreateContainerRe
 		if errors.Is(err, store.ErrCompactFailed) {
 			// CreateContainer 已将记录写入 WAL 并提交内存，仅自动快照压缩失败，严禁失败返回以免客户端重试。
 			log.Printf("controlplane: auto compact failed after create container %s: %v", created.ID, err)
+		} else if errors.Is(err, raft.ErrNotLeader) {
+			return nil, s.notLeaderErrFrom(ctx, err)
 		} else if errors.Is(err, store.ErrIdempotencyConflict) {
 			return nil, status.Error(codes.AlreadyExists, err.Error())
 		} else if errors.Is(err, store.ErrIdempotencyDeleted) {
@@ -324,6 +789,13 @@ func (s *Server) CreateContainer(_ context.Context, req *apiv1.CreateContainerRe
 			log.Printf("controlplane: auto compact failed after scheduling container %s: %v", created.ID, schedErr)
 			break
 		}
+		if errors.Is(schedErr, raft.ErrNotLeader) {
+			// 容器已提交到 Raft 日志，严禁返回 FailedPrecondition+LeaderHint 诱导无幂等键调用方重定向双建。
+			if !req.FailFast {
+				return &apiv1.CreateContainerResp{Container: created, Replayed: false}, nil
+			}
+			return nil, status.Error(codes.Unavailable, "leadership lost after container created; check status before retrying")
+		}
 		if errors.Is(schedErr, store.ErrVersionConflict) {
 			latest, getErr := s.store.GetContainer(created.ID)
 			if getErr != nil {
@@ -353,6 +825,10 @@ func (s *Server) CreateContainer(_ context.Context, req *apiv1.CreateContainerRe
 		// 使容量恢复后调用方可用同一 IdempotencyKey 重试；若期间已被后台调度抢先绑定则直接返回该已调度记录。
 		reclaimed, latest, rbErr := s.rollbackFailFastContainer(created.ID, scheduledRec.Version)
 		if rbErr != nil {
+			if errors.Is(rbErr, raft.ErrNotLeader) {
+				// 创建已提交但回滚期间失主，避免返回 LeaderHint 诱导非幂等调用方重复创建。
+				return nil, status.Error(codes.Unavailable, "leadership lost while rolling back unscheduled container; check status before retrying")
+			}
 			return nil, status.Errorf(codes.Internal, "rollback fail-fast container %s: %v", created.ID, rbErr)
 		}
 		if !reclaimed {
@@ -385,7 +861,10 @@ func (s *Server) CreateContainer(_ context.Context, req *apiv1.CreateContainerRe
 }
 
 // GetContainer 按 ID 返回容器当前持久化快照。
-func (s *Server) GetContainer(_ context.Context, req *apiv1.GetContainerReq) (*apiv1.ContainerResp, error) {
+func (s *Server) GetContainer(ctx context.Context, req *apiv1.GetContainerReq) (*apiv1.ContainerResp, error) {
+	if err := s.requireLeaderRead(ctx); err != nil {
+		return nil, err
+	}
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "container id must not be empty")
 	}
@@ -400,7 +879,10 @@ func (s *Server) GetContainer(_ context.Context, req *apiv1.GetContainerReq) (*a
 }
 
 // ListContainers 按节点或双状态条件返回容器列表。
-func (s *Server) ListContainers(_ context.Context, req *apiv1.ListContainersReq) (*apiv1.ListContainersResp, error) {
+func (s *Server) ListContainers(ctx context.Context, req *apiv1.ListContainersReq) (*apiv1.ListContainersResp, error) {
+	if err := s.requireLeaderRead(ctx); err != nil {
+		return nil, err
+	}
 	var filter store.ContainerFilter
 	if req != nil {
 		filter = store.ContainerFilter{
@@ -415,7 +897,10 @@ func (s *Server) ListContainers(_ context.Context, req *apiv1.ListContainersReq)
 // StopContainer 将容器期望态置为 DesiredStopped：
 // 未绑定节点的 Pending 容器直接保留 Pending；已调度/运行中容器转为 ActualStopping，
 // 通过异步 best-effort Stop RPC 与后续心跳省略 DesiredAssignments 驱动 Agent 优雅停机并释放 CPU/内存/端口（保留 DiskMB）。
-func (s *Server) StopContainer(_ context.Context, req *apiv1.StopContainerReq) (*apiv1.ContainerResp, error) {
+func (s *Server) StopContainer(ctx context.Context, req *apiv1.StopContainerReq) (*apiv1.ContainerResp, error) {
+	if err := s.requireLeader(ctx); err != nil {
+		return nil, err
+	}
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "container id must not be empty")
 	}
@@ -457,7 +942,7 @@ func (s *Server) StopContainer(_ context.Context, req *apiv1.StopContainerReq) (
 		return nil
 	})
 	if err != nil {
-		return nil, mapMutationErr(err, "stop container", req.ID)
+		return nil, s.mapMutationErr(ctx, err, "stop container", req.ID)
 	}
 	if changed {
 		s.clearScheduleFailed(updated.ID)
@@ -480,7 +965,10 @@ func (s *Server) StopContainer(_ context.Context, req *apiv1.StopContainerReq) (
 
 // StartContainer 唤醒已停止或已失败容器（重置 RestartCount 并清除 StatusMessage），
 // 随后调用调度器重新分配：原节点容量不足、排空或失联时会自动迁移至其他 Ready 节点并递增 PlacementEpoch。
-func (s *Server) StartContainer(_ context.Context, req *apiv1.StartContainerReq) (*apiv1.ContainerResp, error) {
+func (s *Server) StartContainer(ctx context.Context, req *apiv1.StartContainerReq) (*apiv1.ContainerResp, error) {
+	if err := s.requireLeader(ctx); err != nil {
+		return nil, err
+	}
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "container id must not be empty")
 	}
@@ -509,7 +997,7 @@ func (s *Server) StartContainer(_ context.Context, req *apiv1.StartContainerReq)
 		return nil
 	})
 	if err != nil {
-		return nil, mapMutationErr(err, "start container", req.ID)
+		return nil, s.mapMutationErr(ctx, err, "start container", req.ID)
 	}
 
 	var (
@@ -526,6 +1014,9 @@ func (s *Server) StartContainer(_ context.Context, req *apiv1.StartContainerReq)
 		if errors.Is(schedErr, store.ErrCompactFailed) {
 			log.Printf("controlplane: auto compact failed after start-scheduling container %s: %v", req.ID, schedErr)
 			break
+		}
+		if errors.Is(schedErr, raft.ErrNotLeader) {
+			return nil, s.notLeaderErrFrom(ctx, schedErr)
 		}
 		if errors.Is(schedErr, store.ErrVersionConflict) {
 			latest, getErr := s.store.GetContainer(req.ID)
@@ -583,7 +1074,7 @@ func (s *Server) StartContainer(_ context.Context, req *apiv1.StartContainerReq)
 		return nil
 	})
 	if parkErr != nil {
-		return nil, mapMutationErr(parkErr, "park container pending", req.ID)
+		return nil, s.mapMutationErr(ctx, parkErr, "park container pending", req.ID)
 	}
 	if parkedChanged {
 		s.evictContainerStats(req.ID)
@@ -601,7 +1092,10 @@ func (s *Server) StartContainer(_ context.Context, req *apiv1.StartContainerReq)
 // DeleteContainer 幂等标记容器为 DesiredDeleted：
 // 若容器未绑定节点或所属节点已离线/失联，则立即终结删除并写入幂等墓碑；
 // 否则异步通知 Agent 执行停止清理，等待后续心跳确认容器不再上报后再彻底删除记录与磁盘预占。
-func (s *Server) DeleteContainer(_ context.Context, req *apiv1.DeleteContainerReq) (*apiv1.ContainerResp, error) {
+func (s *Server) DeleteContainer(ctx context.Context, req *apiv1.DeleteContainerReq) (*apiv1.ContainerResp, error) {
+	if err := s.requireLeader(ctx); err != nil {
+		return nil, err
+	}
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "container id must not be empty")
 	}
@@ -620,13 +1114,16 @@ func (s *Server) DeleteContainer(_ context.Context, req *apiv1.DeleteContainerRe
 		return nil
 	})
 	if err != nil {
-		return nil, mapMutationErr(err, "delete container", req.ID)
+		return nil, s.mapMutationErr(ctx, err, "delete container", req.ID)
 	}
 	s.evictContainerStats(updated.ID)
 	s.clearScheduleFailed(updated.ID)
 
 	if s.canFinalizeImmediately(updated.NodeID) {
 		if err := s.finalizeDeleteCAS(updated.ID); err != nil {
+			if errors.Is(err, raft.ErrNotLeader) {
+				return nil, s.notLeaderErrFrom(ctx, err)
+			}
 			return nil, status.Errorf(codes.Internal, "finalize delete container %s: %v", updated.ID, err)
 		}
 		updated.DesiredState = domain.DesiredDeleted
@@ -641,6 +1138,10 @@ func (s *Server) DeleteContainer(_ context.Context, req *apiv1.DeleteContainerRe
 
 // StreamContainerLogs 校验容器已分配到节点后，透明代理转发对应 NodeAgentService.StreamLogs 输出流。
 func (s *Server) StreamContainerLogs(req *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error {
+	rpcCtx := stream.Context()
+	if err := s.requireLeaderRead(rpcCtx); err != nil {
+		return err
+	}
 	if req == nil || req.ContainerID == "" {
 		return status.Error(codes.InvalidArgument, "container_id must not be empty")
 	}
@@ -662,9 +1163,18 @@ func (s *Server) StreamContainerLogs(req *apiv1.StreamLogsReq, stream apiv1.Cont
 		return status.Errorf(codes.FailedPrecondition, "node %s has empty address", node.ID)
 	}
 
-	ctx := stream.Context()
-	conn, err := apiv1.Dial(ctx, node.Address, s.agentDialOpts()...)
+	ctx, leaderCtx, cleanup := s.deriveStreamContext(rpcCtx)
+	defer cleanup()
+
+	dialOpts, err := s.agentDialOpts(node.Address)
 	if err != nil {
+		return status.Errorf(codes.Internal, "build agent dial options for node %s: %v", node.ID, err)
+	}
+	conn, err := apiv1.Dial(ctx, node.Address, dialOpts...)
+	if err != nil {
+		if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
+			return s.notLeaderErr(rpcCtx)
+		}
 		return status.Errorf(codes.Unavailable, "dial node %s (%s): %v", node.ID, node.Address, err)
 	}
 	defer conn.Close()
@@ -672,6 +1182,9 @@ func (s *Server) StreamContainerLogs(req *apiv1.StreamLogsReq, stream apiv1.Cont
 	agentClient := apiv1.NewNodeAgentServiceClient(conn)
 	agentStream, err := agentClient.StreamLogs(ctx, req)
 	if err != nil {
+		if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
+			return s.notLeaderErr(rpcCtx)
+		}
 		return err
 	}
 	for {
@@ -680,8 +1193,11 @@ func (s *Server) StreamContainerLogs(req *apiv1.StreamLogsReq, stream apiv1.Cont
 			return nil
 		}
 		if recvErr != nil {
-			if ctx.Err() != nil {
-				return status.FromContextError(ctx.Err()).Err()
+			if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
+				return s.notLeaderErr(rpcCtx)
+			}
+			if rpcCtx.Err() != nil {
+				return status.FromContextError(rpcCtx.Err()).Err()
 			}
 			return recvErr
 		}
@@ -692,12 +1208,18 @@ func (s *Server) StreamContainerLogs(req *apiv1.StreamLogsReq, stream apiv1.Cont
 }
 
 // ListNodes 返回集群全部节点记录。
-func (s *Server) ListNodes(_ context.Context, _ *apiv1.ListNodesReq) (*apiv1.ListNodesResp, error) {
+func (s *Server) ListNodes(ctx context.Context, _ *apiv1.ListNodesReq) (*apiv1.ListNodesResp, error) {
+	if err := s.requireLeaderRead(ctx); err != nil {
+		return nil, err
+	}
 	return &apiv1.ListNodesResp{Nodes: s.store.ListNodes()}, nil
 }
 
 // DrainNode 将目标节点标记为排空（不再接收新调度）；当 Evict=true 时释放其上活跃的 DesiredRunning 容器并触发重调度。
-func (s *Server) DrainNode(_ context.Context, req *apiv1.DrainNodeReq) (*apiv1.NodeResp, error) {
+func (s *Server) DrainNode(ctx context.Context, req *apiv1.DrainNodeReq) (*apiv1.NodeResp, error) {
+	if err := s.requireLeader(ctx); err != nil {
+		return nil, err
+	}
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
 	}
@@ -709,7 +1231,7 @@ func (s *Server) DrainNode(_ context.Context, req *apiv1.DrainNodeReq) (*apiv1.N
 		return nil
 	})
 	if err != nil {
-		return nil, mapMutationErr(err, "drain node", req.NodeID)
+		return nil, s.mapMutationErr(ctx, err, "drain node", req.NodeID)
 	}
 	if changed {
 		s.emitEvent(domain.EventRecord{
@@ -733,7 +1255,10 @@ func (s *Server) DrainNode(_ context.Context, req *apiv1.DrainNodeReq) (*apiv1.N
 }
 
 // UncordonNode 解除节点排空标记并主动唤醒等待中的 Pending 容器。
-func (s *Server) UncordonNode(_ context.Context, req *apiv1.UncordonNodeReq) (*apiv1.NodeResp, error) {
+func (s *Server) UncordonNode(ctx context.Context, req *apiv1.UncordonNodeReq) (*apiv1.NodeResp, error) {
+	if err := s.requireLeader(ctx); err != nil {
+		return nil, err
+	}
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
 	}
@@ -745,7 +1270,7 @@ func (s *Server) UncordonNode(_ context.Context, req *apiv1.UncordonNodeReq) (*a
 		return nil
 	})
 	if err != nil {
-		return nil, mapMutationErr(err, "uncordon node", req.NodeID)
+		return nil, s.mapMutationErr(ctx, err, "uncordon node", req.NodeID)
 	}
 	if changed {
 		s.emitEvent(domain.EventRecord{
@@ -785,7 +1310,10 @@ func (s *Server) SnapshotStats() map[string]domain.ContainerStats {
 }
 
 // ListEvents 处理 ControlPlaneService.ListEvents 集群事件查询请求。
-func (s *Server) ListEvents(_ context.Context, req *apiv1.ListEventsReq) (*apiv1.ListEventsResp, error) {
+func (s *Server) ListEvents(ctx context.Context, req *apiv1.ListEventsReq) (*apiv1.ListEventsResp, error) {
+	if err := s.requireLeaderRead(ctx); err != nil {
+		return nil, err
+	}
 	var filter store.EventFilter
 	if req != nil {
 		filter = store.EventFilter{
@@ -806,6 +1334,10 @@ func (s *Server) ListEvents(_ context.Context, req *apiv1.ListEventsReq) (*apiv1
 //   - SinceSeq == 0 && Limit > 0：Limit 仅作用于此处初始尾部窗口，回放最新 Limit 条匹配事件后再推送实时增量；
 //   - SinceSeq == 0 && Limit == 0：仅推送订阅建立后的实时事件。
 func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error {
+	rpcCtx := stream.Context()
+	if err := s.requireLeaderRead(rpcCtx); err != nil {
+		return err
+	}
 	var filter store.EventFilter
 	if req != nil {
 		filter = store.EventFilter{
@@ -818,7 +1350,8 @@ func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlan
 		}
 	}
 
-	ctx := stream.Context()
+	ctx, leaderCtx, cleanup := s.deriveStreamContext(rpcCtx)
+	defer cleanup()
 	// 先订阅再读历史，确保在历史查询期间提交的事件也能通过 live channel 补齐而不丢事件。
 	subCh, unsubscribe := s.store.SubscribeEvents(eventStreamBufSize)
 	defer unsubscribe()
@@ -840,6 +1373,9 @@ func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlan
 			}
 			for i := range history {
 				if ctx.Err() != nil {
+					if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
+						return s.notLeaderErr(rpcCtx)
+					}
 					return status.FromContextError(ctx.Err()).Err()
 				}
 				ev := history[i]
@@ -857,6 +1393,9 @@ func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlan
 		history := s.store.ListEvents(filter)
 		for i := range history {
 			if ctx.Err() != nil {
+				if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
+					return s.notLeaderErr(rpcCtx)
+				}
 				return status.FromContextError(ctx.Err()).Err()
 			}
 			ev := history[i]
@@ -870,9 +1409,15 @@ func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlan
 	for {
 		select {
 		case <-ctx.Done():
+			if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
+				return s.notLeaderErr(rpcCtx)
+			}
 			return status.FromContextError(ctx.Err()).Err()
 		case ev, ok := <-subCh:
 			if !ok {
+				if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
+					return s.notLeaderErr(rpcCtx)
+				}
 				return nil
 			}
 			if ev.Seq <= lastSentSeq || !matchEventFilter(ev, filter) {
@@ -887,7 +1432,10 @@ func (s *Server) StreamEvents(req *apiv1.ListEventsReq, stream apiv1.ControlPlan
 }
 
 // GetContainerStats 从内存态指标缓存中过滤并返回容器实时资源占用（按 ContainerID 升序排列）。
-func (s *Server) GetContainerStats(_ context.Context, req *apiv1.GetContainerStatsReq) (*apiv1.GetContainerStatsResp, error) {
+func (s *Server) GetContainerStats(ctx context.Context, req *apiv1.GetContainerStatsReq) (*apiv1.GetContainerStatsResp, error) {
+	if err := s.requireLeaderRead(ctx); err != nil {
+		return nil, err
+	}
 	snapshot := s.SnapshotStats()
 	out := make([]domain.ContainerStats, 0, len(snapshot))
 	for _, st := range snapshot {
@@ -911,9 +1459,13 @@ func (s *Server) GetContainerStats(_ context.Context, req *apiv1.GetContainerSta
 // 握手首帧必须包含非空 Init(ContainerID, Command)；仅允许接入处于 ActualRunning 且所在节点 NodeReady 的容器。
 // 退出时始终取消 proxyCtx 并关闭上游连接，防止客户端早退导致节点侧子进程或代理协程悬挂。
 func (s *Server) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
+	rpcCtx := stream.Context()
+	if err := s.requireLeaderRead(rpcCtx); err != nil {
+		return err
+	}
 	first, err := stream.Recv()
 	if err != nil {
-		if ctxErr := stream.Context().Err(); ctxErr != nil {
+		if ctxErr := rpcCtx.Err(); ctxErr != nil {
 			return status.FromContextError(ctxErr).Err()
 		}
 		return status.Errorf(codes.InvalidArgument, "read exec init frame: %v", err)
@@ -953,11 +1505,20 @@ func (s *Server) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerSer
 		return status.Errorf(codes.FailedPrecondition, "node %s has empty address", node.ID)
 	}
 
-	proxyCtx, cancelProxy := context.WithCancel(stream.Context())
+	baseStreamCtx, leaderCtx, cleanupLeader := s.deriveStreamContext(rpcCtx)
+	defer cleanupLeader()
+	proxyCtx, cancelProxy := context.WithCancel(baseStreamCtx)
 	defer cancelProxy()
 
-	conn, err := apiv1.Dial(proxyCtx, node.Address, s.agentDialOpts()...)
+	dialOpts, err := s.agentDialOpts(node.Address)
 	if err != nil {
+		return status.Errorf(codes.Internal, "build agent dial options for node %s: %v", node.ID, err)
+	}
+	conn, err := apiv1.Dial(proxyCtx, node.Address, dialOpts...)
+	if err != nil {
+		if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
+			return s.notLeaderErr(rpcCtx)
+		}
 		return status.Errorf(codes.Unavailable, "dial node %s (%s): %v", node.ID, node.Address, err)
 	}
 	defer conn.Close()
@@ -965,7 +1526,10 @@ func (s *Server) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerSer
 	agentClient := apiv1.NewNodeAgentServiceClient(conn)
 	agentStream, err := agentClient.Exec(proxyCtx)
 	if err != nil {
-		if ctxErr := stream.Context().Err(); ctxErr != nil {
+		if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
+			return s.notLeaderErr(rpcCtx)
+		}
+		if ctxErr := rpcCtx.Err(); ctxErr != nil {
 			return status.FromContextError(ctxErr).Err()
 		}
 		return err
@@ -973,7 +1537,10 @@ func (s *Server) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerSer
 
 	// 先在当前协程完成首帧转发与可选半关闭，再启动单写者转发协程，确保 agentStream.Send/CloseSend 无并发调用。
 	if err := agentStream.Send(first); err != nil {
-		if ctxErr := stream.Context().Err(); ctxErr != nil {
+		if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
+			return s.notLeaderErr(rpcCtx)
+		}
+		if ctxErr := rpcCtx.Err(); ctxErr != nil {
 			return status.FromContextError(ctxErr).Err()
 		}
 		return err
@@ -1010,7 +1577,10 @@ func (s *Server) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerSer
 			return nil
 		}
 		if recvErr != nil {
-			if ctxErr := stream.Context().Err(); ctxErr != nil {
+			if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
+				return s.notLeaderErr(rpcCtx)
+			}
+			if ctxErr := rpcCtx.Err(); ctxErr != nil {
 				return status.FromContextError(ctxErr).Err()
 			}
 			select {
@@ -1025,7 +1595,10 @@ func (s *Server) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerSer
 		}
 		if sendErr := stream.Send(frame); sendErr != nil {
 			cancelProxy()
-			if ctxErr := stream.Context().Err(); ctxErr != nil {
+			if leaderCtx.Err() != nil && rpcCtx.Err() == nil {
+				return s.notLeaderErr(rpcCtx)
+			}
+			if ctxErr := rpcCtx.Err(); ctxErr != nil {
 				return status.FromContextError(ctxErr).Err()
 			}
 			return sendErr
@@ -1036,7 +1609,10 @@ func (s *Server) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerSer
 // RegisterNode 注册新节点或更新既有节点元信息与租约。
 // 节点重启或网络抖动重连重新注册时，必须保留既有的 Allocated、AllocatedPorts 与人工排空标记 Draining，
 // 防止账本清零引发超卖或误取消运维维护态。
-func (s *Server) RegisterNode(_ context.Context, req *apiv1.RegisterNodeReq) (*apiv1.RegisterNodeResp, error) {
+func (s *Server) RegisterNode(ctx context.Context, req *apiv1.RegisterNodeReq) (*apiv1.RegisterNodeResp, error) {
+	if err := s.requireLeader(ctx); err != nil {
+		return nil, err
+	}
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
 	}
@@ -1080,10 +1656,13 @@ func (s *Server) RegisterNode(_ context.Context, req *apiv1.RegisterNodeReq) (*a
 		if upsertErr != nil {
 			if errors.Is(upsertErr, store.ErrCompactFailed) {
 				log.Printf("controlplane: auto compact failed after registering node %s: %v", req.NodeID, upsertErr)
+			} else if errors.Is(upsertErr, raft.ErrNotLeader) {
+				return nil, s.notLeaderErrFrom(ctx, upsertErr)
 			} else {
 				return nil, status.Errorf(codes.Internal, "register node %s: %v", req.NodeID, upsertErr)
 			}
 		}
+		s.markNodeRefreshed(req.NodeID)
 		s.emitEvent(domain.EventRecord{
 			Type:         domain.EventNormal,
 			Reason:       "NodeRegistered",
@@ -1093,25 +1672,28 @@ func (s *Server) RegisterNode(_ context.Context, req *apiv1.RegisterNodeReq) (*a
 			Message:      fmt.Sprintf("node %s registered (addr=%s)", req.NodeID, req.Address),
 		})
 	} else if err != nil {
-		return nil, mapMutationErr(err, "register node", req.NodeID)
-	} else if prevConnectivity == domain.NodeUnreachable {
-		s.emitEvent(domain.EventRecord{
-			Type:         domain.EventNormal,
-			Reason:       "NodeRecovered",
-			ResourceKind: "Node",
-			ResourceID:   req.NodeID,
-			NodeID:       req.NodeID,
-			Message:      fmt.Sprintf("node %s recovered via register", req.NodeID),
-		})
-	} else if prevConnectivity == domain.NodeOffline {
-		s.emitEvent(domain.EventRecord{
-			Type:         domain.EventNormal,
-			Reason:       "NodeRegistered",
-			ResourceKind: "Node",
-			ResourceID:   req.NodeID,
-			NodeID:       req.NodeID,
-			Message:      fmt.Sprintf("node %s re-registered from offline", req.NodeID),
-		})
+		return nil, s.mapMutationErr(ctx, err, "register node", req.NodeID)
+	} else {
+		s.markNodeRefreshed(req.NodeID)
+		if prevConnectivity == domain.NodeUnreachable {
+			s.emitEvent(domain.EventRecord{
+				Type:         domain.EventNormal,
+				Reason:       "NodeRecovered",
+				ResourceKind: "Node",
+				ResourceID:   req.NodeID,
+				NodeID:       req.NodeID,
+				Message:      fmt.Sprintf("node %s recovered via register", req.NodeID),
+			})
+		} else if prevConnectivity == domain.NodeOffline {
+			s.emitEvent(domain.EventRecord{
+				Type:         domain.EventNormal,
+				Reason:       "NodeRegistered",
+				ResourceKind: "Node",
+				ResourceID:   req.NodeID,
+				NodeID:       req.NodeID,
+				Message:      fmt.Sprintf("node %s re-registered from offline", req.NodeID),
+			})
+		}
 	}
 
 	return &apiv1.RegisterNodeResp{
@@ -1123,7 +1705,10 @@ func (s *Server) RegisterNode(_ context.Context, req *apiv1.RegisterNodeReq) (*a
 
 // Heartbeat 续期节点租约、基于 PlacementEpoch 围栏处理容器状态上报、终结已确认移除的删除记录，
 // 并返回该节点当前全部 DesiredRunning 的期望分配清单与需强制终止的 FenceStops。
-func (s *Server) Heartbeat(_ context.Context, req *apiv1.HeartbeatReq) (*apiv1.HeartbeatResp, error) {
+func (s *Server) Heartbeat(ctx context.Context, req *apiv1.HeartbeatReq) (*apiv1.HeartbeatResp, error) {
+	if err := s.requireLeader(ctx); err != nil {
+		return nil, err
+	}
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
 	}
@@ -1151,8 +1736,9 @@ func (s *Server) Heartbeat(_ context.Context, req *apiv1.HeartbeatReq) (*apiv1.H
 		if errors.Is(err, errNodeOffline) {
 			return nil, status.Errorf(codes.NotFound, "node %s is offline", req.NodeID)
 		}
-		return nil, mapMutationErr(err, "heartbeat node", req.NodeID)
+		return nil, s.mapMutationErr(ctx, err, "heartbeat node", req.NodeID)
 	}
+	s.markNodeRefreshed(req.NodeID)
 	if recovered {
 		s.emitEvent(domain.EventRecord{
 			Type:         domain.EventNormal,
@@ -1174,6 +1760,9 @@ func (s *Server) Heartbeat(_ context.Context, req *apiv1.HeartbeatReq) (*apiv1.H
 		reported[rep.ContainerID] = rep
 		fs, procErr := s.processContainerReport(req.NodeID, rep, agentEventReasons)
 		if procErr != nil {
+			if errors.Is(procErr, raft.ErrNotLeader) {
+				return nil, s.notLeaderErrFrom(ctx, procErr)
+			}
 			return nil, status.Errorf(codes.Internal, "process report for container %s: %v", rep.ContainerID, procErr)
 		}
 		if fs != nil {
@@ -1464,7 +2053,10 @@ func (s *Server) markReportPortConflict(nodeID string, rep apiv1.ContainerStatus
 }
 
 // DeregisterNode 处理节点优雅下线：立即置为 NodeOffline、释放其运行中容器触发迁移并终结已标记删除的容器。
-func (s *Server) DeregisterNode(_ context.Context, req *apiv1.DeregisterNodeReq) (*apiv1.DeregisterNodeResp, error) {
+func (s *Server) DeregisterNode(ctx context.Context, req *apiv1.DeregisterNodeReq) (*apiv1.DeregisterNodeResp, error) {
+	if err := s.requireLeader(ctx); err != nil {
+		return nil, err
+	}
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
 	}
@@ -1476,7 +2068,7 @@ func (s *Server) DeregisterNode(_ context.Context, req *apiv1.DeregisterNodeReq)
 		return nil
 	})
 	if err != nil {
-		return nil, mapMutationErr(err, "deregister node", req.NodeID)
+		return nil, s.mapMutationErr(ctx, err, "deregister node", req.NodeID)
 	}
 	s.evictNodeStats(req.NodeID)
 	if changed {
@@ -1508,7 +2100,12 @@ func (s *Server) dispatchAsync(c domain.ContainerRecord) {
 		Spec:        c.Spec,
 	}
 	s.runAsyncPush(defaultAgentPushTimeout, func(ctx context.Context) {
-		conn, err := apiv1.Dial(ctx, node.Address, s.agentDialOpts()...)
+		dialOpts, err := s.agentDialOpts(node.Address)
+		if err != nil {
+			log.Printf("controlplane: build agent dial options for dispatch node=%s failed: %v", node.ID, err)
+			return
+		}
+		conn, err := apiv1.Dial(ctx, node.Address, dialOpts...)
 		if err != nil {
 			log.Printf("controlplane: best-effort dispatch dial node=%s addr=%s container=%s failed: %v",
 				node.ID, node.Address, assignment.ContainerID, err)
@@ -1549,7 +2146,12 @@ func (s *Server) stopAsync(c domain.ContainerRecord, gracePeriodSec int64, remov
 	}
 	// RPC 超时必须覆盖 Agent 停机宽限期并留出 2s SIGKILL/收尾余量，避免提前取消上下文。
 	s.runAsyncPush(grace+2*time.Second, func(ctx context.Context) {
-		conn, err := apiv1.Dial(ctx, node.Address, s.agentDialOpts()...)
+		dialOpts, err := s.agentDialOpts(node.Address)
+		if err != nil {
+			log.Printf("controlplane: build agent dial options for stop node=%s failed: %v", node.ID, err)
+			return
+		}
+		conn, err := apiv1.Dial(ctx, node.Address, dialOpts...)
 		if err != nil {
 			log.Printf("controlplane: best-effort stop dial node=%s addr=%s container=%s failed: %v",
 				node.ID, node.Address, stopReq.ContainerID, err)
@@ -1583,11 +2185,21 @@ func (s *Server) runAsyncPush(timeout time.Duration, fn func(ctx context.Context
 	}()
 }
 
-func (s *Server) agentDialOpts() []grpc.DialOption {
+func (s *Server) agentDialOpts(targetAddr string) ([]grpc.DialOption, error) {
 	if len(s.cfg.AgentDialOpts) > 0 {
-		return append([]grpc.DialOption(nil), s.cfg.AgentDialOpts...)
+		return append([]grpc.DialOption(nil), s.cfg.AgentDialOpts...), nil
 	}
-	return []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	if s.cfg.TLS != nil && s.cfg.TLS.Enabled() {
+		agentTLS := *s.cfg.TLS
+		// AgentServerName 为空时由 tlsx.NewGRPCDialOption 从 targetAddr 提取主机或 IP 校验 SAN。
+		agentTLS.ServerName = s.cfg.AgentServerName
+		tlsOpt, err := tlsx.NewGRPCDialOption(agentTLS, targetAddr)
+		if err != nil {
+			return nil, err
+		}
+		return []grpc.DialOption{tlsOpt}, nil
+	}
+	return []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, nil
 }
 
 func (s *Server) scheduleOne(containerID string) (domain.ContainerRecord, bool, error) {
@@ -1960,8 +2572,10 @@ func (s *Server) canFinalizeImmediately(nodeID string) bool {
 	return node.Connectivity == domain.NodeOffline || node.Connectivity == domain.NodeUnreachable
 }
 
-func mapMutationErr(err error, action, target string) error {
+func (s *Server) mapMutationErr(ctx context.Context, err error, action, target string) error {
 	switch {
+	case errors.Is(err, raft.ErrNotLeader):
+		return s.notLeaderErrFrom(ctx, err)
 	case errors.Is(err, store.ErrNotFound):
 		return status.Errorf(codes.NotFound, "%s %s not found", action, target)
 	case errors.Is(err, errPrecondition):

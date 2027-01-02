@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/raft"
 	"github.com/zixiliuyue/container-provisioner/internal/store"
 )
 
@@ -68,32 +69,52 @@ func (s *Server) runReconciler(ctx context.Context) {
 			log.Printf("controlplane: reconciler stopped")
 			return
 		case <-ticker.C:
-			s.reconcileOnce()
+			s.reconcileOnceWithContext(ctx)
 		}
 	}
 }
 
-// reconcileOnce 执行一轮串行化对账：
-// 1. 探测租约超时节点并置为 NodeUnreachable，释放其 DesiredRunning 容器及终结 DesiredDeleted 容器；
+// reconcileOnce 执行一轮基于当前领导权上下文的串行化对账。
+func (s *Server) reconcileOnce() {
+	s.reconcileOnceWithContext(s.currentLeaderContext())
+}
+
+// reconcileOnceWithContext 执行一轮串行化对账：
+// 1. 探测租约超时节点（尊重切主宽限窗口）并置为 NodeUnreachable，释放其 DesiredRunning 容器及终结 DesiredDeleted 容器；
 // 2. 对已经处于 Unreachable/Offline 的节点执行幂等清理，修补并发 AssignContainer 或控制面重启留下的孤儿分配；
 // 3. 终结所属节点已消失或不可达的 DesiredDeleted 墓碑；
 // 4. 唤醒队列中 DesiredRunning && ActualPending 的容器执行调度（不触碰 Stopped/Failed）。
-func (s *Server) reconcileOnce() {
+func (s *Server) reconcileOnceWithContext(ctx context.Context) {
 	s.reconcileMu.Lock()
 	defer s.reconcileMu.Unlock()
 
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+
 	now := time.Now().UTC()
 	for _, n := range s.store.ListNodes() {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
 		if n.Connectivity == domain.NodeReady && !n.LeaseExpiresAt.IsZero() && now.After(n.LeaseExpiresAt) {
+			if s.inNodeGraceWindow(n.ID, now) {
+				// 新 Leader 当选初期对切换前健康节点授予 [leaderElectedAt, leaderElectedAt+LeaseTTL] 宽限窗口，
+				// 避免选主耗尽原租约余量时误判失联并触发无效迁移风暴。
+				continue
+			}
 			_, transitioned, err := s.updateNodeCAS(n.ID, func(cur *domain.NodeRecord) error {
-				// 写前复核，防止列表快照与 CAS 更新之间刚好有心跳续约成功导致误判失联。
-				if cur.Connectivity != domain.NodeReady || cur.LeaseExpiresAt.IsZero() || !now.After(cur.LeaseExpiresAt) {
+				// 写前复核，防止列表快照与 CAS 更新之间刚好有心跳续约成功或进入宽限窗口导致误判失联。
+				if cur.Connectivity != domain.NodeReady || cur.LeaseExpiresAt.IsZero() || !now.After(cur.LeaseExpiresAt) || s.inNodeGraceWindow(cur.ID, now) {
 					return errNoOp
 				}
 				cur.Connectivity = domain.NodeUnreachable
 				return nil
 			})
 			if err != nil {
+				if errors.Is(err, raft.ErrNotLeader) || (ctx != nil && ctx.Err() != nil) {
+					return
+				}
 				log.Printf("controlplane: mark node %s unreachable failed: %v", n.ID, err)
 				continue
 			}
@@ -126,9 +147,15 @@ func (s *Server) reconcileOnce() {
 	}
 
 	for _, c := range s.store.ListContainers(store.ContainerFilter{DesiredState: domain.DesiredDeleted}) {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
 		s.finalizeDeleteIfUnreachable(c.ID)
 	}
 
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	s.schedulePendingBestEffort()
 }
 
@@ -161,6 +188,9 @@ func (s *Server) releaseNodeContainers(nodeID, reason string, finalizeDeleted bo
 			return nil
 		})
 		if err != nil {
+			if errors.Is(err, raft.ErrNotLeader) {
+				return
+			}
 			if !errors.Is(err, store.ErrNotFound) {
 				log.Printf("controlplane: release container %s from node %s failed: %v", c.ID, nodeID, err)
 			}
@@ -213,6 +243,9 @@ func (s *Server) finalizeDeleteIfUnreachable(containerID string) {
 			})
 			return
 		}
+		if errors.Is(err, raft.ErrNotLeader) || errors.Is(err, context.Canceled) {
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			return
 		}
@@ -235,6 +268,8 @@ func (s *Server) schedulePendingBestEffort() {
 		if err != nil {
 			if errors.Is(err, store.ErrCompactFailed) {
 				log.Printf("controlplane: auto compact failed during ScheduleOne(%s): %v", c.ID, err)
+			} else if errors.Is(err, raft.ErrNotLeader) {
+				return
 			} else if errors.Is(err, store.ErrVersionConflict) || errors.Is(err, store.ErrNotFound) {
 				continue
 			} else {
