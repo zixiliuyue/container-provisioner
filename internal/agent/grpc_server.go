@@ -133,6 +133,8 @@ func (s *grpcServer) StopContainer(ctx context.Context, req *apiv1.StopReq) (*ap
 		}
 		a.mu.Unlock()
 		if err := a.drv.Stop(ctx, req.ContainerID, grace); err != nil {
+			// cancelPullLocked 已复位 pulling，Stop 失败时推迟 NextRestartAt 以防紧接着的心跳立即重拉。
+			a.deferRestartAfterStopFailure(entry)
 			return nil, status.Errorf(codes.Internal, "stop container %s: %v", req.ContainerID, err)
 		}
 		if req.Remove {

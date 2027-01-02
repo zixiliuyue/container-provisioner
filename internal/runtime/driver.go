@@ -122,6 +122,7 @@ type ImageDriver interface {
 	// IsImageReady 快速判断指定镜像是否已在本地就绪且无需发起网络拉取。
 	IsImageReady(image string) bool
 	// EnsureImage 阻塞拉取并校验指定镜像直至本地可用或 ctx 取消。
+	// 实现方负责跨容器的 single-flight 去重，并独立尊重每个调用方 ctx 的取消语义（与 oci.Store 契约一致）。
 	EnsureImage(ctx context.Context, image string) error
 }
 

@@ -4401,7 +4401,9 @@ type fakeImageDriver struct {
 	mu           sync.Mutex
 	readyImages  map[string]bool
 	ensureHook   func(ctx context.Context, image string) error
+	stopHook     func(ctx context.Context, id string, grace time.Duration) error
 	ensureCalls  map[string]int
+	stopCalls    map[string]int
 	capturedSpec []runtime.ContainerSpec
 }
 
@@ -4412,6 +4414,7 @@ func newFakeImageDriver(simCfg sim.SimConfig) *fakeImageDriver {
 		Driver:      sim.NewDriver(simCfg),
 		readyImages: make(map[string]bool),
 		ensureCalls: make(map[string]int),
+		stopCalls:   make(map[string]int),
 	}
 }
 
@@ -4443,6 +4446,23 @@ func (d *fakeImageDriver) ensureCallCount(image string) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.ensureCalls[image]
+}
+
+func (d *fakeImageDriver) Stop(ctx context.Context, id string, grace time.Duration) error {
+	d.mu.Lock()
+	d.stopCalls[id]++
+	hook := d.stopHook
+	d.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, id, grace)
+	}
+	return d.Driver.Stop(ctx, id, grace)
+}
+
+func (d *fakeImageDriver) stopCallCount(id string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stopCalls[id]
 }
 
 func (d *fakeImageDriver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec) (runtime.RuntimeStatus, error) {
@@ -4976,6 +4996,162 @@ func TestAgentPermanentStartErrorSkipsRestartAlways(t *testing.T) {
 		}
 		if got := drv.StartCount("ctr-flaky"); got != 1 {
 			t.Fatalf("expected ctr-flaky StartCount=1 after retry succeeded, got %d", got)
+		}
+	})
+}
+
+// TestAgentStopFailureDuringPullDefersRepull 验证在异步镜像拉取进行期间，
+// 若 FenceStop、StopContainer 或高 Epoch 替换触发 cancelPullLocked 后底层 drv.Stop 临时失败，
+// 不会在同一心跳 Step C 或紧随其后的心跳中立刻重新调用 EnsureImage。
+func TestAgentStopFailureDuringPullDefersRepull(t *testing.T) {
+	t.Run("fence_stop_failure_skips_same_heartbeat_repull", func(t *testing.T) {
+		master := newFakeMaster(20 * time.Millisecond)
+		drv := newFakeImageDriver(sim.SimConfig{})
+		pullStarted := make(chan context.Context, 4)
+		releasePull := make(chan struct{})
+		drv.ensureHook = func(ctx context.Context, _ string) error {
+			pullStarted <- ctx
+			<-releasePull
+			return nil
+		}
+		drv.stopHook = func(_ context.Context, _ string, _ time.Duration) error {
+			return errors.New("transient stop failure")
+		}
+
+		client, cleanup := startAgentWithBufconn(t, master, drv, 20*time.Millisecond, 80*time.Millisecond)
+		defer cleanup()
+		defer close(releasePull)
+
+		spec := baseSpec("repo/fence-fail:v1", domain.RestartAlways, 0)
+		// 刻意保留 DesiredAssignments，复现同一心跳 Step A FenceStop 失败后 Step C 立即执行的路径。
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-fence-fail", Epoch: 1, Spec: spec})
+		if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+			Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-fence-fail", Epoch: 1, Spec: spec},
+		}); err != nil {
+			t.Fatalf("DispatchContainer failed: %v", err)
+		}
+
+		var pullCtx context.Context
+		select {
+		case pullCtx = <-pullStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initial pull")
+		}
+
+		master.queueFences(apiv1.FenceStop{ContainerID: "ctr-fence-fail", Epoch: 1, Reason: "test-stop-fail"})
+		waitFor(t, 2*time.Second, "fence stop attempted and canceled pull", func() bool {
+			return drv.stopCallCount("ctr-fence-fail") >= 1 && pullCtx.Err() != nil
+		})
+
+		// 在默认退避重试窗口（200ms）内跨多拍 20ms 心跳检查，不得立即重新拉取。
+		time.Sleep(100 * time.Millisecond)
+		if got := drv.ensureCallCount("repo/fence-fail:v1"); got != 1 {
+			t.Fatalf("FenceStop failure must not immediately re-pull image, got %d EnsureImage calls", got)
+		}
+	})
+
+	t.Run("stop_container_failure_defers_repull", func(t *testing.T) {
+		master := newFakeMaster(20 * time.Millisecond)
+		drv := newFakeImageDriver(sim.SimConfig{})
+		pullStarted := make(chan context.Context, 4)
+		releasePull := make(chan struct{})
+		drv.ensureHook = func(ctx context.Context, _ string) error {
+			pullStarted <- ctx
+			<-releasePull
+			return nil
+		}
+		drv.stopHook = func(_ context.Context, _ string, _ time.Duration) error {
+			return errors.New("transient stop failure")
+		}
+
+		client, cleanup := startAgentWithBufconn(t, master, drv, 20*time.Millisecond, 80*time.Millisecond)
+		defer cleanup()
+		defer close(releasePull)
+
+		spec := baseSpec("repo/stop-fail:v1", domain.RestartAlways, 0)
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-stop-fail", Epoch: 1, Spec: spec})
+		if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+			Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-stop-fail", Epoch: 1, Spec: spec},
+		}); err != nil {
+			t.Fatalf("DispatchContainer failed: %v", err)
+		}
+
+		var pullCtx context.Context
+		select {
+		case pullCtx = <-pullStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initial pull")
+		}
+
+		_, err := client.StopContainer(context.Background(), &apiv1.StopReq{
+			ContainerID: "ctr-stop-fail",
+			Epoch:       1,
+			Remove:      false,
+		})
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("expected Internal error on Stop failure, got %v", err)
+		}
+		select {
+		case <-pullCtx.Done():
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("expected pullCtx to be canceled before Stop failure")
+		}
+
+		time.Sleep(100 * time.Millisecond)
+		if got := drv.ensureCallCount("repo/stop-fail:v1"); got != 1 {
+			t.Fatalf("StopContainer failure must defer re-pull, got %d EnsureImage calls", got)
+		}
+	})
+
+	t.Run("epoch_bump_old_stop_failure_defers_repull", func(t *testing.T) {
+		master := newFakeMaster(20 * time.Millisecond)
+		drv := newFakeImageDriver(sim.SimConfig{})
+		pullStarted := make(chan context.Context, 4)
+		releasePull := make(chan struct{})
+		drv.ensureHook = func(ctx context.Context, _ string) error {
+			pullStarted <- ctx
+			<-releasePull
+			return nil
+		}
+		drv.stopHook = func(_ context.Context, _ string, _ time.Duration) error {
+			return errors.New("transient stop failure")
+		}
+
+		client, cleanup := startAgentWithBufconn(t, master, drv, 20*time.Millisecond, 80*time.Millisecond)
+		defer cleanup()
+		defer close(releasePull)
+
+		oldSpec := baseSpec("repo/epoch-stop-fail:v1", domain.RestartAlways, 0)
+		newSpec := baseSpec("repo/epoch-stop-fail:v2", domain.RestartAlways, 0)
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-epoch-fail", Epoch: 1, Spec: oldSpec})
+		if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+			Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-epoch-fail", Epoch: 1, Spec: oldSpec},
+		}); err != nil {
+			t.Fatalf("DispatchContainer epoch 1 failed: %v", err)
+		}
+
+		var oldPullCtx context.Context
+		select {
+		case oldPullCtx = <-pullStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for epoch 1 pull")
+		}
+
+		_, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+			Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-epoch-fail", Epoch: 2, Spec: newSpec},
+		})
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("expected Internal error on old-epoch Stop failure, got %v", err)
+		}
+		select {
+		case <-oldPullCtx.Done():
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("expected old pullCtx to be canceled before old-epoch Stop failure")
+		}
+
+		time.Sleep(100 * time.Millisecond)
+		if got := drv.ensureCallCount("repo/epoch-stop-fail:v1"); got != 1 {
+			t.Fatalf("old-epoch Stop failure must defer re-pull, got %d EnsureImage calls", got)
 		}
 	})
 }

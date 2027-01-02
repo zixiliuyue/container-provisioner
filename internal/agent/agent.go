@@ -711,13 +711,13 @@ func (a *Agent) applyHeartbeatRespLocked(ctx context.Context, resp *apiv1.Heartb
 		return
 	}
 
-	fencedInBatch := make(map[string]struct{}, len(resp.FenceStops))
+	fencedOrFailedInBatch := make(map[string]struct{}, len(resp.FenceStops))
 	for _, fs := range resp.FenceStops {
 		if ctx.Err() != nil {
 			return
 		}
-		if a.executeFenceStopLocked(ctx, fs) {
-			fencedInBatch[fs.ContainerID] = struct{}{}
+		if fenced, skipRestart := a.executeFenceStopLocked(ctx, fs); fenced || skipRestart {
+			fencedOrFailedInBatch[fs.ContainerID] = struct{}{}
 		}
 	}
 
@@ -770,6 +770,7 @@ func (a *Agent) applyHeartbeatRespLocked(ctx context.Context, resp *apiv1.Heartb
 			if ctx.Err() != nil {
 				return
 			}
+			a.deferRestartAfterStopFailure(entry)
 			log.Printf("agent[%s]: implicit stop container %s failed: %v", a.cfg.NodeID, entry.ID, err)
 			continue
 		}
@@ -793,7 +794,7 @@ func (a *Agent) applyHeartbeatRespLocked(ctx context.Context, resp *apiv1.Heartb
 		if ctx.Err() != nil {
 			return
 		}
-		if _, fenced := fencedInBatch[id]; fenced {
+		if _, skip := fencedOrFailedInBatch[id]; skip {
 			continue
 		}
 		assign := desiredMap[id]
@@ -851,9 +852,11 @@ func (a *Agent) applyHeartbeatRespLocked(ctx context.Context, resp *apiv1.Heartb
 	a.mu.Unlock()
 }
 
-func (a *Agent) executeFenceStopLocked(ctx context.Context, fs apiv1.FenceStop) bool {
+// executeFenceStopLocked 执行单次围栏清理；返回 fenced 表示已完成停删，
+// skipRestart 为 true 时（含已围栏及匹配当前实例的 Stop/Remove 失败）要求本拍 Step C 跳过重启/重拉。
+func (a *Agent) executeFenceStopLocked(ctx context.Context, fs apiv1.FenceStop) (fenced bool, skipRestart bool) {
 	if fs.ContainerID == "" {
-		return false
+		return false, false
 	}
 
 	a.mu.Lock()
@@ -869,7 +872,7 @@ func (a *Agent) executeFenceStopLocked(ctx context.Context, fs apiv1.FenceStop) 
 		if fs.Epoch != 0 && entryEpoch != fs.Epoch {
 			log.Printf("agent[%s]: ignore stale fence stop for container %s (fence_epoch=%d local_epoch=%d reason=%s)",
 				a.cfg.NodeID, fs.ContainerID, fs.Epoch, entryEpoch, fs.Reason)
-			return false
+			return false, false
 		}
 		a.mu.Lock()
 		if a.managed[fs.ContainerID] == entry {
@@ -879,14 +882,16 @@ func (a *Agent) executeFenceStopLocked(ctx context.Context, fs apiv1.FenceStop) 
 		}
 		a.mu.Unlock()
 		if err := a.drv.Stop(ctx, fs.ContainerID, defaultGracePeriod); err != nil {
+			// cancelPullLocked 已复位 pulling，若 Stop 临时失败需推迟 NextRestartAt 并跳过本拍 Step C，避免立刻重拉。
+			a.deferRestartAfterStopFailure(entry)
 			log.Printf("agent[%s]: fence stop container %s failed: %v", a.cfg.NodeID, fs.ContainerID, err)
-			return false
+			return false, true
 		}
 		if err := a.drv.Remove(ctx, fs.ContainerID); err != nil {
 			// Stop 成功但 Remove 失败时暂留托管记录（转为 ActualStopped 终态），确保下轮心跳继续重试清理而非误重启或提前确认删除。
 			log.Printf("agent[%s]: fence remove container %s failed: %v", a.cfg.NodeID, fs.ContainerID, err)
 			a.markStoppedOnRemoveFailure(entry, fmt.Sprintf("fence remove failed: %v", err))
-			return false
+			return false, true
 		}
 		fenceEpoch := fs.Epoch
 		if fenceEpoch == 0 {
@@ -900,7 +905,7 @@ func (a *Agent) executeFenceStopLocked(ctx context.Context, fs apiv1.FenceStop) 
 		a.mu.Unlock()
 		log.Printf("agent[%s]: fenced and removed container %s (epoch=%d reason=%s)",
 			a.cfg.NodeID, fs.ContainerID, fenceEpoch, fs.Reason)
-		return true
+		return true, true
 	}
 
 	// 不在 managed 中的实例也执行 best-effort Inspect 核对与清理，以消除重启遗留或注入的孤儿僵尸容器。
@@ -909,24 +914,24 @@ func (a *Agent) executeFenceStopLocked(ctx context.Context, fs apiv1.FenceStop) 
 		if !errors.Is(err, runtime.ErrContainerNotFound) {
 			log.Printf("agent[%s]: inspect unmanaged fenced container %s failed: %v", a.cfg.NodeID, fs.ContainerID, err)
 		}
-		return false
+		return false, false
 	}
 	if fs.Epoch != 0 && st.Epoch != 0 && st.Epoch != fs.Epoch {
 		log.Printf("agent[%s]: ignore stale fence stop for unmanaged container %s (fence_epoch=%d runtime_epoch=%d)",
 			a.cfg.NodeID, fs.ContainerID, fs.Epoch, st.Epoch)
-		return false
+		return false, false
 	}
 	if err := a.drv.Stop(ctx, fs.ContainerID, defaultGracePeriod); err != nil {
 		log.Printf("agent[%s]: fence stop unmanaged container %s failed: %v", a.cfg.NodeID, fs.ContainerID, err)
-		return false
+		return false, true
 	}
 	if err := a.drv.Remove(ctx, fs.ContainerID); err != nil {
 		log.Printf("agent[%s]: fence remove unmanaged container %s failed: %v", a.cfg.NodeID, fs.ContainerID, err)
-		return false
+		return false, true
 	}
 	log.Printf("agent[%s]: fenced and removed unmanaged container %s (epoch=%d reason=%s)",
 		a.cfg.NodeID, fs.ContainerID, fs.Epoch, fs.Reason)
-	return true
+	return true, true
 }
 
 func (a *Agent) startNewAssignmentLocked(ctx context.Context, assign apiv1.ContainerAssignment, oldEntry *managedContainer) (string, bool) {
@@ -941,6 +946,7 @@ func (a *Agent) startNewAssignmentLocked(ctx context.Context, assign apiv1.Conta
 		a.mu.Unlock()
 		// 更高 Epoch 接管前先彻底停止并移除旧实例，防止端口占用冲突或旧进程残留。
 		if err := a.drv.Stop(ctx, assign.ContainerID, defaultGracePeriod); err != nil {
+			a.deferRestartAfterStopFailure(oldEntry)
 			log.Printf("agent[%s]: stop old epoch %d container %s failed: %v",
 				a.cfg.NodeID, oldEntry.Epoch, assign.ContainerID, err)
 			return err.Error(), false
@@ -1094,6 +1100,21 @@ func (a *Agent) cancelPullLocked(entry *managedContainer) {
 		entry.pullCancel = nil
 	}
 	entry.pulling = false
+}
+
+// deferRestartAfterStopFailure 在取消异步镜像拉取后若底层 Stop 临时失败，
+// 将仍处于 ActualStarting 且 NextRestartAt 为零的条目推迟至 defaultRetryInterval，
+// 防止因 pulling 已复位而在下一拍心跳立即重新调用 EnsureImage。
+func (a *Agent) deferRestartAfterStopFailure(entry *managedContainer) {
+	a.mu.Lock()
+	if a.managed[entry.ID] == entry &&
+		entry.State == domain.ActualStarting &&
+		!entry.PermanentFail &&
+		!entry.pulling &&
+		entry.NextRestartAt.IsZero() {
+		entry.NextRestartAt = time.Now().Add(defaultRetryInterval)
+	}
+	a.mu.Unlock()
 }
 
 func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContainer) string {
