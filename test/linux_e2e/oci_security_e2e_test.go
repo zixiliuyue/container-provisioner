@@ -540,6 +540,8 @@ type e2eProbeReport struct {
 	UnshareErrno string              `json:"unshare_errno,omitempty"`
 	UnshareEPERM bool                `json:"unshare_eperm"`
 	UnshareError string              `json:"unshare_error,omitempty"`
+	SeccompMode  int                 `json:"seccomp_mode"`
+	SeccompError string              `json:"seccomp_error,omitempty"`
 }
 
 func buildStaticTestWorkload(t *testing.T) string {
@@ -832,24 +834,64 @@ func runProbeContainerAndVerify(t *testing.T, client apiv1.ControlPlaneServiceCl
 	if rep.RWVolRead == nil || !rep.RWVolRead.Exists || rep.RWVolRead.Data != wantPersist {
 		t.Fatalf("%s expected persisted data %q, got %+v", name, wantPersist, rep.RWVolRead)
 	}
+	wantAbsent := map[string]struct{}{
+		"/app/removed.txt":    {},
+		"/app/opaque/old.txt": {},
+	}
+	if len(rep.Absent) != len(wantAbsent) {
+		t.Fatalf("%s absent count mismatch: got %d (%+v), want %d", name, len(rep.Absent), rep.Absent, len(wantAbsent))
+	}
+	seenAbsent := make(map[string]bool, len(wantAbsent))
 	for _, a := range rep.Absent {
+		if _, ok := wantAbsent[a.Path]; !ok {
+			t.Fatalf("%s unexpected absent path %s: %+v", name, a.Path, a)
+		}
+		if seenAbsent[a.Path] {
+			t.Fatalf("%s duplicate absent path %s: %+v", name, a.Path, rep.Absent)
+		}
 		if a.Exists || a.Error != "" {
 			t.Fatalf("%s expected whiteout %s absent, got %+v", name, a.Path, a)
 		}
+		seenAbsent[a.Path] = true
 	}
+	for p := range wantAbsent {
+		if !seenAbsent[p] {
+			t.Fatalf("%s missing absent result for %s: %+v", name, p, rep.Absent)
+		}
+	}
+
 	wantPresent := map[string]string{
 		"/app/keep.txt":       "from-base",
 		"/app/upper.txt":      "from-upper",
 		"/app/opaque/new.txt": "new-opaque-file",
 		"/ro-bind/hello.txt":  "ro-bind-content",
 	}
+	if len(rep.Present) != len(wantPresent) {
+		t.Fatalf("%s present count mismatch: got %d (%+v), want %d", name, len(rep.Present), rep.Present, len(wantPresent))
+	}
+	seenPresent := make(map[string]bool, len(wantPresent))
 	for _, p := range rep.Present {
-		if !p.Exists || p.Data != wantPresent[p.Path] {
-			t.Fatalf("%s present %s mismatch: got %+v want %q", name, p.Path, p, wantPresent[p.Path])
+		wantData, ok := wantPresent[p.Path]
+		if !ok {
+			t.Fatalf("%s unexpected present path %s: %+v", name, p.Path, p)
+		}
+		if seenPresent[p.Path] {
+			t.Fatalf("%s duplicate present path %s: %+v", name, p.Path, rep.Present)
+		}
+		if !p.Exists || p.Data != wantData {
+			t.Fatalf("%s present %s mismatch: got %+v want %q", name, p.Path, p, wantData)
+		}
+		seenPresent[p.Path] = true
+	}
+	for p := range wantPresent {
+		if !seenPresent[p] {
+			t.Fatalf("%s missing present result for %s: %+v", name, p, rep.Present)
 		}
 	}
-	if !rep.UnshareEPERM {
-		t.Fatalf("%s expected unshare EPERM, got errno=%q err=%q", name, rep.UnshareErrno, rep.UnshareError)
+	// 非 root + CapDrop ALL 本身会使 unshare 返回 EPERM，必须联合校验 SeccompMode == 2 确认 BPF 过滤器已生效。
+	if rep.SeccompMode != 2 || rep.SeccompError != "" || !rep.UnshareEPERM {
+		t.Fatalf("%s expected SeccompMode=2 and unshare EPERM, got mode=%d seccompErr=%q unshareEPERM=%v errno=%q err=%q",
+			name, rep.SeccompMode, rep.SeccompError, rep.UnshareEPERM, rep.UnshareErrno, rep.UnshareError)
 	}
 }
 

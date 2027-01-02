@@ -146,15 +146,18 @@ func TestLinuxDriverPrivilegedCGOExecInheritsSecurity(t *testing.T) {
 	}
 
 	bridgeName := fmt.Sprintf("re%d", os.Getpid()%100000)
-	defer func() {
+	cgroupPrefix := fmt.Sprintf("rail-exsec-%d", os.Getpid())
+	// 利用 t.Cleanup 后进先出顺序，确保容器停止销毁后再移除临时网桥与 cgroup 前缀目录。
+	t.Cleanup(func() {
 		_ = deleteLinkIfExists(bridgeName)
-	}()
+		cleanupHostCgroupPrefix(cgroupPrefix)
+	})
 
 	drv, err := NewDriver(Config{
 		StateDir:      filepath.Join(tmpDir, "state"),
 		BridgeName:    bridgeName,
 		BridgeCIDR:    "10.194.0.0/24",
-		CgroupPrefix:  fmt.Sprintf("rail-exsec-%d", os.Getpid()),
+		CgroupPrefix:  cgroupPrefix,
 		PortAllocator: runtime.NewPortAllocator(38301, 38350, true),
 		PidsMax:       128,
 	})
@@ -167,6 +170,10 @@ func TestLinuxDriverPrivilegedCGOExecInheritsSecurity(t *testing.T) {
 
 	noNewPrivs := true
 	const ctrID = "cgo-exec-sec"
+	t.Cleanup(func() {
+		_ = drv.Stop(context.Background(), ctrID, 2*time.Second)
+		_ = drv.Remove(context.Background(), ctrID)
+	})
 	if _, err := drv.CreateAndStart(ctx, runtime.ContainerSpec{
 		ID:        ctrID,
 		Epoch:     1,
@@ -183,10 +190,6 @@ func TestLinuxDriverPrivilegedCGOExecInheritsSecurity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateAndStart(%s) failed: %v", ctrID, err)
 	}
-	defer func() {
-		_ = drv.Stop(context.Background(), ctrID, 2*time.Second)
-		_ = drv.Remove(context.Background(), ctrID)
-	}()
 
 	var stdout, stderr bytes.Buffer
 	code, err := drv.Exec(ctx, ctrID, runtime.ExecOptions{
@@ -220,7 +223,9 @@ func TestLinuxDriverPrivilegedCGOExecInheritsSecurity(t *testing.T) {
 	if !rep.TmpWriteOK {
 		t.Fatalf("expected writable /tmp tmpfs inside exec: data=%q err=%q", rep.TmpData, rep.TmpError)
 	}
-	if !rep.UnshareEPERM {
-		t.Fatalf("exec did not inherit default seccomp (expected unshare EPERM): errno=%q err=%q", rep.UnshareErrno, rep.UnshareError)
+	// 非 root + CapDrop ALL 本身会使 unshare 返回 EPERM，必须联合校验 SeccompMode == 2 确认 Exec 真正加载了 BPF 过滤器。
+	if rep.SeccompMode != 2 || rep.SeccompError != "" || !rep.UnshareEPERM {
+		t.Fatalf("exec did not inherit default seccomp (expected SeccompMode=2 and unshare EPERM): mode=%d seccompErr=%q unshareEPERM=%v errno=%q err=%q",
+			rep.SeccompMode, rep.SeccompError, rep.UnshareEPERM, rep.UnshareErrno, rep.UnshareError)
 	}
 }

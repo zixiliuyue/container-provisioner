@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -131,6 +132,8 @@ type ProbeReport struct {
 	UnshareErrno string      `json:"unshare_errno,omitempty"`
 	UnshareEPERM bool        `json:"unshare_eperm"`
 	UnshareError string      `json:"unshare_error,omitempty"`
+	SeccompMode  int         `json:"seccomp_mode"`
+	SeccompError string      `json:"seccomp_error,omitempty"`
 }
 
 type probeConfig struct {
@@ -217,15 +220,39 @@ func errnoName(err error) string {
 	}
 }
 
-// runProbe 依次执行身份、只读根、/tmp、RO/RW 卷、whiteout 存在性及 unshare(CLONE_NEWNS) 探测。
-// 所有失败均如实记录进报告而非直接 os.Exit(1)，由调用方断言具体字段与 errno（如预期 EROFS/EPERM）。
+func parseSeccompMode(status string) (int, error) {
+	for _, line := range strings.Split(status, "\n") {
+		if !strings.HasPrefix(line, "Seccomp:") {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(line, "Seccomp:"))
+		mode, err := strconv.Atoi(raw)
+		if err != nil {
+			return -1, fmt.Errorf("parse Seccomp value %q: %w", raw, err)
+		}
+		return mode, nil
+	}
+	return -1, errors.New("Seccomp line not found in /proc/self/status")
+}
+
+// runProbe 依次执行身份、只读根、/tmp、RO/RW 卷、whiteout 存在性、/proc/self/status Seccomp 模式及 unshare(CLONE_NEWNS) 探测。
+// 所有失败均如实记录进报告而非直接 os.Exit(1)，由调用方断言具体字段与 errno（如预期 EROFS/EPERM 与 SeccompMode=2）。
 func runProbe(cfg probeConfig, ops probeOps) ProbeReport {
 	report := ProbeReport{
-		PID:  ops.getpid(),
-		UID:  ops.getuid(),
-		GID:  ops.getgid(),
-		EUID: ops.geteuid(),
-		EGID: ops.getegid(),
+		PID:         ops.getpid(),
+		UID:         ops.getuid(),
+		GID:         ops.getgid(),
+		EUID:        ops.geteuid(),
+		EGID:        ops.getegid(),
+		SeccompMode: -1,
+	}
+	// 非 root + CapDrop ALL 本身就会让 unshare 返回 EPERM，必须独立读取 Seccomp 字段（2=SECCOMP_MODE_FILTER）才能确认 BPF 已加载。
+	if statusRaw, err := ops.readFile("/proc/self/status"); err != nil {
+		report.SeccompError = err.Error()
+	} else if mode, err := parseSeccompMode(string(statusRaw)); err != nil {
+		report.SeccompError = err.Error()
+	} else {
+		report.SeccompMode = mode
 	}
 	if cfg.roPath != "" {
 		report.ROWrite = probeWrite(cfg.roPath, []byte("ro-check"), ops)

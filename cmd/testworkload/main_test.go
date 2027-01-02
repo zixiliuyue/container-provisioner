@@ -128,6 +128,9 @@ func TestRunProbe(t *testing.T) {
 			}
 		},
 		readFile: func(path string) ([]byte, error) {
+			if path == "/proc/self/status" {
+				return []byte("Name:\ttestworkload\nSeccomp:\t2\n"), nil
+			}
 			v, ok := files[path]
 			if !ok {
 				return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ENOENT}
@@ -186,6 +189,9 @@ func TestRunProbe(t *testing.T) {
 	if !report.UnshareEPERM || report.UnshareErrno != "EPERM" {
 		t.Fatalf("expected unshare EPERM, got %+v", report)
 	}
+	if report.SeccompMode != 2 || report.SeccompError != "" {
+		t.Fatalf("expected seccomp mode 2 without error, got mode=%d err=%q", report.SeccompMode, report.SeccompError)
+	}
 
 	raw, err := json.Marshal(report)
 	if err != nil {
@@ -195,8 +201,37 @@ func TestRunProbe(t *testing.T) {
 	if err := json.Unmarshal(raw, &roundtrip); err != nil {
 		t.Fatalf("unmarshal ProbeReport failed: %v", err)
 	}
-	if !roundtrip.UnshareEPERM || roundtrip.UID != 1000 {
+	if !roundtrip.UnshareEPERM || roundtrip.UID != 1000 || roundtrip.SeccompMode != 2 {
 		t.Fatalf("roundtrip mismatch: %+v", roundtrip)
+	}
+}
+
+func TestParseSeccompMode(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  string
+		want    int
+		wantErr bool
+	}{
+		{name: "filter mode 2", status: "Name:\tapp\nSeccomp:\t2\nNoNewPrivs:\t1\n", want: 2},
+		{name: "disabled mode 0", status: "Name:\tapp\nSeccomp:\t0\n", want: 0},
+		{name: "strict mode 1", status: "Seccomp: 1\n", want: 1},
+		{name: "missing field", status: "Name:\tapp\nPid:\t1\n", want: -1, wantErr: true},
+		{name: "malformed value", status: "Seccomp:\tabc\n", want: -1, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseSeccompMode(tc.status)
+			if tc.wantErr {
+				if err == nil || got != tc.want {
+					t.Fatalf("parseSeccompMode(%q) = (%d, %v), want (%d, err)", tc.status, got, err, tc.want)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("parseSeccompMode(%q) = (%d, %v), want (%d, nil)", tc.status, got, err, tc.want)
+			}
+		})
 	}
 }
 
@@ -210,6 +245,9 @@ func TestRunProbeSeccompDisabledAndMissingRead(t *testing.T) {
 		getegid:   func() int { return 0 },
 		writeFile: func(string, []byte, os.FileMode) error { return nil },
 		readFile: func(path string) ([]byte, error) {
+			if path == "/proc/self/status" {
+				return []byte("Name:\ttestworkload\nSeccomp:\t0\n"), nil
+			}
 			if path == "/tmp/ok" {
 				return []byte("tmp-probe-ok"), nil
 			}
@@ -225,6 +263,9 @@ func TestRunProbeSeccompDisabledAndMissingRead(t *testing.T) {
 	}, ops)
 	if calledUnshare {
 		t.Fatal("unshare must not be called when checkSeccomp=false")
+	}
+	if report.SeccompMode != 0 || report.SeccompError != "" {
+		t.Fatalf("expected seccomp mode 0, got mode=%d err=%q", report.SeccompMode, report.SeccompError)
 	}
 	if report.RWVolWrite != nil {
 		t.Fatalf("RWVolWrite must be nil when writeData is empty, got %+v", report.RWVolWrite)

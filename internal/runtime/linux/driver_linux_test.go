@@ -1904,6 +1904,8 @@ type testProbeReport struct {
 	UnshareErrno string               `json:"unshare_errno,omitempty"`
 	UnshareEPERM bool                 `json:"unshare_eperm"`
 	UnshareError string               `json:"unshare_error,omitempty"`
+	SeccompMode  int                  `json:"seccomp_mode"`
+	SeccompError string               `json:"seccomp_error,omitempty"`
 }
 
 // buildTestWorkloadBinary 以 CGO_ENABLED=0 静态编译测试靶程序，确保可放入无动态库的最小 rootfs/OCI 层。
@@ -2074,6 +2076,7 @@ func waitContainerExitZero(t *testing.T, ctx context.Context, drv *Driver, id st
 	for line := range logCh {
 		lines = append(lines, line.Line)
 	}
+	exited := false
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		st, err := drv.Inspect(ctx, id)
@@ -2084,9 +2087,13 @@ func waitContainerExitZero(t *testing.T, ctx context.Context, drv *Driver, id st
 			if st.ExitCode != 0 {
 				t.Fatalf("container %s exitCode=%d msg=%s logs=%q", id, st.ExitCode, st.Message, strings.Join(lines, "\n"))
 			}
+			exited = true
 			break
 		}
 		time.Sleep(30 * time.Millisecond)
+	}
+	if !exited {
+		t.Fatalf("timed out waiting for container %s to enter StateExited (logs=%q)", id, strings.Join(lines, "\n"))
 	}
 	for _, line := range lines {
 		var rep testProbeReport
@@ -2096,6 +2103,33 @@ func waitContainerExitZero(t *testing.T, ctx context.Context, drv *Driver, id st
 	}
 	t.Fatalf("ProbeReport JSON not found in logs for %s: %q", id, strings.Join(lines, "\n"))
 	return testProbeReport{}
+}
+
+// cleanupHostCgroupPrefix 按 cgroup v2/v1 布局尽力移除特权测试创建的父前缀目录（忽略不存在或非空）。
+func cleanupHostCgroupPrefix(prefix string) {
+	const cgRoot = "/sys/fs/cgroup"
+	if info, err := os.Stat(filepath.Join(cgRoot, "cgroup.controllers")); err == nil && info.Mode().IsRegular() {
+		_ = os.Remove(filepath.Join(cgRoot, prefix))
+		return
+	}
+	entries, err := os.ReadDir(cgRoot)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		matched := false
+		for _, tok := range strings.Split(name, ",") {
+			if tok == "cpu" || tok == "memory" || tok == "pids" {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		_ = os.Remove(filepath.Join(cgRoot, name, prefix))
+	}
 }
 
 // TestLinuxDriverPrivilegedOCIWhiteoutOverlayVolumesAndSeccomp 在特权 Linux 主机上端到端验证：
@@ -2127,15 +2161,18 @@ func TestLinuxDriverPrivilegedOCIWhiteoutOverlayVolumesAndSeccomp(t *testing.T) 
 	}
 
 	bridgeName := fmt.Sprintf("rp%d", os.Getpid()%100000)
-	defer func() {
+	cgroupPrefix := fmt.Sprintf("rail-p5-%d", os.Getpid())
+	// 利用 t.Cleanup 后进先出顺序，先清理容器再移除临时网桥与 cgroup 前缀目录，防止断言失败时宿主机残留。
+	t.Cleanup(func() {
 		_ = deleteLinkIfExists(bridgeName)
-	}()
+		cleanupHostCgroupPrefix(cgroupPrefix)
+	})
 
 	drv, err := NewDriver(Config{
 		StateDir:              filepath.Join(tmpDir, "state"),
 		BridgeName:            bridgeName,
 		BridgeCIDR:            "10.195.0.0/24",
-		CgroupPrefix:          fmt.Sprintf("rail-p5-%d", os.Getpid()),
+		CgroupPrefix:          cgroupPrefix,
 		PortAllocator:         runtime.NewPortAllocator(38200, 38300, true),
 		PidsMax:               128,
 		StorageDriver:         StorageDriverOverlay,
@@ -2171,6 +2208,10 @@ func TestLinuxDriverPrivilegedOCIWhiteoutOverlayVolumesAndSeccomp(t *testing.T) 
 
 	// 第 1 个容器：以 PID 1 直接验证安全降权、whiteout、RO 根、RO bind、Seccomp 并写入命名卷。
 	const c1ID = "p5-oci-c1"
+	t.Cleanup(func() {
+		_ = drv.Stop(context.Background(), c1ID, 2*time.Second)
+		_ = drv.Remove(context.Background(), c1ID)
+	})
 	if _, err := drv.CreateAndStart(ctx, runtime.ContainerSpec{
 		ID:    c1ID,
 		Epoch: 1,
@@ -2204,6 +2245,10 @@ func TestLinuxDriverPrivilegedOCIWhiteoutOverlayVolumesAndSeccomp(t *testing.T) 
 
 	// 第 2 个容器：销毁重建后复用同一命名卷 persist-vol（不再写入），确认数据跨容器生命周期持久化。
 	const c2ID = "p5-oci-c2"
+	t.Cleanup(func() {
+		_ = drv.Stop(context.Background(), c2ID, 2*time.Second)
+		_ = drv.Remove(context.Background(), c2ID)
+	})
 	if _, err := drv.CreateAndStart(ctx, runtime.ContainerSpec{
 		ID:    c2ID,
 		Epoch: 2,
@@ -2255,23 +2300,63 @@ func assertPhase5ProbeReport(t *testing.T, rep testProbeReport, wantPersist stri
 	if rep.RWVolRead == nil || !rep.RWVolRead.Exists || rep.RWVolRead.Data != wantPersist {
 		t.Fatalf("expected named volume content %q, got %+v", wantPersist, rep.RWVolRead)
 	}
+	wantAbsent := map[string]struct{}{
+		"/app/removed.txt":    {},
+		"/app/opaque/old.txt": {},
+	}
+	if len(rep.Absent) != len(wantAbsent) {
+		t.Fatalf("absent check count mismatch: got %d (%+v), want %d", len(rep.Absent), rep.Absent, len(wantAbsent))
+	}
+	seenAbsent := make(map[string]bool, len(wantAbsent))
 	for _, a := range rep.Absent {
+		if _, ok := wantAbsent[a.Path]; !ok {
+			t.Fatalf("unexpected absent check path %s: %+v", a.Path, a)
+		}
+		if seenAbsent[a.Path] {
+			t.Fatalf("duplicate absent check path %s: %+v", a.Path, rep.Absent)
+		}
 		if a.Exists || a.Error != "" {
 			t.Fatalf("expected whiteout path %s to be absent, got %+v", a.Path, a)
 		}
+		seenAbsent[a.Path] = true
 	}
+	for p := range wantAbsent {
+		if !seenAbsent[p] {
+			t.Fatalf("missing absent check result for %s: %+v", p, rep.Absent)
+		}
+	}
+
 	wantPresent := map[string]string{
 		"/app/keep.txt":       "from-base",
 		"/app/upper.txt":      "from-upper",
 		"/app/opaque/new.txt": "new-opaque-file",
 		"/ro-bind/hello.txt":  "ro-bind-content",
 	}
+	if len(rep.Present) != len(wantPresent) {
+		t.Fatalf("present check count mismatch: got %d (%+v), want %d", len(rep.Present), rep.Present, len(wantPresent))
+	}
+	seenPresent := make(map[string]bool, len(wantPresent))
 	for _, p := range rep.Present {
-		if !p.Exists || p.Data != wantPresent[p.Path] {
-			t.Fatalf("present check %s mismatch: got %+v want %q", p.Path, p, wantPresent[p.Path])
+		wantData, ok := wantPresent[p.Path]
+		if !ok {
+			t.Fatalf("unexpected present check path %s: %+v", p.Path, p)
+		}
+		if seenPresent[p.Path] {
+			t.Fatalf("duplicate present check path %s: %+v", p.Path, rep.Present)
+		}
+		if !p.Exists || p.Data != wantData {
+			t.Fatalf("present check %s mismatch: got %+v want %q", p.Path, p, wantData)
+		}
+		seenPresent[p.Path] = true
+	}
+	for p := range wantPresent {
+		if !seenPresent[p] {
+			t.Fatalf("missing present check result for %s: %+v", p, rep.Present)
 		}
 	}
-	if !rep.UnshareEPERM {
-		t.Fatalf("expected unshare(CLONE_NEWNS) blocked with EPERM by default seccomp, got errno=%q err=%q", rep.UnshareErrno, rep.UnshareError)
+	// 非 root + CapDrop ALL 本身会使 unshare 返回 EPERM，必须联合校验 SeccompMode == 2 确认 BPF 过滤器已生效。
+	if rep.SeccompMode != 2 || rep.SeccompError != "" || !rep.UnshareEPERM {
+		t.Fatalf("expected SeccompMode=2 and unshare EPERM, got mode=%d seccompErr=%q unshareEPERM=%v errno=%q err=%q",
+			rep.SeccompMode, rep.SeccompError, rep.UnshareEPERM, rep.UnshareErrno, rep.UnshareError)
 	}
 }
