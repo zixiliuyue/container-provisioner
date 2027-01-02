@@ -22,6 +22,7 @@ import (
 const (
 	reservedDepIdemPrefix    = "dep:"
 	reservedNSIdemPrefix     = "ns:"
+	reservedSvcIdemPrefix    = "svc:"
 	defaultEventListCap      = 200
 	rbacDeniedThrottleWindow = 10 * time.Second
 	maxRBACDeniedThrottleKey = 1024
@@ -43,9 +44,12 @@ type rbacDeniedInfo struct {
 	reason       string
 }
 
-// isReservedIdempotencyPrefix 拦截保留的内部幂等分桶前缀，避免跨资源或跨命名空间冲突。
+// isReservedIdempotencyPrefix 拦截 "dep:"、"ns:" 与 "svc:" 内部幂等分桶前缀；
+// 这三类前缀由存储层按资源维度区分幂等键与墓碑作用域，若允许调用方显式传入将导致跨资源或跨命名空间碰撞。
 func isReservedIdempotencyPrefix(key string) bool {
-	return strings.HasPrefix(key, reservedDepIdemPrefix) || strings.HasPrefix(key, reservedNSIdemPrefix)
+	return strings.HasPrefix(key, reservedDepIdemPrefix) ||
+		strings.HasPrefix(key, reservedNSIdemPrefix) ||
+		strings.HasPrefix(key, reservedSvcIdemPrefix)
 }
 
 func (s *Server) isLeader() bool {
@@ -301,6 +305,48 @@ func (s *Server) resolveAuthorizedDeployment(ctx context.Context, verb, reqNS, i
 	return dep, nil
 }
 
+// resolveAuthorizedService 解析并鉴权目标 Service（复用于 services 与 endpoints 两类资源权限）：
+//   - 显式指定 reqNS 时仅调用 GetServiceInNamespace，未命中或归属他租户统一返回相同的 NotFound 文案
+//     （零存在性预言机，防跨租户 Service ID 枚举）；
+//   - 未传 reqNS 时按真实归属命名空间鉴权（未命中按 default 鉴权），越权统一返回 PermissionDenied。
+func (s *Server) resolveAuthorizedService(ctx context.Context, verb, resource, reqNS, idOrName string) (domain.ServiceRecord, error) {
+	if reqNS != "" {
+		explicitNS, err := validateExplicitNamespace(reqNS)
+		if err != nil {
+			return domain.ServiceRecord{}, err
+		}
+		if _, err := s.authorizeRequest(ctx, verb, resource, explicitNS, idOrName); err != nil {
+			return domain.ServiceRecord{}, err
+		}
+		svc, err := s.store.GetServiceInNamespace(explicitNS, idOrName)
+		if err == nil {
+			return svc, nil
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return domain.ServiceRecord{}, status.Errorf(codes.Internal, "get service %s: %v", idOrName, err)
+		}
+		return domain.ServiceRecord{}, status.Errorf(codes.NotFound, "service %s not found in namespace %s", idOrName, explicitNS)
+	}
+
+	svc, err := s.store.GetService(idOrName)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			if s.cfg.RBAC.Enabled {
+				if _, authErr := s.authorizeRequest(ctx, verb, resource, domain.DefaultNamespace, idOrName); authErr != nil {
+					return domain.ServiceRecord{}, authErr
+				}
+			}
+			return domain.ServiceRecord{}, status.Errorf(codes.NotFound, "service %s not found", idOrName)
+		}
+		return domain.ServiceRecord{}, status.Errorf(codes.Internal, "get service %s: %v", idOrName, err)
+	}
+	actualNS := domain.NormalizeNamespace(svc.Namespace)
+	if _, err := s.authorizeRequest(ctx, verb, resource, actualNS, svc.ID); err != nil {
+		return domain.ServiceRecord{}, err
+	}
+	return svc, nil
+}
+
 func onlyAllowedNamespace(allowed map[string]struct{}) (string, bool) {
 	if len(allowed) != 1 {
 		return "", false
@@ -405,7 +451,7 @@ func (s *Server) CreateNamespace(ctx context.Context, req *apiv1.CreateNamespace
 		return nil, err
 	}
 	if isReservedIdempotencyPrefix(req.IdempotencyKey) {
-		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\" or \"ns:\"")
+		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\", \"ns:\" or \"svc:\"")
 	}
 	nsRec := domain.NamespaceRecord{
 		Name:      req.Name,
