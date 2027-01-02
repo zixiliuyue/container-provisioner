@@ -384,7 +384,7 @@ func TestControlPlaneRaftLeaderGatingAndHint(t *testing.T) {
 // [leaderElectedAt, leaderElectedAt + LeaseTTL] 租约宽限窗口，避免切主瞬间误判 NodeUnreachable。
 func TestControlPlaneNewLeaderGraceWindowNoFalseEviction(t *testing.T) {
 	const (
-		leaseTTL        = 400 * time.Millisecond
+		leaseTTL        = 800 * time.Millisecond
 		reconcileTick   = 50 * time.Millisecond
 		electionTimeout = 300 * time.Millisecond
 	)
@@ -403,16 +403,23 @@ func TestControlPlaneNewLeaderGraceWindowNoFalseEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register node-1 failed: %v", err)
 	}
-	if _, err := agent2.RegisterNode(ctx, &apiv1.RegisterNodeReq{
+	reg2, err := agent2.RegisterNode(ctx, &apiv1.RegisterNodeReq{
 		NodeID:   "node-2",
 		Address:  "127.0.0.1:28102",
 		Capacity: domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 1024},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("register node-2 failed: %v", err)
 	}
 	origLeaseExp := reg1.Node.LeaseExpiresAt
+	if reg2.Node.LeaseExpiresAt.After(origLeaseExp) {
+		origLeaseExp = reg2.Node.LeaseExpiresAt
+	}
 
-	// 立即杀掉旧 Leader，促使集群在节点原始租约临近或超过 deadline 时选出新 Leader。
+	// 先等待 250ms 再停止旧 Leader，确保即便新 Leader 以最快随机超时当选，
+	// graceEnd = electedAt + leaseTTL 仍明显晚于原租约到期时间（origLeaseExp），提供充足断言窗口。
+	time.Sleep(250 * time.Millisecond)
+
 	oldLeaderID := leader.id
 	leader.stop()
 	newLeader := cluster.waitLeader(oldLeaderID, 10*time.Second)
@@ -428,20 +435,33 @@ func TestControlPlaneNewLeaderGraceWindowNoFalseEviction(t *testing.T) {
 	newLeader.srv.mu.Unlock()
 	graceEnd := electedAt.Add(leaseTTL)
 
-	// 等到原始租约已过（同时仍在宽限窗口内，留出余量）验证两个节点都未被误判为 Unreachable。
-	if wait := time.Until(origLeaseExp.Add(40 * time.Millisecond)); wait > 0 && time.Now().Add(wait).Before(graceEnd.Add(-60*time.Millisecond)) {
+	if !graceEnd.After(origLeaseExp.Add(150 * time.Millisecond)) {
+		t.Fatalf("grace window does not extend sufficiently past origLeaseExp: orig_exp=%s elected_at=%s grace_end=%s",
+			origLeaseExp, electedAt, graceEnd)
+	}
+
+	// 等到 max(origLeaseExp, electedAt) + 120ms，确保新 Leader 对账器已在原租约过期后至少扫描两轮，
+	// 同时严格处于 graceEnd 之前；禁止静默跳过核心断言。
+	checkAt := origLeaseExp.Add(120 * time.Millisecond)
+	if afterElect := electedAt.Add(120 * time.Millisecond); afterElect.After(checkAt) {
+		checkAt = afterElect
+	}
+	if wait := time.Until(checkAt); wait > 0 {
 		time.Sleep(wait)
 	}
-	if time.Now().Before(graceEnd.Add(-40 * time.Millisecond)) {
-		for _, id := range []string{"node-1", "node-2"} {
-			n, err := newLeader.srv.store.GetNode(id)
-			if err != nil {
-				t.Fatalf("GetNode(%s): %v", id, err)
-			}
-			if n.Connectivity != domain.NodeReady {
-				t.Fatalf("node %s prematurely evicted during grace window: connectivity=%s orig_exp=%s elected_at=%s now=%s",
-					id, n.Connectivity, origLeaseExp, electedAt, time.Now().UTC())
-			}
+	now := time.Now().UTC()
+	if !(now.After(origLeaseExp) && now.Before(graceEnd)) {
+		t.Fatalf("expected assertion time inside (origLeaseExp, graceEnd): now=%s orig_exp=%s elected_at=%s grace_end=%s",
+			now, origLeaseExp, electedAt, graceEnd)
+	}
+	for _, id := range []string{"node-1", "node-2"} {
+		n, err := newLeader.srv.store.GetNode(id)
+		if err != nil {
+			t.Fatalf("GetNode(%s): %v", id, err)
+		}
+		if n.Connectivity != domain.NodeReady {
+			t.Fatalf("node %s prematurely evicted during grace window: connectivity=%s orig_exp=%s elected_at=%s grace_end=%s now=%s",
+				id, n.Connectivity, origLeaseExp, electedAt, graceEnd, now)
 		}
 	}
 

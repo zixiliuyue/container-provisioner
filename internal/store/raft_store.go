@@ -254,7 +254,20 @@ func (r *RaftStore) AssignContainer(containerID, nodeID string, expectedContaine
 
 // UpdateContainerState 先在本地无锁执行 mutate 生成确定性目标记录，再通过 Raft 复制 OpUpdateContainer。
 // 若期间发生并发写入，StateEngine 在共识回放时会返回 ErrVersionConflict 交由上层 CAS 循环重试。
+// 调用读取本地 state 前必须先校验 r.node.IsLeader()，避免 Follower 或刚退位节点基于陈旧状态短路返回
+// errNoOp/领域错误而绕过共识；若业务需严格线性一致的 errNoOp 读语义，应先配合 ReadBarrier。
 func (r *RaftStore) UpdateContainerState(containerID string, expectedVersion uint64, mutate func(*domain.ContainerRecord) error) (domain.ContainerRecord, error) {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return domain.ContainerRecord{}, errStoreClosed
+	}
+	// 必须在读取 r.engine 与执行 mutate 之前检查领导权，且在 r.mu 锁外调用 r.node 方法以遵守锁序。
+	if err := r.checkLeader(); err != nil {
+		return domain.ContainerRecord{}, err
+	}
+
 	r.mu.RLock()
 	if r.closed {
 		r.mu.RUnlock()
@@ -327,7 +340,19 @@ func (r *RaftStore) UpsertNode(node domain.NodeRecord) (domain.NodeRecord, error
 }
 
 // UpdateNode 先在本地无锁执行 mutate 生成确定性目标节点记录，再通过 Raft 复制 OpUpdateNode。
+// 与 UpdateContainerState 相同，读取本地状态前必须先校验 r.node.IsLeader() 以防止非 Leader 短路返回
+// errNoOp/领域错误；若需严格线性一致的 errNoOp 读语义，应先配合 ReadBarrier。
 func (r *RaftStore) UpdateNode(nodeID string, expectedVersion uint64, mutate func(*domain.NodeRecord) error) (domain.NodeRecord, error) {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return domain.NodeRecord{}, errStoreClosed
+	}
+	if err := r.checkLeader(); err != nil {
+		return domain.NodeRecord{}, err
+	}
+
 	r.mu.RLock()
 	if r.closed {
 		r.mu.RUnlock()
@@ -358,6 +383,14 @@ func (r *RaftStore) UpdateNode(nodeID string, expectedVersion uint64, mutate fun
 		return domain.NodeRecord{}, err
 	}
 	return res.Node, nil
+}
+
+func (r *RaftStore) checkLeader() error {
+	if r.node.IsLeader() {
+		return nil
+	}
+	id, addr := r.node.LeaderHint()
+	return &raft.NotLeaderError{LeaderID: id, LeaderAddr: addr}
 }
 
 // GetContainer 返回当前本地状态机中指定容器的深拷贝副本；线性一致读需由上层先调用 ReadBarrier。

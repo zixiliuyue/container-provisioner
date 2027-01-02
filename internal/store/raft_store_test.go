@@ -446,4 +446,86 @@ func TestRaftStore3NodeCRUDAndSnapshotReplay(t *testing.T) {
 	waitUntilStore(t, 10*time.Second, "restarted follower appliedIndex catchup", func() bool {
 		return nodes[followerIdx].store.RaftStatus().AppliedIndex >= leaderStatus.AppliedIndex
 	})
+
+	// 校验 Follower 调用 UpdateContainerState/UpdateNode 时在读取本地状态或执行 mutate 前即返回 NotLeaderError。
+	t.Run("follower rejects UpdateContainerState and UpdateNode before mutate", func(t *testing.T) {
+		follower := nodes[followerIdx]
+		if follower.store.IsLeader() {
+			for _, cand := range nodes {
+				if !cand.store.IsLeader() {
+					follower = cand
+					break
+				}
+			}
+		}
+		waitUntilStore(t, 5*time.Second, "follower learns leader hint", func() bool {
+			id, addr := follower.store.LeaderHint()
+			return id == leader.id && addr == leader.addr
+		})
+
+		errSentinelNoOp := errors.New("simulated no-op")
+		errDomain := errors.New("simulated domain reject")
+
+		assertNotLeader := func(name string, err error) {
+			t.Helper()
+			if !errors.Is(err, raft.ErrNotLeader) {
+				t.Fatalf("%s: expected ErrNotLeader, got %v", name, err)
+			}
+			var nlErr *raft.NotLeaderError
+			if !errors.As(err, &nlErr) || nlErr.LeaderID != leader.id || nlErr.LeaderAddr != leader.addr {
+				t.Fatalf("%s: expected NotLeaderError(%s, %s), got %#v", name, leader.id, leader.addr, err)
+			}
+		}
+
+		localC, err := follower.store.GetContainer("ctr-3")
+		if err != nil {
+			t.Fatalf("follower GetContainer(ctr-3): %v", err)
+		}
+		localN, err := follower.store.GetNode("node-1")
+		if err != nil {
+			t.Fatalf("follower GetNode(node-1): %v", err)
+		}
+
+		for _, tc := range []struct {
+			name   string
+			target string
+			ver    uint64
+			retErr error
+		}{
+			{"container no-op", localC.ID, localC.Version, errSentinelNoOp},
+			{"container domain err", localC.ID, localC.Version, errDomain},
+			{"container missing", "nonexistent-ctr", 1, errSentinelNoOp},
+		} {
+			called := false
+			_, callErr := follower.store.UpdateContainerState(tc.target, tc.ver, func(*domain.ContainerRecord) error {
+				called = true
+				return tc.retErr
+			})
+			assertNotLeader("UpdateContainerState/"+tc.name, callErr)
+			if called {
+				t.Fatalf("UpdateContainerState/%s: mutate must not run on follower", tc.name)
+			}
+		}
+
+		for _, tc := range []struct {
+			name   string
+			target string
+			ver    uint64
+			retErr error
+		}{
+			{"node no-op", localN.ID, localN.Version, errSentinelNoOp},
+			{"node domain err", localN.ID, localN.Version, errDomain},
+			{"node missing", "nonexistent-node", 1, errSentinelNoOp},
+		} {
+			called := false
+			_, callErr := follower.store.UpdateNode(tc.target, tc.ver, func(*domain.NodeRecord) error {
+				called = true
+				return tc.retErr
+			})
+			assertNotLeader("UpdateNode/"+tc.name, callErr)
+			if called {
+				t.Fatalf("UpdateNode/%s: mutate must not run on follower", tc.name)
+			}
+		}
+	})
 }
