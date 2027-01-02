@@ -258,6 +258,7 @@ func TestWorkloadsPreDialFailClosed(t *testing.T) {
 		{name: "cronjob create reserved prefix cjslot:", args: []string{"cronjob", "create", "-name", "nightly", "-schedule", "*/5 * * * *", "-image", "busybox", "-idempotency-key", "cjslot:1"}, wantErrSub: "reserved prefix"},
 		{name: "cronjob update invalid cron", args: []string{"cronjob", "update", "nightly", "-schedule", "* * *"}, wantErrSub: "5 fields"},
 		{name: "cronjob update empty concurrency", args: []string{"cronjob", "update", "nightly", "-concurrency", ""}, wantErrSub: "concurrency"},
+		{name: "cronjob update empty restart", args: []string{"cronjob", "update", "nightly", "-restart", ""}, wantErrSub: `invalid -restart ""`},
 		{name: "cronjob update restart-policy Always", args: []string{"cronjob", "update", "nightly", "-restart-policy", "Always"}, wantErrSub: "Always"},
 		{name: "cronjob update no flags", args: []string{"cronjob", "update", "nightly"}, wantErrSub: "at least one"},
 		{name: "cronjob update zero version", args: []string{"cronjob", "update", "nightly", "-suspend=true", "-version", "0"}, wantErrSub: "-version"},
@@ -762,6 +763,14 @@ func TestCronJobAndStatefulSetRoundTripAndFailover(t *testing.T) {
 	}
 
 	out.Reset()
+	if err := run([]string{"-master", leaderAddr, "cj", "get", "cj-1", "-n", "batch", "-output", "table"}, &out, &errBuf); err != nil {
+		t.Fatalf("cj get failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "cj-1") || !strings.Contains(out.String(), "nightly") {
+		t.Fatalf("cj get table unexpected:\n%s", out.String())
+	}
+
+	out.Reset()
 	if err := run([]string{"-master", leaderAddr, "cj", "list", "-n", "batch", "-output", "json"}, &out, &errBuf); err != nil {
 		t.Fatalf("cj empty list failed: %v", err)
 	}
@@ -822,6 +831,14 @@ func TestCronJobAndStatefulSetRoundTripAndFailover(t *testing.T) {
 	}
 	if gotCreateSTS == nil || gotCreateSTS.ServiceName != "pg-headless" || len(gotCreateSTS.VolumeClaimTemplates) != 2 || !gotCreateSTS.VolumeClaimTemplates[1].ReadOnly || gotCreateSTS.VolumeClaimTemplates[1].SizeMB != 64 {
 		t.Fatalf("unexpected sts create req: %+v", gotCreateSTS)
+	}
+
+	out.Reset()
+	if err := run([]string{"-master", leaderAddr, "sts", "get", "sts-1", "-n", "db", "-output", "table"}, &out, &errBuf); err != nil {
+		t.Fatalf("sts get failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "sts-1") || !strings.Contains(out.String(), "pg-headless") {
+		t.Fatalf("sts get table unexpected:\n%s", out.String())
 	}
 
 	out.Reset()

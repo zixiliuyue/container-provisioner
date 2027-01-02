@@ -88,14 +88,14 @@ func (s *schedulingFlags) applyToSpec(tmpl *domain.ContainerSpec) error {
 }
 
 type schedulingPatch struct {
-	visited      map[string]bool
-	labels       map[string]string
-	nodeAff      *domain.NodeAffinitySpec
-	aff          *domain.ContainerAffinityRule
-	antiAff      *domain.ContainerAffinityRule
-	tols         []domain.Toleration
-	clearAff     bool
-	clearTolVars bool
+	visited   map[string]bool
+	labels    map[string]string
+	nodeAff   *domain.NodeAffinitySpec
+	aff       *domain.ContainerAffinityRule
+	antiAff   *domain.ContainerAffinityRule
+	tols      []domain.Toleration
+	clearAff  bool
+	clearTols bool
 }
 
 // parsePatch 在发起任何远程 Get/Update 拨号前完成全部调度表达式的语法校验。
@@ -136,7 +136,7 @@ func (s *schedulingFlags) parsePatch(visited map[string]bool) (*schedulingPatch,
 		p.clearAff = *s.clearAffinity
 	}
 	if s.clearTolerations != nil && visited["clear-tolerations"] {
-		p.clearTolVars = *s.clearTolerations
+		p.clearTols = *s.clearTolerations
 	}
 	return p, nil
 }
@@ -168,7 +168,7 @@ func (p *schedulingPatch) apply(tmpl *domain.ContainerSpec) {
 			tmpl.Affinity.ContainerAntiAffinity = p.antiAff
 		}
 	}
-	if p.clearTolVars {
+	if p.clearTols {
 		tmpl.Tolerations = nil
 	}
 	if v["toleration"] {
@@ -1457,6 +1457,11 @@ func cmdCronJobUpdate(ctx context.Context, dial poolDialer, args []string, stdou
 		return err
 	}
 	if visited["restart"] {
+		// containerSpecFlags.parsePatch 对空串 -restart 会产空策略并触发默认重置为 Never/MaxRestarts=0，
+		// 此处显式 fail-closed，与 -restart-policy "" 及 create 阶段语义保持严格一致。
+		if patch.policy == "" {
+			return errors.New(`invalid -restart "" (supported: Never, OnFailure)`)
+		}
 		if err := rejectJobRestartAlways(patch.policy); err != nil {
 			return err
 		}

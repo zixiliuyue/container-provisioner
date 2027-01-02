@@ -61,7 +61,7 @@ func cmdSvcCreate(ctx context.Context, dial poolDialer, args []string, stdout, s
 	fs.Var(&selectors, "selector", "后端容器标签选择器，格式 k=v（可重复或逗号分隔，留空表示无选择器服务）")
 	clusterIP := fs.String("cluster-ip", "", "可选 ClusterIP（留空自动分配，传入 None 创建 Headless Service）")
 	sessionAffinity := fs.String("session-affinity", "", "会话亲和性: None 或 ClientIP（留空默认为 None）")
-	idempotencyKey := fs.String("idempotency-key", "", "请求幂等键（未传自动生成 UUIDv4；禁止使用 dep:/ns:/svc: 保留前缀）")
+	idempotencyKey := fs.String("idempotency-key", "", "请求幂等键（未传自动生成 UUIDv4；禁止使用 dep:/ns:/svc:/hpa:/ds:/job:/cj:/sts:/cjslot: 保留前缀）")
 	output := fs.String("output", "json", "输出格式: json 或 table")
 
 	if err := fs.Parse(args); err != nil {
