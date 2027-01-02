@@ -488,9 +488,9 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
   - 实际切换成功后先释放 `reloadMu` 与 `cbMu`，再按注册顺序调用 `AddOnChange` 回调（`AddOnError` 用于观测后台 `StartWatch` 轮询或 `SIGHUP` 触发的失败）。
   - **动态握手与防会话票据绕过**：gRPC 服务端（`ServerTLSConfig`）与 HTTPS 服务端（`NewHTTPServerTLSConfigWithReloader`）通过 `GetConfigForClient` 在每次握手返回最新克隆配置；启用 `RequireClientCert` 时强制设置 `SessionTicketsDisabled = true`，防止已撤销 CA 或旧 OU 客户端借历史 TLS session ticket 跳过校验恢复连接。客户端通过 `ClientTransportCredentials` 在每次建连/重连时无锁读取最新证书与根 CA。
 - **连接池重置与生命周期归属**：
-  - `controlplane.Server`：`-tls-reload-interval`（默认 `5s`，`0` 禁用定时器仅保留 `SIGHUP`，禁止负数）控制自有 `CertReloader`；`AddOnChange` 触发 `raftBackend.ResetTransportConns()` 关闭并清空 Raft Peer 缓存连接以触发新证书重拨，回连 Agent 走按需 `agentDialOpts`（置空内部 reloader 的 `ServerName`，确保 `TLS.ServerName` 不误覆盖 Agent SAN 校验）。若外部注入 `TLS.Reloader`，`Stop()` 仅注销回调而不关闭调用方实例。
+  - `controlplane.Server`：CLI `-tls-reload-interval` 默认 `5s`（`0` 禁用定时器仅保留 `SIGHUP`，禁止负数）；Go 结构体 `Config.TLSReloadInterval` 零值（`0`）同样不开启定时轮询，仅依赖 `SIGHUP` 或外部手动 `Reload()`。`AddOnChange` 触发 `raftBackend.ResetTransportConns()` 关闭并清空 Raft Peer 缓存连接以触发新证书重拨，回连 Agent 走按需 `agentDialOpts`（置空内部 reloader 的 `ServerName`，确保 `TLS.ServerName` 不误覆盖 Agent SAN 校验）。若外部注入 `TLS.Reloader`，`Stop()` 仅注销回调而不关闭调用方实例。
   - `rail-master` WebUI HTTPS/mTLS：由 `startHTTPReloader` 复用同一 `-tls-reload-interval` 与 `SIGHUP` 机制，保持 `AllowedClientOUs` 为空以由 `webui.RequireClientCertOU` 向合法 CA 的 `agent` 证书返回 `403 Forbidden`。
-  - `agent.Agent`：`-tls-reload-interval`（默认 `5s`）驱动 `ServerTLS` 与 `ClientTLS`（配置了 Cert/Key 时）自有 reloader；`ClientTLS` 的 `AddOnChange` 调用 `pool.ResetConns()`；停机严格按 `watchCancel -> Close 自有 Reloader -> 注销全部回调 -> pool.Close` 收尾。
+  - `agent.Agent`：CLI `-tls-reload-interval` 默认 `5s`（Go 结构体 `Config.TLSReloadInterval` 零值 `0` 不开启定时轮询，仅保留 `SIGHUP`），驱动 `ServerTLS` 与 `ClientTLS`（配置了 Cert/Key 时）自有 reloader；`ClientTLS` 的 `AddOnChange` 调用 `pool.ResetConns()`；停机严格按 `watchCancel -> Close 自有 Reloader -> 注销全部回调 -> pool.Close` 收尾。
 
 ### 14.3 `oci.Store` `PinRef`、两阶段 GC 与 `LinuxDriver` 目录清理 (`internal/oci/store.go`, `internal/runtime/linux/gc_linux.go`)
 - **引用级 Pin/Unpin (`oci.Store.PinRef`)**：对规整化 `Reference.String()` 维护 `pinnedRefs` 引用计数并返回 `sync.Once` 幂等 `unpin` 闭包，阻止索引、层与 blob 在拉取前或拉取到启动交接窗口内被并发 GC 回收。

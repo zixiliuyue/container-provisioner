@@ -4,13 +4,17 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,6 +28,8 @@ import (
 	"github.com/zixiliuyue/container-provisioner/internal/runtime/sim"
 	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // chaosDiskGCDriver 在无特权 SimDriver 上叠加 ImageDriver、ImagePinDriver 与 DiskGCDriver 能力，
@@ -128,7 +134,7 @@ func (d *chaosDiskGCDriver) IsImageReady(ref string) bool {
 func (d *chaosDiskGCDriver) EnsureImage(ctx context.Context, ref string) error {
 	d.mu.Lock()
 	d.inFlightPulls[ref]++
-	// 模拟真实拉取先写入中间态，以便 GC 触发时可验证“在途镜像不会被当成未引用垃圾删掉”。
+	// 模拟内存态在途拉取登记（对应 oci.Store 的 flights/activePullDigests），供 GC 在拉取期间保护该镜像。
 	gate := d.blockedPulls[ref]
 	started := d.pullStartedCh[ref]
 	d.mu.Unlock()
@@ -778,21 +784,27 @@ func TestChaosPhase10LiveReconfigTLSHotReloadAndDiskPressure(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		addr := masterAddrs[i]
 		waitUntil(t, 5*time.Second, fmt.Sprintf("master %s accepts PKI2 client under dual CA", masterIDs[i]), func() (bool, string) {
-			return tryRawTLSDial(addr, &tls.Config{
+			if dialErr := tryRawTLSDial(addr, &tls.Config{
 				Certificates: []tls.Certificate{pki2CLICert},
 				RootCAs:      ca1Pool,
 				ServerName:   "127.0.0.1",
-			})
+			}); dialErr != nil {
+				return false, dialErr.Error()
+			}
+			return true, ""
 		})
 	}
 	for _, aid := range agentIDs {
 		addr := agentListenAddrs[aid]
 		waitUntil(t, 5*time.Second, fmt.Sprintf("agent %s accepts PKI2 master under dual CA", aid), func() (bool, string) {
-			return tryRawTLSDial(addr, &tls.Config{
+			if dialErr := tryRawTLSDial(addr, &tls.Config{
 				Certificates: []tls.Certificate{pki2MasterCert},
 				RootCAs:      ca1Pool,
 				ServerName:   "127.0.0.1",
-			})
+			}); dialErr != nil {
+				return false, dialErr.Error()
+			}
+			return true, ""
 		})
 	}
 	waitUntil(t, 5*time.Second, "cli reloader picked up dual CA", func() (bool, string) {
@@ -856,32 +868,44 @@ func TestChaosPhase10LiveReconfigTLSHotReloadAndDiskPressure(t *testing.T) {
 	}
 	writeChaosFileAtomic(t, cliCertDir.caPath, ca2PEM)
 
-	// 断言全部 3 个 Master 与 2 个 Agent 均已拒绝旧 PKI1 客户端证书（仍信任 CA2 确保失败仅因客户端证书被拒）。
+	// 断言全部 3 个 Master 与 2 个 Agent 均已拒绝旧 PKI1 客户端证书（仍信任 CA2 确保失败仅因客户端证书被拒，并显式排除超时/拒连等非 TLS 错误）。
 	for i := 0; i < 3; i++ {
 		id := masterIDs[i]
 		addr := masterAddrs[i]
 		waitUntil(t, 5*time.Second, fmt.Sprintf("master %s rejects stale PKI1 client", id), func() (bool, string) {
-			ok, msg := tryRawTLSDial(addr, &tls.Config{
+			dialErr := tryRawTLSDial(addr, &tls.Config{
 				Certificates: []tls.Certificate{pki1CLICert},
 				RootCAs:      ca2Pool,
 				ServerName:   "127.0.0.1",
 			})
-			return !ok, "unexpectedly accepted PKI1: " + msg
+			if dialErr == nil {
+				return false, "unexpectedly accepted PKI1"
+			}
+			if !isTLSClientRejectedErr(dialErr) {
+				return false, "non-TLS error (not counted as rejection): " + dialErr.Error()
+			}
+			return true, ""
 		})
 	}
 	for _, aid := range agentIDs {
 		addr := agentListenAddrs[aid]
 		waitUntil(t, 5*time.Second, fmt.Sprintf("agent %s rejects stale PKI1 master", aid), func() (bool, string) {
-			ok, msg := tryRawTLSDial(addr, &tls.Config{
+			dialErr := tryRawTLSDial(addr, &tls.Config{
 				Certificates: []tls.Certificate{pki1MasterCert},
 				RootCAs:      ca2Pool,
 				ServerName:   "127.0.0.1",
 			})
-			return !ok, "unexpectedly accepted PKI1: " + msg
+			if dialErr == nil {
+				return false, "unexpectedly accepted PKI1"
+			}
+			if !isTLSClientRejectedErr(dialErr) {
+				return false, "non-TLS error (not counted as rejection): " + dialErr.Error()
+			}
+			return true, ""
 		})
 	}
 
-	// 验证通过标准 gRPC 拨号的旧 PKI1 客户端同样被拒绝。
+	// 验证通过标准 gRPC 拨号的旧 PKI1 客户端同样因 TLS 握手失败被拒绝（排除超时或非 TLS 断连）。
 	staleOpt, err := tlsx.NewGRPCDialOption(tlsx.Config{
 		CAFile:   pki1.CACertPath,
 		CertFile: pki1.CLICert.CertPath,
@@ -896,9 +920,10 @@ func TestChaosPhase10LiveReconfigTLSHotReloadAndDiskPressure(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = staleConn.Close() })
 	staleCtx, staleCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer staleCancel()
-	if _, err := apiv1.NewControlPlaneServiceClient(staleConn).ListNodes(staleCtx, &apiv1.ListNodesReq{}); err == nil {
-		t.Fatal("expected stale PKI1 gRPC client call to be rejected after CA2 cutover")
+	_, staleErr := apiv1.NewControlPlaneServiceClient(staleConn).ListNodes(staleCtx, &apiv1.ListNodesReq{})
+	staleCancel()
+	if !isGRPCTLSRejectedErr(staleErr) {
+		t.Fatalf("expected stale PKI1 gRPC call rejected by TLS handshake/alert, got %v", staleErr)
 	}
 
 	// 等待 cliReloader 完成 CA2 单根收口切换，然后通过现有 LeaderPool 写入并验证 Raft 全量复制与心跳推进。
@@ -1218,7 +1243,7 @@ func mustLoadChaosKeyPair(t *testing.T, pair tlsx.CertKeyPair) tls.Certificate {
 	return cert
 }
 
-func tryRawTLSDial(addr string, cfg *tls.Config) (bool, string) {
+func tryRawTLSDial(addr string, cfg *tls.Config) error {
 	// 协商 h2 并执行首字节读取：Go TLS 1.3 客户端在发送 ClientFinished 后 tls.Dial 即返回 nil，
 	// 只有读到服务端 HTTP/2 SETTINGS 帧才证明服务端真正接受了客户端证书，读到 TLS alert/EOF 则说明被拒绝。
 	dialCfg := cfg.Clone()
@@ -1227,15 +1252,125 @@ func tryRawTLSDial(addr string, cfg *tls.Config) (bool, string) {
 	}
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 400 * time.Millisecond}, "tcp", addr, dialCfg)
 	if err != nil {
-		return false, err.Error()
+		return err
 	}
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
 	var buf [1]byte
 	if _, err := conn.Read(buf[:]); err != nil {
-		return false, err.Error()
+		return err
 	}
-	return true, ""
+	return nil
+}
+
+// isTLSClientRejectedErr 仅在错误明确源于 TLS 握手/alert 拒绝或握手后立即关闭（io.EOF）时返回 true，
+// 显式排除 TCP/Read 超时与 connection refused，防止 -race 抖动或监听器瞬态卡顿造成假阳性通过。
+func isTLSClientRejectedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, syscall.ECONNREFUSED) {
+		return false
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return true
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	var certInvalid x509.CertificateInvalidError
+	if errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) {
+		return true
+	}
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "remote error: tls:") ||
+		strings.Contains(lower, "bad certificate") ||
+		strings.Contains(lower, "unknown certificate authority") ||
+		strings.Contains(lower, "certificate required")
+}
+
+// isGRPCTLSRejectedErr 验证 gRPC 调用确实因 TLS 鉴权/握手拒绝返回 Unavailable，
+// 而非因超时（DeadlineExceeded / i/o timeout）、取消或未监听拒连（connection refused）误判为拒绝。
+func isGRPCTLSRejectedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if status.Code(err) != codes.Unavailable {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "i/o timeout") ||
+		strings.Contains(lower, "deadline exceeded") ||
+		strings.Contains(lower, "connection refused") {
+		return false
+	}
+	return strings.Contains(lower, "authentication handshake failed") ||
+		strings.Contains(lower, "remote error: tls:") ||
+		strings.Contains(lower, "x509:") ||
+		strings.Contains(lower, "bad certificate") ||
+		strings.Contains(lower, "unknown certificate authority") ||
+		strings.Contains(lower, "certificate")
+}
+
+// TestRawTLSDialRejectionClassification 验证 TLS 拒绝分类器不会把超时或拒连误判为证书拒绝，
+// 并能准确识别真实停滞监听器超时与真实 TLS 客户端证书拒绝。
+func TestRawTLSDialRejectionClassification(t *testing.T) {
+	if isTLSClientRejectedErr(nil) {
+		t.Fatal("nil must not be classified as TLS rejection")
+	}
+	if isTLSClientRejectedErr(context.DeadlineExceeded) {
+		t.Fatal("DeadlineExceeded must not be classified as TLS rejection")
+	}
+	if isTLSClientRejectedErr(syscall.ECONNREFUSED) {
+		t.Fatal("ECONNREFUSED must not be classified as TLS rejection")
+	}
+	if !isTLSClientRejectedErr(tls.AlertError(48)) {
+		t.Fatal("tls.AlertError(unknown_ca) must be classified as TLS rejection")
+	}
+	if !isTLSClientRejectedErr(io.EOF) {
+		t.Fatal("post-handshake io.EOF must be classified as TLS rejection")
+	}
+
+	if isGRPCTLSRejectedErr(status.Error(codes.DeadlineExceeded, "rpc deadline")) {
+		t.Fatal("DeadlineExceeded must not be classified as gRPC TLS rejection")
+	}
+	if isGRPCTLSRejectedErr(status.Error(codes.Unavailable, "dial tcp 127.0.0.1:1: i/o timeout")) {
+		t.Fatal("i/o timeout must not be classified as gRPC TLS rejection")
+	}
+	if isGRPCTLSRejectedErr(status.Error(codes.Unavailable, "dial tcp 127.0.0.1:1: connect: connection refused")) {
+		t.Fatal("connection refused must not be classified as gRPC TLS rejection")
+	}
+	if !isGRPCTLSRejectedErr(status.Error(codes.Unavailable, "connection error: desc = \"transport: authentication handshake failed: x509: certificate signed by unknown authority\"")) {
+		t.Fatal("gRPC x509 handshake failure must be classified as gRPC TLS rejection")
+	}
+
+	// 启动一个接受连接但永不回应的 TCP 监听器，验证 tryRawTLSDial 返回超时且被分类器拒绝当作 TLS 拒绝。
+	stallLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen stall: %v", err)
+	}
+	defer stallLis.Close()
+	stallDone := make(chan struct{})
+	go func() {
+		defer close(stallDone)
+		conn, acceptErr := stallLis.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		time.Sleep(600 * time.Millisecond)
+	}()
+	stallErr := tryRawTLSDial(stallLis.Addr().String(), &tls.Config{ServerName: "127.0.0.1", InsecureSkipVerify: true})
+	<-stallDone
+	if stallErr == nil || isTLSClientRejectedErr(stallErr) {
+		t.Fatalf("stalled TCP listener timeout must not pass as TLS rejection, got err=%v", stallErr)
+	}
 }
 
 func checkRawTLSPeerSerial(addr string, cfg *tls.Config, wantSerial string) (bool, string) {
