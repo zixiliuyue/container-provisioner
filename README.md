@@ -286,6 +286,37 @@ Key flags & semantics:
 - `railctl`: `-n`/`-namespace` scoping, plus `ns` (`create`, `get`, `list`, `update-quota`, `delete`), `role` (`apply`, `get`, `list`, `delete`, `-cluster`, `-include-cluster`), and `rolebinding` (`apply`, `get`, `list`, `delete`, `-n`, `-cluster`, `-role`, `-role-cluster`, `-subject`, `-include-cluster`).
 - Enforcement: `Principal` is extracted strictly from `VerifiedChains[0][0]` (`CN` -> user, `O` -> groups, `OU` -> roles); all 38 `ControlPlaneService` RPCs fail closed when RBAC is enabled; `DeleteNamespace` rejects `default` and non-empty namespaces (`FailedPrecondition`); denied requests emit throttled cluster-scoped `RBACDenied` events (`Namespace=""`). See [`docs/architecture.md`](docs/architecture.md) §12.
 
+### Service Discovery, Cluster DNS & L4 Proxy (`Phase 9`)
+
+```bash
+# Start rail-master with a custom Service ClusterIP CIDR (default: 10.96.0.0/16)
+./bin/rail-master -node-id master-1 -peers "$PEERS" -listen 127.0.0.1:9091 -data-dir /tmp/rail-m1 \
+  -service-cidr 10.97.0.0/24
+
+# Start rail-agent with local Cluster DNS (UDP/TCP) and L4 ServiceProxy enabled
+./bin/rail-agent -node-id agent-1 -master "$MASTERS" -driver linux \
+  -dns-enabled -dns-listen 10.88.0.1:53 -dns-upstreams 8.8.8.8,1.1.1.1 -dns-cluster-domain cluster.local \
+  -service-proxy-enabled
+
+# Manage ClusterIP / Headless Services and inspect live Endpoints via railctl svc (alias: service)
+./bin/railctl -master "$MASTERS" svc create -n team-a -name api -port http:80:8080/tcp -selector app=api
+./bin/railctl -master "$MASTERS" svc create -n team-a -name db -port pg:5432/tcp -cluster-ip None -selector app=db
+./bin/railctl -master "$MASTERS" svc list -n team-a -output table
+./bin/railctl -master "$MASTERS" svc endpoints -n team-a api -output table
+./bin/railctl -master "$MASTERS" svc update -n team-a api -session-affinity ClientIP -expected-version 1
+./bin/railctl -master "$MASTERS" svc update -n team-a api -selector ""   # clears selector and drains Ready endpoints
+./bin/railctl -master "$MASTERS" svc delete -n team-a api
+
+# Read-only Web UI & Prometheus service discovery metrics
+curl -s "http://127.0.0.1:8081/api/v1/overview?namespace=team-a"
+curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_service'
+```
+
+Key flags & metrics:
+- `rail-master`: `-service-cidr` (default `10.96.0.0/16`, IPv4 prefix length `[8, 29]`, fail-closed validation on startup).
+- `rail-agent`: `-dns-enabled` (default `false`), `-dns-listen` (defaults to `10.88.0.1:53` when `-dns-enabled` is true), `-dns-upstreams` (comma-separated external DNS forwarders), `-dns-cluster-domain` (default `cluster.local`), `-service-proxy-enabled` (default `false`), `-service-proxy-listen-host` (optional IP override). When `-driver=linux`, the unicast host of `-dns-listen` populates `/etc/resolv.conf` (`0.0.0.0`/`::`/empty falls back to the bridge gateway IP) alongside `search <ns>.svc.cluster.local svc.cluster.local cluster.local`.
+- Prometheus metrics on `/metrics`: `rail_services_total` and `rail_service_endpoints_ready{service_id,namespace,name}` (emits `0` for Headless or newly created Services with no Endpoints yet). See [`docs/architecture.md`](docs/architecture.md) §13.
+
 ---
 
 ## Running `LinuxDriver` on a Privileged Linux Host
