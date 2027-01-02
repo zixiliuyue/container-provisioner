@@ -9,31 +9,44 @@ import (
 
 // 服务全限定名称与方法路径常量，必须与 api/proto/v1/provisioner.proto 中的声明保持 100% 一致。
 const (
-	ControlPlaneService_CreateContainer_FullMethodName     = "/provisioner.v1.ControlPlaneService/CreateContainer"
-	ControlPlaneService_GetContainer_FullMethodName        = "/provisioner.v1.ControlPlaneService/GetContainer"
-	ControlPlaneService_ListContainers_FullMethodName      = "/provisioner.v1.ControlPlaneService/ListContainers"
-	ControlPlaneService_StopContainer_FullMethodName       = "/provisioner.v1.ControlPlaneService/StopContainer"
-	ControlPlaneService_StartContainer_FullMethodName      = "/provisioner.v1.ControlPlaneService/StartContainer"
-	ControlPlaneService_DeleteContainer_FullMethodName     = "/provisioner.v1.ControlPlaneService/DeleteContainer"
-	ControlPlaneService_StreamContainerLogs_FullMethodName = "/provisioner.v1.ControlPlaneService/StreamContainerLogs"
-	ControlPlaneService_ListNodes_FullMethodName           = "/provisioner.v1.ControlPlaneService/ListNodes"
-	ControlPlaneService_DrainNode_FullMethodName           = "/provisioner.v1.ControlPlaneService/DrainNode"
-	ControlPlaneService_UncordonNode_FullMethodName        = "/provisioner.v1.ControlPlaneService/UncordonNode"
-	ControlPlaneService_ListEvents_FullMethodName          = "/provisioner.v1.ControlPlaneService/ListEvents"
-	ControlPlaneService_StreamEvents_FullMethodName        = "/provisioner.v1.ControlPlaneService/StreamEvents"
-	ControlPlaneService_GetContainerStats_FullMethodName   = "/provisioner.v1.ControlPlaneService/GetContainerStats"
-	ControlPlaneService_ExecContainer_FullMethodName       = "/provisioner.v1.ControlPlaneService/ExecContainer"
-	ControlPlaneService_GetClusterStatus_FullMethodName    = "/provisioner.v1.ControlPlaneService/GetClusterStatus"
-	ControlPlaneService_SetNodeTaints_FullMethodName       = "/provisioner.v1.ControlPlaneService/SetNodeTaints"
-	ControlPlaneService_CreateDeployment_FullMethodName    = "/provisioner.v1.ControlPlaneService/CreateDeployment"
-	ControlPlaneService_GetDeployment_FullMethodName       = "/provisioner.v1.ControlPlaneService/GetDeployment"
-	ControlPlaneService_ListDeployments_FullMethodName     = "/provisioner.v1.ControlPlaneService/ListDeployments"
-	ControlPlaneService_UpdateDeployment_FullMethodName    = "/provisioner.v1.ControlPlaneService/UpdateDeployment"
-	ControlPlaneService_ScaleDeployment_FullMethodName     = "/provisioner.v1.ControlPlaneService/ScaleDeployment"
-	ControlPlaneService_RollbackDeployment_FullMethodName  = "/provisioner.v1.ControlPlaneService/RollbackDeployment"
-	ControlPlaneService_PauseDeployment_FullMethodName     = "/provisioner.v1.ControlPlaneService/PauseDeployment"
-	ControlPlaneService_ResumeDeployment_FullMethodName    = "/provisioner.v1.ControlPlaneService/ResumeDeployment"
-	ControlPlaneService_DeleteDeployment_FullMethodName    = "/provisioner.v1.ControlPlaneService/DeleteDeployment"
+	ControlPlaneService_CreateContainer_FullMethodName      = "/provisioner.v1.ControlPlaneService/CreateContainer"
+	ControlPlaneService_GetContainer_FullMethodName         = "/provisioner.v1.ControlPlaneService/GetContainer"
+	ControlPlaneService_ListContainers_FullMethodName       = "/provisioner.v1.ControlPlaneService/ListContainers"
+	ControlPlaneService_StopContainer_FullMethodName        = "/provisioner.v1.ControlPlaneService/StopContainer"
+	ControlPlaneService_StartContainer_FullMethodName       = "/provisioner.v1.ControlPlaneService/StartContainer"
+	ControlPlaneService_DeleteContainer_FullMethodName      = "/provisioner.v1.ControlPlaneService/DeleteContainer"
+	ControlPlaneService_StreamContainerLogs_FullMethodName  = "/provisioner.v1.ControlPlaneService/StreamContainerLogs"
+	ControlPlaneService_ListNodes_FullMethodName            = "/provisioner.v1.ControlPlaneService/ListNodes"
+	ControlPlaneService_DrainNode_FullMethodName            = "/provisioner.v1.ControlPlaneService/DrainNode"
+	ControlPlaneService_UncordonNode_FullMethodName         = "/provisioner.v1.ControlPlaneService/UncordonNode"
+	ControlPlaneService_ListEvents_FullMethodName           = "/provisioner.v1.ControlPlaneService/ListEvents"
+	ControlPlaneService_StreamEvents_FullMethodName         = "/provisioner.v1.ControlPlaneService/StreamEvents"
+	ControlPlaneService_GetContainerStats_FullMethodName    = "/provisioner.v1.ControlPlaneService/GetContainerStats"
+	ControlPlaneService_ExecContainer_FullMethodName        = "/provisioner.v1.ControlPlaneService/ExecContainer"
+	ControlPlaneService_GetClusterStatus_FullMethodName     = "/provisioner.v1.ControlPlaneService/GetClusterStatus"
+	ControlPlaneService_SetNodeTaints_FullMethodName        = "/provisioner.v1.ControlPlaneService/SetNodeTaints"
+	ControlPlaneService_CreateDeployment_FullMethodName     = "/provisioner.v1.ControlPlaneService/CreateDeployment"
+	ControlPlaneService_GetDeployment_FullMethodName        = "/provisioner.v1.ControlPlaneService/GetDeployment"
+	ControlPlaneService_ListDeployments_FullMethodName      = "/provisioner.v1.ControlPlaneService/ListDeployments"
+	ControlPlaneService_UpdateDeployment_FullMethodName     = "/provisioner.v1.ControlPlaneService/UpdateDeployment"
+	ControlPlaneService_ScaleDeployment_FullMethodName      = "/provisioner.v1.ControlPlaneService/ScaleDeployment"
+	ControlPlaneService_RollbackDeployment_FullMethodName   = "/provisioner.v1.ControlPlaneService/RollbackDeployment"
+	ControlPlaneService_PauseDeployment_FullMethodName      = "/provisioner.v1.ControlPlaneService/PauseDeployment"
+	ControlPlaneService_ResumeDeployment_FullMethodName     = "/provisioner.v1.ControlPlaneService/ResumeDeployment"
+	ControlPlaneService_DeleteDeployment_FullMethodName     = "/provisioner.v1.ControlPlaneService/DeleteDeployment"
+	ControlPlaneService_CreateNamespace_FullMethodName      = "/provisioner.v1.ControlPlaneService/CreateNamespace"
+	ControlPlaneService_GetNamespace_FullMethodName         = "/provisioner.v1.ControlPlaneService/GetNamespace"
+	ControlPlaneService_ListNamespaces_FullMethodName       = "/provisioner.v1.ControlPlaneService/ListNamespaces"
+	ControlPlaneService_UpdateNamespaceQuota_FullMethodName = "/provisioner.v1.ControlPlaneService/UpdateNamespaceQuota"
+	ControlPlaneService_DeleteNamespace_FullMethodName      = "/provisioner.v1.ControlPlaneService/DeleteNamespace"
+	ControlPlaneService_ApplyRole_FullMethodName            = "/provisioner.v1.ControlPlaneService/ApplyRole"
+	ControlPlaneService_GetRole_FullMethodName              = "/provisioner.v1.ControlPlaneService/GetRole"
+	ControlPlaneService_ListRoles_FullMethodName            = "/provisioner.v1.ControlPlaneService/ListRoles"
+	ControlPlaneService_DeleteRole_FullMethodName           = "/provisioner.v1.ControlPlaneService/DeleteRole"
+	ControlPlaneService_ApplyRoleBinding_FullMethodName     = "/provisioner.v1.ControlPlaneService/ApplyRoleBinding"
+	ControlPlaneService_GetRoleBinding_FullMethodName       = "/provisioner.v1.ControlPlaneService/GetRoleBinding"
+	ControlPlaneService_ListRoleBindings_FullMethodName     = "/provisioner.v1.ControlPlaneService/ListRoleBindings"
+	ControlPlaneService_DeleteRoleBinding_FullMethodName    = "/provisioner.v1.ControlPlaneService/DeleteRoleBinding"
 
 	RaftService_RequestVote_FullMethodName     = "/provisioner.v1.RaftService/RequestVote"
 	RaftService_AppendEntries_FullMethodName   = "/provisioner.v1.RaftService/AppendEntries"
@@ -77,6 +90,19 @@ type ControlPlaneServiceClient interface {
 	PauseDeployment(ctx context.Context, in *PauseDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error)
 	ResumeDeployment(ctx context.Context, in *ResumeDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error)
 	DeleteDeployment(ctx context.Context, in *DeleteDeploymentReq, opts ...grpc.CallOption) (*DeploymentResp, error)
+	CreateNamespace(ctx context.Context, in *CreateNamespaceReq, opts ...grpc.CallOption) (*NamespaceResp, error)
+	GetNamespace(ctx context.Context, in *GetNamespaceReq, opts ...grpc.CallOption) (*NamespaceResp, error)
+	ListNamespaces(ctx context.Context, in *ListNamespacesReq, opts ...grpc.CallOption) (*ListNamespacesResp, error)
+	UpdateNamespaceQuota(ctx context.Context, in *UpdateNamespaceQuotaReq, opts ...grpc.CallOption) (*NamespaceResp, error)
+	DeleteNamespace(ctx context.Context, in *DeleteNamespaceReq, opts ...grpc.CallOption) (*NamespaceResp, error)
+	ApplyRole(ctx context.Context, in *ApplyRoleReq, opts ...grpc.CallOption) (*RoleResp, error)
+	GetRole(ctx context.Context, in *GetRoleReq, opts ...grpc.CallOption) (*RoleResp, error)
+	ListRoles(ctx context.Context, in *ListRolesReq, opts ...grpc.CallOption) (*ListRolesResp, error)
+	DeleteRole(ctx context.Context, in *DeleteRoleReq, opts ...grpc.CallOption) (*AckResp, error)
+	ApplyRoleBinding(ctx context.Context, in *ApplyRoleBindingReq, opts ...grpc.CallOption) (*RoleBindingResp, error)
+	GetRoleBinding(ctx context.Context, in *GetRoleBindingReq, opts ...grpc.CallOption) (*RoleBindingResp, error)
+	ListRoleBindings(ctx context.Context, in *ListRoleBindingsReq, opts ...grpc.CallOption) (*ListRoleBindingsResp, error)
+	DeleteRoleBinding(ctx context.Context, in *DeleteRoleBindingReq, opts ...grpc.CallOption) (*AckResp, error)
 }
 
 type controlPlaneServiceClient struct {
@@ -341,6 +367,110 @@ func (c *controlPlaneServiceClient) DeleteDeployment(ctx context.Context, in *De
 	return out, nil
 }
 
+func (c *controlPlaneServiceClient) CreateNamespace(ctx context.Context, in *CreateNamespaceReq, opts ...grpc.CallOption) (*NamespaceResp, error) {
+	out := new(NamespaceResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_CreateNamespace_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) GetNamespace(ctx context.Context, in *GetNamespaceReq, opts ...grpc.CallOption) (*NamespaceResp, error) {
+	out := new(NamespaceResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetNamespace_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ListNamespaces(ctx context.Context, in *ListNamespacesReq, opts ...grpc.CallOption) (*ListNamespacesResp, error) {
+	out := new(ListNamespacesResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListNamespaces_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) UpdateNamespaceQuota(ctx context.Context, in *UpdateNamespaceQuotaReq, opts ...grpc.CallOption) (*NamespaceResp, error) {
+	out := new(NamespaceResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_UpdateNamespaceQuota_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) DeleteNamespace(ctx context.Context, in *DeleteNamespaceReq, opts ...grpc.CallOption) (*NamespaceResp, error) {
+	out := new(NamespaceResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_DeleteNamespace_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ApplyRole(ctx context.Context, in *ApplyRoleReq, opts ...grpc.CallOption) (*RoleResp, error) {
+	out := new(RoleResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ApplyRole_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) GetRole(ctx context.Context, in *GetRoleReq, opts ...grpc.CallOption) (*RoleResp, error) {
+	out := new(RoleResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetRole_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ListRoles(ctx context.Context, in *ListRolesReq, opts ...grpc.CallOption) (*ListRolesResp, error) {
+	out := new(ListRolesResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListRoles_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) DeleteRole(ctx context.Context, in *DeleteRoleReq, opts ...grpc.CallOption) (*AckResp, error) {
+	out := new(AckResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_DeleteRole_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ApplyRoleBinding(ctx context.Context, in *ApplyRoleBindingReq, opts ...grpc.CallOption) (*RoleBindingResp, error) {
+	out := new(RoleBindingResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ApplyRoleBinding_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) GetRoleBinding(ctx context.Context, in *GetRoleBindingReq, opts ...grpc.CallOption) (*RoleBindingResp, error) {
+	out := new(RoleBindingResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetRoleBinding_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ListRoleBindings(ctx context.Context, in *ListRoleBindingsReq, opts ...grpc.CallOption) (*ListRoleBindingsResp, error) {
+	out := new(ListRoleBindingsResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListRoleBindings_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) DeleteRoleBinding(ctx context.Context, in *DeleteRoleBindingReq, opts ...grpc.CallOption) (*AckResp, error) {
+	out := new(AckResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_DeleteRoleBinding_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ControlPlaneService_ExecContainerClient 封装控制面双向流式 Exec 客户端读写通道。
 type ControlPlaneService_ExecContainerClient interface {
 	Send(*ExecFrame) error
@@ -391,6 +521,19 @@ type ControlPlaneServiceServer interface {
 	PauseDeployment(context.Context, *PauseDeploymentReq) (*DeploymentResp, error)
 	ResumeDeployment(context.Context, *ResumeDeploymentReq) (*DeploymentResp, error)
 	DeleteDeployment(context.Context, *DeleteDeploymentReq) (*DeploymentResp, error)
+	CreateNamespace(context.Context, *CreateNamespaceReq) (*NamespaceResp, error)
+	GetNamespace(context.Context, *GetNamespaceReq) (*NamespaceResp, error)
+	ListNamespaces(context.Context, *ListNamespacesReq) (*ListNamespacesResp, error)
+	UpdateNamespaceQuota(context.Context, *UpdateNamespaceQuotaReq) (*NamespaceResp, error)
+	DeleteNamespace(context.Context, *DeleteNamespaceReq) (*NamespaceResp, error)
+	ApplyRole(context.Context, *ApplyRoleReq) (*RoleResp, error)
+	GetRole(context.Context, *GetRoleReq) (*RoleResp, error)
+	ListRoles(context.Context, *ListRolesReq) (*ListRolesResp, error)
+	DeleteRole(context.Context, *DeleteRoleReq) (*AckResp, error)
+	ApplyRoleBinding(context.Context, *ApplyRoleBindingReq) (*RoleBindingResp, error)
+	GetRoleBinding(context.Context, *GetRoleBindingReq) (*RoleBindingResp, error)
+	ListRoleBindings(context.Context, *ListRoleBindingsReq) (*ListRoleBindingsResp, error)
+	DeleteRoleBinding(context.Context, *DeleteRoleBindingReq) (*AckResp, error)
 }
 
 // RegisterControlPlaneServiceServer 将 ControlPlaneService 实现注册到 gRPC Server。
@@ -866,6 +1009,240 @@ func _ControlPlaneService_DeleteDeployment_Handler(srv interface{}, ctx context.
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ControlPlaneService_CreateNamespace_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateNamespaceReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).CreateNamespace(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_CreateNamespace_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).CreateNamespace(ctx, req.(*CreateNamespaceReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_GetNamespace_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetNamespaceReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).GetNamespace(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_GetNamespace_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).GetNamespace(ctx, req.(*GetNamespaceReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_ListNamespaces_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListNamespacesReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).ListNamespaces(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_ListNamespaces_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).ListNamespaces(ctx, req.(*ListNamespacesReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_UpdateNamespaceQuota_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateNamespaceQuotaReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).UpdateNamespaceQuota(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_UpdateNamespaceQuota_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).UpdateNamespaceQuota(ctx, req.(*UpdateNamespaceQuotaReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_DeleteNamespace_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteNamespaceReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).DeleteNamespace(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_DeleteNamespace_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).DeleteNamespace(ctx, req.(*DeleteNamespaceReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_ApplyRole_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApplyRoleReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).ApplyRole(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_ApplyRole_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).ApplyRole(ctx, req.(*ApplyRoleReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_GetRole_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetRoleReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).GetRole(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_GetRole_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).GetRole(ctx, req.(*GetRoleReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_ListRoles_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListRolesReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).ListRoles(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_ListRoles_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).ListRoles(ctx, req.(*ListRolesReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_DeleteRole_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteRoleReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).DeleteRole(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_DeleteRole_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).DeleteRole(ctx, req.(*DeleteRoleReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_ApplyRoleBinding_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApplyRoleBindingReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).ApplyRoleBinding(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_ApplyRoleBinding_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).ApplyRoleBinding(ctx, req.(*ApplyRoleBindingReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_GetRoleBinding_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetRoleBindingReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).GetRoleBinding(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_GetRoleBinding_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).GetRoleBinding(ctx, req.(*GetRoleBindingReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_ListRoleBindings_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListRoleBindingsReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).ListRoleBindings(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_ListRoleBindings_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).ListRoleBindings(ctx, req.(*ListRoleBindingsReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_DeleteRoleBinding_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteRoleBindingReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).DeleteRoleBinding(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_DeleteRoleBinding_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).DeleteRoleBinding(ctx, req.(*DeleteRoleBindingReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ControlPlaneService_ServiceDesc 是 ControlPlaneService 的 gRPC 路由描述表。
 // ServiceName 与方法名同 api/proto/v1/provisioner.proto 保持一致。
 var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
@@ -959,6 +1336,58 @@ var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteDeployment",
 			Handler:    _ControlPlaneService_DeleteDeployment_Handler,
+		},
+		{
+			MethodName: "CreateNamespace",
+			Handler:    _ControlPlaneService_CreateNamespace_Handler,
+		},
+		{
+			MethodName: "GetNamespace",
+			Handler:    _ControlPlaneService_GetNamespace_Handler,
+		},
+		{
+			MethodName: "ListNamespaces",
+			Handler:    _ControlPlaneService_ListNamespaces_Handler,
+		},
+		{
+			MethodName: "UpdateNamespaceQuota",
+			Handler:    _ControlPlaneService_UpdateNamespaceQuota_Handler,
+		},
+		{
+			MethodName: "DeleteNamespace",
+			Handler:    _ControlPlaneService_DeleteNamespace_Handler,
+		},
+		{
+			MethodName: "ApplyRole",
+			Handler:    _ControlPlaneService_ApplyRole_Handler,
+		},
+		{
+			MethodName: "GetRole",
+			Handler:    _ControlPlaneService_GetRole_Handler,
+		},
+		{
+			MethodName: "ListRoles",
+			Handler:    _ControlPlaneService_ListRoles_Handler,
+		},
+		{
+			MethodName: "DeleteRole",
+			Handler:    _ControlPlaneService_DeleteRole_Handler,
+		},
+		{
+			MethodName: "ApplyRoleBinding",
+			Handler:    _ControlPlaneService_ApplyRoleBinding_Handler,
+		},
+		{
+			MethodName: "GetRoleBinding",
+			Handler:    _ControlPlaneService_GetRoleBinding_Handler,
+		},
+		{
+			MethodName: "ListRoleBindings",
+			Handler:    _ControlPlaneService_ListRoleBindings_Handler,
+		},
+		{
+			MethodName: "DeleteRoleBinding",
+			Handler:    _ControlPlaneService_DeleteRoleBinding_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

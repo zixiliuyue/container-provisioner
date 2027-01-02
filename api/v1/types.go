@@ -67,8 +67,10 @@ type AckResp struct {
 
 // CreateContainerReq 创建容器请求；IdempotencyKey 用于防止网络超时重试产生重复实例。
 // FailFast 为 true 时，若当前无可用节点容量则直接报错返回而非停留在 Pending 等待调度。
+// Namespace 为空时保持 omitempty 兼容历史客户端，服务端按 default 命名空间归一化。
 type CreateContainerReq struct {
 	IdempotencyKey string               `json:"idempotency_key,omitempty"`
+	Namespace      string               `json:"namespace,omitempty"`
 	Name           string               `json:"name,omitempty"`
 	Spec           domain.ContainerSpec `json:"spec"`
 	FailFast       bool                 `json:"fail_fast,omitempty"`
@@ -82,7 +84,8 @@ type CreateContainerResp struct {
 
 // GetContainerReq 按容器 ID 查询详情请求。
 type GetContainerReq struct {
-	ID string `json:"id"`
+	ID        string `json:"id"`
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // ContainerResp 单个容器记录响应。
@@ -92,6 +95,7 @@ type ContainerResp struct {
 
 // ListContainersReq 容器列表过滤请求；空字段表示不限制该维度。
 type ListContainersReq struct {
+	Namespace    string              `json:"namespace,omitempty"`
 	NodeID       string              `json:"node_id,omitempty"`
 	DesiredState domain.DesiredState `json:"desired_state,omitempty"`
 	ActualState  domain.ActualState  `json:"actual_state,omitempty"`
@@ -105,22 +109,26 @@ type ListContainersResp struct {
 // StopContainerReq 停止容器请求；GracePeriodSec <= 0 时由服务端/Agent 采用默认优雅停机超时。
 type StopContainerReq struct {
 	ID             string `json:"id"`
+	Namespace      string `json:"namespace,omitempty"`
 	GracePeriodSec int64  `json:"grace_period_sec,omitempty"`
 }
 
 // StartContainerReq 唤醒已停止或已失败容器的请求。
 type StartContainerReq struct {
-	ID string `json:"id"`
+	ID        string `json:"id"`
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // DeleteContainerReq 标记容器进入删除收敛流程的请求。
 type DeleteContainerReq struct {
-	ID string `json:"id"`
+	ID        string `json:"id"`
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // StreamLogsReq 容器日志流请求，同时复用于 ControlPlaneService 与 NodeAgentService。
 type StreamLogsReq struct {
 	ContainerID string `json:"container_id"`
+	Namespace   string `json:"namespace,omitempty"`
 	Follow      bool   `json:"follow,omitempty"`
 	Tail        int    `json:"tail,omitempty"`
 }
@@ -205,6 +213,7 @@ type StopReq struct {
 
 // ListEventsReq 查询或订阅集群事件的过滤参数；SinceSeq == 0 返回最新尾部窗口，> 0 用于前向游标分页。
 type ListEventsReq struct {
+	Namespace    string `json:"namespace,omitempty"`
 	ResourceKind string `json:"resource_kind,omitempty"`
 	ResourceID   string `json:"resource_id,omitempty"`
 	NodeID       string `json:"node_id,omitempty"`
@@ -220,6 +229,7 @@ type ListEventsResp struct {
 
 // GetContainerStatsReq 控制面容器实时指标查询请求；空字段表示不过滤对应维度。
 type GetContainerStatsReq struct {
+	Namespace   string `json:"namespace,omitempty"`
 	ContainerID string `json:"container_id,omitempty"`
 	NodeID      string `json:"node_id,omitempty"`
 }
@@ -242,6 +252,7 @@ type GetStatsResp struct {
 // ExecInit 是双向流式 Exec 的握手首帧载荷，定义目标容器、命令、环境变量与终端模式。
 type ExecInit struct {
 	ContainerID string            `json:"container_id"`
+	Namespace   string            `json:"namespace,omitempty"`
 	Command     []string          `json:"command"`
 	Env         map[string]string `json:"env,omitempty"`
 	WorkDir     string            `json:"work_dir,omitempty"`
@@ -368,6 +379,7 @@ type SetNodeTaintsReq struct {
 // Replicas 不带 omitempty，确保显式传入 0 也能完整上送服务端校验。
 type CreateDeploymentReq struct {
 	IdempotencyKey       string                    `json:"idempotency_key,omitempty"`
+	Namespace            string                    `json:"namespace,omitempty"`
 	Name                 string                    `json:"name"`
 	Replicas             int32                     `json:"replicas"`
 	Strategy             domain.DeploymentStrategy `json:"strategy"`
@@ -383,11 +395,14 @@ type DeploymentResp struct {
 
 // GetDeploymentReq 查询单个 Deployment 详情；服务端优先按 ID 匹配，未命中时支持回退按 Name 查找。
 type GetDeploymentReq struct {
-	ID string `json:"id"`
+	ID        string `json:"id"`
+	Namespace string `json:"namespace,omitempty"`
 }
 
-// ListDeploymentsReq 查询集群全部 Deployment 列表请求。
-type ListDeploymentsReq struct{}
+// ListDeploymentsReq 查询集群全部 Deployment 列表请求；Namespace 非空时按租户过滤。
+type ListDeploymentsReq struct {
+	Namespace string `json:"namespace,omitempty"`
+}
 
 // ListDeploymentsResp 返回集群 Deployment 列表。
 type ListDeploymentsResp struct {
@@ -398,6 +413,7 @@ type ListDeploymentsResp struct {
 // ExpectedVersion > 0 时启用 CAS 版本锁，此时 LeaderPool 可在 Unavailable 后安全重试而不会重复递增 Revision。
 type UpdateDeploymentReq struct {
 	ID                   string                     `json:"id"`
+	Namespace            string                     `json:"namespace,omitempty"`
 	Template             domain.ContainerSpec       `json:"template"`
 	Strategy             *domain.DeploymentStrategy `json:"strategy,omitempty"`
 	RevisionHistoryLimit int32                      `json:"revision_history_limit,omitempty"`
@@ -407,29 +423,146 @@ type UpdateDeploymentReq struct {
 
 // ScaleDeploymentReq 调整 Deployment 期望副本数；Replicas 不带 omitempty 以支持缩容到 0。
 type ScaleDeploymentReq struct {
-	ID       string `json:"id"`
-	Replicas int32  `json:"replicas"`
+	ID        string `json:"id"`
+	Namespace string `json:"namespace,omitempty"`
+	Replicas  int32  `json:"replicas"`
 }
 
 // RollbackDeploymentReq 将 Deployment 回滚至指定历史 Revision（为 0 时由服务端回退至上一修订）。
 // ExpectedVersion > 0 时启用 CAS 版本锁，避免重试导致连环回滚。
 type RollbackDeploymentReq struct {
 	ID              string `json:"id"`
+	Namespace       string `json:"namespace,omitempty"`
 	Revision        uint64 `json:"revision,omitempty"`
 	ExpectedVersion uint64 `json:"expected_version,omitempty"`
 }
 
 // PauseDeploymentReq 暂停 Deployment 滚动替换与扩缩容对账。
 type PauseDeploymentReq struct {
-	ID string `json:"id"`
+	ID        string `json:"id"`
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // ResumeDeploymentReq 恢复 Deployment 继续对账收敛。
 type ResumeDeploymentReq struct {
-	ID string `json:"id"`
+	ID        string `json:"id"`
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // DeleteDeploymentReq 标记 Deployment 进入级联删除收敛流程。
 type DeleteDeploymentReq struct {
-	ID string `json:"id"`
+	ID        string `json:"id"`
+	Namespace string `json:"namespace,omitempty"`
+}
+
+// CreateNamespaceReq 创建多租户命名空间及可选硬配额；IdempotencyKey 非空时允许 LeaderPool 安全重试。
+type CreateNamespaceReq struct {
+	IdempotencyKey string                    `json:"idempotency_key,omitempty"`
+	Name           string                    `json:"name"`
+	Labels         map[string]string         `json:"labels,omitempty"`
+	HardQuota      *domain.ResourceQuotaSpec `json:"hard_quota,omitempty"`
+}
+
+// NamespaceResp 返回单个命名空间记录；Replayed 不带 omitempty 以显式区分首次创建与幂等重放。
+type NamespaceResp struct {
+	Namespace domain.NamespaceRecord `json:"namespace"`
+	Replayed  bool                   `json:"replayed"`
+}
+
+// GetNamespaceReq 按名称查询命名空间详情。
+type GetNamespaceReq struct {
+	Name string `json:"name"`
+}
+
+// ListNamespacesReq 查询全部命名空间列表。
+type ListNamespacesReq struct{}
+
+// ListNamespacesResp 返回命名空间列表。
+type ListNamespacesResp struct {
+	Namespaces []domain.NamespaceRecord `json:"namespaces,omitempty"`
+}
+
+// UpdateNamespaceQuotaReq 更新命名空间标签与硬配额；ExpectedVersion > 0 时启用 CAS 版本校验。
+type UpdateNamespaceQuotaReq struct {
+	Name            string                    `json:"name"`
+	Labels          map[string]string         `json:"labels,omitempty"`
+	HardQuota       *domain.ResourceQuotaSpec `json:"hard_quota,omitempty"`
+	ExpectedVersion uint64                    `json:"expected_version,omitempty"`
+}
+
+// DeleteNamespaceReq 标记命名空间进入 Deleting 状态，由服务端阻止新工作负载并推进清理。
+type DeleteNamespaceReq struct {
+	Name string `json:"name"`
+}
+
+// ApplyRoleReq 幂等创建或更新 Role/ClusterRole；ExpectedVersion > 0 时由服务端校验 CAS 版本避免并发覆盖。
+type ApplyRoleReq struct {
+	Role            domain.RoleRecord `json:"role"`
+	ExpectedVersion uint64            `json:"expected_version,omitempty"`
+}
+
+// RoleResp 返回单个 Role 或 ClusterRole 记录。
+type RoleResp struct {
+	Role domain.RoleRecord `json:"role"`
+}
+
+// GetRoleReq 查询指定 Role 或 ClusterRole；IsClusterRole 为 true 时 Namespace 应为空。
+type GetRoleReq struct {
+	ID            string `json:"id"`
+	Namespace     string `json:"namespace,omitempty"`
+	IsClusterRole bool   `json:"is_cluster_role,omitempty"`
+}
+
+// ListRolesReq 列出命名空间级角色，IncludeCluster 为 true 时一并返回 ClusterRole。
+type ListRolesReq struct {
+	Namespace      string `json:"namespace,omitempty"`
+	IncludeCluster bool   `json:"include_cluster,omitempty"`
+}
+
+// ListRolesResp 返回角色列表。
+type ListRolesResp struct {
+	Roles []domain.RoleRecord `json:"roles,omitempty"`
+}
+
+// DeleteRoleReq 删除指定 Role 或 ClusterRole。
+type DeleteRoleReq struct {
+	ID            string `json:"id"`
+	Namespace     string `json:"namespace,omitempty"`
+	IsClusterRole bool   `json:"is_cluster_role,omitempty"`
+}
+
+// ApplyRoleBindingReq 幂等创建或更新 RoleBinding/ClusterRoleBinding；ExpectedVersion > 0 时启用 CAS 版本校验。
+type ApplyRoleBindingReq struct {
+	RoleBinding     domain.RoleBindingRecord `json:"role_binding"`
+	ExpectedVersion uint64                   `json:"expected_version,omitempty"`
+}
+
+// RoleBindingResp 返回单个角色绑定记录。
+type RoleBindingResp struct {
+	RoleBinding domain.RoleBindingRecord `json:"role_binding"`
+}
+
+// GetRoleBindingReq 查询指定 RoleBinding 或 ClusterRoleBinding。
+type GetRoleBindingReq struct {
+	ID               string `json:"id"`
+	Namespace        string `json:"namespace,omitempty"`
+	IsClusterBinding bool   `json:"is_cluster_binding,omitempty"`
+}
+
+// ListRoleBindingsReq 列出命名空间级绑定，IncludeCluster 为 true 时一并返回 ClusterRoleBinding。
+type ListRoleBindingsReq struct {
+	Namespace      string `json:"namespace,omitempty"`
+	IncludeCluster bool   `json:"include_cluster,omitempty"`
+}
+
+// ListRoleBindingsResp 返回角色绑定列表。
+type ListRoleBindingsResp struct {
+	RoleBindings []domain.RoleBindingRecord `json:"role_bindings,omitempty"`
+}
+
+// DeleteRoleBindingReq 删除指定 RoleBinding 或 ClusterRoleBinding。
+type DeleteRoleBindingReq struct {
+	ID               string `json:"id"`
+	Namespace        string `json:"namespace,omitempty"`
+	IsClusterBinding bool   `json:"is_cluster_binding,omitempty"`
 }

@@ -544,6 +544,47 @@ func (f *fakeExecControlPlane) DeleteDeployment(context.Context, *apiv1.DeleteDe
 	return nil, errors.New("unused")
 }
 
+// Phase 8 新增 ControlPlaneService 方法占位桩；待后续任务接入 railctl ns/rbac 子命令后由专项测试覆盖。
+func (f *fakeExecControlPlane) CreateNamespace(context.Context, *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) GetNamespace(context.Context, *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ListNamespaces(context.Context, *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) UpdateNamespaceQuota(context.Context, *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) DeleteNamespace(context.Context, *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ApplyRole(context.Context, *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) GetRole(context.Context, *apiv1.GetRoleReq) (*apiv1.RoleResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ListRoles(context.Context, *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) DeleteRole(context.Context, *apiv1.DeleteRoleReq) (*apiv1.AckResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ApplyRoleBinding(context.Context, *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) GetRoleBinding(context.Context, *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ListRoleBindings(context.Context, *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) DeleteRoleBinding(context.Context, *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error) {
+	return nil, errors.New("unused")
+}
+
 func (f *fakeExecControlPlane) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
 	first, err := stream.Recv()
 	if err != nil {
