@@ -832,9 +832,9 @@ func (s *Server) CreateContainer(ctx context.Context, req *apiv1.CreateContainer
 	if _, err := s.authorizeRequest(ctx, domain.VerbCreate, domain.ResourceContainers, ns, ""); err != nil {
 		return nil, err
 	}
-	// 保留 "dep:"、"ns:" 与 "svc:" 前缀专供内部幂等键命名空间隔离，防止单容器重试跨资源或跨租户碰撞。
+	// 保留内部幂等分桶前缀（含 "dep:"/"ns:"/"svc:"/"hpa:"/"ds:"/"job:"/"cj:"/"cjslot:"/"sts:"），防止跨资源或跨租户碰撞。
 	if isReservedIdempotencyPrefix(req.IdempotencyKey) {
-		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\", \"ns:\" or \"svc:\"")
+		return nil, status.Error(codes.InvalidArgument, reservedIdempotencyPrefixErrMsg)
 	}
 
 	spec := req.Spec
@@ -1313,7 +1313,7 @@ func (s *Server) DeleteContainer(ctx context.Context, req *apiv1.DeleteContainer
 	s.evictContainerStats(updated.ID)
 	s.clearScheduleFailed(updated.ID)
 
-	if s.canFinalizeImmediately(updated.NodeID) {
+	if s.canFinalizeImmediately(updated.NodeID) && !s.isStatefulSetFenced(updated) {
 		if err := s.finalizeDeleteCAS(updated.ID); err != nil {
 			if errors.Is(err, raft.ErrNotLeader) {
 				return nil, s.notLeaderErrFrom(ctx, err)
@@ -2174,6 +2174,7 @@ func (s *Server) Heartbeat(ctx context.Context, req *apiv1.HeartbeatReq) (*apiv1
 				ContainerID: c.ID,
 				Epoch:       c.PlacementEpoch,
 				Namespace:   domain.NormalizeNamespace(c.Namespace),
+				Hostname:    c.Hostname,
 				Spec:        c.Spec,
 			})
 		}
@@ -2513,6 +2514,7 @@ func (s *Server) dispatchAsync(c domain.ContainerRecord) {
 		ContainerID: c.ID,
 		Epoch:       c.PlacementEpoch,
 		Namespace:   domain.NormalizeNamespace(c.Namespace),
+		Hostname:    c.Hostname,
 		Spec:        c.Spec,
 	}
 	s.runAsyncPush(defaultAgentPushTimeout, func(ctx context.Context) {
@@ -3191,6 +3193,20 @@ func (s *Server) canFinalizeImmediately(nodeID string) bool {
 		return false
 	}
 	return node.Connectivity == domain.NodeOffline || node.Connectivity == domain.NodeUnreachable
+}
+
+// isStatefulSetFenced 判断有状态副本是否处于失联/离线节点防脑裂围栏中。
+// 未被运维显式 ForceDelete 的 StatefulSet 副本在所在节点失联或离线期间严禁自动终结删除或释放重调度，
+// 以保证同一序号至多运行一个实例、避免双节点并发挂载独占持久化卷。
+func (s *Server) isStatefulSetFenced(c domain.ContainerRecord) bool {
+	if c.OwnerKind != domain.OwnerKindStatefulSet || c.ForceDeleted || c.NodeID == "" {
+		return false
+	}
+	node, err := s.store.GetNode(c.NodeID)
+	if err != nil {
+		return false
+	}
+	return node.Connectivity == domain.NodeUnreachable || node.Connectivity == domain.NodeOffline
 }
 
 func (s *Server) mapMutationErr(ctx context.Context, err error, action, target string) error {

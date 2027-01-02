@@ -81,14 +81,15 @@ func (s *Server) reconcileOnce() {
 	s.reconcileOnceWithContext(s.currentLeaderContext())
 }
 
-// reconcileOnceWithContext 执行一轮确定性 6 步串行化对账：
-//  1. 探测租约超时节点（尊重切主宽限窗口）并置为 NodeUnreachable，释放其 DesiredRunning 容器及终结 DesiredDeleted 容器；
+// reconcileOnceWithContext 执行一轮确定性串行化对账：
+//  1. 探测租约超时节点（尊重切主宽限窗口）并置为 NodeUnreachable，释放非 StatefulSet 围栏容器及终结 DesiredDeleted 墓碑；
 //     并对已经处于 Unreachable/Offline 的节点执行幂等清理，修补并发 AssignContainer 或控制面重启留下的孤儿分配；
 //  2. 评估节点 NoExecute 污点对在运行容器的驱逐与宽限截止时间（reconcileNoExecuteTaintsLocked）；
-//  3. 终结所属节点已消失或不可达的 DesiredDeleted 墓碑；
-//  4. 执行 Deployment 声明式控制器对账（级联删除、暂停、Recreate/RollingUpdate 扩缩与状态回写）；
-//  5. 唤醒队列中 DesiredRunning && ActualPending 的容器执行调度（不触碰 Stopped/Failed）；
-//  6. 执行 Service/Endpoints 对账（删除收尾清理与按容器就绪态实时摘流）。
+//  3. 终结所属节点已消失或不可达的非围栏 DesiredDeleted 墓碑；
+//  4. 执行 Deployment 声明式控制器对账；
+//  5. 按顺序执行 HPA -> DaemonSet -> Job -> CronJob -> StatefulSet 工作负载控制器对账；
+//  6. 唤醒队列中 DesiredRunning && ActualPending 的容器执行调度（不触碰 Stopped/Failed）；
+//  7. 执行 Service/Endpoints 对账（删除收尾清理与按容器就绪态实时摘流）。
 func (s *Server) reconcileOnceWithContext(ctx context.Context) {
 	s.reconcileMu.Lock()
 	defer s.reconcileMu.Unlock()
@@ -171,6 +172,31 @@ func (s *Server) reconcileOnceWithContext(ctx context.Context) {
 	if ctx != nil && ctx.Err() != nil {
 		return
 	}
+	s.reconcileHPAsLocked(ctx, now)
+
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	s.reconcileDaemonSetsLocked(ctx)
+
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	s.reconcileJobsLocked(ctx)
+
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	s.reconcileCronJobsLocked(ctx, now)
+
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	s.reconcileStatefulSetsLocked(ctx)
+
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	s.schedulePendingBestEffort()
 
 	if ctx != nil && ctx.Err() != nil {
@@ -183,8 +209,20 @@ func (s *Server) reconcileOnceWithContext(ctx context.Context) {
 // 清空 NodeID 后保留原有 PlacementEpoch，这样即使容器尚未落到新节点，旧节点重连心跳也会立即被 IsFenced 拦截。
 // finalizeDeleted 仅在节点已失联或下线时传 true，Drain 排空（节点仍 Ready）时必须传 false 以等待 Agent 确认移除。
 func (s *Server) releaseNodeContainers(nodeID, reason string, finalizeDeleted bool) {
+	// 在锁与 CAS 回调之外读取一次节点连通性，避免在 Store 写锁回调内嵌套读存储引发死锁。
+	nodeUnconfirmed := finalizeDeleted
+	if node, err := s.store.GetNode(nodeID); err == nil {
+		if node.Connectivity == domain.NodeUnreachable || node.Connectivity == domain.NodeOffline {
+			nodeUnconfirmed = true
+		}
+	}
 	containers := s.store.ListContainers(store.ContainerFilter{NodeID: nodeID})
 	for _, c := range containers {
+		// 防脑裂围栏：节点失联或离线（无法确认旧进程已退出）时，未显式 ForceDeleted 的 StatefulSet 副本
+		// 既不得终结删除也不得释放回 Pending 迁往其他节点，防止同一序号在双节点并发挂载独占持久化卷。
+		if c.OwnerKind == domain.OwnerKindStatefulSet && !c.ForceDeleted && nodeUnconfirmed {
+			continue
+		}
 		if c.DesiredState == domain.DesiredDeleted {
 			if finalizeDeleted {
 				s.finalizeDeleteOnNodeAbsence(c.ID, nodeID)
@@ -198,8 +236,11 @@ func (s *Server) releaseNodeContainers(nodeID, reason string, finalizeDeleted bo
 			if cur.NodeID != nodeID || cur.DesiredState != domain.DesiredRunning || !isReleasableActualState(cur.ActualState) {
 				return errNoOp
 			}
-			// 防御性保留带卷容器的节点固定归属，确保即使历史记录缺少 PinnedNodeID 也不会在排空/失联后跨节点漂移。
-			if len(cur.Spec.Volumes) > 0 && cur.PinnedNodeID == "" {
+			if cur.OwnerKind == domain.OwnerKindStatefulSet && !cur.ForceDeleted && nodeUnconfirmed {
+				return errNoOp
+			}
+			// 防御性保留带卷容器与 StatefulSet 副本（含无卷）的节点固定归属，防止排空/失联后跨节点漂移。
+			if (len(cur.Spec.Volumes) > 0 || cur.OwnerKind == domain.OwnerKindStatefulSet) && cur.PinnedNodeID == "" {
 				cur.PinnedNodeID = nodeID
 			}
 			cur.ActualState = domain.ActualPending
@@ -248,7 +289,7 @@ func (s *Server) finalizeDeleteIfUnreachable(containerID string) {
 			}
 			return
 		}
-		if cur.DesiredState != domain.DesiredDeleted || !s.canFinalizeImmediately(cur.NodeID) {
+		if cur.DesiredState != domain.DesiredDeleted || !s.canFinalizeImmediately(cur.NodeID) || s.isStatefulSetFenced(cur) {
 			return
 		}
 		err = s.store.FinalizeDeleteContainer(containerID, cur.Version)
