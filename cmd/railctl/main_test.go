@@ -605,6 +605,14 @@ func (f *fakeExecControlPlane) GetEndpoints(context.Context, *apiv1.GetEndpoints
 	return nil, status.Error(codes.Unimplemented, "GetEndpoints unimplemented")
 }
 
+// Phase 10.0 Raft 成员变更编译占位桩，待后续 railctl cluster 子命令接入后补齐专项测试。
+func (f *fakeExecControlPlane) AddClusterMember(context.Context, *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+	return nil, status.Error(codes.Unimplemented, "AddClusterMember unimplemented")
+}
+func (f *fakeExecControlPlane) RemoveClusterMember(context.Context, *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+	return nil, status.Error(codes.Unimplemented, "RemoveClusterMember unimplemented")
+}
+
 func (f *fakeExecControlPlane) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
 	first, err := stream.Recv()
 	if err != nil {
@@ -1266,6 +1274,15 @@ func (n *fakeClusterNode) GetEndpoints(ctx context.Context, req *apiv1.GetEndpoi
 		return n.getEndpointsFn(ctx, req)
 	}
 	return nil, status.Error(codes.Unimplemented, "GetEndpoints unimplemented")
+}
+
+// Phase 10.0 Raft 成员变更编译占位桩，待后续集群成员 CLI 测试补齐。
+func (n *fakeClusterNode) AddClusterMember(context.Context, *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+	return nil, status.Error(codes.Unimplemented, "AddClusterMember unimplemented")
+}
+
+func (n *fakeClusterNode) RemoveClusterMember(context.Context, *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+	return nil, status.Error(codes.Unimplemented, "RemoveClusterMember unimplemented")
 }
 
 func startFakeClusterNode(t *testing.T, node *fakeClusterNode) string {

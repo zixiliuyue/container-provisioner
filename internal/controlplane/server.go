@@ -543,6 +543,16 @@ func (s *Server) GetClusterStatus(ctx context.Context, _ *apiv1.ClusterStatusReq
 	}, nil
 }
 
+// AddClusterMember 为 Phase 10.0 线协议编译占位桩，待后续成员动态变更任务实现。
+func (s *Server) AddClusterMember(context.Context, *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+	return nil, status.Error(codes.Unimplemented, "AddClusterMember unimplemented")
+}
+
+// RemoveClusterMember 为 Phase 10.0 线协议编译占位桩，待后续成员动态变更任务实现。
+func (s *Server) RemoveClusterMember(context.Context, *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+	return nil, status.Error(codes.Unimplemented, "RemoveClusterMember unimplemented")
+}
+
 func (s *Server) onLeaderChange(isLeader bool, term uint64) {
 	if isLeader {
 		// 先在 s.mu 外读取当前已完成 NoOp 屏障后的全部节点快照，避免持锁访问存储层。

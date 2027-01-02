@@ -698,6 +698,10 @@ message HeartbeatReq {
   repeated AgentEvent events = 3;
   // 节点当前已生效的集群服务快照版本号；控制面据此判定是否需下发全量快照，避免每次心跳重复传输未变更的服务表。
   uint64 known_services_revision = 4;
+  // optional 区分未上报（旧版 Agent 兼容，不改动污点）与显式上报 false（解除磁盘压力污点）。
+  optional bool disk_pressure = 5;
+  // 指示控制面在施加磁盘压力污点时使用 NoExecute 而非仅阻止新调度的 NoSchedule。
+  bool disk_pressure_no_execute = 6;
 }
 
 // ServiceEndpointsSnapshot 将单个 Service 声明与其就绪后端快照及 EndpointsVersion 原子打包下发给节点数据面与 DNS。
@@ -845,6 +849,8 @@ message InstallSnapshotReq {
   uint64 offset = 5;
   bytes data = 6;
   bool done = 7;
+  // 随快照同步当前 Raft 成员集合，避免落后节点恢复快照后仍持有过期成员表。
+  repeated RaftPeerStatus peers = 8;
 }
 
 message InstallSnapshotResp {
@@ -875,6 +881,15 @@ message ClusterStatusResp {
   uint64 last_log_index = 8;
   uint64 snapshot_index = 9;
   repeated RaftPeerStatus peers = 10;
+}
+
+message AddClusterMemberReq {
+  string node_id = 1;
+  string address = 2;
+}
+
+message RemoveClusterMemberReq {
+  string node_id = 1;
 }
 
 message ServicePort {
@@ -1014,6 +1029,8 @@ service ControlPlaneService {
   rpc UpdateService(UpdateServiceReq) returns (ServiceResp);
   rpc DeleteService(DeleteServiceReq) returns (ServiceResp);
   rpc GetEndpoints(GetEndpointsReq) returns (EndpointsResp);
+  rpc AddClusterMember(AddClusterMemberReq) returns (ClusterStatusResp);
+  rpc RemoveClusterMember(RemoveClusterMemberReq) returns (ClusterStatusResp);
 }
 
 // RaftService 由控制面节点间内部调用，开启 mTLS 时仅放行持有 OU=master 证书的对端。

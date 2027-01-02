@@ -67,6 +67,8 @@ type stubControlPlaneServer struct {
 	updateServiceFn        func(context.Context, *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error)
 	deleteServiceFn        func(context.Context, *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error)
 	getEndpointsFn         func(context.Context, *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error)
+	addClusterMemberFn     func(context.Context, *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error)
+	removeClusterMemberFn  func(context.Context, *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error)
 }
 
 func (s *stubControlPlaneServer) CreateContainer(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
@@ -408,6 +410,24 @@ func (s *stubControlPlaneServer) GetEndpoints(ctx context.Context, req *apiv1.Ge
 		return s.getEndpointsFn(ctx, req)
 	}
 	return &apiv1.EndpointsResp{Endpoints: domain.EndpointsRecord{ServiceID: req.ServiceID, Namespace: req.Namespace}}, nil
+}
+
+func (s *stubControlPlaneServer) AddClusterMember(ctx context.Context, req *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+	if s.addClusterMemberFn != nil {
+		return s.addClusterMemberFn(ctx, req)
+	}
+	return &apiv1.ClusterStatusResp{
+		NodeID: "m1",
+		Role:   "leader",
+		Peers:  []apiv1.RaftPeerStatus{{ID: req.NodeID, Address: req.Address, Healthy: true}},
+	}, nil
+}
+
+func (s *stubControlPlaneServer) RemoveClusterMember(ctx context.Context, req *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+	if s.removeClusterMemberFn != nil {
+		return s.removeClusterMemberFn(ctx, req)
+	}
+	return &apiv1.ClusterStatusResp{NodeID: "m1", Role: "leader"}, nil
 }
 
 type stubRaftServer struct {
@@ -4012,4 +4032,264 @@ func TestServiceLeaderPoolRetryMatrix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPhase10WireContractsAndLeaderPoolReset(t *testing.T) {
+	codec := encoding.GetCodec(apiv1.CodecName)
+
+	// 1. HeartbeatReq.DiskPressure 三态（nil 省略、false 显式输出、true 显式输出）与 DiskPressureNoExecute JSON 往返。
+	t.Run("heartbeat_disk_pressure_tristate_json", func(t *testing.T) {
+		rawNil, err := codec.Marshal(&apiv1.HeartbeatReq{NodeID: "n1"})
+		if err != nil {
+			t.Fatalf("marshal nil DiskPressure: %v", err)
+		}
+		if bytes.Contains(rawNil, []byte(`"disk_pressure"`)) || bytes.Contains(rawNil, []byte(`"disk_pressure_no_execute"`)) {
+			t.Fatalf("expected nil/false DiskPressure fields omitted, got %s", rawNil)
+		}
+		var decNil apiv1.HeartbeatReq
+		if err := codec.Unmarshal(rawNil, &decNil); err != nil {
+			t.Fatalf("unmarshal nil DiskPressure: %v", err)
+		}
+		if decNil.DiskPressure != nil || decNil.DiskPressureNoExecute {
+			t.Fatalf("unexpected decoded nil DiskPressure: %+v", decNil)
+		}
+
+		dpFalse := false
+		rawFalse, err := codec.Marshal(&apiv1.HeartbeatReq{NodeID: "n1", DiskPressure: &dpFalse})
+		if err != nil {
+			t.Fatalf("marshal false DiskPressure: %v", err)
+		}
+		if !bytes.Contains(rawFalse, []byte(`"disk_pressure":false`)) {
+			t.Fatalf("expected explicit disk_pressure:false, got %s", rawFalse)
+		}
+		var decFalse apiv1.HeartbeatReq
+		if err := codec.Unmarshal(rawFalse, &decFalse); err != nil {
+			t.Fatalf("unmarshal false DiskPressure: %v", err)
+		}
+		if decFalse.DiskPressure == nil || *decFalse.DiskPressure {
+			t.Fatalf("expected decoded DiskPressure=&false, got %+v", decFalse.DiskPressure)
+		}
+
+		dpTrue := true
+		rawTrue, err := codec.Marshal(&apiv1.HeartbeatReq{NodeID: "n1", DiskPressure: &dpTrue, DiskPressureNoExecute: true})
+		if err != nil {
+			t.Fatalf("marshal true DiskPressure: %v", err)
+		}
+		if !bytes.Contains(rawTrue, []byte(`"disk_pressure":true`)) || !bytes.Contains(rawTrue, []byte(`"disk_pressure_no_execute":true`)) {
+			t.Fatalf("expected explicit disk_pressure:true and disk_pressure_no_execute:true, got %s", rawTrue)
+		}
+		var decTrue apiv1.HeartbeatReq
+		if err := codec.Unmarshal(rawTrue, &decTrue); err != nil {
+			t.Fatalf("unmarshal true DiskPressure: %v", err)
+		}
+		if decTrue.DiskPressure == nil || !*decTrue.DiskPressure || !decTrue.DiskPressureNoExecute {
+			t.Fatalf("unexpected decoded true DiskPressure: %+v", decTrue)
+		}
+	})
+
+	// 2. InstallSnapshotReq.Peers JSON 往返与空值省略。
+	t.Run("install_snapshot_peers_json", func(t *testing.T) {
+		rawEmpty, err := codec.Marshal(&apiv1.InstallSnapshotReq{Term: 3, LeaderID: "m1"})
+		if err != nil {
+			t.Fatalf("marshal empty peers: %v", err)
+		}
+		if bytes.Contains(rawEmpty, []byte(`"peers"`)) {
+			t.Fatalf("expected empty peers omitted, got %s", rawEmpty)
+		}
+
+		wantPeers := []apiv1.RaftPeerStatus{
+			{ID: "m1", Address: "127.0.0.1:9001", MatchIndex: 10, NextIndex: 11, Healthy: true},
+			{ID: "m2", Address: "127.0.0.1:9002", MatchIndex: 9, NextIndex: 10, Healthy: false},
+		}
+		raw, err := codec.Marshal(&apiv1.InstallSnapshotReq{
+			Term:              3,
+			LeaderID:          "m1",
+			LastIncludedIndex: 10,
+			LastIncludedTerm:  2,
+			Done:              true,
+			Peers:             wantPeers,
+		})
+		if err != nil {
+			t.Fatalf("marshal peers: %v", err)
+		}
+		var got apiv1.InstallSnapshotReq
+		if err := codec.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("unmarshal peers: %v", err)
+		}
+		if !reflect.DeepEqual(got.Peers, wantPeers) {
+			t.Fatalf("InstallSnapshotReq.Peers mismatch: got %+v want %+v", got.Peers, wantPeers)
+		}
+	})
+
+	// 3. AddClusterMember / RemoveClusterMember 线协议分派、Streams[0..2] 不变与 LeaderPool Unavailable 不重试。
+	t.Run("cluster_member_rpc_dispatch_and_non_retry", func(t *testing.T) {
+		var seenMethods []string
+		var n1AddHits, n2AddHits, n1RmHits, n2RmHits atomic.Int32
+		methodRecorder := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+			seenMethods = append(seenMethods, info.FullMethod)
+			return handler(ctx, req)
+		}
+
+		var gotAddReq *apiv1.AddClusterMemberReq
+		var gotRmReq *apiv1.RemoveClusterMemberReq
+		lis := startBufconnServer(t, false, func(srv *grpc.Server) {
+			apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+				addClusterMemberFn: func(_ context.Context, req *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+					gotAddReq = req
+					return &apiv1.ClusterStatusResp{
+						NodeID: "m1",
+						Role:   "leader",
+						Peers:  []apiv1.RaftPeerStatus{{ID: req.NodeID, Address: req.Address, Healthy: true}},
+					}, nil
+				},
+				removeClusterMemberFn: func(_ context.Context, req *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+					gotRmReq = req
+					return &apiv1.ClusterStatusResp{NodeID: "m1", Role: "leader", Term: 7}, nil
+				},
+			})
+		}, grpc.UnaryInterceptor(methodRecorder))
+		conn := dialBufconn(t, lis, true)
+		cp := apiv1.NewControlPlaneServiceClient(conn)
+
+		addResp, err := cp.AddClusterMember(context.Background(), &apiv1.AddClusterMemberReq{NodeID: "m4", Address: "127.0.0.1:9004"})
+		if err != nil {
+			t.Fatalf("AddClusterMember failed: %v", err)
+		}
+		if gotAddReq == nil || gotAddReq.NodeID != "m4" || gotAddReq.Address != "127.0.0.1:9004" || len(addResp.Peers) != 1 || addResp.Peers[0].ID != "m4" {
+			t.Fatalf("AddClusterMember roundtrip mismatch: req=%+v resp=%+v", gotAddReq, addResp)
+		}
+		rmResp, err := cp.RemoveClusterMember(context.Background(), &apiv1.RemoveClusterMemberReq{NodeID: "m4"})
+		if err != nil {
+			t.Fatalf("RemoveClusterMember failed: %v", err)
+		}
+		if gotRmReq == nil || gotRmReq.NodeID != "m4" || rmResp.Term != 7 {
+			t.Fatalf("RemoveClusterMember roundtrip mismatch: req=%+v resp=%+v", gotRmReq, rmResp)
+		}
+
+		wantPaths := []string{
+			"/provisioner.v1.ControlPlaneService/AddClusterMember",
+			"/provisioner.v1.ControlPlaneService/RemoveClusterMember",
+		}
+		if !reflect.DeepEqual(seenMethods, wantPaths) {
+			t.Fatalf("observed methods %v, want %v", seenMethods, wantPaths)
+		}
+		if apiv1.ControlPlaneService_AddClusterMember_FullMethodName != wantPaths[0] ||
+			apiv1.ControlPlaneService_RemoveClusterMember_FullMethodName != wantPaths[1] {
+			t.Fatalf("full method constants mismatch")
+		}
+		wantStreams := []string{"StreamContainerLogs", "StreamEvents", "ExecContainer"}
+		if len(apiv1.ControlPlaneService_ServiceDesc.Streams) != len(wantStreams) {
+			t.Fatalf("unexpected Streams count: %d", len(apiv1.ControlPlaneService_ServiceDesc.Streams))
+		}
+		for i, name := range wantStreams {
+			if apiv1.ControlPlaneService_ServiceDesc.Streams[i].StreamName != name {
+				t.Fatalf("Streams[%d] = %q, want %q", i, apiv1.ControlPlaneService_ServiceDesc.Streams[i].StreamName, name)
+			}
+		}
+
+		// 验证 LeaderPool 在 Unavailable 下绝不重试 AddClusterMember / RemoveClusterMember。
+		lis1 := startBufconnServer(t, false, func(srv *grpc.Server) {
+			apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+				addClusterMemberFn: func(context.Context, *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+					n1AddHits.Add(1)
+					return nil, status.Error(codes.Unavailable, "n1 down")
+				},
+				removeClusterMemberFn: func(context.Context, *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+					n1RmHits.Add(1)
+					return nil, status.Error(codes.Unavailable, "n1 down")
+				},
+			})
+		})
+		lis2 := startBufconnServer(t, false, func(srv *grpc.Server) {
+			apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+				addClusterMemberFn: func(context.Context, *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+					n2AddHits.Add(1)
+					return &apiv1.ClusterStatusResp{NodeID: "m2", Role: "leader"}, nil
+				},
+				removeClusterMemberFn: func(context.Context, *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+					n2RmHits.Add(1)
+					return &apiv1.ClusterStatusResp{NodeID: "m2", Role: "leader"}, nil
+				},
+			})
+		})
+		listeners := map[string]*bufconn.Listener{"n1": lis1, "n2": lis2}
+		pool, err := apiv1.NewLeaderPool([]string{"n1", "n2"}, nil, nil, func(ctx context.Context, addr string) (*grpc.ClientConn, error) {
+			l := listeners[addr]
+			return apiv1.Dial(ctx, addr,
+				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return l.Dial() }),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			)
+		})
+		if err != nil {
+			t.Fatalf("NewLeaderPool failed: %v", err)
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+
+		if _, err := pool.AddClusterMember(context.Background(), &apiv1.AddClusterMemberReq{NodeID: "m4", Address: "127.0.0.1:9004"}); status.Code(err) != codes.Unavailable || n1AddHits.Load() != 1 || n2AddHits.Load() != 0 {
+			t.Fatalf("AddClusterMember must not retry on Unavailable: err=%v n1=%d n2=%d", err, n1AddHits.Load(), n2AddHits.Load())
+		}
+		if _, err := pool.RemoveClusterMember(context.Background(), &apiv1.RemoveClusterMemberReq{NodeID: "m4"}); status.Code(err) != codes.Unavailable || n1RmHits.Load() != 1 || n2RmHits.Load() != 0 {
+			t.Fatalf("RemoveClusterMember must not retry on Unavailable: err=%v n1=%d n2=%d", err, n1RmHits.Load(), n2RmHits.Load())
+		}
+	})
+
+	// 4. LeaderPool.ResetConns() 关闭已缓存连接但不置 closed，后续请求触发重新拨号。
+	t.Run("leader_pool_reset_conns_redials", func(t *testing.T) {
+		lis := startBufconnServer(t, false, func(srv *grpc.Server) {
+			apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{})
+		})
+		var dialCount atomic.Int32
+		var firstConn *grpc.ClientConn
+		pool, err := apiv1.NewLeaderPool([]string{"n1"}, nil, nil, func(ctx context.Context, addr string) (*grpc.ClientConn, error) {
+			n := dialCount.Add(1)
+			cc, dialErr := apiv1.Dial(ctx, addr,
+				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			)
+			if n == 1 {
+				firstConn = cc
+			}
+			return cc, dialErr
+		})
+		if err != nil {
+			t.Fatalf("NewLeaderPool failed: %v", err)
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+
+		callStatus := func() {
+			t.Helper()
+			if err := pool.CallControlPlane(context.Background(), true, func(ctx context.Context, c apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+				_, err := c.GetClusterStatus(ctx, &apiv1.ClusterStatusReq{}, opts...)
+				return err
+			}); err != nil {
+				t.Fatalf("GetClusterStatus failed: %v", err)
+			}
+		}
+
+		callStatus()
+		callStatus()
+		if dialCount.Load() != 1 {
+			t.Fatalf("expected cached conn reused (dialCount=1), got %d", dialCount.Load())
+		}
+
+		if err := pool.ResetConns(); err != nil {
+			t.Fatalf("ResetConns failed: %v", err)
+		}
+		if firstConn == nil {
+			t.Fatal("expected first cached conn to be non-nil")
+		}
+		if firstConn.GetState().String() != "SHUTDOWN" {
+			t.Fatalf("expected first cached conn to be SHUTDOWN after ResetConns, got %v", firstConn.GetState())
+		}
+		// 空缓存再次调用 ResetConns 应安全幂等。
+		if err := pool.ResetConns(); err != nil {
+			t.Fatalf("second ResetConns failed: %v", err)
+		}
+
+		// ResetConns 不得标记 pool 为 closed，后续调用应懒加载新建连接。
+		callStatus()
+		if dialCount.Load() != 2 {
+			t.Fatalf("expected fresh re-dial after ResetConns (dialCount=2), got %d", dialCount.Load())
+		}
+	})
 }

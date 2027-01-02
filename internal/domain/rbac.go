@@ -47,7 +47,9 @@ const (
 	ResourceStats          = "stats"
 	ResourceContainersExec = "containers/exec"
 	ResourceContainersLogs = "containers/logs"
-	ResourceWildcard       = "*"
+	// ResourceCluster 标识集群级控制面配置与 Raft 成员变更操作，授权时须配合 namespace="*" 使用。
+	ResourceCluster  = "cluster"
+	ResourceWildcard = "*"
 )
 
 // SubjectRef 主体类型常量，与 mTLS/身份认证提取的 Principal 字段一一对应。
@@ -88,6 +90,7 @@ var (
 		ResourceStats:          {},
 		ResourceContainersExec: {},
 		ResourceContainersLogs: {},
+		ResourceCluster:        {},
 		ResourceWildcard:       {},
 	}
 )

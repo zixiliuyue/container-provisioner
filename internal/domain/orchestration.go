@@ -21,6 +21,13 @@ const (
 	TaintEffectNoExecute TaintEffect = "NoExecute"
 )
 
+const (
+	// TaintKeyDiskPressure 是磁盘压力驱逐/保护机制使用的内置污点键，避免节点在空间告警时继续承接新调度。
+	TaintKeyDiskPressure = "node.rail.io/disk-pressure"
+	// TaintValueDiskPressure 是磁盘压力内置污点的标准值。
+	TaintValueDiskPressure = "true"
+)
+
 // Taint 表示节点上的污点标记，同一节点内以 (Key, Effect) 作为唯一键。
 type Taint struct {
 	Key    string      `json:"key"`
@@ -348,6 +355,38 @@ func ApplyNodeTaints(existing []Taint, upserts []Taint, removes []Taint) ([]Tain
 		return out[i].Effect < out[j].Effect
 	})
 	return out, nil
+}
+
+// TaintsEqual 按规范化后的 (Key, Effect, Value) 顺序比较两份污点切片是否相等。
+// 拷贝后排序避免修改调用方切片；nil 与空切片视为等价，但不折叠重复项以便识别未规整的历史状态。
+func TaintsEqual(a, b []Taint) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	sortedA := CloneTaints(a)
+	sortedB := CloneTaints(b)
+	less := func(items []Taint) func(i, j int) bool {
+		return func(i, j int) bool {
+			if items[i].Key != items[j].Key {
+				return items[i].Key < items[j].Key
+			}
+			if items[i].Effect != items[j].Effect {
+				return items[i].Effect < items[j].Effect
+			}
+			return items[i].Value < items[j].Value
+		}
+	}
+	sort.Slice(sortedA, less(sortedA))
+	sort.Slice(sortedB, less(sortedB))
+	for i := range sortedA {
+		if sortedA[i] != sortedB[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // validateLabels 校验容器标签键（允许空标签值以表达标记语义）。
