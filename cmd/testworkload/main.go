@@ -29,6 +29,7 @@ const (
 func main() {
 	mode := flag.String("mode", "info", "运行模式：info | serve | exit | alloc | echo | probe")
 	addr := flag.String("addr", ":8080", "serve 模式监听地址")
+	drainDelay := flag.Duration("drain-delay", 0, "serve 模式收到 SIGTERM/SIGINT 后保持 200 OK 的摘流宽限期（必须 >= 0）")
 	code := flag.Int("code", 0, "exit / echo 模式退出码")
 	mb := flag.Int64("mb", 0, "alloc 模式申请并触碰的内存大小（MiB）")
 	envKeys := flag.String("env", "", "echo 模式输出的环境变量键列表（逗号分隔）")
@@ -74,18 +75,18 @@ func main() {
 		return
 	}
 
-	if err := run(*mode, *addr, *code, *mb); err != nil {
+	if err := run(*mode, *addr, *code, *mb, *drainDelay); err != nil {
 		fmt.Fprintf(os.Stderr, "testworkload error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(mode, addr string, code int, mb int64) error {
+func run(mode, addr string, code int, mb int64, drainDelay time.Duration) error {
 	switch mode {
 	case "info":
 		return runInfo()
 	case "serve":
-		return runServe(addr)
+		return runServe(addr, drainDelay)
 	case "exit":
 		os.Exit(code)
 		return nil
@@ -412,7 +413,29 @@ func newServeHandler(hostname string, pid int, ip string) http.Handler {
 	})
 }
 
-func runServe(addr string) error {
+func runServe(addr string, drainDelay time.Duration) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	hostname, err := os.Hostname()
+	if err != nil {
+		return fmt.Errorf("get hostname: %w", err)
+	}
+	pid := os.Getpid()
+	ip := detectLocalIP()
+	return serveWithContext(ctx, addr, drainDelay, func(bound string) {
+		// 打印真实监听地址，方便使用 :0 动态端口时由测试直接感知就绪状态。
+		fmt.Printf("listening addr=%s hostname=%s pid=%d ip=%s\n", bound, hostname, pid, ip)
+	})
+}
+
+// serveWithContext 启动探测 HTTP 服务并在 ctx 取消时按 drainDelay 延迟关闭监听：
+// 滚动更新并发切主期间，节点 ServiceProxy 依赖心跳快照异步摘除旧后端；
+// 若收到 SIGTERM 立即 close 监听会导致短暂 EOF，保持 drainDelay 窗口持续应答 200 OK 可消除该竞态。
+func serveWithContext(ctx context.Context, addr string, drainDelay time.Duration, onListen func(string)) error {
+	if drainDelay < 0 {
+		return fmt.Errorf("drain-delay must not be negative, got %s", drainDelay)
+	}
 	hostname, err := os.Hostname()
 	if err != nil {
 		return fmt.Errorf("get hostname: %w", err)
@@ -428,9 +451,6 @@ func runServe(addr string) error {
 		Handler: newServeHandler(hostname, pid, ip),
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-
 	errCh := make(chan error, 1)
 	go func() {
 		err := srv.Serve(ln)
@@ -441,13 +461,24 @@ func runServe(addr string) error {
 		errCh <- nil
 	}()
 
-	// 打印真实监听地址，方便使用 :0 动态端口时由测试直接感知就绪状态。
-	fmt.Printf("listening addr=%s hostname=%s pid=%d ip=%s\n", ln.Addr().String(), hostname, pid, ip)
+	if onListen != nil {
+		onListen(ln.Addr().String())
+	}
 
 	select {
 	case err := <-errCh:
 		return err
 	case <-ctx.Done():
+		if drainDelay > 0 {
+			timer := time.NewTimer(drainDelay)
+			// 摘流宽限期内继续监听 errCh，确保服务端意外崩溃时立即返回而不空等定时器。
+			select {
+			case err := <-errCh:
+				timer.Stop()
+				return err
+			case <-timer.C:
+			}
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownWindow)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {

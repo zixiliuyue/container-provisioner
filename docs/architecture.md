@@ -565,7 +565,7 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 - **严格零跳过门禁 (`RAIL_REQUIRE_PRIVILEGED=1`)**：
   - `RequirePrivilegedOrSkip(tb, hasPriv, reason)` 与 `RequireContainerPrivilegesOrSkip(tb, reason)` 集中管控全部特权测试入口：非法 `RAIL_REQUIRE_PRIVILEGED` 取值直接 `Fatalf`（fail-closed）；启用严格模式且缺少能力时强制 `Fatalf` 并显式输出 `RAIL_REQUIRE_PRIVILEGED=1`（严禁静默 `SKIP` 产生假绿灯）；默认非特权开发机维持 `Skip`。
   - `test/linux_e2e/priv_gate_test.go`（`TestPrivilegedGateFailsClosedWhenUnprivileged`）在无特权环境直接复跑预编译 `os.Args[0]` 验证 `TestLinuxE2EFullStackProvisionAndFailover`、`TestPrivilegedOCIOverlayVolumesSeccompClusterE2E` 与 `TestPrivilegedProdClusterEndToEndChaos` 在 `RAIL_REQUIRE_PRIVILEGED=1` 下全部非零 `--- FAIL` 且 `0 SKIP`。
-- **离线靶程序解析 (`ResolveTestWorkloadBinary`)**：按优先级依次尝试 `RAIL_TESTWORKLOAD_BIN` 环境变量、预编译 `./bin/testworkload`、以及将 `fallbackDir` 归一化为绝对路径后回退执行静态 `go build`（`CGO_ENABLED=0`），支持离线将测试二进制拷贝到特权主机直接运行。
+- **离线靶程序解析 (`ResolveTestWorkloadBinary`)**：按优先级依次尝试 `RAIL_TESTWORKLOAD_BIN` 环境变量、预编译 `./bin/testworkload` 或测试二进制同级 `<selfExeDir>/testworkload`、以及将 `fallbackDir` 归一化为绝对路径后回退执行静态 `go build`（`CGO_ENABLED=0`），支持离线将测试二进制拷贝到特权主机直接运行。
 
 ### 16.2 全量 9 个特权 Linux 测试入口
 

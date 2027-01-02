@@ -411,7 +411,9 @@ func TestPrivilegedProdClusterEndToEndChaos(t *testing.T) {
 				ListenAddr:    "127.0.0.1:0",
 				ClusterDomain: domain.ClusterDomain,
 			},
-			// 单机同 netns 并行运行 3 台 Agent 时使用 BindLocalhostForTest 避免共享 VIP 端口冲突。
+			// 单机同 netns 并行运行 3 台 Agent 时启用 BindLocalhostForTest 避免共享 VIP 端口冲突；
+			// 注意边界：此时 DNSServer 与 ServiceProxy 监听宿主机 127.0.0.1，而容器 /etc/resolv.conf 仍指向各网桥网关
+			// 10.92.{1,2,3}.1，因此 DNS 与 VIP HTTP 探测在宿主机回环套接字发起而非进入容器 netns。
 			ServiceProxy: &agent.ServiceProxyConfig{
 				Enabled:              true,
 				NodeID:               p.id,
@@ -550,8 +552,10 @@ func TestPrivilegedProdClusterEndToEndChaos(t *testing.T) {
 		ReadOnlyRootfs: true,
 	}
 	webTemplate := domain.ContainerSpec{
-		Image:     imgRef,
-		Args:      []string{"-mode=serve", "-addr=:8080"},
+		Image: imgRef,
+		// 配置 800ms 优雅摘流宽限期（对齐 phase9_service_ha_test.go 的 drainBeforeStop 契约），
+		// 覆盖心跳(120ms)+对账(50ms)+Raft 切主(~300ms)摘除窗口，同时远小于默认 defaultGracePeriod(2s)。
+		Args:      []string{"-mode=serve", "-addr=:8080", "-drain-delay=800ms"},
 		Env:       map[string]string{"APP_REV": "v1"},
 		Labels:    map[string]string{"app": "prod-web"},
 		Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 64, DiskMB: 32},
@@ -629,7 +633,11 @@ func TestPrivilegedProdClusterEndToEndChaos(t *testing.T) {
 	dnsAddr := agentsByNode["prod-n1"].DNSServer().Addr()
 	webFQDN := "prod-web-svc.default.svc.cluster.local."
 	waitUntil(t, 10*time.Second, "ClusterIP DNS A record synced", func() (bool, string) {
-		ips := extractProdDNSA(queryProdDNSUDP(t, dnsAddr, webFQDN, dnsmessage.TypeA))
+		msg, qErr := queryProdDNSUDP(dnsAddr, webFQDN, dnsmessage.TypeA)
+		if qErr != nil {
+			return false, qErr.Error()
+		}
+		ips := extractProdDNSA(msg)
 		if len(ips) == 1 && ips[0] == webClusterIP {
 			return true, ""
 		}
@@ -785,6 +793,9 @@ func TestPrivilegedProdClusterEndToEndChaos(t *testing.T) {
 	if webV2Pods[0].NodeID == webV2Pods[1].NodeID {
 		t.Fatalf("expected ContainerAntiAffinity preserved after RollingUpdate, both v2 replicas on %s", webV2Pods[0].NodeID)
 	}
+	if curProxyAddr, ok := agentsByNode["prod-n1"].ServiceProxy().ProxyEndpoint("default/prod-web-svc", 8080); !ok || curProxyAddr != proxyAddr {
+		t.Fatalf("expected ServiceProxy endpoint to stay constant at %q across RollingUpdate+Raft failover, got ok=%v addr=%q", proxyAddr, ok, curProxyAddr)
+	}
 
 	// 3. 验证 OrderedReady StatefulSet：严格序号顺序、真实 Linux UTS hostname（HTTP + Exec）与 4 标签 Headless DNS/SRV。
 	stsHLResp, err := adminPool.CreateService(ctx, &apiv1.CreateServiceReq{
@@ -897,15 +908,46 @@ func TestPrivilegedProdClusterEndToEndChaos(t *testing.T) {
 
 	fqdn0 := "prod-sts-0.prod-sts-hl.default.svc.cluster.local."
 	fqdn1 := "prod-sts-1.prod-sts-hl.default.svc.cluster.local."
+	wantSRVTargets := []string{
+		strings.TrimSuffix(fqdn0, "."),
+		strings.TrimSuffix(fqdn1, "."),
+	}
+	slices.Sort(wantSRVTargets)
 	srvName := "_http._tcp.prod-sts-hl.default.svc.cluster.local."
 	waitUntil(t, 10*time.Second, "Headless 4-label per-pod DNS A and SRV synced", func() (bool, string) {
-		a0 := extractProdDNSA(queryProdDNSUDP(t, dnsAddr, fqdn0, dnsmessage.TypeA))
-		a1 := extractProdDNSA(queryProdDNSUDP(t, dnsAddr, fqdn1, dnsmessage.TypeA))
-		targets := extractProdDNSSRVTargets(queryProdDNSUDP(t, dnsAddr, srvName, dnsmessage.TypeSRV))
-		if len(a0) == 1 && a0[0] == pod0.IPAddress && len(a1) == 1 && a1[0] == pod1.IPAddress && len(targets) == 2 {
-			return true, ""
+		msg0, err0 := queryProdDNSUDP(dnsAddr, fqdn0, dnsmessage.TypeA)
+		if err0 != nil {
+			return false, fmt.Sprintf("query %s: %v", fqdn0, err0)
 		}
-		return false, fmt.Sprintf("a0=%v a1=%v srv=%v", a0, a1, targets)
+		msg1, err1 := queryProdDNSUDP(dnsAddr, fqdn1, dnsmessage.TypeA)
+		if err1 != nil {
+			return false, fmt.Sprintf("query %s: %v", fqdn1, err1)
+		}
+		msgSRV, errSRV := queryProdDNSUDP(dnsAddr, srvName, dnsmessage.TypeSRV)
+		if errSRV != nil {
+			return false, fmt.Sprintf("query %s: %v", srvName, errSRV)
+		}
+		a0 := extractProdDNSA(msg0)
+		a1 := extractProdDNSA(msg1)
+		srvRecords := extractProdDNSSRVRecords(msgSRV)
+		if len(a0) != 1 || a0[0] != pod0.IPAddress || len(a1) != 1 || a1[0] != pod1.IPAddress {
+			return false, fmt.Sprintf("a0=%v(want [%s]) a1=%v(want [%s])", a0, pod0.IPAddress, a1, pod1.IPAddress)
+		}
+		if len(srvRecords) != len(wantSRVTargets) {
+			return false, fmt.Sprintf("srv=%+v want targets=%v port=8080", srvRecords, wantSRVTargets)
+		}
+		gotTargets := make([]string, 0, len(srvRecords))
+		for _, rec := range srvRecords {
+			if rec.port != 8080 {
+				return false, fmt.Sprintf("srv record %+v port=%d want=8080", rec, rec.port)
+			}
+			gotTargets = append(gotTargets, rec.target)
+		}
+		slices.Sort(gotTargets)
+		if !slices.Equal(gotTargets, wantSRVTargets) {
+			return false, fmt.Sprintf("srv targets=%v want=%v", gotTargets, wantSRVTargets)
+		}
+		return true, ""
 	})
 
 	// 4. 基于 testworkload -mode=alloc 的真实 Linux cgroup 内存指标驱动 HPA 扩容，并验证 OCI GC 保护活跃运行层。
@@ -1193,11 +1235,15 @@ func execInfoViaLeaderPool(t *testing.T, pool *apiv1.LeaderPool, containerID str
 	return out.String()
 }
 
-func queryProdDNSUDP(t *testing.T, addr, name string, qtype dnsmessage.Type) dnsmessage.Message {
-	t.Helper()
+type prodSRVRecord struct {
+	target string
+	port   uint16
+}
+
+func queryProdDNSUDP(addr, name string, qtype dnsmessage.Type) (dnsmessage.Message, error) {
 	conn, err := net.DialTimeout("udp", addr, 2*time.Second)
 	if err != nil {
-		t.Fatalf("dial dns udp %s: %v", addr, err)
+		return dnsmessage.Message{}, fmt.Errorf("dial dns udp %s: %w", addr, err)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
@@ -1211,21 +1257,21 @@ func queryProdDNSUDP(t *testing.T, addr, name string, qtype dnsmessage.Type) dns
 	})
 	raw, err := b.Finish()
 	if err != nil {
-		t.Fatalf("pack dns query %s: %v", name, err)
+		return dnsmessage.Message{}, fmt.Errorf("pack dns query %s: %w", name, err)
 	}
 	if _, err := conn.Write(raw); err != nil {
-		t.Fatalf("write dns query %s: %v", name, err)
+		return dnsmessage.Message{}, fmt.Errorf("write dns query %s: %w", name, err)
 	}
 	buf := make([]byte, 4096)
 	n, err := conn.Read(buf)
 	if err != nil {
-		t.Fatalf("read dns response %s: %v", name, err)
+		return dnsmessage.Message{}, fmt.Errorf("read dns response %s: %w", name, err)
 	}
 	var msg dnsmessage.Message
 	if err := msg.Unpack(buf[:n]); err != nil {
-		t.Fatalf("unpack dns response %s: %v", name, err)
+		return dnsmessage.Message{}, fmt.Errorf("unpack dns response %s: %w", name, err)
 	}
-	return msg
+	return msg, nil
 }
 
 func extractProdDNSA(msg dnsmessage.Message) []string {
@@ -1238,14 +1284,17 @@ func extractProdDNSA(msg dnsmessage.Message) []string {
 	return ips
 }
 
-func extractProdDNSSRVTargets(msg dnsmessage.Message) []string {
-	var targets []string
+func extractProdDNSSRVRecords(msg dnsmessage.Message) []prodSRVRecord {
+	var records []prodSRVRecord
 	for _, ans := range msg.Answers {
 		if srv, ok := ans.Body.(*dnsmessage.SRVResource); ok {
-			targets = append(targets, strings.TrimSuffix(srv.Target.String(), "."))
+			records = append(records, prodSRVRecord{
+				target: strings.TrimSuffix(srv.Target.String(), "."),
+				port:   srv.Port,
+			})
 		}
 	}
-	return targets
+	return records
 }
 
 // assertZeroLeaksForCluster 复用 provision_linux_test.go 的底层校验原语，
