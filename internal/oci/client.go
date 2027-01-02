@@ -32,11 +32,15 @@ const (
 	mediaTypeDockerManifest    = "application/vnd.docker.distribution.manifest.v2+json"
 	mediaTypeDockerManifestLst = "application/vnd.docker.distribution.manifest.list.v2+json"
 
-	defaultMaxManifestBytes int64 = 4 << 20   // 4 MiB
-	defaultMaxBlobBytes     int64 = 512 << 20 // 512 MiB
-	defaultTokenMaxBytes    int64 = 1 << 20   // 1 MiB
-	defaultHTTPTimeout            = 30 * time.Second
-	maxRedirects                  = 10
+	defaultMaxManifestBytes      int64 = 4 << 20   // 4 MiB
+	defaultMaxBlobBytes          int64 = 512 << 20 // 512 MiB
+	defaultTokenMaxBytes         int64 = 1 << 20   // 1 MiB
+	defaultDialTimeout                 = 15 * time.Second
+	defaultDialKeepAlive               = 30 * time.Second
+	defaultTLSHandshakeTimeout         = 15 * time.Second
+	defaultResponseHeaderTimeout       = 30 * time.Second
+	defaultIdleConnTimeout             = 90 * time.Second
+	maxRedirects                       = 10
 )
 
 var manifestAcceptHeader = strings.Join([]string{
@@ -188,11 +192,13 @@ func buildHTTPClient(cfg ClientConfig, validateURL func(*url.URL) error) (*http.
 		// 浅拷贝调用方传入的 Client，避免原地改写 CheckRedirect/Transport 产生副作用。
 		hc = *cfg.HTTPClient
 		origCheckRedirect = cfg.HTTPClient.CheckRedirect
-		if rootCAs != nil {
-			if hc.Transport == nil {
-				hc.Transport = newTLSTransport(rootCAs)
-			} else if base, ok := hc.Transport.(*http.Transport); ok {
+		if hc.Transport == nil {
+			hc.Transport = newTLSTransport(rootCAs)
+		} else if rootCAs != nil {
+			if base, ok := hc.Transport.(*http.Transport); ok {
 				cloned := base.Clone()
+				// 禁用透明 gzip 解压，避免 CDN Content-Encoding 破坏内容寻址 SHA-256/SHA-512 校验。
+				cloned.DisableCompression = true
 				if cloned.TLSClientConfig == nil {
 					cloned.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 				} else {
@@ -205,7 +211,8 @@ func buildHTTPClient(cfg ClientConfig, validateURL func(*url.URL) error) (*http.
 			}
 		}
 	} else {
-		hc.Timeout = defaultHTTPTimeout
+		// 不在 http.Client.Timeout 上限制整包响应体下载耗时（以免误杀默认 512 MiB 大层下载）；
+		// 仅在 Transport 层保留建连、TLS 握手、响应头与空闲连接超时，整包超时交由调用方 ctx 或自定义 HTTPClient 控制。
 		hc.Transport = newTLSTransport(rootCAs)
 	}
 
@@ -217,9 +224,13 @@ func buildHTTPClient(cfg ClientConfig, validateURL func(*url.URL) error) (*http.
 		if err := validateURL(req.URL); err != nil {
 			return err
 		}
-		// 跨主机重定向（例如跳转 CDN/S3 预签名地址）强制剥离 Authorization 头，防止凭据外泄。
-		if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
-			req.Header.Del("Authorization")
+		// 跨主机重定向（例如跳转 CDN/S3 预签名地址）或协议降级（https -> http，含同主机回环/白名单）强制剥离 Authorization 头。
+		if len(via) > 0 {
+			schemeDowngraded := strings.EqualFold(req.URL.Scheme, "http") &&
+				(strings.EqualFold(via[0].URL.Scheme, "https") || strings.EqualFold(via[len(via)-1].URL.Scheme, "https"))
+			if !strings.EqualFold(req.URL.Host, via[0].URL.Host) || schemeDowngraded {
+				req.Header.Del("Authorization")
+			}
 		}
 		if origCheckRedirect != nil {
 			return origCheckRedirect(req, via)
@@ -230,17 +241,22 @@ func buildHTTPClient(cfg ClientConfig, validateURL func(*url.URL) error) (*http.
 }
 
 func newTLSTransport(rootCAs *x509.CertPool) *http.Transport {
+	var tr *http.Transport
 	if def, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr := def.Clone()
-		if rootCAs != nil {
-			tr.TLSClientConfig = &tls.Config{
-				MinVersion: tls.VersionTLS12,
-				RootCAs:    rootCAs,
-			}
-		}
-		return tr
+		tr = def.Clone()
+	} else {
+		tr = &http.Transport{}
 	}
-	tr := &http.Transport{}
+	dialer := &net.Dialer{
+		Timeout:   defaultDialTimeout,
+		KeepAlive: defaultDialKeepAlive,
+	}
+	tr.DialContext = dialer.DialContext
+	tr.TLSHandshakeTimeout = defaultTLSHandshakeTimeout
+	tr.ResponseHeaderTimeout = defaultResponseHeaderTimeout
+	tr.IdleConnTimeout = defaultIdleConnTimeout
+	// 禁用透明 Content-Encoding: gzip 自动解压，保证流式读取的字节与 Registry 摘要完全一致。
+	tr.DisableCompression = true
 	if rootCAs != nil {
 		tr.TLSClientConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -266,12 +282,8 @@ func (c *Client) FetchManifestAndConfig(ctx context.Context, ref Reference) (str
 	if err != nil {
 		return "", Manifest{}, ImageConfig{}, nil, err
 	}
-	topBytes, err := readBodyWithLimit(resp.Body, c.maxManifestBytes, "manifest")
-	_ = resp.Body.Close()
+	topBytes, err := readCheckedBody(resp, c.maxManifestBytes, "manifest", "fetch manifest", ref.Registry, ref.Repository, identifier)
 	if err != nil {
-		return "", Manifest{}, ImageConfig{}, nil, err
-	}
-	if err := checkHTTPStatus(resp.StatusCode, "fetch manifest", ref.Registry, ref.Repository, identifier); err != nil {
 		return "", Manifest{}, ImageConfig{}, nil, err
 	}
 
@@ -310,12 +322,8 @@ func (c *Client) FetchManifestAndConfig(ctx context.Context, ref Reference) (str
 		if err != nil {
 			return "", Manifest{}, ImageConfig{}, nil, err
 		}
-		childBytes, err := readBodyWithLimit(childResp.Body, c.maxManifestBytes, "platform manifest")
-		_ = childResp.Body.Close()
+		childBytes, err := readCheckedBody(childResp, c.maxManifestBytes, "platform manifest", "fetch platform manifest", ref.Registry, ref.Repository, selected.Digest)
 		if err != nil {
-			return "", Manifest{}, ImageConfig{}, nil, err
-		}
-		if err := checkHTTPStatus(childResp.StatusCode, "fetch platform manifest", ref.Registry, ref.Repository, selected.Digest); err != nil {
 			return "", Manifest{}, ImageConfig{}, nil, err
 		}
 		if _, err := verifyOrComputeDigest(childBytes, selected.Digest, ""); err != nil {
@@ -352,12 +360,8 @@ func (c *Client) FetchManifestAndConfig(ctx context.Context, ref Reference) (str
 	if err != nil {
 		return "", Manifest{}, ImageConfig{}, nil, err
 	}
-	cfgBytes, err := readBodyWithLimit(cfgResp.Body, c.maxManifestBytes, "image config")
-	_ = cfgResp.Body.Close()
+	cfgBytes, err := readCheckedBody(cfgResp, c.maxManifestBytes, "image config", "fetch image config", ref.Registry, ref.Repository, manifest.Config.Digest)
 	if err != nil {
-		return "", Manifest{}, ImageConfig{}, nil, err
-	}
-	if err := checkHTTPStatus(cfgResp.StatusCode, "fetch image config", ref.Registry, ref.Repository, manifest.Config.Digest); err != nil {
 		return "", Manifest{}, ImageConfig{}, nil, err
 	}
 	if manifest.Config.Size > 0 && int64(len(cfgBytes)) != manifest.Config.Size {
@@ -578,13 +582,9 @@ func (c *Client) exchangeBearerToken(ctx context.Context, registryHost string, c
 	if err != nil {
 		return "", fmt.Errorf("token request to %s failed: %w", realmURL.Host, sanitizeURLError(err))
 	}
-	body, readErr := readBodyWithLimit(resp.Body, defaultTokenMaxBytes, "token response")
-	_ = resp.Body.Close()
+	body, readErr := readCheckedBody(resp, defaultTokenMaxBytes, "token response", "exchange bearer token", realmURL.Host, "", "")
 	if readErr != nil {
 		return "", readErr
-	}
-	if err := checkHTTPStatus(resp.StatusCode, "exchange bearer token", realmURL.Host, "", ""); err != nil {
-		return "", err
 	}
 
 	var tokenResp struct {
@@ -866,6 +866,22 @@ func selectPlatformManifest(manifests []Descriptor, wantOS, wantArch string) (De
 		return *fallback, nil
 	}
 	return Descriptor{}, domain.MarkPermanent(fmt.Errorf("no matching %s/%s manifest in image index", wantOS, wantArch))
+}
+
+// readCheckedBody 必须先判定 HTTP 状态码再按上限读取响应体，防止 429/5xx 超大网关错误页被误判为 ErrPermanent。
+func readCheckedBody(resp *http.Response, limit int64, label, op, host, repo, ref string) ([]byte, error) {
+	if err := checkHTTPStatus(resp.StatusCode, op, host, repo, ref); err != nil {
+		drainAndClose(resp.Body)
+		return nil, err
+	}
+	data, err := readBodyWithLimit(resp.Body, limit, label)
+	_ = resp.Body.Close()
+	return data, err
+}
+
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	_ = body.Close()
 }
 
 func readBodyWithLimit(r io.Reader, limit int64, label string) ([]byte, error) {

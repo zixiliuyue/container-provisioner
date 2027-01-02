@@ -1,6 +1,7 @@
 package oci
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -468,5 +470,224 @@ func assertNoSecretLeak(t *testing.T, err error, secrets ...string) {
 		if s != "" && strings.Contains(msg, s) {
 			t.Fatalf("secret leaked in error message: %q", msg)
 		}
+	}
+}
+
+func TestClientOversizedErrorStatusAndLimitsAndTransport(t *testing.T) {
+	const (
+		repoName       = "demo/limits"
+		maxManifestCap = int64(512)
+		maxBlobCap     = int64(64)
+	)
+	oversizedBody := strings.Repeat("E", int(maxManifestCap)+128)
+	oversizedTokenBody := strings.Repeat("T", int(defaultTokenMaxBytes)+128)
+
+	cfgBytes := []byte(`{"config":{"Entrypoint":["/bin/app"]}}`)
+	cfgDigest := digestOf(cfgBytes)
+	manifestBytes := []byte(fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"config":{"digest":%q,"size":%d},"layers":[]}`,
+		mediaTypeOCIManifest, cfgDigest, len(cfgBytes)))
+	manifestDigest := digestOf(manifestBytes)
+	indexBytes := []byte(fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"manifests":[{"mediaType":%q,"digest":%q,"size":%d,"platform":{"os":"linux","architecture":%q}}]}`,
+		mediaTypeOCIIndex, mediaTypeOCIManifest, manifestDigest, len(manifestBytes), runtime.GOARCH))
+	indexDigest := digestOf(indexBytes)
+
+	// 验证默认 client 不设置整包 body 超时，并启用 DisableCompression 与连接/响应头超时。
+	defClient, err := NewClient(ClientConfig{})
+	if err != nil {
+		t.Fatalf("NewClient default failed: %v", err)
+	}
+	if defClient.httpClient.Timeout != 0 {
+		t.Fatalf("expected default http.Client.Timeout == 0 to allow large blobs, got %v", defClient.httpClient.Timeout)
+	}
+	defTR, ok := defClient.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected default *http.Transport, got %T", defClient.httpClient.Transport)
+	}
+	if !defTR.DisableCompression {
+		t.Fatal("expected DisableCompression=true on default transport")
+	}
+	if defTR.ResponseHeaderTimeout <= 0 || defTR.TLSHandshakeTimeout <= 0 || defTR.IdleConnTimeout <= 0 {
+		t.Fatalf("expected positive transport timeouts, got %+v", defTR)
+	}
+
+	// 1. 429 / 503 超大错误页在 top manifest、child manifest、config、token 兑换四个位置均应判定为可重试。
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprintf("oversized_%d_is_retryable", status), func(t *testing.T) {
+			var mode string
+			var tsURL string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch mode {
+				case "top":
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte(oversizedBody))
+				case "child":
+					if r.URL.Path == "/v2/"+repoName+"/manifests/idx" {
+						w.Header().Set("Content-Type", mediaTypeOCIIndex)
+						w.Header().Set("Docker-Content-Digest", indexDigest)
+						_, _ = w.Write(indexBytes)
+						return
+					}
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte(oversizedBody))
+				case "config":
+					if r.URL.Path == "/v2/"+repoName+"/manifests/idx" {
+						w.Header().Set("Content-Type", mediaTypeOCIManifest)
+						w.Header().Set("Docker-Content-Digest", manifestDigest)
+						_, _ = w.Write(manifestBytes)
+						return
+					}
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte(oversizedBody))
+				case "token":
+					if r.URL.Path == "/token" {
+						w.WriteHeader(status)
+						_, _ = w.Write([]byte(oversizedTokenBody))
+						return
+					}
+					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="s",scope="repository:%s:pull"`, tsURL, repoName))
+					w.WriteHeader(http.StatusUnauthorized)
+				}
+			}))
+			defer ts.Close()
+			tsURL = ts.URL
+			parsed, err := url.Parse(ts.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cli, err := NewClient(ClientConfig{MaxManifestBytes: maxManifestCap, MaxBlobBytes: maxBlobCap})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref, err := ParseReference(parsed.Host + "/" + repoName + ":idx")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, m := range []string{"top", "child", "config", "token"} {
+				mode = m
+				_, _, _, _, err := cli.FetchManifestAndConfig(context.Background(), ref)
+				if err == nil {
+					t.Fatalf("mode=%s status=%d: expected error", m, status)
+				}
+				if domain.IsPermanent(err) {
+					t.Fatalf("mode=%s status=%d: expected retryable error, got permanent: %v", m, status, err)
+				}
+				if !strings.Contains(err.Error(), fmt.Sprintf("HTTP status %d", status)) {
+					t.Fatalf("mode=%s status=%d: expected HTTP status in error, got: %v", m, status, err)
+				}
+			}
+		})
+	}
+
+	// 2. 200 OK 超出 MaxManifestBytes / MaxBlobBytes 边界应返回 permanent 错误。
+	blobData := bytes.Repeat([]byte("B"), int(maxBlobCap)+10)
+	blobDigest := digestOf(blobData)
+	limitTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/" + repoName + "/manifests/big":
+			w.Header().Set("Content-Type", mediaTypeOCIManifest)
+			_, _ = w.Write([]byte(oversizedBody))
+		case "/v2/" + repoName + "/blobs/" + blobDigest:
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(blobData)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer limitTS.Close()
+	limitParsed, _ := url.Parse(limitTS.URL)
+	limitCli, err := NewClient(ClientConfig{MaxManifestBytes: maxManifestCap, MaxBlobBytes: maxBlobCap})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigRef, _ := ParseReference(limitParsed.Host + "/" + repoName + ":big")
+	if _, _, _, _, err := limitCli.FetchManifestAndConfig(context.Background(), bigRef); err == nil || !domain.IsPermanent(err) {
+		t.Fatalf("expected permanent error for oversized 200 manifest, got: %v", err)
+	}
+	tmpDir := t.TempDir()
+	// desc.Size == 0 时也必须在流式写入阶段截断并拒绝超出 MaxBlobBytes 的 200 响应。
+	if err := limitCli.DownloadBlobToFile(context.Background(), bigRef, Descriptor{Digest: blobDigest, Size: 0}, filepath.Join(tmpDir, "big.blob")); err == nil || !domain.IsPermanent(err) {
+		t.Fatalf("expected permanent error for oversized 200 blob stream, got: %v", err)
+	}
+
+	// 3. InsecureRegistries 显式允许非回环 HTTP Registry。
+	insecureHost := "plain.internal.test:5000"
+	insecureTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/" + repoName + "/manifests/ok":
+			w.Header().Set("Content-Type", mediaTypeOCIManifest)
+			w.Header().Set("Docker-Content-Digest", manifestDigest)
+			_, _ = w.Write(manifestBytes)
+		case "/v2/" + repoName + "/blobs/" + cfgDigest:
+			w.Header().Set("Content-Type", "application/vnd.oci.image.config.v1+json")
+			_, _ = w.Write(cfgBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer insecureTS.Close()
+	insecureParsed, _ := url.Parse(insecureTS.URL)
+	routeTR := http.DefaultTransport.(*http.Transport).Clone()
+	routeTR.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if strings.EqualFold(addr, insecureHost) {
+			addr = insecureParsed.Host
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	insecureCli, err := NewClient(ClientConfig{
+		InsecureRegistries: []string{insecureHost},
+		HTTPClient:         &http.Client{Transport: routeTR},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	insecureRef, err := ParseReference(insecureHost + "/" + repoName + ":ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := insecureCli.FetchManifestAndConfig(context.Background(), insecureRef); err != nil {
+		t.Fatalf("expected InsecureRegistries HTTP allow to succeed, got: %v", err)
+	}
+
+	// 4. CheckRedirect 在 HTTPS -> HTTP 同主机降级（目标在回环白名单内）时也必须剥离 Authorization 头。
+	var gotRedirectAuth atomic.Value
+	gotRedirectAuth.Store("unset")
+	httpTargetTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRedirectAuth.Store(r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer httpTargetTS.Close()
+	httpTargetParsed, _ := url.Parse(httpTargetTS.URL)
+	httpsSrcTS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://"+httpTargetParsed.Host+"/landed", http.StatusTemporaryRedirect)
+	}))
+	defer httpsSrcTS.Close()
+	caPath := filepath.Join(tmpDir, "redir-ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: httpsSrcTS.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	redirCli, err := NewClient(ClientConfig{TLSCAFile: caPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	redirReq, _ := http.NewRequest(http.MethodGet, httpsSrcTS.URL+"/start", nil)
+	redirReq.Header.Set("Authorization", "Bearer top-secret-token")
+	redirResp, err := redirCli.httpClient.Do(redirReq)
+	if err != nil {
+		t.Fatalf("redirect test request failed: %v", err)
+	}
+	_ = redirResp.Body.Close()
+	if got := gotRedirectAuth.Load().(string); got != "" {
+		t.Fatalf("expected Authorization stripped on https->http redirect, got %q", got)
+	}
+	// 直接验证同主机 https -> http 降级时 CheckRedirect 同样剥离 Authorization。
+	sameHostPrev, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:5000/v2/a", nil)
+	sameHostNext, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:5000/v2/b", nil)
+	sameHostNext.Header.Set("Authorization", "Bearer top-secret-token")
+	if err := redirCli.httpClient.CheckRedirect(sameHostNext, []*http.Request{sameHostPrev}); err != nil {
+		t.Fatalf("expected same-host loopback redirect allowed, got: %v", err)
+	}
+	if got := sameHostNext.Header.Get("Authorization"); got != "" {
+		t.Fatalf("expected Authorization stripped on same-host https->http downgrade, got %q", got)
 	}
 }
