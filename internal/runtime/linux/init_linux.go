@@ -294,7 +294,13 @@ func ResolveTestWorkloadBinary(repoRoot, fallbackDir string) (string, error) {
 	if strings.TrimSpace(fallbackDir) == "" {
 		return "", fmt.Errorf("prebuilt testworkload not found and fallbackDir is empty")
 	}
-	workloadBin := filepath.Join(fallbackDir, "testworkload")
+	// 在设置 cmd.Dir = repoRoot 前先归一化 fallbackDir 为绝对路径，
+	// 防止相对输出路径被 go build 误解析到 repoRoot 下。
+	absFallbackDir, err := filepath.Abs(fallbackDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve fallbackDir %q: %w", fallbackDir, err)
+	}
+	workloadBin := filepath.Join(absFallbackDir, "testworkload")
 	cmd := exec.Command("go", "build", "-o", workloadBin, "./cmd/testworkload")
 	cmd.Dir = repoRoot
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")

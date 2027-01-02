@@ -36,7 +36,7 @@ test-linux-priv:
 # 特权 Linux 严格零跳过验收：依赖具备 root 与 CAP_SYS_ADMIN/CAP_NET_ADMIN 的宿主机，
 # 缺失能力或出现任意 --- SKIP: 时由 RAIL_REQUIRE_PRIVILEGED=1 与脚本强校验共同拦截失败。
 test-linux-priv-strict: build-linux-e2e
-	RAIL_REQUIRE_PRIVILEGED=1 RAIL_TESTWORKLOAD_BIN=$(abspath $(BIN_DIR)/testworkload) BIN_DIR=$(abspath $(BIN_DIR)) ./scripts/run-privileged-e2e.sh --strict
+	RAIL_REQUIRE_PRIVILEGED=1 RAIL_TESTWORKLOAD_BIN=$(abspath $(BIN_DIR)/testworkload) BIN_DIR=$(abspath $(BIN_DIR)) ./scripts/run-privileged-e2e.sh --strict --skip-build
 
 # 仅打印本地单机多进程集群（1 Master + 2 Agent + railctl）的标准演示步骤，避免后台常驻进程遗留。
 demo-cluster: build

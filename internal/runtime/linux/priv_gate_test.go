@@ -295,4 +295,40 @@ func TestResolveTestWorkloadBinary(t *testing.T) {
 			t.Fatalf("built binary %q is not an executable regular file (err=%v)", got, statErr)
 		}
 	})
+
+	t.Run("falls back to go build with relative fallbackDir", func(t *testing.T) {
+		fakeRepo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(fakeRepo, "go.mod"), []byte("module example.com/fakeworkload\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatalf("write fake go.mod: %v", err)
+		}
+		mainDir := filepath.Join(fakeRepo, "cmd", "testworkload")
+		if err := os.MkdirAll(mainDir, 0o755); err != nil {
+			t.Fatalf("mkdir fake cmd/testworkload: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(mainDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+			t.Fatalf("write fake main.go: %v", err)
+		}
+		// 切换至与 fakeRepo 不同的调用目录并传入相对 fallbackDir，确保 go build -o 基于调用方 cwd 而非 cmd.Dir(repoRoot) 解析。
+		oldWD, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("getwd: %v", err)
+		}
+		callerDir := t.TempDir()
+		if err := os.Chdir(callerDir); err != nil {
+			t.Fatalf("chdir callerDir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(oldWD) })
+		t.Setenv(TestWorkloadBinEnv, "")
+		got, err := ResolveTestWorkloadBinary(fakeRepo, "rel-out")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := filepath.Join(callerDir, "rel-out", "testworkload")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if _, statErr := os.Stat(want); statErr != nil {
+			t.Fatalf("expected built binary at caller cwd %q: %v", want, statErr)
+		}
+	})
 }

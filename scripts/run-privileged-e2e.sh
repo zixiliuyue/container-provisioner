@@ -6,7 +6,13 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${BIN_DIR:-$REPO_ROOT/bin}"
+# 立即将相对 BIN_DIR 基于调用方 PWD 归一化为绝对路径，消除 make -C "$REPO_ROOT" 与脚本自身校验的路径基准差异。
+case "$BIN_DIR" in
+/*) ;;
+*) BIN_DIR="$PWD/$BIN_DIR" ;;
+esac
 DRY_RUN=0
+SKIP_BUILD=0
 STRICT=1
 TEST_FILTER=""
 
@@ -22,6 +28,7 @@ Options:
   --strict           Enable strict zero-skip gate (RAIL_REQUIRE_PRIVILEGED=1, default)
   --allow-skip       Disable strict gate (RAIL_REQUIRE_PRIVILEGED=0)
   --dry-run          Print preflight diagnostics, build binaries, and verify fail-closed gate without running privileged isolation tests
+  --skip-build       Skip make build-linux-e2e and require prebuilt binaries in BIN_DIR (avoids root-owned build outputs under sudo)
   -run, --run REGEX  Pass -test.run=REGEX filter to linux_runtime.test and linux_e2e.test
   -h, --help         Show this help message
 
@@ -42,6 +49,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--dry-run)
 		DRY_RUN=1
+		shift
+		;;
+	--skip-build)
+		SKIP_BUILD=1
 		shift
 		;;
 	-run | --run)
@@ -140,8 +151,18 @@ else
 	log "Preflight PASS: all Linux privileged prerequisites satisfied"
 fi
 
-log "Building testworkload, linux_runtime.test, and linux_e2e.test into ${BIN_DIR}"
-make -C "$REPO_ROOT" BIN_DIR="$BIN_DIR" build-linux-e2e
+if [[ "$SKIP_BUILD" -eq 1 ]]; then
+	log "Skipping build (--skip-build); verifying prebuilt binaries in ${BIN_DIR}"
+	for required_bin in "$BIN_DIR/testworkload" "$BIN_DIR/linux_runtime.test" "$BIN_DIR/linux_e2e.test"; do
+		if [[ ! -f "$required_bin" || ! -x "$required_bin" ]]; then
+			log "ERROR: missing or non-executable prebuilt binary: ${required_bin} (run make build-linux-e2e first)"
+			exit 1
+		fi
+	done
+else
+	log "Building testworkload, linux_runtime.test, and linux_e2e.test into ${BIN_DIR}"
+	make -C "$REPO_ROOT" BIN_DIR="$BIN_DIR" build-linux-e2e
+fi
 
 export RAIL_TESTWORKLOAD_BIN="$BIN_DIR/testworkload"
 if [[ ! -f "$RAIL_TESTWORKLOAD_BIN" || ! -x "$RAIL_TESTWORKLOAD_BIN" ]]; then
@@ -194,11 +215,13 @@ if [[ -n "$TEST_FILTER" ]]; then
 	RUN_ARGS+=("-test.run=${TEST_FILTER}")
 fi
 
+total_run_count=0
+
 run_suite() {
 	local name="$1"
 	local bin="$2"
 	local log_file="$TMP_LOG_DIR/${name}.log"
-	local skip_count
+	local skip_count run_count
 
 	log "Running ${name} (RAIL_REQUIRE_PRIVILEGED=${RAIL_REQUIRE_PRIVILEGED}, filter=${TEST_FILTER:-<all>})"
 	set +e
@@ -206,8 +229,10 @@ run_suite() {
 	local rc=${PIPESTATUS[0]}
 	set -e
 
+	run_count="$(grep -cE '^=== RUN   ' "$log_file" || true)"
 	skip_count="$(grep -c -- '--- SKIP:' "$log_file" || true)"
-	log "Finished ${name}: exit=${rc} skip_count=${skip_count}"
+	total_run_count=$((total_run_count + run_count))
+	log "Finished ${name}: exit=${rc} run_count=${run_count} skip_count=${skip_count}"
 
 	if [[ "$rc" -ne 0 ]]; then
 		log "ERROR: ${name} failed with exit=${rc}"
@@ -221,4 +246,9 @@ run_suite() {
 
 run_suite "linux_runtime" "$BIN_DIR/linux_runtime.test"
 run_suite "linux_e2e" "$BIN_DIR/linux_e2e.test"
-log "SUCCESS: privileged Linux E2E suites passed (strict=${STRICT}, 0 SKIP verified when strict=1)"
+# 严格模式下至少必须命中并执行 1 个测试用例，防止 -run 正则拼写错误导致零匹配假绿灯。
+if [[ "$STRICT" -eq 1 && "$total_run_count" -eq 0 ]]; then
+	log "ERROR: matched 0 tests across linux_runtime and linux_e2e under --strict (filter=${TEST_FILTER:-<all>})"
+	exit 1
+fi
+log "SUCCESS: privileged Linux E2E suites passed (strict=${STRICT}, run_count=${total_run_count}, 0 SKIP verified when strict=1)"

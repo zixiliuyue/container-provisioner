@@ -45,8 +45,8 @@ jobs:
         env:
           TEST_FILTER: ${{ inputs.test_filter }}
         run: |
-          # 通过 env 显式透传 PATH 与预编译 testworkload 路径，避免 sudo 重置 PATH 后找不到 go 工具链。
-          args=(--strict)
+          # 通过 env 显式透传 PATH 与预编译 testworkload 路径，并传入 --skip-build 避免 sudo 下重复构建产生 root 属主产物。
+          args=(--strict --skip-build)
           if [ -n "$TEST_FILTER" ]; then
             args+=(-run "$TEST_FILTER")
           fi
