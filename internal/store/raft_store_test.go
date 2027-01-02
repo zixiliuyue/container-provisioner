@@ -1232,3 +1232,90 @@ func TestRaftStoreReplicatesServicesAndEndpoints(t *testing.T) {
 		return true
 	})
 }
+
+func TestRaftStoreProposeConfChangeAndResetTransportConns(t *testing.T) {
+	// 1. 先搭建 3 节点 RaftStore 集群，校验异常边界（nil ctx、已取消 ctx）及正常成员扩容/缩容与连接池重置。
+	ids := []string{"n1", "n2", "n3"}
+	listeners := make([]net.Listener, len(ids))
+	peers := make([]raft.Peer, len(ids))
+	for i, id := range ids {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen %s: %v", id, err)
+		}
+		listeners[i] = lis
+		peers[i] = raft.Peer{ID: id, Address: lis.Addr().String()}
+	}
+
+	nodes := make([]*raftStoreClusterNode, len(ids))
+	for i, id := range ids {
+		nodes[i] = openRaftStoreTestNode(t, id, peers, t.TempDir(), listeners[i], 64)
+	}
+	var node4 *raftStoreClusterNode
+	t.Cleanup(func() {
+		if node4 != nil {
+			node4.stop()
+		}
+		for _, n := range nodes {
+			if n != nil {
+				n.stop()
+			}
+		}
+	})
+
+	leader := waitRaftStoreLeader(t, nodes, 5*time.Second)
+
+	// nil 与已取消上下文必须 fail-closed 拒绝，绝不向 Raft 层发起无效提议。
+	var nilCtx context.Context
+	if err := leader.store.ProposeConfChange(nilCtx, raft.ConfChange{Type: raft.ConfChangeAddNode, NodeID: "n4", Address: "127.0.0.1:1"}); err == nil {
+		t.Fatal("expected error for nil context")
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := leader.store.ProposeConfChange(canceledCtx, raft.ConfChange{Type: raft.ConfChangeAddNode, NodeID: "n4", Address: "127.0.0.1:1"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// 启动第 4 个空节点并以 seed peers 加入（自身不在初始 peers 中）。
+	lis4, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen n4: %v", err)
+	}
+	node4 = openRaftStoreTestNode(t, "n4", peers, t.TempDir(), lis4, 64)
+
+	if err := leader.store.ProposeConfChange(context.Background(), raft.ConfChange{
+		Type:    raft.ConfChangeAddNode,
+		NodeID:  "n4",
+		Address: node4.addr,
+	}); err != nil {
+		t.Fatalf("ProposeConfChange add n4: %v", err)
+	}
+	waitUntilStore(t, 5*time.Second, "cluster sees 4 peers", func() bool {
+		return len(leader.store.RaftStatus().Peers) == 3 // 远端 peer 列表不含自身
+	})
+
+	// 重置传输连接池不应中断集群活性，后续仍能完成缩容。
+	if err := leader.store.ResetTransportConns(); err != nil {
+		t.Fatalf("ResetTransportConns on live store: %v", err)
+	}
+	if err := leader.store.ProposeConfChange(context.Background(), raft.ConfChange{
+		Type:   raft.ConfChangeRemoveNode,
+		NodeID: "n4",
+	}); err != nil {
+		t.Fatalf("ProposeConfChange remove n4: %v", err)
+	}
+	waitUntilStore(t, 5*time.Second, "cluster back to 3 peers", func() bool {
+		return len(leader.store.RaftStatus().Peers) == 2
+	})
+
+	// 关闭后的存储必须拒绝成员变更与传输重置。
+	node4.stop()
+	closedStore := node4.store
+	node4 = nil
+	if err := closedStore.ProposeConfChange(context.Background(), raft.ConfChange{Type: raft.ConfChangeRemoveNode, NodeID: "n1"}); !errors.Is(err, errStoreClosed) {
+		t.Fatalf("expected errStoreClosed on ProposeConfChange, got %v", err)
+	}
+	if err := closedStore.ResetTransportConns(); !errors.Is(err, errStoreClosed) {
+		t.Fatalf("expected errStoreClosed on ResetTransportConns, got %v", err)
+	}
+}

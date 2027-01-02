@@ -162,6 +162,54 @@ func (r *RaftStore) ReadBarrier(ctx context.Context) error {
 	return r.node.ReadIndex(ctx)
 }
 
+// ProposeConfChange 将单步 Raft 成员变更提交至底层共识节点。
+// 约束：调用前拒绝 nil/已取消 ctx 与已关闭存储，绑定 proposeCtx 以便 Stop/CancelProposals 快速打断挂起提议，
+// 且严禁在持有 r.mu 时调用底层 node.ProposeConfChange，避免与 Apply/Snapshot/Restore 回调死锁。
+func (r *RaftStore) ProposeConfChange(ctx context.Context, cc raft.ConfChange) error {
+	if ctx == nil {
+		return errors.New("store: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return errStoreClosed
+	}
+	node := r.node
+	baseCtx := r.proposeCtx
+	timeout := r.proposeTimeout
+	r.mu.RUnlock()
+	if node == nil {
+		return errors.New("store: raft node is not initialized")
+	}
+
+	// 若调用方未设置更短截止时间，则受 proposeTimeout 兜底；同时联动 baseCtx 以响应优雅停机取消。
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if baseCtx != nil {
+		stopCancel := context.AfterFunc(baseCtx, cancel)
+		defer stopCancel()
+	}
+	return node.ProposeConfChange(callCtx, cc)
+}
+
+// ResetTransportConns 关闭并清空底层 Raft 传输连接池，供 mTLS 证书轮换后触发对端按需重拨。
+func (r *RaftStore) ResetTransportConns() error {
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return errStoreClosed
+	}
+	node := r.node
+	r.mu.RUnlock()
+	if node == nil {
+		return errors.New("store: raft node is not initialized")
+	}
+	return node.ResetTransportConns()
+}
+
 // Apply 实现 raft.StateMachine：将已提交的确定性 Command 按日志序号应用至 StateEngine。
 // 无论命令成功、noOp 还是被领域校验拒绝，都必须同步推进 appliedIndex 以与 Raft 日志水位保持一致。
 func (r *RaftStore) Apply(index uint64, data []byte) ([]byte, error) {

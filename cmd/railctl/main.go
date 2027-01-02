@@ -564,36 +564,18 @@ func cmdNodes(ctx context.Context, dial poolDialer, args []string, stdout, stder
 }
 
 func cmdCluster(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("cluster", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	output := fs.String("output", "table", "输出格式: table 或 json")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("usage: railctl cluster [-output table|json]")
-	}
-	format, err := validateOutputFormat(*output)
-	if err != nil {
-		return err
-	}
-
-	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
-		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-		defer cancel()
-		var resp *apiv1.ClusterStatusResp
-		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-			var e error
-			resp, e = client.GetClusterStatus(callCtx, &apiv1.ClusterStatusReq{}, opts...)
-			return e
-		}); err != nil {
-			return err
+	// 按首参数分发子命令，同时保留无子命令直接传 flag（如 railctl cluster -output json）的向后兼容性。
+	if len(args) > 0 {
+		switch args[0] {
+		case "status":
+			return cmdClusterStatus(ctx, dial, args[1:], stdout, stderr)
+		case "add-member":
+			return cmdClusterAddMember(ctx, dial, args[1:], stdout, stderr)
+		case "remove-member":
+			return cmdClusterRemoveMember(ctx, dial, args[1:], stdout, stderr)
 		}
-		if format == "json" {
-			return printJSON(stdout, resp)
-		}
-		return renderClusterTable(stdout, resp)
-	})
+	}
+	return cmdClusterStatus(ctx, dial, args, stdout, stderr)
 }
 
 func renderClusterTable(w io.Writer, st *apiv1.ClusterStatusResp) error {

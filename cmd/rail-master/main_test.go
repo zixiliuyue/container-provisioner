@@ -2,14 +2,19 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
 	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
+	"github.com/zixiliuyue/container-provisioner/internal/webui"
 )
 
 func TestParseMasterFlags(t *testing.T) {
@@ -319,4 +324,218 @@ func TestParseMasterServiceCIDRFlag(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseMasterJoinAndTLSReloadFlags(t *testing.T) {
+	// 默认 -join=false，-tls-reload-interval=5s。
+	defCfg, err := parseMasterFlags(nil)
+	if err != nil {
+		t.Fatalf("parseMasterFlags(default): %v", err)
+	}
+	if defCfg.Join {
+		t.Fatal("default Join = true, want false")
+	}
+	if defCfg.TLSReloadInterval != 5*time.Second {
+		t.Fatalf("default TLSReloadInterval = %s, want 5s", defCfg.TLSReloadInterval)
+	}
+
+	// -join=true 允许 -node-id 不存在于 -peers（seed 集群成员列表）中。
+	joinCfg, err := parseMasterFlags([]string{
+		"-join",
+		"-node-id", "m4",
+		"-peers", "m1=127.0.0.1:19090,m2=127.0.0.1:19091,m3=127.0.0.1:19092",
+		"-tls-reload-interval", "0s",
+	})
+	if err != nil {
+		t.Fatalf("parseMasterFlags(join valid): %v", err)
+	}
+	if !joinCfg.Join || joinCfg.NodeID != "m4" || len(joinCfg.Peers) != 3 || joinCfg.TLSReloadInterval != 0 {
+		t.Fatalf("unexpected joinCfg: %+v", joinCfg)
+	}
+
+	customCfg, err := parseMasterFlags([]string{"-tls-reload-interval", "2s"})
+	if err != nil {
+		t.Fatalf("parseMasterFlags(reload 2s): %v", err)
+	}
+	if customCfg.TLSReloadInterval != 2*time.Second {
+		t.Fatalf("TLSReloadInterval = %s, want 2s", customCfg.TLSReloadInterval)
+	}
+
+	invalidCases := []struct {
+		name string
+		args []string
+	}{
+		{name: "join without node-id", args: []string{"-join", "-peers", "m1=127.0.0.1:19090"}},
+		{name: "join without peers", args: []string{"-join", "-node-id", "m4"}},
+		{name: "join without both", args: []string{"-join"}},
+		{name: "non-join node-id missing from peers", args: []string{"-node-id", "m4", "-peers", "m1=127.0.0.1:19090"}},
+		{name: "negative tls reload interval", args: []string{"-tls-reload-interval", "-1s"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseMasterFlags(tc.args); err == nil {
+				t.Fatalf("expected error for args %v, got nil", tc.args)
+			}
+		})
+	}
+}
+
+// TestWebUIHTTPSReloaderWiringAndAgentOU403 验证 WebUI HTTPS 接入 CertReloader 后：
+// 1) CLI 证书返回 200 OK；
+// 2) 合法 CA 签发的 agent 证书通过握手并在应用层收到明确 403 Forbidden（未被 TLS 层 AllowedClientOUs 提前中断）；
+// 3) 原地轮换服务端证书后由 startHTTPReloader 自动重载，新连接立即呈现新证书序列号。
+func TestWebUIHTTPSReloaderWiringAndAgentOU403(t *testing.T) {
+	pki1 := tlsx.GenerateTestPKI(t, []string{"m1"}, []string{"node-1"}, []string{"127.0.0.1"})
+	pki2 := tlsx.GenerateTestPKI(t, []string{"m1"}, nil, []string{"127.0.0.1"})
+
+	dir := t.TempDir()
+	caFile := filepath.Join(dir, "ca.crt")
+	certFile := filepath.Join(dir, "http.crt")
+	keyFile := filepath.Join(dir, "http.key")
+	copyFile(t, pki1.CACertPath, caFile)
+	copyFile(t, pki1.MasterCerts["m1"].CertPath, certFile)
+	copyFile(t, pki1.MasterCerts["m1"].KeyPath, keyFile)
+
+	cfg, err := parseMasterFlags([]string{
+		"-http-listen", "127.0.0.1:0",
+		"-http-tls-cert", certFile,
+		"-http-tls-key", keyFile,
+		"-http-tls-client-ca", caFile,
+		"-tls-reload-interval", "25ms",
+	})
+	if err != nil {
+		t.Fatalf("parseMasterFlags(http mtls): %v", err)
+	}
+	if cfg.HTTPTLSReloader == nil || cfg.HTTPTLSConfig == nil {
+		t.Fatalf("expected HTTPTLSReloader and HTTPTLSConfig populated")
+	}
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = cfg.HTTPTLSReloader.Close()
+		t.Fatalf("listen: %v", err)
+	}
+	addr := lis.Addr().String()
+	tlsLis := tls.NewListener(lis, cfg.HTTPTLSConfig)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ok", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := webui.RequireClientCertOU(mux, tlsx.RoleCLI, tlsx.RoleMaster)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stopWatch := startHTTPReloader(ctx, cfg.HTTPTLSReloader, cfg.TLSReloadInterval)
+	done := make(chan error, 1)
+	go func() {
+		done <- serveHTTP(ctx, tlsLis, handler, 2*time.Second)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		stopWatch()
+		<-done
+		_ = cfg.HTTPTLSReloader.Close()
+	})
+
+	cliCert1, _ := tls.LoadX509KeyPair(pki1.CLICert.CertPath, pki1.CLICert.KeyPath)
+	agentCert1, _ := tls.LoadX509KeyPair(pki1.AgentCerts["node-1"].CertPath, pki1.AgentCerts["node-1"].KeyPath)
+	pool1 := loadPool(t, pki1.CACertPath)
+
+	cliClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		Certificates: []tls.Certificate{cliCert1},
+		RootCAs:      pool1,
+		ServerName:   "127.0.0.1",
+	}}}
+	resp, err := cliClient.Get("https://" + addr + "/ok")
+	if err != nil {
+		t.Fatalf("CLI GET /ok: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CLI GET /ok status = %d, want 200", resp.StatusCode)
+	}
+
+	agentClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		Certificates: []tls.Certificate{agentCert1},
+		RootCAs:      pool1,
+		ServerName:   "127.0.0.1",
+	}}}
+	resp, err = agentClient.Get("https://" + addr + "/ok")
+	if err != nil {
+		t.Fatalf("agent GET /ok should reach HTTP layer for 403, got err=%v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("agent GET /ok status = %d, want 403", resp.StatusCode)
+	}
+
+	// 轮换证书/CA 并验证自动重载生效。
+	wantSerial := readSerial(t, pki2.MasterCerts["m1"].CertPath)
+	copyFile(t, pki2.CACertPath, caFile)
+	copyFile(t, pki2.MasterCerts["m1"].CertPath, certFile)
+	copyFile(t, pki2.MasterCerts["m1"].KeyPath, keyFile)
+
+	cliCert2, _ := tls.LoadX509KeyPair(pki2.CLICert.CertPath, pki2.CLICert.KeyPath)
+	pool2 := loadPool(t, pki2.CACertPath)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		conn, dialErr := tls.DialWithDialer(&net.Dialer{Timeout: 300 * time.Millisecond}, "tcp", addr, &tls.Config{
+			Certificates: []tls.Certificate{cliCert2},
+			RootCAs:      pool2,
+			ServerName:   "127.0.0.1",
+		})
+		if dialErr == nil {
+			st := conn.ConnectionState()
+			_ = conn.Close()
+			if len(st.PeerCertificates) > 0 && st.PeerCertificates[0].SerialNumber.String() == wantSerial {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for HTTP TLS cert rotation to serial %s", wantSerial)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func copyFile(t *testing.T, src, dst string) {
+	t.Helper()
+	b, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read %s: %v", src, err)
+	}
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		t.Fatalf("write %s: %v", tmp, err)
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		t.Fatalf("rename %s: %v", dst, err)
+	}
+}
+
+func readSerial(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	blk, _ := pem.Decode(b)
+	cert, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		t.Fatalf("parse cert %s: %v", path, err)
+	}
+	return cert.SerialNumber.String()
+}
+
+func loadPool(t *testing.T, caPath string) *x509.CertPool {
+	t.Helper()
+	b, err := os.ReadFile(caPath)
+	if err != nil {
+		t.Fatalf("read ca %s: %v", caPath, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(b) {
+		t.Fatalf("append ca pem failed")
+	}
+	return pool
 }

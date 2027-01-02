@@ -85,6 +85,8 @@ type Config struct {
 	RaftHeartbeatInterval time.Duration
 	// TLS 同时作为 gRPC 服务端 mTLS 与 Raft Peer 客户端 mTLS 配置；nil 表示明文模式。
 	TLS *tlsx.Config
+	// TLSReloadInterval 控制 New 内部创建的 CertReloader 后台轮询周期；0 表示仅依赖 SIGHUP 或外部手动 Reload。
+	TLSReloadInterval time.Duration
 	// RBAC 控制是否基于已校验 mTLS 客户端证书 Principal 强制执行命名空间与集群级授权。
 	RBAC RBACConfig
 	// AgentServerName 可选覆盖控制面回连 Agent NodeAgentService 的目标证书 SAN 校验名。
@@ -127,6 +129,13 @@ type Server struct {
 	bgWG              sync.WaitGroup // 等待对账循环与所有异步 best-effort 推送结束后再关闭存储
 	stopped           bool
 
+	// tlsReloader 保存当前生效的动态证书重载器；仅当由 New 内部构造时 tlsReloaderOwned=true，
+	// 确保 Stop() 绝不会误关调用方外部持有并共享的 Reloader。
+	tlsReloader      *tlsx.CertReloader
+	tlsReloaderOwned bool
+	tlsUnregChange   func()
+	tlsUnregError    func()
+
 	// statsMu 保护纯内存态容器指标缓存（绝不落 WAL/快照，避免高频指标造成写放大）。
 	statsMu     sync.RWMutex
 	latestStats map[string]domain.ContainerStats
@@ -160,13 +169,38 @@ type Server struct {
 // 以便单测在 bufconn 或多节点模式下灵活控制生命周期并避免 goroutine 泄漏。
 func New(cfg Config) (*Server, error) {
 	cfg = normalizeConfig(cfg)
+	if cfg.TLSReloadInterval < 0 {
+		return nil, fmt.Errorf("controlplane: invalid tls reload interval %s (must be >= 0)", cfg.TLSReloadInterval)
+	}
+	var (
+		tlsReloader      *tlsx.CertReloader
+		tlsReloaderOwned bool
+	)
 	if cfg.TLS != nil {
 		if err := cfg.TLS.Validate(); err != nil {
 			return nil, fmt.Errorf("controlplane: invalid tls config: %w", err)
 		}
 		if cfg.TLS.Enabled() {
+			if cfg.TLS.Reloader == nil {
+				// 内部创建 reloader 时置空 ServerName，保留 cfg.TLS.ServerName 仅作用于 Raft Peer，
+				// 使 AgentServerName 为空时 agentDialOpts 仍按 targetAddr 校验节点证书 SAN。
+				reloaderCfg := *cfg.TLS
+				reloaderCfg.ServerName = ""
+				reloader, err := tlsx.NewCertReloader(reloaderCfg)
+				if err != nil {
+					return nil, fmt.Errorf("controlplane: init tls cert reloader: %w", err)
+				}
+				cfg.TLS.Reloader = reloader
+				tlsReloader = reloader
+				tlsReloaderOwned = true
+			} else {
+				tlsReloader = cfg.TLS.Reloader
+			}
 			// 在启动期即校验服务端证书与私钥可用性，避免等到监听端口后才 fail-closed 退出。
 			if _, err := tlsx.NewGRPCServerOption(*cfg.TLS); err != nil {
+				if tlsReloaderOwned {
+					_ = tlsReloader.Close()
+				}
 				return nil, fmt.Errorf("controlplane: build server tls option: %w", err)
 			}
 		}
@@ -182,6 +216,31 @@ func New(cfg Config) (*Server, error) {
 		seenEventSet:        make(map[string]struct{}, maxSeenAgentEvents),
 		seenEventOrder:      make([]string, maxSeenAgentEvents),
 		schedFailedNotified: make(map[string]struct{}),
+		tlsReloader:         tlsReloader,
+		tlsReloaderOwned:    tlsReloaderOwned,
+	}
+
+	cleanupOnErr := func() {
+		baseCancel()
+		if tlsReloaderOwned && tlsReloader != nil {
+			_ = tlsReloader.Close()
+		}
+	}
+	registerTLSCallbacks := func() {
+		if srv.tlsReloader == nil {
+			return
+		}
+		// 凭据实际切换后重置 Raft 长连接池以触发使用新证书/CA 按需重拨；同时显式记录轮换失败日志。
+		srv.tlsUnregChange = srv.tlsReloader.AddOnChange(func() {
+			if srv.raftBackend != nil {
+				if err := srv.raftBackend.ResetTransportConns(); err != nil {
+					log.Printf("controlplane: reset raft transport conns after tls reload failed: %v", err)
+				}
+			}
+		})
+		srv.tlsUnregError = srv.tlsReloader.AddOnError(func(err error) {
+			log.Printf("controlplane: tls cert reload failed (keeping last-good bundle): %v", err)
+		})
 	}
 
 	if len(cfg.Peers) > 0 {
@@ -194,7 +253,7 @@ func New(cfg Config) (*Server, error) {
 
 		peerDialOpts, err := buildPeerDialOpts(cfg)
 		if err != nil {
-			baseCancel()
+			cleanupOnErr()
 			return nil, err
 		}
 		rs, err := store.OpenRaft(store.RaftStoreConfig{
@@ -209,7 +268,7 @@ func New(cfg Config) (*Server, error) {
 			OnLeaderChange:    srv.onLeaderChange,
 		})
 		if err != nil {
-			baseCancel()
+			cleanupOnErr()
 			return nil, err
 		}
 		srv.raftBackend = rs
@@ -217,6 +276,7 @@ func New(cfg Config) (*Server, error) {
 		srv.scheduler = scheduler.New(rs, cfg.Strategy)
 		// 统一复用控制面时钟源，确保驱逐冷却窗口在伪时钟单测中保持确定性。
 		srv.scheduler.SetNowFn(srv.now)
+		registerTLSCallbacks()
 		return srv, nil
 	}
 
@@ -226,7 +286,7 @@ func New(cfg Config) (*Server, error) {
 		ServiceCIDR:      cfg.ServiceCIDR,
 	})
 	if err != nil {
-		baseCancel()
+		cleanupOnErr()
 		return nil, err
 	}
 	srv.leaderActive = true
@@ -236,6 +296,7 @@ func New(cfg Config) (*Server, error) {
 	srv.store = st
 	srv.scheduler = scheduler.New(st, cfg.Strategy)
 	srv.scheduler.SetNowFn(srv.now)
+	registerTLSCallbacks()
 	return srv, nil
 }
 
@@ -415,6 +476,10 @@ func (s *Server) ServeListener(ctx context.Context, lis net.Listener) error {
 	} else {
 		s.StartReconciler(ctx)
 	}
+	// 仅在真正运行服务监听时启动内部 CertReloader 监听（New+Stop 测试不泄露后台 goroutine）。
+	if s.tlsReloaderOwned && s.tlsReloader != nil {
+		s.tlsReloader.StartWatch(ctx, s.cfg.TLSReloadInterval, true)
+	}
 
 	serveDone := make(chan struct{})
 	watcherDone := make(chan struct{})
@@ -468,7 +533,19 @@ func (s *Server) Stop() {
 	reconcileCancel := s.reconcileCancel
 	reconcileDone := s.reconcileDone
 	gs := s.grpcServer
+	unregChange := s.tlsUnregChange
+	unregError := s.tlsUnregError
+	s.tlsUnregChange = nil
+	s.tlsUnregError = nil
 	s.mu.Unlock()
+
+	// 先在锁外注销 reloader 回调，防止停机并发轮换触发已关闭节点上的 ResetTransportConns。
+	if unregChange != nil {
+		unregChange()
+	}
+	if unregError != nil {
+		unregError()
+	}
 
 	if leaderCancel != nil {
 		leaderCancel()
@@ -489,6 +566,12 @@ func (s *Server) Stop() {
 		gs.Stop()
 	}
 	s.bgWG.Wait()
+	// 仅关闭由控制面内部构造的 CertReloader；外部传入的 Reloader 由调用方自行管理生命周期。
+	if s.tlsReloaderOwned && s.tlsReloader != nil {
+		if err := s.tlsReloader.Close(); err != nil {
+			log.Printf("controlplane: close tls cert reloader failed: %v", err)
+		}
+	}
 	if err := s.store.Close(); err != nil {
 		log.Printf("controlplane: close store failed: %v", err)
 	}
@@ -517,40 +600,7 @@ func (s *Server) GetClusterStatus(ctx context.Context, _ *apiv1.ClusterStatusReq
 	if _, err := s.authorizeRequest(ctx, domain.VerbGet, domain.ResourceNodes, "*", ""); err != nil {
 		return nil, err
 	}
-	st := s.RaftStatus()
-	peers := make([]apiv1.RaftPeerStatus, 0, len(st.Peers))
-	for _, p := range st.Peers {
-		peers = append(peers, apiv1.RaftPeerStatus{
-			ID:         p.ID,
-			Address:    p.Address,
-			MatchIndex: p.MatchIndex,
-			NextIndex:  p.NextIndex,
-			LastAckAt:  p.LastAckAt,
-			Healthy:    p.Healthy,
-		})
-	}
-	return &apiv1.ClusterStatusResp{
-		NodeID:        st.NodeID,
-		Role:          string(st.Role),
-		Term:          st.Term,
-		LeaderID:      st.LeaderID,
-		LeaderAddr:    st.LeaderAddr,
-		CommitIndex:   st.CommitIndex,
-		AppliedIndex:  st.AppliedIndex,
-		LastLogIndex:  st.LastLogIndex,
-		SnapshotIndex: st.SnapshotIndex,
-		Peers:         peers,
-	}, nil
-}
-
-// AddClusterMember 为 Phase 10.0 线协议编译占位桩，待后续成员动态变更任务实现。
-func (s *Server) AddClusterMember(context.Context, *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
-	return nil, status.Error(codes.Unimplemented, "AddClusterMember unimplemented")
-}
-
-// RemoveClusterMember 为 Phase 10.0 线协议编译占位桩，待后续成员动态变更任务实现。
-func (s *Server) RemoveClusterMember(context.Context, *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
-	return nil, status.Error(codes.Unimplemented, "RemoveClusterMember unimplemented")
+	return s.buildClusterStatusResp(), nil
 }
 
 func (s *Server) onLeaderChange(isLeader bool, term uint64) {
@@ -2022,12 +2072,62 @@ func (s *Server) Heartbeat(ctx context.Context, req *apiv1.HeartbeatReq) (*apiv1
 		})
 	}
 
+	reconcileNeeded := false
+	// 仅在显式携带 DiskPressure 三态指针时按需收敛内置磁盘压力污点：
+	// 先与当前快照做 TaintsEqual 短路比较，避免稳态心跳触发多余 updateNodeCAS 与 WAL/Raft 写放大。
+	if req.DiskPressure != nil {
+		pressure := *req.DiskPressure
+		noExec := req.DiskPressureNoExecute
+		desiredTaints, taintErr := applyDiskPressureTaints(node.Taints, pressure, noExec)
+		if taintErr != nil {
+			return nil, status.Errorf(codes.Internal, "compute disk pressure taints for node %s: %v", req.NodeID, taintErr)
+		}
+		if !domain.TaintsEqual(node.Taints, desiredTaints) {
+			updatedNode, changed, casErr := s.updateNodeCAS(ctx, req.NodeID, func(n *domain.NodeRecord) error {
+				nextTaints, err := applyDiskPressureTaints(n.Taints, pressure, noExec)
+				if err != nil {
+					return err
+				}
+				if domain.TaintsEqual(n.Taints, nextTaints) {
+					return errNoOp
+				}
+				n.Taints = nextTaints
+				return nil
+			})
+			if casErr != nil {
+				return nil, s.mapMutationErr(ctx, casErr, "update disk pressure taints", req.NodeID)
+			}
+			node = updatedNode
+			if changed {
+				reconcileNeeded = true
+				if pressure {
+					s.emitEvent(domain.EventRecord{
+						Type:         domain.EventWarning,
+						Reason:       "NodeDiskPressure",
+						ResourceKind: "Node",
+						ResourceID:   req.NodeID,
+						NodeID:       req.NodeID,
+						Message:      fmt.Sprintf("node %s reported disk pressure (no_execute=%t)", req.NodeID, noExec),
+					})
+				} else {
+					s.emitEvent(domain.EventRecord{
+						Type:         domain.EventNormal,
+						Reason:       "NodeDiskPressureCleared",
+						ResourceKind: "Node",
+						ResourceID:   req.NodeID,
+						NodeID:       req.NodeID,
+						Message:      fmt.Sprintf("node %s disk pressure cleared", req.NodeID),
+					})
+				}
+			}
+		}
+	}
+
 	// 预先收集同心跳批次内合法（非围栏）的 AgentEvent 原因，避免与状态跃迁合成的 Started/Failed 重复落盘。
 	agentEventReasons := s.collectValidAgentEventReasons(req.NodeID, req.Events)
 
 	reported := make(map[string]apiv1.ContainerStatusReport, len(req.Containers))
 	var fenceStops []apiv1.FenceStop
-	reconcileNeeded := false
 
 	for _, rep := range req.Containers {
 		reported[rep.ContainerID] = rep
