@@ -176,14 +176,10 @@ func NewNode(cfg Config, sm StateMachine) (*Node, error) {
 	}
 
 	initialPeers := normalizePeersIncludeSelf(normCfg.NodeID, normCfg.Peers)
-	var (
-		committedPeers []Peer
-		removed        bool
-	)
+	var committedPeers []Peer
 	if len(snapPeers) > 0 {
 		// v2 快照持久化了已提交权威成员配置，重启时必须优先采用并忽略可能已过期的静态 cfg.Peers。
 		committedPeers = normalizePeersExact(snapPeers)
-		removed = !containsPeer(committedPeers, normCfg.NodeID)
 	} else {
 		committedPeers = clonePeers(initialPeers)
 	}
@@ -213,7 +209,6 @@ func NewNode(cfg Config, sm StateMachine) (*Node, error) {
 		peerMap:           make(map[string]Peer),
 		committedPeers:    committedPeers,
 		activePeers:       clonePeers(committedPeers),
-		removed:           removed,
 		role:              RoleFollower,
 		term:              hs.CurrentTerm,
 		votedFor:          hs.VotedFor,
@@ -863,9 +858,6 @@ func (n *Node) AppendEntries(_ context.Context, req *apiv1.AppendEntriesReq) (*a
 					}
 					return nil, err
 				}
-				if hasConfChangeEntry(req.Entries[i:]) {
-					membershipDirty = true
-				}
 				break
 			}
 		}
@@ -999,12 +991,14 @@ func (n *Node) InstallSnapshot(_ context.Context, req *apiv1.InstallSnapshotReq)
 		n.mu.Unlock()
 		return &apiv1.InstallSnapshotResp{Term: curTerm, Accepted: true}, nil
 	}
-	peersToSave := peerStatusesToPeers(req.Peers)
-	if len(peersToSave) == 0 {
-		// 对端未携带 Peers（如兼容路径）时保留本地已提交成员配置，防止将 raft.snap v2 元数据清空。
+	incomingPeers := peerStatusesToPeers(req.Peers)
+	// 必须在过滤空 ID 后再判断是否存在有效入站成员，防止全空 ID 切片误覆盖 committedConfIndex。
+	hasIncomingPeers := len(incomingPeers) > 0
+	peersToSave := incomingPeers
+	if !hasIncomingPeers {
+		// 对端未携带有效 Peers（如兼容路径）时保留本地已提交成员配置，防止将 raft.snap v2 元数据清空。
 		peersToSave = clonePeers(n.committedPeers)
 	}
-	hasIncomingPeers := len(req.Peers) > 0
 	n.mu.Unlock()
 
 	// 先原子持久化 raft.snap v2（不占 persistMu，缩短复制阻塞窗口），再持 persistMu 裁剪旧 WAL，
@@ -1035,12 +1029,11 @@ func (n *Node) InstallSnapshot(_ context.Context, req *apiv1.InstallSnapshotReq)
 	if req.LastIncludedIndex > n.appliedIndex {
 		n.appliedIndex = req.LastIncludedIndex
 	}
-	if hasIncomingPeers && len(peersToSave) > 0 {
+	if hasIncomingPeers {
 		n.committedPeers = clonePeers(peersToSave)
 		n.committedConfIndex = req.LastIncludedIndex
-		n.removed = !containsPeer(n.committedPeers, n.cfg.NodeID)
 	}
-	// 快照裁剪可能丢弃了冲突后缀中的未提交 EntryConfChange，也可能保留了后续合法配置条目，统一重算活跃视图。
+	// 快照裁剪可能丢弃了冲突后缀中的未提交 EntryConfChange，也可能保留了后续合法配置条目，统一重算活跃视图与 removed。
 	evictIDs, rcErr := n.recomputeActiveMembershipLocked()
 	n.broadcastApplyLocked()
 	n.mu.Unlock()
@@ -1376,7 +1369,12 @@ func (n *Node) recomputeActiveMembershipLocked() ([]string, error) {
 		nextLastConf = e.Index
 	}
 	n.lastConfIndex = nextLastConf
-	return n.applyActiveMembershipLocked(nextActive, 1), nil
+	evictIDs := n.applyActiveMembershipLocked(nextActive, 1)
+	// 以重放后的 activePeers 权威刷新 removed：避免快照仍停留在旧配置而 WAL 已替换成员时重启误判 removed=true 死锁，
+	// 同时保持 AppendEntries/InstallSnapshot 变更或截断含本节点配置时的对称性。
+	// （在线 Leader 提议未提交自移除走 applyActiveMembershipLocked 而非本函数，仍保持 removed=false 直至提交。）
+	n.removed = !containsPeer(n.activePeers, n.cfg.NodeID)
+	return evictIDs, nil
 }
 
 func hasConfChangeEntry(entries []apiv1.RaftLogEntry) bool {

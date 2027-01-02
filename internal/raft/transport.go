@@ -51,7 +51,8 @@ func (t *GRPCTransport) getClient(peer Peer) (apiv1.RaftServiceClient, error) {
 		return nil, ErrStopped
 	}
 	if cli, ok := t.clients[peer.ID]; ok {
-		if t.addrs[peer.ID] == "" || t.addrs[peer.ID] == peer.Address {
+		// 缓存地址为空时不复用潜在过期连接，强制按当前目标地址重拨。
+		if t.addrs[peer.ID] != "" && t.addrs[peer.ID] == peer.Address {
 			t.mu.Unlock()
 			return cli, nil
 		}
@@ -102,6 +103,9 @@ func (t *GRPCTransport) getClient(peer Peer) (apiv1.RaftServiceClient, error) {
 
 // RequestVote 向指定成员发送预投票或正式拉票 RPC。
 func (t *GRPCTransport) RequestVote(ctx context.Context, peer Peer, req *apiv1.RequestVoteReq) (*apiv1.RequestVoteResp, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cli, err := t.getClient(peer)
 	if err != nil {
 		return nil, err
@@ -111,6 +115,9 @@ func (t *GRPCTransport) RequestVote(ctx context.Context, peer Peer, req *apiv1.R
 
 // AppendEntries 向指定成员发送日志复制或心跳保活 RPC。
 func (t *GRPCTransport) AppendEntries(ctx context.Context, peer Peer, req *apiv1.AppendEntriesReq) (*apiv1.AppendEntriesResp, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cli, err := t.getClient(peer)
 	if err != nil {
 		return nil, err
@@ -120,6 +127,9 @@ func (t *GRPCTransport) AppendEntries(ctx context.Context, peer Peer, req *apiv1
 
 // InstallSnapshot 向指定成员发送单块状态机快照 RPC。
 func (t *GRPCTransport) InstallSnapshot(ctx context.Context, peer Peer, req *apiv1.InstallSnapshotReq) (*apiv1.InstallSnapshotResp, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cli, err := t.getClient(peer)
 	if err != nil {
 		return nil, err

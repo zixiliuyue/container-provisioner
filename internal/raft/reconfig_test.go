@@ -443,6 +443,166 @@ func TestRaftConfChangeSingleStepGateAndRollback(t *testing.T) {
 	})
 }
 
+func TestRaftFullClusterReplacementRestartWithoutCompaction(t *testing.T) {
+	c := newTestCluster(t, []string{"n1", "n2", "n3"}, clusterOpts{
+		electionTimeout:    350 * time.Millisecond,
+		heartbeatInterval:  50 * time.Millisecond,
+		snapshotThreshold:  512,
+		snapshotChunkBytes: 64,
+	})
+	for _, id := range []string{"n1", "n2", "n3"} {
+		c.startNode(id)
+	}
+	leader := c.waitLeader(8*time.Second, "")
+
+	for i := 1; i <= 5; i++ {
+		if _, err := leader.node.Propose(context.Background(), []byte(fmt.Sprintf("put:seed%d=v%d", i, i))); err != nil {
+			t.Fatalf("Propose seed%d: %v", i, err)
+		}
+	}
+
+	// 在高阈值（不触发自动二次压缩）前提下手动于 Leader 落盘一份成员仍为 {n1,n2,n3} 的 v2 快照。
+	leader.node.applyMu.Lock()
+	leader.node.mu.Lock()
+	snapIdx := leader.node.appliedIndex
+	snapTerm, err := leader.node.storage.Term(snapIdx)
+	snapPeers := clonePeers(leader.node.committedPeers)
+	leader.node.mu.Unlock()
+	if err != nil {
+		leader.node.applyMu.Unlock()
+		t.Fatalf("storage.Term(%d): %v", snapIdx, err)
+	}
+	if err := leader.node.compactAt(snapIdx, snapTerm, snapPeers); err != nil {
+		leader.node.applyMu.Unlock()
+		t.Fatalf("compactAt(%d): %v", snapIdx, err)
+	}
+	leader.node.mu.Lock()
+	leader.node.snapshotIndex = snapIdx
+	leader.node.snapshotTerm = snapTerm
+	leader.node.mu.Unlock()
+	leader.node.applyMu.Unlock()
+
+	// 启动 n4/n5/n6 并先加入集群，确保三者经 InstallSnapshot v2（内含旧成员 {n1,n2,n3}）追平。
+	stalePeers := append([]Peer(nil), c.peers...)
+	addrs := make(map[string]string, 3)
+	dirs := make(map[string]string, 3)
+	for _, id := range []string{"n4", "n5", "n6"} {
+		addr := allocFreeAddr(t)
+		dir := t.TempDir()
+		addrs[id] = addr
+		dirs[id] = dir
+		tn := c.startDynamicNode(id, addr, dir, stalePeers)
+		if err := leader.node.ProposeConfChange(context.Background(), ConfChange{
+			Type:    ConfChangeAddNode,
+			NodeID:  id,
+			Address: tn.addr,
+		}); err != nil {
+			t.Fatalf("ProposeConfChange add %s: %v", id, err)
+		}
+	}
+	for _, id := range []string{"n4", "n5", "n6"} {
+		tn := c.nodes[id]
+		waitUntil(t, 8*time.Second, fmt.Sprintf("%s installs v2 snapshot and catches up", id), func() bool {
+			restores, rIdx, _, count := tn.sm.stats()
+			return restores >= 1 && rIdx == snapIdx && count == 5
+		})
+	}
+
+	// 依次移除全部旧节点 n1/n2/n3（若当前 Leader 位于旧集合则自移除并等待新集合接任）。
+	activeSet := map[string]bool{"n1": true, "n2": true, "n3": true, "n4": true, "n5": true, "n6": true}
+	for _, rmID := range []string{"n1", "n2", "n3"} {
+		var candidates []*testNode
+		for id, alive := range activeSet {
+			if alive {
+				candidates = append(candidates, c.nodes[id])
+			}
+		}
+		leader = waitActiveLeader(t, candidates, 8*time.Second)
+		if err := leader.node.ProposeConfChange(context.Background(), ConfChange{
+			Type:   ConfChangeRemoveNode,
+			NodeID: rmID,
+		}); err != nil {
+			t.Fatalf("ProposeConfChange remove %s: %v", rmID, err)
+		}
+		activeSet[rmID] = false
+	}
+
+	newIDs := []string{"n4", "n5", "n6"}
+	for _, id := range newIDs {
+		tn := c.nodes[id]
+		waitUntil(t, 8*time.Second, fmt.Sprintf("%s observes full replacement in WAL", id), func() bool {
+			got := peerIDSet(tn.node.Status())
+			return len(got) == 3 && got["n4"] && got["n5"] && got["n6"]
+		})
+	}
+	// 先停掉旧节点防止后续重启验证受旧进程干扰。
+	for _, oldID := range []string{"n1", "n2", "n3"} {
+		c.stopNode(oldID)
+	}
+
+	// 断言前置条件：n4/n5/n6 磁盘上的 raft.snap 仍停留在旧成员 {n1,n2,n3}，替换仅记录在 raft.wal 中。
+	for _, id := range newIDs {
+		_, _, diskPeers, _, err := c.nodes[id].node.storage.LoadSnapshotWithPeers()
+		if err != nil {
+			t.Fatalf("%s LoadSnapshotWithPeers: %v", id, err)
+		}
+		if len(diskPeers) != 3 || containsPeer(diskPeers, id) {
+			t.Fatalf("pre-condition violated for %s: expected old snapPeers {n1,n2,n3}, got %+v", id, diskPeers)
+		}
+	}
+
+	// 全员停机并以陈旧 cfg.Peers 重启 n4/n5/n6，验证不会陷入 removed=true 永久选主死锁。
+	for _, id := range newIDs {
+		c.stopNode(id)
+	}
+	newNodes := make([]*testNode, 0, 3)
+	for _, id := range newIDs {
+		tn := c.startDynamicNode(id, addrs[id], dirs[id], stalePeers)
+		newNodes = append(newNodes, tn)
+	}
+
+	restartedLeader := waitActiveLeader(t, newNodes, 6*time.Second)
+	if _, err := restartedLeader.node.Propose(context.Background(), []byte("put:afterRestart=ok")); err != nil {
+		t.Fatalf("Propose afterRestart=ok failed: %v", err)
+	}
+	for _, tn := range newNodes {
+		waitUntil(t, 5*time.Second, fmt.Sprintf("%s applies afterRestart=ok", tn.id), func() bool {
+			v, ok := tn.sm.get("afterRestart")
+			return ok && v == "ok"
+		})
+	}
+
+	// 验证重启后的 n4/n5/n6 仍严格拦截已移除旧节点 n1/n2/n3 的 PreVote / 高任期 RequestVote，且 Term 不膨胀。
+	stableTerm := restartedLeader.node.Status().Term
+	for _, rmID := range []string{"n1", "n2", "n3"} {
+		for _, target := range newNodes {
+			preResp, err := target.node.RequestVote(context.Background(), &apiv1.RequestVoteReq{
+				Term:         stableTerm + 10,
+				CandidateID:  rmID,
+				LastLogIndex: 9999,
+				LastLogTerm:  stableTerm + 10,
+				PreVote:      true,
+			})
+			if err != nil || preResp.VoteGranted {
+				t.Fatalf("restarted %s must reject PreVote from removed %s: resp=%+v err=%v", target.id, rmID, preResp, err)
+			}
+			rvResp, err := target.node.RequestVote(context.Background(), &apiv1.RequestVoteReq{
+				Term:         stableTerm + 10,
+				CandidateID:  rmID,
+				LastLogIndex: 9999,
+				LastLogTerm:  stableTerm + 10,
+				PreVote:      false,
+			})
+			if err != nil || rvResp.VoteGranted {
+				t.Fatalf("restarted %s must reject RequestVote from removed %s: resp=%+v err=%v", target.id, rmID, rvResp, err)
+			}
+			if gotTerm := target.node.Status().Term; gotTerm != stableTerm {
+				t.Fatalf("removed %s bumped restarted %s term: got %d want %d", rmID, target.id, gotTerm, stableTerm)
+			}
+		}
+	}
+}
+
 func TestGRPCTransportEvictResetAndAddressChange(t *testing.T) {
 	// 启动两个独立 RaftService 测试桩以区分同 ID 重加入前后的实际目标地址。
 	var hits1, hits2 atomic.Int64
@@ -506,6 +666,36 @@ func TestGRPCTransportEvictResetAndAddressChange(t *testing.T) {
 	}
 	if hits2.Load() != 3 {
 		t.Fatalf("expected 3 hits on addr2 after EvictPeer+ResetConns, got %d", hits2.Load())
+	}
+
+	// 已取消的 ctx 应在 getClient 建连前立即返回 ctx.Err()，避免无谓拨号并污染连接池。
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := tr.RequestVote(canceledCtx, Peer{ID: "p-canceled", Address: addr1}, &apiv1.RequestVoteReq{Term: 1}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from RequestVote, got %v", err)
+	}
+	if _, err := tr.AppendEntries(canceledCtx, Peer{ID: "p-canceled", Address: addr1}, &apiv1.AppendEntriesReq{Term: 1}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from AppendEntries, got %v", err)
+	}
+	if _, err := tr.InstallSnapshot(canceledCtx, Peer{ID: "p-canceled", Address: addr1}, &apiv1.InstallSnapshotReq{Term: 1}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from InstallSnapshot, got %v", err)
+	}
+	tr.mu.Lock()
+	_, cachedCanceled := tr.conns["p-canceled"]
+	tr.mu.Unlock()
+	if cachedCanceled {
+		t.Fatal("canceled RPC must not dial or cache connection")
+	}
+
+	// 若缓存条目中 addrs 为空，不得复用旧连接，应按当前地址重新拨号。
+	tr.mu.Lock()
+	tr.addrs["p1"] = ""
+	tr.mu.Unlock()
+	if _, err := tr.AppendEntries(context.Background(), Peer{ID: "p1", Address: addr1}, &apiv1.AppendEntriesReq{Term: 4}); err != nil {
+		t.Fatalf("AppendEntries after empty cached addr: %v", err)
+	}
+	if hits1.Load() != 2 {
+		t.Fatalf("expected empty cached addr to redial addr1, got hits1=%d", hits1.Load())
 	}
 }
 
