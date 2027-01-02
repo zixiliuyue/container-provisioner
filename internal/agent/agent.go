@@ -62,8 +62,10 @@ type Config struct {
 
 // managedContainer 记录 Agent 本地纳管的单个容器运行态、Epoch 围栏与指数退避重试上下文。
 type managedContainer struct {
-	ID                string
-	Namespace         string
+	ID        string
+	Namespace string
+	// Hostname 保存控制面下发的可选容器主机名，随 Epoch 换代原子替换并透传至 RuntimeDriver。
+	Hostname          string
 	Epoch             uint64
 	Spec              domain.ContainerSpec
 	State             domain.ActualState // 仅取 Starting/Running/Stopping/Stopped/Failed，严禁向控制面上报 Pending
@@ -1220,9 +1222,11 @@ func (a *Agent) startNewAssignmentLocked(ctx context.Context, assign apiv1.Conta
 	entry := &managedContainer{
 		ID:        assign.ContainerID,
 		Namespace: domain.NormalizeNamespace(assign.Namespace),
-		Epoch:     assign.Epoch,
-		Spec:      assign.Spec.Normalized(),
-		State:     domain.ActualStarting,
+		// 与 Namespace 一并按分配记录更新，覆盖 DispatchContainer 与心跳对账的首次拉起及 Epoch 换代。
+		Hostname: strings.TrimSpace(assign.Hostname),
+		Epoch:    assign.Epoch,
+		Spec:     assign.Spec.Normalized(),
+		State:    domain.ActualStarting,
 	}
 	a.mu.Lock()
 	entry.mutationSeq = a.nextSeqLocked()
@@ -1450,6 +1454,7 @@ func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContain
 	spec := runtime.ContainerSpec{
 		ID:        entry.ID,
 		Namespace: domain.NormalizeNamespace(entry.Namespace),
+		Hostname:  strings.TrimSpace(entry.Hostname),
 		Epoch:     entry.Epoch,
 		Image:     entry.Spec.Image,
 		Command:   append([]string(nil), entry.Spec.Command...),

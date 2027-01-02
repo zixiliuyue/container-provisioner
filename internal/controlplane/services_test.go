@@ -1353,3 +1353,161 @@ func TestEndpointsExcludeContainersOnUnreachableNode(t *testing.T) {
 		t.Fatalf("expected container restored to ReadyAddresses after NodeReady, got %+v", epRecovered.Endpoints)
 	}
 }
+
+func TestHeadlessEndpointHostnamesSortingAndRevision(t *testing.T) {
+	ctx := context.Background()
+	srv := newServiceTestServer(t)
+	registerServiceTestNode(t, srv, "n1", "10.0.0.31:9001")
+
+	hlResp, err := srv.CreateService(ctx, &apiv1.CreateServiceReq{
+		Name:      "web-hs",
+		ClusterIP: domain.ClusterIPNone,
+		Ports: []domain.ServicePort{
+			{Name: "http", Port: 80, TargetPort: 8080, Protocol: "tcp"},
+			{Name: "metrics", Port: 9090, TargetPort: 9091, Protocol: "tcp"},
+		},
+		Selector: map[string]string{"app": "web-hs"},
+	})
+	if err != nil {
+		t.Fatalf("CreateService headless failed: %v", err)
+	}
+
+	// 通过 store 创建带 Hostname（含首尾空白）的容器记录，再经正常调度与心跳推进至 Running+Ready，
+	// 验证控制面对账会裁剪并写入 EndpointAddress.Hostname（不设置 OwnerKind 以免依赖未创建的 StatefulSet 外键）。
+	ord0 := int32(0)
+	c0 := domain.ContainerRecord{
+		ID:           "c-web-0",
+		Namespace:    domain.DefaultNamespace,
+		Name:         "web-0",
+		Hostname:     "  web-0  ",
+		Ordinal:      &ord0,
+		DesiredState: domain.DesiredRunning,
+		ActualState:  domain.ActualPending,
+		Spec: domain.ContainerSpec{
+			Image:     "web:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 32},
+			Labels:    map[string]string{"app": "web-hs"},
+		}.Normalized(),
+	}
+	if _, _, err := srv.store.CreateContainer(c0, "", ""); err != nil {
+		t.Fatalf("store.CreateContainer failed: %v", err)
+	}
+	scheduled, _, err := srv.scheduleOneSerialized(c0.ID)
+	if err != nil {
+		t.Fatalf("scheduleOneSerialized c-web-0 failed: %v", err)
+	}
+	if _, err := srv.Heartbeat(ctx, &apiv1.HeartbeatReq{
+		NodeID: "n1",
+		Containers: []apiv1.ContainerStatusReport{{
+			ContainerID: scheduled.ID,
+			Epoch:       scheduled.PlacementEpoch,
+			ActualState: domain.ActualRunning,
+			IPAddress:   "10.244.9.10",
+			Ready:       true,
+			AssignedPorts: []domain.PortMapping{
+				{ContainerPort: 8080, HostPort: 30080, Protocol: "tcp"},
+				{ContainerPort: 9091, HostPort: 30091, Protocol: "tcp"},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("Heartbeat c-web-0 ready failed: %v", err)
+	}
+
+	srv.reconcileServicesLocked(ctx)
+	ep, err := srv.GetEndpoints(ctx, &apiv1.GetEndpointsReq{ServiceID: hlResp.Service.ID})
+	if err != nil {
+		t.Fatalf("GetEndpoints web-hs failed: %v", err)
+	}
+	if len(ep.Endpoints.ReadyAddresses) != 2 {
+		t.Fatalf("expected 2 ready multi-port addresses, got %+v", ep.Endpoints.ReadyAddresses)
+	}
+	for i, addr := range ep.Endpoints.ReadyAddresses {
+		if addr.Hostname != "web-0" {
+			t.Fatalf("ready[%d].Hostname = %q, want %q", i, addr.Hostname, "web-0")
+		}
+	}
+
+	// 同时验证普通 ClusterIP Service 也透传裁剪后的 Hostname。
+	cipResp, err := srv.CreateService(ctx, &apiv1.CreateServiceReq{
+		Name:     "web-cip",
+		Ports:    []domain.ServicePort{{Name: "http", Port: 80, TargetPort: 8080, Protocol: "tcp"}},
+		Selector: map[string]string{"app": "web-hs"},
+	})
+	if err != nil {
+		t.Fatalf("CreateService web-cip failed: %v", err)
+	}
+	srv.reconcileServicesLocked(ctx)
+	cipEp, err := srv.GetEndpoints(ctx, &apiv1.GetEndpointsReq{ServiceID: cipResp.Service.ID})
+	if err != nil {
+		t.Fatalf("GetEndpoints web-cip failed: %v", err)
+	}
+	if len(cipEp.Endpoints.ReadyAddresses) != 1 || cipEp.Endpoints.ReadyAddresses[0].Hostname != "web-0" {
+		t.Fatalf("ClusterIP ready address expected Hostname=web-0, got %+v", cipEp.Endpoints.ReadyAddresses)
+	}
+
+	// 验证 sortEndpointAddresses 与 endpointsEqual 对 Hostname 字段敏感。
+	addrs := []domain.EndpointAddress{
+		{ContainerID: "c1", NodeID: "n1", PodIP: "10.244.0.2", HostIP: "10.0.0.1", Hostname: "web-b"},
+		{ContainerID: "c1", NodeID: "n1", PodIP: "10.244.0.2", HostIP: "10.0.0.1", Hostname: "web-a"},
+	}
+	sortEndpointAddresses(addrs)
+	if addrs[0].Hostname != "web-a" || addrs[1].Hostname != "web-b" {
+		t.Fatalf("sortEndpointAddresses did not order by Hostname: %+v", addrs)
+	}
+	epA := domain.EndpointsRecord{
+		ServiceID:      "svc-eq",
+		Namespace:      domain.DefaultNamespace,
+		Name:           "eq",
+		ReadyAddresses: []domain.EndpointAddress{{ContainerID: "c1", NodeID: "n1", PodIP: "10.244.0.2", Hostname: "web-0"}},
+	}
+	epB := domain.EndpointsRecord{
+		ServiceID:      "svc-eq",
+		Namespace:      domain.DefaultNamespace,
+		Name:           "eq",
+		ReadyAddresses: []domain.EndpointAddress{{ContainerID: "c1", NodeID: "n1", PodIP: "10.244.0.2", Hostname: "web-1"}},
+	}
+	if endpointsEqual(epA, epB) {
+		t.Fatalf("endpointsEqual must detect Hostname change")
+	}
+
+	// 构造两个 Service.Version 与 Endpoints.Version 完全一致、仅 ReadyAddresses[0].Hostname 不同的状态机，
+	// 断言 buildClusterServicesSnapshot 直接将 Hostname 纳入 FNV-64a 摘要计算。
+	makeServerWithEndpointHost := func(hostname string) *Server {
+		s := newServiceTestServer(t)
+		now := time.Now().UTC()
+		svc := domain.ServiceRecord{
+			ID:        "svc-rev",
+			Namespace: domain.DefaultNamespace,
+			Name:      "rev-hs",
+			ClusterIP: domain.ClusterIPNone,
+			Ports:     []domain.ServicePort{{Name: "http", Protocol: "tcp", Port: 80, TargetPort: 80}},
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if _, _, err := s.store.CreateService(svc, "", ""); err != nil {
+			t.Fatalf("CreateService rev-hs failed: %v", err)
+		}
+		if _, err := s.store.UpsertEndpoints(domain.EndpointsRecord{
+			ServiceID: svc.ID,
+			Namespace: domain.DefaultNamespace,
+			Name:      svc.Name,
+			ReadyAddresses: []domain.EndpointAddress{
+				{ContainerID: "c1", NodeID: "n1", PodIP: "10.244.0.5", Hostname: hostname},
+			},
+		}, 0); err != nil {
+			t.Fatalf("UpsertEndpoints rev-hs failed: %v", err)
+		}
+		return s
+	}
+	sHost0 := makeServerWithEndpointHost("web-0")
+	sHost1 := makeServerWithEndpointHost("web-1")
+	rev0, snap0 := sHost0.buildClusterServicesSnapshot(0)
+	rev1, snap1 := sHost1.buildClusterServicesSnapshot(0)
+	if rev0 == rev1 {
+		t.Fatalf("expected different ServicesRevision when endpoint Hostname differs at same Endpoints.Version (both=%d)", rev0)
+	}
+	if len(snap0) != 1 || snap0[0].ReadyAddresses[0].Hostname != "web-0" ||
+		len(snap1) != 1 || snap1[0].ReadyAddresses[0].Hostname != "web-1" {
+		t.Fatalf("expected Hostname preserved in ClusterServices snapshot: snap0=%+v snap1=%+v", snap0, snap1)
+	}
+}

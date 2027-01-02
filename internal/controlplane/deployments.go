@@ -113,7 +113,7 @@ func (s *Server) CreateDeployment(ctx context.Context, req *apiv1.CreateDeployme
 		return nil, err
 	}
 	if isReservedIdempotencyPrefix(req.IdempotencyKey) {
-		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\", \"ns:\" or \"svc:\"")
+		return nil, status.Error(codes.InvalidArgument, reservedIdempotencyPrefixErrMsg)
 	}
 
 	normStrategy, normLimit, normTemplate, err := domain.ValidateDeploymentCreate(
@@ -626,6 +626,11 @@ func (s *Server) reconcileNoExecuteTaintsLocked(ctx context.Context, now time.Ti
 		if !ok {
 			continue
 		}
+		// 处于失联/离线围栏中的 StatefulSet 副本严禁被 NoExecute 污点自动驱逐或重调度，
+		// 必须等待原节点恢复或运维显式调用 ForceDeleteStatefulSetPod 解锁，防止双活脑裂挂载。
+		if s.isStatefulSetFenced(c) {
+			continue
+		}
 
 		allTolerated, minTolSec := domain.EvaluateNoExecuteTaints(node.Taints, c.Spec.Tolerations)
 		switch {
@@ -731,8 +736,9 @@ func (s *Server) evictContainerForTaintLocked(containerID, nodeID, reason string
 		if cur.NodeID != nodeID || cur.DesiredState != domain.DesiredRunning || !isReleasableActualState(cur.ActualState) {
 			return errNoOp
 		}
-		// 保留有卷容器的固定节点与既有 PlacementEpoch，确保不跨节点漂移且旧节点下次心跳触发 FenceStop。
-		if len(cur.Spec.Volumes) > 0 && cur.PinnedNodeID == "" {
+		// 保留有卷容器及所有 StatefulSet 副本（含无卷）的固定节点与既有 PlacementEpoch，
+		// 确保驱逐后不跨节点漂移且旧节点下次心跳触发 FenceStop。
+		if (len(cur.Spec.Volumes) > 0 || cur.OwnerKind == domain.OwnerKindStatefulSet) && cur.PinnedNodeID == "" {
 			cur.PinnedNodeID = nodeID
 		}
 		evictedEpoch = cur.PlacementEpoch

@@ -59,6 +59,8 @@ type EndpointAddress struct {
 	HostIP      string `json:"host_ip,omitempty"`
 	HostPort    int32  `json:"host_port,omitempty"`
 	TargetPort  int32  `json:"target_port,omitempty"`
+	// Hostname 用于 Headless Service 派生 <hostname>.<svc>.<ns>.svc.<domain> 记录；omitempty 保持历史 JSON 兼容。
+	Hostname string `json:"hostname,omitempty"`
 }
 
 // EndpointsRecord 持久化某一 Service 当前计算出的就绪与未就绪后端地址集合。

@@ -22,7 +22,16 @@ const (
 	deploymentIdempotencyPrefix = "dep:"
 	// serviceIdempotencyPrefix 将 default 命名空间内的 Service 幂等键与容器、Deployment 隔离在同一 idempotency 表内。
 	serviceIdempotencyPrefix = "svc:"
-	// namespaceIdempotencyPrefix 隔离非 default 命名空间的幂等键（容器: "ns:<ns>:<key>"，部署: "ns:<ns>:dep:<key>"，服务: "ns:<ns>:svc:<key>"），
+	// 以下 5 个前缀将 Phase 11 各类工作负载幂等键隔离在独立分桶内，防止与容器/部署/服务碰撞或被误墓碑化。
+	hpaIdempotencyPrefix       = "hpa:"
+	daemonSetIdempotencyPrefix = "ds:"
+	jobIdempotencyPrefix       = "job:"
+	cronJobIdempotencyPrefix   = "cj:"
+	// cronJobSlotIdempotencyPrefix 专用于 CronJob 自动调度槽位（cjslot:<cjID>:<slotUnix>），
+	// 与用户 CreateJob 使用的 job:<key> 分桶物理隔离，防止用户键撞名导致 CronJob 静默跳过调度。
+	cronJobSlotIdempotencyPrefix = "cjslot:"
+	statefulSetIdempotencyPrefix = "sts:"
+	// namespaceIdempotencyPrefix 隔离非 default 命名空间的幂等键（容器: "ns:<ns>:<key>"，部署: "ns:<ns>:dep:<key>"，服务: "ns:<ns>:svc:<key>" 等），
 	// 保持存量 default 命名空间键布局 100% 向后兼容。
 	namespaceIdempotencyPrefix = "ns:"
 	// namespaceMetaIdempotencyPrefix 复用已保留的 "ns:" 前缀隔离命名空间自身创建的幂等键（"ns::<key>"）。
@@ -59,6 +68,16 @@ type StateEngine struct {
 	serviceNames      map[string]string
 	serviceClusterIPs map[string]string
 	endpoints         map[string]domain.EndpointsRecord
+	hpas              map[string]domain.HPARecord
+	hpaNames          map[string]string
+	daemonSets        map[string]domain.DaemonSetRecord
+	daemonSetNames    map[string]string
+	jobs              map[string]domain.JobRecord
+	jobNames          map[string]string
+	cronJobs          map[string]domain.CronJobRecord
+	cronJobNames      map[string]string
+	statefulSets      map[string]domain.StatefulSetRecord
+	statefulSetNames  map[string]string
 	idempotency       map[string]domain.IdempotencyRecord
 	// eventSeq 为独立于 WAL/Raft 事务 lastSeq 的事件单调序列号，避免节点/容器变更造成事件游标无谓跳号。
 	eventSeq    uint64
@@ -117,6 +136,16 @@ func NewStateEngineWithConfig(maxEvents int, serviceCIDR string) (*StateEngine, 
 		serviceNames:      make(map[string]string),
 		serviceClusterIPs: make(map[string]string),
 		endpoints:         make(map[string]domain.EndpointsRecord),
+		hpas:              make(map[string]domain.HPARecord),
+		hpaNames:          make(map[string]string),
+		daemonSets:        make(map[string]domain.DaemonSetRecord),
+		daemonSetNames:    make(map[string]string),
+		jobs:              make(map[string]domain.JobRecord),
+		jobNames:          make(map[string]string),
+		cronJobs:          make(map[string]domain.CronJobRecord),
+		cronJobNames:      make(map[string]string),
+		statefulSets:      make(map[string]domain.StatefulSetRecord),
+		statefulSetNames:  make(map[string]string),
 		idempotency:       make(map[string]domain.IdempotencyRecord),
 		subscribers:       make(map[uint64]chan domain.EventRecord),
 	}, nil
@@ -184,6 +213,38 @@ func (e *StateEngine) PrepareCommand(seq uint64, cmd Command) (ApplyResult, walR
 		return e.prepareFinalizeDeleteService(seq, cmd)
 	case OpUpsertEndpoints:
 		return e.prepareUpsertEndpoints(seq, cmd)
+	case OpCreateHPA:
+		return e.prepareCreateHPA(seq, cmd)
+	case OpUpdateHPA:
+		return e.prepareUpdateHPA(seq, cmd)
+	case OpFinalizeDeleteHPA:
+		return e.prepareFinalizeDeleteHPA(seq, cmd)
+	case OpCreateDaemonSet:
+		return e.prepareCreateDaemonSet(seq, cmd)
+	case OpUpdateDaemonSet:
+		return e.prepareUpdateDaemonSet(seq, cmd)
+	case OpFinalizeDeleteDaemonSet:
+		return e.prepareFinalizeDeleteDaemonSet(seq, cmd)
+	case OpCreateJob:
+		return e.prepareCreateJob(seq, cmd)
+	case OpUpdateJob:
+		return e.prepareUpdateJob(seq, cmd)
+	case OpFinalizeDeleteJob:
+		return e.prepareFinalizeDeleteJob(seq, cmd)
+	case OpCreateCronJob:
+		return e.prepareCreateCronJob(seq, cmd)
+	case OpUpdateCronJob:
+		return e.prepareUpdateCronJob(seq, cmd)
+	case OpFinalizeDeleteCronJob:
+		return e.prepareFinalizeDeleteCronJob(seq, cmd)
+	case OpScheduleCronJobRun:
+		return e.prepareScheduleCronJobRun(seq, cmd)
+	case OpCreateStatefulSet:
+		return e.prepareCreateStatefulSet(seq, cmd)
+	case OpUpdateStatefulSet:
+		return e.prepareUpdateStatefulSet(seq, cmd)
+	case OpFinalizeDeleteStatefulSet:
+		return e.prepareFinalizeDeleteStatefulSet(seq, cmd)
 	case OpAppendEvent:
 		return e.prepareAppendEvent(seq, cmd)
 	default:
@@ -338,6 +399,40 @@ func (e *StateEngine) ApplyWALRecord(rec walRecord) {
 		nextEP := normalizeEndpointsRecord(*rec.Endpoints)
 		e.endpoints[nextEP.ServiceID] = nextEP
 	}
+	if rec.HPA != nil {
+		e.putHPALocked(*rec.HPA)
+	}
+	if rec.DeleteHPAID != "" {
+		e.deleteHPALocked(rec.DeleteHPAID)
+	}
+	if rec.DaemonSet != nil {
+		e.putDaemonSetLocked(*rec.DaemonSet)
+	}
+	if rec.DeleteDaemonSetID != "" {
+		e.deleteDaemonSetLocked(rec.DeleteDaemonSetID)
+	}
+	// 先应用 Replace 策略被替换的旧 Job 批次，再写入新建 Job，确保单帧内活跃态与索引顺序一致。
+	for _, oldJob := range rec.Jobs {
+		e.putJobLocked(oldJob)
+	}
+	if rec.Job != nil {
+		e.putJobLocked(*rec.Job)
+	}
+	if rec.DeleteJobID != "" {
+		e.deleteJobLocked(rec.DeleteJobID)
+	}
+	if rec.CronJob != nil {
+		e.putCronJobLocked(*rec.CronJob)
+	}
+	if rec.DeleteCronJobID != "" {
+		e.deleteCronJobLocked(rec.DeleteCronJobID)
+	}
+	if rec.StatefulSet != nil {
+		e.putStatefulSetLocked(*rec.StatefulSet)
+	}
+	if rec.DeleteStatefulSetID != "" {
+		e.deleteStatefulSetLocked(rec.DeleteStatefulSetID)
+	}
 	for _, idem := range rec.Idempotencies {
 		e.idempotency[idem.Key] = idem
 	}
@@ -368,6 +463,11 @@ func (e *StateEngine) ExportSnapshot() StateSnapshot {
 		RoleBindings: make(map[string]domain.RoleBindingRecord, len(e.roleBindings)),
 		Services:     make(map[string]domain.ServiceRecord, len(e.services)),
 		Endpoints:    make(map[string]domain.EndpointsRecord, len(e.endpoints)),
+		HPAs:         make(map[string]domain.HPARecord, len(e.hpas)),
+		DaemonSets:   make(map[string]domain.DaemonSetRecord, len(e.daemonSets)),
+		Jobs:         make(map[string]domain.JobRecord, len(e.jobs)),
+		CronJobs:     make(map[string]domain.CronJobRecord, len(e.cronJobs)),
+		StatefulSets: make(map[string]domain.StatefulSetRecord, len(e.statefulSets)),
 		Idempotency:  make(map[string]domain.IdempotencyRecord, len(e.idempotency)),
 		Events:       cloneEventsSlice(e.events),
 	}
@@ -394,6 +494,21 @@ func (e *StateEngine) ExportSnapshot() StateSnapshot {
 	}
 	for k, v := range e.endpoints {
 		snap.Endpoints[k] = domain.CloneEndpointsRecord(v)
+	}
+	for k, v := range e.hpas {
+		snap.HPAs[k] = domain.CloneHPARecord(v)
+	}
+	for k, v := range e.daemonSets {
+		snap.DaemonSets[k] = domain.CloneDaemonSetRecord(v)
+	}
+	for k, v := range e.jobs {
+		snap.Jobs[k] = domain.CloneJobRecord(v)
+	}
+	for k, v := range e.cronJobs {
+		snap.CronJobs[k] = domain.CloneCronJobRecord(v)
+	}
+	for k, v := range e.statefulSets {
+		snap.StatefulSets[k] = domain.CloneStatefulSetRecord(v)
 	}
 	for k, v := range e.idempotency {
 		snap.Idempotency[k] = v
@@ -519,6 +634,62 @@ func (e *StateEngine) RestoreSnapshot(snap StateSnapshot) {
 		endpoints[id] = ep
 	}
 
+	// 按 ID 字典序重建五大工作负载名称索引，确保 Raft 多副本与重复名快照恢复结果 100% 确定。
+	hpas := make(map[string]domain.HPARecord, len(snap.HPAs))
+	hpaNames := make(map[string]string, len(snap.HPAs))
+	for _, id := range sortedMapKeys(snap.HPAs) {
+		h := domain.CloneHPARecord(snap.HPAs[id])
+		h.Namespace = domain.NormalizeNamespace(h.Namespace)
+		hpas[id] = h
+		if h.Name != "" {
+			hpaNames[deploymentNameKey(h.Namespace, h.Name)] = h.ID
+		}
+	}
+
+	daemonSets := make(map[string]domain.DaemonSetRecord, len(snap.DaemonSets))
+	daemonSetNames := make(map[string]string, len(snap.DaemonSets))
+	for _, id := range sortedMapKeys(snap.DaemonSets) {
+		ds := domain.CloneDaemonSetRecord(snap.DaemonSets[id])
+		ds.Namespace = domain.NormalizeNamespace(ds.Namespace)
+		daemonSets[id] = ds
+		if ds.Name != "" {
+			daemonSetNames[deploymentNameKey(ds.Namespace, ds.Name)] = ds.ID
+		}
+	}
+
+	jobs := make(map[string]domain.JobRecord, len(snap.Jobs))
+	jobNames := make(map[string]string, len(snap.Jobs))
+	for _, id := range sortedMapKeys(snap.Jobs) {
+		j := domain.CloneJobRecord(snap.Jobs[id])
+		j.Namespace = domain.NormalizeNamespace(j.Namespace)
+		jobs[id] = j
+		if j.Name != "" {
+			jobNames[deploymentNameKey(j.Namespace, j.Name)] = j.ID
+		}
+	}
+
+	cronJobs := make(map[string]domain.CronJobRecord, len(snap.CronJobs))
+	cronJobNames := make(map[string]string, len(snap.CronJobs))
+	for _, id := range sortedMapKeys(snap.CronJobs) {
+		cj := domain.CloneCronJobRecord(snap.CronJobs[id])
+		cj.Namespace = domain.NormalizeNamespace(cj.Namespace)
+		cronJobs[id] = cj
+		if cj.Name != "" {
+			cronJobNames[deploymentNameKey(cj.Namespace, cj.Name)] = cj.ID
+		}
+	}
+
+	statefulSets := make(map[string]domain.StatefulSetRecord, len(snap.StatefulSets))
+	statefulSetNames := make(map[string]string, len(snap.StatefulSets))
+	for _, id := range sortedMapKeys(snap.StatefulSets) {
+		sts := domain.CloneStatefulSetRecord(snap.StatefulSets[id])
+		sts.Namespace = domain.NormalizeNamespace(sts.Namespace)
+		statefulSets[id] = sts
+		if sts.Name != "" {
+			statefulSetNames[deploymentNameKey(sts.Namespace, sts.Name)] = sts.ID
+		}
+	}
+
 	idempotency := make(map[string]domain.IdempotencyRecord, len(snap.Idempotency))
 	for k, v := range snap.Idempotency {
 		idempotency[k] = v
@@ -538,6 +709,16 @@ func (e *StateEngine) RestoreSnapshot(snap StateSnapshot) {
 	e.serviceNames = serviceNames
 	e.serviceClusterIPs = serviceClusterIPs
 	e.endpoints = endpoints
+	e.hpas = hpas
+	e.hpaNames = hpaNames
+	e.daemonSets = daemonSets
+	e.daemonSetNames = daemonSetNames
+	e.jobs = jobs
+	e.jobNames = jobNames
+	e.cronJobs = cronJobs
+	e.cronJobNames = cronJobNames
+	e.statefulSets = statefulSets
+	e.statefulSetNames = statefulSetNames
 	e.idempotency = idempotency
 	e.events = cloneEventsSlice(snap.Events)
 
@@ -575,6 +756,12 @@ func (e *StateEngine) ListContainers(filter ContainerFilter) []domain.ContainerR
 			continue
 		}
 		if filter.DeploymentID != "" && rec.DeploymentID != filter.DeploymentID {
+			continue
+		}
+		if filter.OwnerKind != "" && rec.OwnerKind != filter.OwnerKind {
+			continue
+		}
+		if filter.OwnerID != "" && rec.OwnerID != filter.OwnerID {
 			continue
 		}
 		if filter.DesiredState != "" && rec.DesiredState != filter.DesiredState {
@@ -981,6 +1168,10 @@ func (e *StateEngine) prepareCreateContainer(seq uint64, cmd Command) (ApplyResu
 			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: deployment %s", ErrDeploymentDeleting, rec.DeploymentID)
 		}
 	}
+	// Phase 11 归属外键守卫：容器声明 OwnerKind/OwnerID 时必须指向同命名空间内已存在且未删除的工作负载。
+	if err := e.validateContainerOwnerRef(rec); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
 	// 命名空间硬配额守卫：统计同命名空间内所有非 DesiredDeleted 容器，0 表示对应维度不限制。
 	if nsRec.HardQuota != nil {
 		var count int64
@@ -1052,8 +1243,9 @@ func (e *StateEngine) prepareAssignContainer(seq uint64, cmd Command) (ApplyResu
 	if oldC.DesiredState == domain.DesiredDeleted {
 		return ApplyResult{}, walRecord{}, false, fmt.Errorf("cannot assign deleted container %s", cmd.ContainerID)
 	}
-	// 带卷容器在首次落点后绑定 PinnedNodeID，状态机入口硬拦截跨节点重新分配以防止本地卷数据丢失。
-	if len(oldC.Spec.Volumes) > 0 && oldC.PinnedNodeID != "" && cmd.NodeID != oldC.PinnedNodeID {
+	// 无论是否挂载卷，只要容器显式或首次落点绑定了 PinnedNodeID，均在状态机入口硬拦截跨节点重分配
+	// （保护无卷 DaemonSet 与无卷 StatefulSet 实例不越界漂移）。
+	if oldC.PinnedNodeID != "" && cmd.NodeID != oldC.PinnedNodeID {
 		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: container=%s pinned_node=%s requested_node=%s",
 			ErrNodeNotSchedulable, cmd.ContainerID, oldC.PinnedNodeID, cmd.NodeID)
 	}
@@ -1185,6 +1377,20 @@ func (e *StateEngine) prepareUpdateContainer(seq uint64, cmd Command) (ApplyResu
 	// 禁止原地变更容器归属的 DeploymentID，防止跨 Deployment 越界篡改或绕过级联删除引用计数检查。
 	if nextC.DeploymentID != oldC.DeploymentID {
 		return ApplyResult{}, walRecord{}, false, errors.New("container deployment_id is immutable")
+	}
+	// Phase 11 归属与稳定拓扑身份字段创建后不可变，防止绕过工作负载外键/删除守卫或篡改 Headless 主机名。
+	if nextC.OwnerKind != oldC.OwnerKind || nextC.OwnerID != oldC.OwnerID {
+		return ApplyResult{}, walRecord{}, false, errors.New("container owner_kind and owner_id are immutable")
+	}
+	if !int32PtrEqual(nextC.Ordinal, oldC.Ordinal) {
+		return ApplyResult{}, walRecord{}, false, errors.New("container ordinal is immutable")
+	}
+	if nextC.Hostname != oldC.Hostname {
+		return ApplyResult{}, walRecord{}, false, errors.New("container hostname is immutable")
+	}
+	// ForceDeleted 仅允许单向 false -> true（运维显式强删失联 StatefulSet 槽位后不可撤回围栏）。
+	if oldC.ForceDeleted && !nextC.ForceDeleted {
+		return ApplyResult{}, walRecord{}, false, errors.New("container force_deleted cannot transition from true to false")
 	}
 	// 在状态机入口统一守卫双状态机合法跃迁，防止跨副本或直接调用绕过控制面校验产生非法状态跳变。
 	if nextC.ActualState != oldC.ActualState && !domain.CanTransitionActual(oldC.ActualState, nextC.ActualState) {
@@ -1625,6 +1831,19 @@ func (e *StateEngine) prepareFinalizeDeleteDeployment(seq uint64, cmd Command) (
 		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: deployment=%s containers=%v",
 			ErrDeploymentHasContainers, cmd.DeploymentID, remaining)
 	}
+	// 若同命名空间仍存在未删除的 HPA 引用该 Deployment，拒绝摘除以防悬空扩缩容目标。
+	var referencingHPAs []string
+	depNS := domain.NormalizeNamespace(oldD.Namespace)
+	for id, hpa := range e.hpas {
+		if !hpa.Deleting && domain.NormalizeNamespace(hpa.Namespace) == depNS && hpa.TargetDeployment == oldD.Name {
+			referencingHPAs = append(referencingHPAs, id)
+		}
+	}
+	if len(referencingHPAs) > 0 {
+		sort.Strings(referencingHPAs)
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: deployment=%s hpas=%v",
+			ErrDeploymentReferencedByHPA, cmd.DeploymentID, referencingHPAs)
+	}
 
 	var tombstones []domain.IdempotencyRecord
 	for _, idem := range e.idempotency {
@@ -1778,12 +1997,44 @@ func (e *StateEngine) prepareFinalizeDeleteNamespace(seq uint64, cmd Command) (A
 			remainServices = append(remainServices, id)
 		}
 	}
-	if len(remainContainers) > 0 || len(remainDeployments) > 0 || len(remainServices) > 0 {
+	var remainHPAs, remainDS, remainJobs, remainCJ, remainSTS []string
+	for id, h := range e.hpas {
+		if domain.NormalizeNamespace(h.Namespace) == name {
+			remainHPAs = append(remainHPAs, id)
+		}
+	}
+	for id, ds := range e.daemonSets {
+		if domain.NormalizeNamespace(ds.Namespace) == name {
+			remainDS = append(remainDS, id)
+		}
+	}
+	for id, j := range e.jobs {
+		if domain.NormalizeNamespace(j.Namespace) == name {
+			remainJobs = append(remainJobs, id)
+		}
+	}
+	for id, cj := range e.cronJobs {
+		if domain.NormalizeNamespace(cj.Namespace) == name {
+			remainCJ = append(remainCJ, id)
+		}
+	}
+	for id, sts := range e.statefulSets {
+		if domain.NormalizeNamespace(sts.Namespace) == name {
+			remainSTS = append(remainSTS, id)
+		}
+	}
+	if len(remainContainers) > 0 || len(remainDeployments) > 0 || len(remainServices) > 0 ||
+		len(remainHPAs) > 0 || len(remainDS) > 0 || len(remainJobs) > 0 || len(remainCJ) > 0 || len(remainSTS) > 0 {
 		sort.Strings(remainContainers)
 		sort.Strings(remainDeployments)
 		sort.Strings(remainServices)
-		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace=%s containers=%v deployments=%v services=%v",
-			ErrNamespaceNotEmpty, name, remainContainers, remainDeployments, remainServices)
+		sort.Strings(remainHPAs)
+		sort.Strings(remainDS)
+		sort.Strings(remainJobs)
+		sort.Strings(remainCJ)
+		sort.Strings(remainSTS)
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace=%s containers=%v deployments=%v services=%v hpas=%v daemonsets=%v jobs=%v cronjobs=%v statefulsets=%v",
+			ErrNamespaceNotEmpty, name, remainContainers, remainDeployments, remainServices, remainHPAs, remainDS, remainJobs, remainCJ, remainSTS)
 	}
 
 	// 按排序 ID 收集本命名空间内残留的局部角色、绑定及 "ns::" 创建幂等键墓碑，保持 WAL 在多副本间字节一致。
@@ -2569,11 +2820,20 @@ func normalizeEndpointsRecord(ep domain.EndpointsRecord) domain.EndpointsRecord 
 
 // validateIdempotencyKey 拦截内部保留分桶前缀，防止直连 StateEngine/Store 的调用方伪造跨命名空间或跨资源类型的幂等键。
 func validateIdempotencyKey(key string) error {
-	if strings.HasPrefix(key, namespaceIdempotencyPrefix) ||
-		strings.HasPrefix(key, deploymentIdempotencyPrefix) ||
-		strings.HasPrefix(key, serviceIdempotencyPrefix) {
-		return fmt.Errorf("idempotency key must not start with reserved prefix %q, %q or %q",
-			namespaceIdempotencyPrefix, deploymentIdempotencyPrefix, serviceIdempotencyPrefix)
+	for _, prefix := range []string{
+		namespaceIdempotencyPrefix,
+		deploymentIdempotencyPrefix,
+		serviceIdempotencyPrefix,
+		hpaIdempotencyPrefix,
+		daemonSetIdempotencyPrefix,
+		jobIdempotencyPrefix,
+		cronJobIdempotencyPrefix,
+		cronJobSlotIdempotencyPrefix,
+		statefulSetIdempotencyPrefix,
+	} {
+		if strings.HasPrefix(key, prefix) {
+			return fmt.Errorf("idempotency key must not start with reserved prefix %q", prefix)
+		}
 	}
 	return nil
 }
@@ -2614,7 +2874,8 @@ func serviceIdempotencyKey(ns, key string) string {
 }
 
 // idempotencyKeyInScope 精确判断幂等键是否归属指定 (namespace, isDeployment) 分桶，
-// 明确排除 "svc:" / "ns:<ns>:svc:" / "ns::"，防止删除或回滚操作误触 Service、命名空间或其他租户的键。
+// 明确排除 "svc:" / "hpa:" / "ds:" / "job:" / "cj:" / "sts:" / "ns::" 及各自命名空间前缀，
+// 防止删除或回滚容器时误触任何工作负载、Service、命名空间或其他租户的键。
 func idempotencyKeyInScope(key, ns string, isDeployment bool) bool {
 	norm := domain.NormalizeNamespace(ns)
 	if norm == domain.DefaultNamespace {
@@ -2623,18 +2884,1309 @@ func idempotencyKeyInScope(key, ns string, isDeployment bool) bool {
 		}
 		return !strings.HasPrefix(key, deploymentIdempotencyPrefix) &&
 			!strings.HasPrefix(key, serviceIdempotencyPrefix) &&
+			!strings.HasPrefix(key, hpaIdempotencyPrefix) &&
+			!strings.HasPrefix(key, daemonSetIdempotencyPrefix) &&
+			!strings.HasPrefix(key, jobIdempotencyPrefix) &&
+			!strings.HasPrefix(key, cronJobIdempotencyPrefix) &&
+			!strings.HasPrefix(key, cronJobSlotIdempotencyPrefix) &&
+			!strings.HasPrefix(key, statefulSetIdempotencyPrefix) &&
 			!strings.HasPrefix(key, namespaceIdempotencyPrefix)
 	}
 	ctrPrefix := namespaceIdempotencyPrefix + norm + ":"
 	depPrefix := ctrPrefix + deploymentIdempotencyPrefix
-	svcPrefix := ctrPrefix + serviceIdempotencyPrefix
 	if isDeployment {
 		return strings.HasPrefix(key, depPrefix)
 	}
 	return strings.HasPrefix(key, ctrPrefix) &&
 		!strings.HasPrefix(key, depPrefix) &&
-		!strings.HasPrefix(key, svcPrefix) &&
+		!strings.HasPrefix(key, ctrPrefix+serviceIdempotencyPrefix) &&
+		!strings.HasPrefix(key, ctrPrefix+hpaIdempotencyPrefix) &&
+		!strings.HasPrefix(key, ctrPrefix+daemonSetIdempotencyPrefix) &&
+		!strings.HasPrefix(key, ctrPrefix+jobIdempotencyPrefix) &&
+		!strings.HasPrefix(key, ctrPrefix+cronJobIdempotencyPrefix) &&
+		!strings.HasPrefix(key, ctrPrefix+cronJobSlotIdempotencyPrefix) &&
+		!strings.HasPrefix(key, ctrPrefix+statefulSetIdempotencyPrefix) &&
 		!strings.HasPrefix(key, namespaceMetaIdempotencyPrefix)
+}
+
+// workloadIdempotencyKey 生成指定命名空间与工作负载前缀下的隔离幂等键。
+func workloadIdempotencyKey(ns, prefix, key string) string {
+	if key == "" {
+		return ""
+	}
+	norm := domain.NormalizeNamespace(ns)
+	if norm == domain.DefaultNamespace {
+		return prefix + key
+	}
+	return namespaceIdempotencyPrefix + norm + ":" + prefix + key
+}
+
+// workloadIdempotencyKeyInScope 精确匹配指定命名空间与工作负载前缀的幂等键分桶，供终结删除墓碑化使用。
+func workloadIdempotencyKeyInScope(key, ns, prefix string) bool {
+	norm := domain.NormalizeNamespace(ns)
+	if norm == domain.DefaultNamespace {
+		return strings.HasPrefix(key, prefix)
+	}
+	return strings.HasPrefix(key, namespaceIdempotencyPrefix+norm+":"+prefix)
+}
+
+func sortedMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func int32PtrEqual(a, b *int32) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func cloneInt32Ptr(p *int32) *int32 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func timePtrEqual(a, b *time.Time) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Equal(*b)
+}
+
+func volumeClaimTemplatesEqual(a, b []domain.VolumeClaimTemplate) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// validateContainerOwnerRef 校验容器声明的工作负载归属外键是否合法、位于同一命名空间且未进入删除态。
+func (e *StateEngine) validateContainerOwnerRef(rec domain.ContainerRecord) error {
+	// 无论是否设置 OwnerKind，负 Ordinal 均非法，必须在提前返回前拦截。
+	if rec.Ordinal != nil && *rec.Ordinal < 0 {
+		return fmt.Errorf("container %s ordinal must be >= 0, got %d", rec.ID, *rec.Ordinal)
+	}
+	if rec.OwnerKind == "" {
+		if rec.OwnerID != "" {
+			return fmt.Errorf("container %s sets owner_id %q without owner_kind", rec.ID, rec.OwnerID)
+		}
+		return nil
+	}
+	if !domain.IsValidOwnerKind(rec.OwnerKind) {
+		return fmt.Errorf("container %s has unknown owner_kind %q", rec.ID, rec.OwnerKind)
+	}
+	if strings.TrimSpace(rec.OwnerID) == "" {
+		return fmt.Errorf("container %s sets owner_kind %q without owner_id", rec.ID, rec.OwnerKind)
+	}
+	ns := domain.NormalizeNamespace(rec.Namespace)
+	switch rec.OwnerKind {
+	case domain.OwnerKindDaemonSet:
+		ds, ok := e.daemonSets[rec.OwnerID]
+		if !ok {
+			return fmt.Errorf("%w: daemonset %s", ErrNotFound, rec.OwnerID)
+		}
+		if domain.NormalizeNamespace(ds.Namespace) != ns {
+			return fmt.Errorf("daemonset %s belongs to namespace %q, not %q", rec.OwnerID, domain.NormalizeNamespace(ds.Namespace), ns)
+		}
+		if ds.Deleting {
+			return fmt.Errorf("%w: daemonset %s", ErrWorkloadDeleting, rec.OwnerID)
+		}
+	case domain.OwnerKindJob:
+		j, ok := e.jobs[rec.OwnerID]
+		if !ok {
+			return fmt.Errorf("%w: job %s", ErrNotFound, rec.OwnerID)
+		}
+		if domain.NormalizeNamespace(j.Namespace) != ns {
+			return fmt.Errorf("job %s belongs to namespace %q, not %q", rec.OwnerID, domain.NormalizeNamespace(j.Namespace), ns)
+		}
+		if j.Deleting {
+			return fmt.Errorf("%w: job %s", ErrWorkloadDeleting, rec.OwnerID)
+		}
+	case domain.OwnerKindStatefulSet:
+		sts, ok := e.statefulSets[rec.OwnerID]
+		if !ok {
+			return fmt.Errorf("%w: statefulset %s", ErrNotFound, rec.OwnerID)
+		}
+		if domain.NormalizeNamespace(sts.Namespace) != ns {
+			return fmt.Errorf("statefulset %s belongs to namespace %q, not %q", rec.OwnerID, domain.NormalizeNamespace(sts.Namespace), ns)
+		}
+		if sts.Deleting {
+			return fmt.Errorf("%w: statefulset %s", ErrWorkloadDeleting, rec.OwnerID)
+		}
+	}
+	return nil
+}
+
+func (e *StateEngine) putHPALocked(rec domain.HPARecord) {
+	next := domain.CloneHPARecord(rec)
+	next.Namespace = domain.NormalizeNamespace(next.Namespace)
+	if prev, exists := e.hpas[next.ID]; exists {
+		pk := deploymentNameKey(prev.Namespace, prev.Name)
+		nk := deploymentNameKey(next.Namespace, next.Name)
+		if pk != nk && e.hpaNames[pk] == prev.ID {
+			delete(e.hpaNames, pk)
+		}
+	}
+	e.hpas[next.ID] = next
+	if next.Name != "" {
+		e.hpaNames[deploymentNameKey(next.Namespace, next.Name)] = next.ID
+	}
+}
+
+func (e *StateEngine) deleteHPALocked(id string) {
+	if prev, exists := e.hpas[id]; exists {
+		pk := deploymentNameKey(prev.Namespace, prev.Name)
+		if e.hpaNames[pk] == prev.ID {
+			delete(e.hpaNames, pk)
+		}
+		delete(e.hpas, id)
+	}
+}
+
+func (e *StateEngine) putDaemonSetLocked(rec domain.DaemonSetRecord) {
+	next := domain.CloneDaemonSetRecord(rec)
+	next.Namespace = domain.NormalizeNamespace(next.Namespace)
+	if prev, exists := e.daemonSets[next.ID]; exists {
+		pk := deploymentNameKey(prev.Namespace, prev.Name)
+		nk := deploymentNameKey(next.Namespace, next.Name)
+		if pk != nk && e.daemonSetNames[pk] == prev.ID {
+			delete(e.daemonSetNames, pk)
+		}
+	}
+	e.daemonSets[next.ID] = next
+	if next.Name != "" {
+		e.daemonSetNames[deploymentNameKey(next.Namespace, next.Name)] = next.ID
+	}
+}
+
+func (e *StateEngine) deleteDaemonSetLocked(id string) {
+	if prev, exists := e.daemonSets[id]; exists {
+		pk := deploymentNameKey(prev.Namespace, prev.Name)
+		if e.daemonSetNames[pk] == prev.ID {
+			delete(e.daemonSetNames, pk)
+		}
+		delete(e.daemonSets, id)
+	}
+}
+
+func (e *StateEngine) putJobLocked(rec domain.JobRecord) {
+	next := domain.CloneJobRecord(rec)
+	next.Namespace = domain.NormalizeNamespace(next.Namespace)
+	if prev, exists := e.jobs[next.ID]; exists {
+		pk := deploymentNameKey(prev.Namespace, prev.Name)
+		nk := deploymentNameKey(next.Namespace, next.Name)
+		if pk != nk && e.jobNames[pk] == prev.ID {
+			delete(e.jobNames, pk)
+		}
+	}
+	e.jobs[next.ID] = next
+	if next.Name != "" {
+		e.jobNames[deploymentNameKey(next.Namespace, next.Name)] = next.ID
+	}
+}
+
+func (e *StateEngine) deleteJobLocked(id string) {
+	if prev, exists := e.jobs[id]; exists {
+		pk := deploymentNameKey(prev.Namespace, prev.Name)
+		if e.jobNames[pk] == prev.ID {
+			delete(e.jobNames, pk)
+		}
+		delete(e.jobs, id)
+	}
+}
+
+func (e *StateEngine) putCronJobLocked(rec domain.CronJobRecord) {
+	next := domain.CloneCronJobRecord(rec)
+	next.Namespace = domain.NormalizeNamespace(next.Namespace)
+	if prev, exists := e.cronJobs[next.ID]; exists {
+		pk := deploymentNameKey(prev.Namespace, prev.Name)
+		nk := deploymentNameKey(next.Namespace, next.Name)
+		if pk != nk && e.cronJobNames[pk] == prev.ID {
+			delete(e.cronJobNames, pk)
+		}
+	}
+	e.cronJobs[next.ID] = next
+	if next.Name != "" {
+		e.cronJobNames[deploymentNameKey(next.Namespace, next.Name)] = next.ID
+	}
+}
+
+func (e *StateEngine) deleteCronJobLocked(id string) {
+	if prev, exists := e.cronJobs[id]; exists {
+		pk := deploymentNameKey(prev.Namespace, prev.Name)
+		if e.cronJobNames[pk] == prev.ID {
+			delete(e.cronJobNames, pk)
+		}
+		delete(e.cronJobs, id)
+	}
+}
+
+func (e *StateEngine) putStatefulSetLocked(rec domain.StatefulSetRecord) {
+	next := domain.CloneStatefulSetRecord(rec)
+	next.Namespace = domain.NormalizeNamespace(next.Namespace)
+	if prev, exists := e.statefulSets[next.ID]; exists {
+		pk := deploymentNameKey(prev.Namespace, prev.Name)
+		nk := deploymentNameKey(next.Namespace, next.Name)
+		if pk != nk && e.statefulSetNames[pk] == prev.ID {
+			delete(e.statefulSetNames, pk)
+		}
+	}
+	e.statefulSets[next.ID] = next
+	if next.Name != "" {
+		e.statefulSetNames[deploymentNameKey(next.Namespace, next.Name)] = next.ID
+	}
+}
+
+func (e *StateEngine) deleteStatefulSetLocked(id string) {
+	if prev, exists := e.statefulSets[id]; exists {
+		pk := deploymentNameKey(prev.Namespace, prev.Name)
+		if e.statefulSetNames[pk] == prev.ID {
+			delete(e.statefulSetNames, pk)
+		}
+		delete(e.statefulSets, id)
+	}
+}
+
+// collectWorkloadTombstones 收集指定命名空间及资源前缀下归属 targetID 的未墓碑幂等键，并按 Key 排序保证多副本 WAL 字节一致。
+func (e *StateEngine) collectWorkloadTombstones(ns, prefix, targetID string) []domain.IdempotencyRecord {
+	var tombstones []domain.IdempotencyRecord
+	for _, idem := range e.idempotency {
+		if workloadIdempotencyKeyInScope(idem.Key, ns, prefix) && idem.ContainerID == targetID && !idem.Deleted {
+			idem.Deleted = true
+			tombstones = append(tombstones, idem)
+		}
+	}
+	sort.Slice(tombstones, func(i, j int) bool {
+		return tombstones[i].Key < tombstones[j].Key
+	})
+	return tombstones
+}
+
+func (e *StateEngine) checkActiveNamespace(rawNS string) (string, error) {
+	targetNS := domain.NormalizeNamespace(rawNS)
+	if err := domain.ValidateNamespaceName(targetNS); err != nil {
+		return "", err
+	}
+	nsRec, ok := e.namespaces[targetNS]
+	if !ok {
+		return "", fmt.Errorf("%w: namespace %s", ErrNotFound, targetNS)
+	}
+	if nsRec.Deleting {
+		return "", fmt.Errorf("namespace %s is deleting", targetNS)
+	}
+	return targetNS, nil
+}
+
+func (e *StateEngine) prepareCreateHPA(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if err := validateIdempotencyKey(cmd.IdempotencyKey); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if cmd.HPA == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("create hpa command requires hpa")
+	}
+	targetNS, err := e.checkActiveNamespace(cmd.HPA.Namespace)
+	if err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	scopedKey := workloadIdempotencyKey(targetNS, hpaIdempotencyPrefix, cmd.IdempotencyKey)
+	if cmd.IdempotencyKey != "" {
+		if idem, ok := e.idempotency[scopedKey]; ok {
+			if idem.Deleted {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			existing, exists := e.hpas[idem.ContainerID]
+			if exists && domain.NormalizeNamespace(existing.Namespace) != targetNS {
+				return ApplyResult{}, walRecord{}, false, fmt.Errorf("idempotency key %q resolves to hpa %s in wrong namespace", cmd.IdempotencyKey, existing.ID)
+			}
+			if idem.SpecHash != cmd.SpecHash {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
+			}
+			if !exists {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			return ApplyResult{HPA: domain.CloneHPARecord(existing), Replayed: true}, walRecord{}, true, nil
+		}
+	}
+	if err := domain.ValidateHPARecord(*cmd.HPA); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	next := domain.NormalizeHPARecord(*cmd.HPA)
+	next.Namespace = targetNS
+	if next.ID == "" {
+		return ApplyResult{}, walRecord{}, false, errors.New("hpa id must not be empty")
+	}
+	if _, exists := e.hpas[next.ID]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("hpa %s already exists", next.ID)
+	}
+	if _, exists := e.hpaNames[deploymentNameKey(next.Namespace, next.Name)]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: hpa %s/%s already exists", ErrDuplicateName, next.Namespace, next.Name)
+	}
+	now := cmd.Now.UTC()
+	if next.Version == 0 {
+		next.Version = 1
+	}
+	if next.CreatedAt.IsZero() {
+		next.CreatedAt = now
+	}
+	if next.UpdatedAt.IsZero() {
+		next.UpdatedAt = next.CreatedAt
+	}
+	cp := domain.CloneHPARecord(next)
+	walRec := walRecord{Seq: seq, Type: walOpCreateHPA, HPA: &cp}
+	if scopedKey != "" {
+		walRec.Idempotencies = []domain.IdempotencyRecord{{Key: scopedKey, SpecHash: cmd.SpecHash, ContainerID: next.ID, CreatedAt: now}}
+	}
+	return ApplyResult{HPA: domain.CloneHPARecord(next)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareUpdateHPA(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldH, ok := e.hpas[cmd.HPAID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldH.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	if cmd.HPA == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("update hpa command requires hpa")
+	}
+	if cmd.HPA.ID != oldH.ID || domain.NormalizeNamespace(cmd.HPA.Namespace) != domain.NormalizeNamespace(oldH.Namespace) || cmd.HPA.Name != oldH.Name {
+		return ApplyResult{}, walRecord{}, false, errors.New("hpa id, namespace and name are immutable")
+	}
+	if err := domain.ValidateHPARecord(*cmd.HPA); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	next := domain.NormalizeHPARecord(*cmd.HPA)
+	next.Namespace = domain.NormalizeNamespace(oldH.Namespace)
+	next.Version = oldH.Version + 1
+	if next.UpdatedAt.IsZero() || next.UpdatedAt.Equal(oldH.UpdatedAt) {
+		next.UpdatedAt = cmd.Now.UTC()
+	}
+	cp := domain.CloneHPARecord(next)
+	return ApplyResult{HPA: domain.CloneHPARecord(next)}, walRecord{Seq: seq, Type: walOpUpdateHPA, HPA: &cp}, false, nil
+}
+
+func (e *StateEngine) prepareFinalizeDeleteHPA(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldH, ok := e.hpas[cmd.HPAID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldH.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	walRec := walRecord{
+		Seq:           seq,
+		Type:          walOpDeleteHPA,
+		DeleteHPAID:   cmd.HPAID,
+		Idempotencies: e.collectWorkloadTombstones(oldH.Namespace, hpaIdempotencyPrefix, cmd.HPAID),
+	}
+	return ApplyResult{HPA: domain.CloneHPARecord(oldH)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareCreateDaemonSet(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if err := validateIdempotencyKey(cmd.IdempotencyKey); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if cmd.DaemonSet == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("create daemonset command requires daemon_set")
+	}
+	targetNS, err := e.checkActiveNamespace(cmd.DaemonSet.Namespace)
+	if err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	scopedKey := workloadIdempotencyKey(targetNS, daemonSetIdempotencyPrefix, cmd.IdempotencyKey)
+	if cmd.IdempotencyKey != "" {
+		if idem, ok := e.idempotency[scopedKey]; ok {
+			if idem.Deleted {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			existing, exists := e.daemonSets[idem.ContainerID]
+			if exists && domain.NormalizeNamespace(existing.Namespace) != targetNS {
+				return ApplyResult{}, walRecord{}, false, fmt.Errorf("idempotency key %q resolves to daemonset %s in wrong namespace", cmd.IdempotencyKey, existing.ID)
+			}
+			if idem.SpecHash != cmd.SpecHash {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
+			}
+			if !exists {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			return ApplyResult{DaemonSet: domain.CloneDaemonSetRecord(existing), Replayed: true}, walRecord{}, true, nil
+		}
+	}
+	if err := domain.ValidateDaemonSetRecord(*cmd.DaemonSet); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	next := domain.NormalizeDaemonSetRecord(*cmd.DaemonSet)
+	next.Namespace = targetNS
+	if next.ID == "" {
+		return ApplyResult{}, walRecord{}, false, errors.New("daemonset id must not be empty")
+	}
+	if _, exists := e.daemonSets[next.ID]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("daemonset %s already exists", next.ID)
+	}
+	if _, exists := e.daemonSetNames[deploymentNameKey(next.Namespace, next.Name)]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: daemonset %s/%s already exists", ErrDuplicateName, next.Namespace, next.Name)
+	}
+	now := cmd.Now.UTC()
+	if next.Revision == 0 {
+		next.Revision = 1
+	}
+	if next.Version == 0 {
+		next.Version = 1
+	}
+	if next.CreatedAt.IsZero() {
+		next.CreatedAt = now
+	}
+	if next.UpdatedAt.IsZero() {
+		next.UpdatedAt = next.CreatedAt
+	}
+	cp := domain.CloneDaemonSetRecord(next)
+	walRec := walRecord{Seq: seq, Type: walOpCreateDaemonSet, DaemonSet: &cp}
+	if scopedKey != "" {
+		walRec.Idempotencies = []domain.IdempotencyRecord{{Key: scopedKey, SpecHash: cmd.SpecHash, ContainerID: next.ID, CreatedAt: now}}
+	}
+	return ApplyResult{DaemonSet: domain.CloneDaemonSetRecord(next)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareUpdateDaemonSet(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldDS, ok := e.daemonSets[cmd.DaemonSetID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldDS.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	if cmd.DaemonSet == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("update daemonset command requires daemon_set")
+	}
+	if cmd.DaemonSet.ID != oldDS.ID || domain.NormalizeNamespace(cmd.DaemonSet.Namespace) != domain.NormalizeNamespace(oldDS.Namespace) || cmd.DaemonSet.Name != oldDS.Name {
+		return ApplyResult{}, walRecord{}, false, errors.New("daemonset id, namespace and name are immutable")
+	}
+	if err := domain.ValidateDaemonSetRecord(*cmd.DaemonSet); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	next := domain.NormalizeDaemonSetRecord(*cmd.DaemonSet)
+	next.Namespace = domain.NormalizeNamespace(oldDS.Namespace)
+	next.Version = oldDS.Version + 1
+	if next.UpdatedAt.IsZero() || next.UpdatedAt.Equal(oldDS.UpdatedAt) {
+		next.UpdatedAt = cmd.Now.UTC()
+	}
+	cp := domain.CloneDaemonSetRecord(next)
+	return ApplyResult{DaemonSet: domain.CloneDaemonSetRecord(next)}, walRecord{Seq: seq, Type: walOpUpdateDaemonSet, DaemonSet: &cp}, false, nil
+}
+
+func (e *StateEngine) prepareFinalizeDeleteDaemonSet(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldDS, ok := e.daemonSets[cmd.DaemonSetID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldDS.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	if remaining := e.ownedContainerIDs(domain.OwnerKindDaemonSet, cmd.DaemonSetID); len(remaining) > 0 {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: daemonset=%s containers=%v", ErrWorkloadHasContainers, cmd.DaemonSetID, remaining)
+	}
+	walRec := walRecord{
+		Seq:               seq,
+		Type:              walOpDeleteDaemonSet,
+		DeleteDaemonSetID: cmd.DaemonSetID,
+		Idempotencies:     e.collectWorkloadTombstones(oldDS.Namespace, daemonSetIdempotencyPrefix, cmd.DaemonSetID),
+	}
+	return ApplyResult{DaemonSet: domain.CloneDaemonSetRecord(oldDS)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareCreateJob(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if err := validateIdempotencyKey(cmd.IdempotencyKey); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if cmd.Job == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("create job command requires job")
+	}
+	targetNS, err := e.checkActiveNamespace(cmd.Job.Namespace)
+	if err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	scopedKey := workloadIdempotencyKey(targetNS, jobIdempotencyPrefix, cmd.IdempotencyKey)
+	if cmd.IdempotencyKey != "" {
+		if idem, ok := e.idempotency[scopedKey]; ok {
+			if idem.Deleted {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			existing, exists := e.jobs[idem.ContainerID]
+			if exists && domain.NormalizeNamespace(existing.Namespace) != targetNS {
+				return ApplyResult{}, walRecord{}, false, fmt.Errorf("idempotency key %q resolves to job %s in wrong namespace", cmd.IdempotencyKey, existing.ID)
+			}
+			if idem.SpecHash != cmd.SpecHash {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
+			}
+			if !exists {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			return ApplyResult{Job: domain.CloneJobRecord(existing), Replayed: true}, walRecord{}, true, nil
+		}
+	}
+	if err := domain.ValidateJobRecord(*cmd.Job); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	next := domain.NormalizeJobRecord(*cmd.Job)
+	next.Namespace = targetNS
+	if next.ID == "" {
+		return ApplyResult{}, walRecord{}, false, errors.New("job id must not be empty")
+	}
+	if _, exists := e.jobs[next.ID]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("job %s already exists", next.ID)
+	}
+	if _, exists := e.jobNames[deploymentNameKey(next.Namespace, next.Name)]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: job %s/%s already exists", ErrDuplicateName, next.Namespace, next.Name)
+	}
+	// 若关联 CronJob，校验其存在、同命名空间且未进入删除态。
+	if next.CronJobID != "" {
+		cj, exists := e.cronJobs[next.CronJobID]
+		if !exists {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: cronjob %s", ErrNotFound, next.CronJobID)
+		}
+		if domain.NormalizeNamespace(cj.Namespace) != targetNS {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("cronjob %s belongs to namespace %q, not %q", next.CronJobID, domain.NormalizeNamespace(cj.Namespace), targetNS)
+		}
+		if cj.Deleting {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: cronjob %s", ErrWorkloadDeleting, next.CronJobID)
+		}
+	}
+	now := cmd.Now.UTC()
+	if next.Version == 0 {
+		next.Version = 1
+	}
+	if next.CreatedAt.IsZero() {
+		next.CreatedAt = now
+	}
+	if next.UpdatedAt.IsZero() {
+		next.UpdatedAt = next.CreatedAt
+	}
+	cp := domain.CloneJobRecord(next)
+	walRec := walRecord{Seq: seq, Type: walOpCreateJob, Job: &cp}
+	if scopedKey != "" {
+		walRec.Idempotencies = []domain.IdempotencyRecord{{Key: scopedKey, SpecHash: cmd.SpecHash, ContainerID: next.ID, CreatedAt: now}}
+	}
+	return ApplyResult{Job: domain.CloneJobRecord(next)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareUpdateJob(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldJ, ok := e.jobs[cmd.JobID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldJ.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	if cmd.Job == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("update job command requires job")
+	}
+	if cmd.Job.ID != oldJ.ID || domain.NormalizeNamespace(cmd.Job.Namespace) != domain.NormalizeNamespace(oldJ.Namespace) || cmd.Job.Name != oldJ.Name {
+		return ApplyResult{}, walRecord{}, false, errors.New("job id, namespace and name are immutable")
+	}
+	if cmd.Job.CronJobID != oldJ.CronJobID || !timePtrEqual(cmd.Job.ScheduledAt, oldJ.ScheduledAt) {
+		return ApplyResult{}, walRecord{}, false, errors.New("job cron_job_id and scheduled_at are immutable")
+	}
+	if err := domain.ValidateJobRecord(*cmd.Job); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	next := domain.NormalizeJobRecord(*cmd.Job)
+	// 批处理 Job 创建后执行参数不可原地篡改，仅允许更新统计计数、完成状态与 Deleting 标记。
+	oldTmplRaw, err := json.Marshal(oldJ.Template.Normalized())
+	if err != nil {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("marshal old job template: %w", err)
+	}
+	nextTmplRaw, err := json.Marshal(next.Template)
+	if err != nil {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("marshal next job template: %w", err)
+	}
+	if next.Completions != oldJ.Completions || next.Parallelism != oldJ.Parallelism ||
+		next.BackoffLimit != oldJ.BackoffLimit || string(nextTmplRaw) != string(oldTmplRaw) {
+		return ApplyResult{}, walRecord{}, false, errors.New("job completions, parallelism, backoff_limit and template are immutable")
+	}
+	next.Namespace = domain.NormalizeNamespace(oldJ.Namespace)
+	next.Version = oldJ.Version + 1
+	if next.UpdatedAt.IsZero() || next.UpdatedAt.Equal(oldJ.UpdatedAt) {
+		next.UpdatedAt = cmd.Now.UTC()
+	}
+	cp := domain.CloneJobRecord(next)
+	return ApplyResult{Job: domain.CloneJobRecord(next)}, walRecord{Seq: seq, Type: walOpUpdateJob, Job: &cp}, false, nil
+}
+
+func (e *StateEngine) prepareFinalizeDeleteJob(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldJ, ok := e.jobs[cmd.JobID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldJ.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	if remaining := e.ownedContainerIDs(domain.OwnerKindJob, cmd.JobID); len(remaining) > 0 {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: job=%s containers=%v", ErrWorkloadHasContainers, cmd.JobID, remaining)
+	}
+	// 同步墓碑化用户 CreateJob("job:") 与 CronJob 槽位派生("cjslot:") 两类归属同一 JobID 的幂等键。
+	tombstones := e.collectWorkloadTombstones(oldJ.Namespace, jobIdempotencyPrefix, cmd.JobID)
+	tombstones = append(tombstones, e.collectWorkloadTombstones(oldJ.Namespace, cronJobSlotIdempotencyPrefix, cmd.JobID)...)
+	sort.Slice(tombstones, func(i, j int) bool {
+		return tombstones[i].Key < tombstones[j].Key
+	})
+	walRec := walRecord{
+		Seq:           seq,
+		Type:          walOpDeleteJob,
+		DeleteJobID:   cmd.JobID,
+		Idempotencies: tombstones,
+	}
+	return ApplyResult{Job: domain.CloneJobRecord(oldJ)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareCreateCronJob(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if err := validateIdempotencyKey(cmd.IdempotencyKey); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if cmd.CronJob == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("create cronjob command requires cron_job")
+	}
+	targetNS, err := e.checkActiveNamespace(cmd.CronJob.Namespace)
+	if err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	scopedKey := workloadIdempotencyKey(targetNS, cronJobIdempotencyPrefix, cmd.IdempotencyKey)
+	if cmd.IdempotencyKey != "" {
+		if idem, ok := e.idempotency[scopedKey]; ok {
+			if idem.Deleted {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			existing, exists := e.cronJobs[idem.ContainerID]
+			if exists && domain.NormalizeNamespace(existing.Namespace) != targetNS {
+				return ApplyResult{}, walRecord{}, false, fmt.Errorf("idempotency key %q resolves to cronjob %s in wrong namespace", cmd.IdempotencyKey, existing.ID)
+			}
+			if idem.SpecHash != cmd.SpecHash {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
+			}
+			if !exists {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			return ApplyResult{CronJob: domain.CloneCronJobRecord(existing), Replayed: true}, walRecord{}, true, nil
+		}
+	}
+	if err := domain.ValidateCronJobRecord(*cmd.CronJob); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	next := domain.NormalizeCronJobRecord(*cmd.CronJob)
+	next.Namespace = targetNS
+	if next.ID == "" {
+		return ApplyResult{}, walRecord{}, false, errors.New("cronjob id must not be empty")
+	}
+	if _, exists := e.cronJobs[next.ID]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("cronjob %s already exists", next.ID)
+	}
+	if _, exists := e.cronJobNames[deploymentNameKey(next.Namespace, next.Name)]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: cronjob %s/%s already exists", ErrDuplicateName, next.Namespace, next.Name)
+	}
+	now := cmd.Now.UTC()
+	if next.Version == 0 {
+		next.Version = 1
+	}
+	if next.CreatedAt.IsZero() {
+		next.CreatedAt = now
+	}
+	if next.UpdatedAt.IsZero() {
+		next.UpdatedAt = next.CreatedAt
+	}
+	cp := domain.CloneCronJobRecord(next)
+	walRec := walRecord{Seq: seq, Type: walOpCreateCronJob, CronJob: &cp}
+	if scopedKey != "" {
+		walRec.Idempotencies = []domain.IdempotencyRecord{{Key: scopedKey, SpecHash: cmd.SpecHash, ContainerID: next.ID, CreatedAt: now}}
+	}
+	return ApplyResult{CronJob: domain.CloneCronJobRecord(next)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareUpdateCronJob(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldCJ, ok := e.cronJobs[cmd.CronJobID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldCJ.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	if cmd.CronJob == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("update cronjob command requires cron_job")
+	}
+	if cmd.CronJob.ID != oldCJ.ID || domain.NormalizeNamespace(cmd.CronJob.Namespace) != domain.NormalizeNamespace(oldCJ.Namespace) || cmd.CronJob.Name != oldCJ.Name {
+		return ApplyResult{}, walRecord{}, false, errors.New("cronjob id, namespace and name are immutable")
+	}
+	if err := domain.ValidateCronJobRecord(*cmd.CronJob); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	next := domain.NormalizeCronJobRecord(*cmd.CronJob)
+	next.Namespace = domain.NormalizeNamespace(oldCJ.Namespace)
+	next.Version = oldCJ.Version + 1
+	if next.UpdatedAt.IsZero() || next.UpdatedAt.Equal(oldCJ.UpdatedAt) {
+		next.UpdatedAt = cmd.Now.UTC()
+	}
+	cp := domain.CloneCronJobRecord(next)
+	return ApplyResult{CronJob: domain.CloneCronJobRecord(next)}, walRecord{Seq: seq, Type: walOpUpdateCronJob, CronJob: &cp}, false, nil
+}
+
+func (e *StateEngine) prepareFinalizeDeleteCronJob(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldCJ, ok := e.cronJobs[cmd.CronJobID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldCJ.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	var childJobs []string
+	for id, j := range e.jobs {
+		if j.CronJobID == cmd.CronJobID {
+			childJobs = append(childJobs, id)
+		}
+	}
+	if len(childJobs) > 0 {
+		sort.Strings(childJobs)
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: cronjob=%s jobs=%v", ErrCronJobHasJobs, cmd.CronJobID, childJobs)
+	}
+	walRec := walRecord{
+		Seq:             seq,
+		Type:            walOpDeleteCronJob,
+		DeleteCronJobID: cmd.CronJobID,
+		Idempotencies:   e.collectWorkloadTombstones(oldCJ.Namespace, cronJobIdempotencyPrefix, cmd.CronJobID),
+	}
+	return ApplyResult{CronJob: domain.CloneCronJobRecord(oldCJ)}, walRec, false, nil
+}
+
+// prepareScheduleCronJobRun 在单条 WAL/Raft 帧内原子完成 CronJob 调度槽位推进、并发策略执行与子 Job 派生：
+//   - 若槽位幂等键已墓碑化（历史 Job 已回收），仍推进 LastScheduleTime 并返回 Replayed=true，避免调度器永久卡死；
+//   - 若 ConcurrencyForbid 且存在未完成非删除子 Job，返回 noOp=true 不推进槽位；
+//   - 若 ConcurrencyReplace 且存在活跃子 Job，在同一帧内通过 walRec.Jobs 标记旧 Job 为 Replaced/Completed/Deleting。
+func (e *StateEngine) prepareScheduleCronJobRun(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldCJ, ok := e.cronJobs[cmd.CronJobID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldCJ.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	if oldCJ.Deleting {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: cronjob %s", ErrWorkloadDeleting, cmd.CronJobID)
+	}
+	if oldCJ.Suspend {
+		return ApplyResult{CronJob: domain.CloneCronJobRecord(oldCJ)}, walRecord{}, true, nil
+	}
+	targetNS, err := e.checkActiveNamespace(oldCJ.Namespace)
+	if err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if cmd.ScheduledAt.IsZero() {
+		return ApplyResult{}, walRecord{}, false, errors.New("schedule cronjob run requires scheduled_at")
+	}
+	scheduledAt := cmd.ScheduledAt.UTC().Truncate(time.Minute)
+	if oldCJ.LastScheduleTime != nil && !scheduledAt.After(oldCJ.LastScheduleTime.UTC().Truncate(time.Minute)) {
+		return ApplyResult{CronJob: domain.CloneCronJobRecord(oldCJ)}, walRecord{}, true, nil
+	}
+
+	now := cmd.Now.UTC()
+	// 使用独立保留前缀 "cjslot:" 与用户 CreateJob("job:") 分桶隔离，彻底杜绝撞键跳过调度。
+	slotKey := workloadIdempotencyKey(targetNS, cronJobSlotIdempotencyPrefix, fmt.Sprintf("%s:%d", oldCJ.ID, scheduledAt.Unix()))
+	if idem, exists := e.idempotency[slotKey]; exists {
+		var matchedJob *domain.JobRecord
+		if !idem.Deleted {
+			if existingJob, jobExists := e.jobs[idem.ContainerID]; jobExists {
+				// 纵深防御：非墓碑槽位记录必须确属当前 CronJob，防止异常索引错位静默吞掉调度槽位。
+				if existingJob.CronJobID != oldCJ.ID {
+					return ApplyResult{}, walRecord{}, false, fmt.Errorf("cronjob slot key %q resolves to job %s owned by %q, not %q",
+						slotKey, existingJob.ID, existingJob.CronJobID, oldCJ.ID)
+				}
+				cp := domain.CloneJobRecord(existingJob)
+				matchedJob = &cp
+			}
+		}
+		nextCJ := domain.CloneCronJobRecord(oldCJ)
+		nextCJ.LastScheduleTime = &scheduledAt
+		nextCJ.Version = oldCJ.Version + 1
+		nextCJ.UpdatedAt = now
+		res := ApplyResult{CronJob: domain.CloneCronJobRecord(nextCJ), Replayed: true}
+		if matchedJob != nil {
+			res.Job = *matchedJob
+		}
+		cpCJ := domain.CloneCronJobRecord(nextCJ)
+		return res, walRecord{Seq: seq, Type: walOpScheduleCronJobRun, CronJob: &cpCJ}, false, nil
+	}
+
+	var activeIDs []string
+	for id, j := range e.jobs {
+		if j.CronJobID == oldCJ.ID && !j.Completed && !j.Deleting {
+			activeIDs = append(activeIDs, id)
+		}
+	}
+	sort.Strings(activeIDs)
+
+	policy := oldCJ.ConcurrencyPolicy
+	if policy == "" {
+		policy = domain.ConcurrencyAllow
+	}
+	var superseded []domain.JobRecord
+	var nextActive []string
+	switch policy {
+	case domain.ConcurrencyForbid:
+		if len(activeIDs) > 0 {
+			return ApplyResult{CronJob: domain.CloneCronJobRecord(oldCJ)}, walRecord{}, true, nil
+		}
+	case domain.ConcurrencyReplace:
+		for _, aid := range activeIDs {
+			oldJ := domain.CloneJobRecord(e.jobs[aid])
+			oldJ.Deleting = true
+			oldJ.Completed = true
+			oldJ.CompletionReason = "Replaced"
+			oldJ.Version++
+			oldJ.UpdatedAt = now
+			superseded = append(superseded, oldJ)
+		}
+	default:
+		nextActive = append(nextActive, activeIDs...)
+	}
+
+	jobID := strings.TrimSpace(cmd.JobID)
+	if jobID == "" {
+		jobID = fmt.Sprintf("job-%s-%d", oldCJ.ID, scheduledAt.Unix())
+	}
+	if _, exists := e.jobs[jobID]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("job %s already exists", jobID)
+	}
+	jobName := strings.TrimSpace(cmd.JobName)
+	if jobName == "" {
+		jobName = domain.CronJobChildName(oldCJ.Name, scheduledAt.Unix())
+	}
+	if _, exists := e.jobNames[deploymentNameKey(targetNS, jobName)]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: job %s/%s already exists", ErrDuplicateName, targetNS, jobName)
+	}
+
+	tplSpec := domain.NormalizeJobSpec(oldCJ.JobTemplate)
+	newJob := domain.JobRecord{
+		ID:           jobID,
+		Namespace:    targetNS,
+		Name:         jobName,
+		CronJobID:    oldCJ.ID,
+		ScheduledAt:  &scheduledAt,
+		Completions:  tplSpec.Completions,
+		Parallelism:  tplSpec.Parallelism,
+		BackoffLimit: tplSpec.BackoffLimit,
+		Template:     tplSpec.Template,
+		SpecHash:     oldCJ.SpecHash,
+		Version:      1,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := domain.ValidateJobRecord(newJob); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	nextActive = append(nextActive, newJob.ID)
+
+	nextCJ := domain.CloneCronJobRecord(oldCJ)
+	nextCJ.LastScheduleTime = &scheduledAt
+	nextCJ.ActiveJobIDs = nextActive
+	nextCJ.Version = oldCJ.Version + 1
+	nextCJ.UpdatedAt = now
+
+	cpJob := domain.CloneJobRecord(newJob)
+	cpCJ := domain.CloneCronJobRecord(nextCJ)
+	var walJobs []domain.JobRecord
+	if len(superseded) > 0 {
+		walJobs = make([]domain.JobRecord, len(superseded))
+		for i, sj := range superseded {
+			walJobs[i] = domain.CloneJobRecord(sj)
+		}
+	}
+	walRec := walRecord{
+		Seq:     seq,
+		Type:    walOpScheduleCronJobRun,
+		Jobs:    walJobs,
+		Job:     &cpJob,
+		CronJob: &cpCJ,
+		Idempotencies: []domain.IdempotencyRecord{{
+			Key:         slotKey,
+			SpecHash:    newJob.SpecHash,
+			ContainerID: newJob.ID,
+			Deleted:     false,
+			CreatedAt:   now,
+		}},
+	}
+	res := ApplyResult{
+		Job:            domain.CloneJobRecord(newJob),
+		SupersededJobs: superseded,
+		CronJob:        domain.CloneCronJobRecord(nextCJ),
+	}
+	return res, walRec, false, nil
+}
+
+func (e *StateEngine) prepareCreateStatefulSet(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if err := validateIdempotencyKey(cmd.IdempotencyKey); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if cmd.StatefulSet == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("create statefulset command requires stateful_set")
+	}
+	targetNS, err := e.checkActiveNamespace(cmd.StatefulSet.Namespace)
+	if err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	scopedKey := workloadIdempotencyKey(targetNS, statefulSetIdempotencyPrefix, cmd.IdempotencyKey)
+	if cmd.IdempotencyKey != "" {
+		if idem, ok := e.idempotency[scopedKey]; ok {
+			if idem.Deleted {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			existing, exists := e.statefulSets[idem.ContainerID]
+			if exists && domain.NormalizeNamespace(existing.Namespace) != targetNS {
+				return ApplyResult{}, walRecord{}, false, fmt.Errorf("idempotency key %q resolves to statefulset %s in wrong namespace", cmd.IdempotencyKey, existing.ID)
+			}
+			if idem.SpecHash != cmd.SpecHash {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
+			}
+			if !exists {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			return ApplyResult{StatefulSet: domain.CloneStatefulSetRecord(existing), Replayed: true}, walRecord{}, true, nil
+		}
+	}
+	if err := domain.ValidateStatefulSetRecord(*cmd.StatefulSet); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	next := domain.NormalizeStatefulSetRecord(*cmd.StatefulSet)
+	next.Namespace = targetNS
+	if next.ID == "" {
+		return ApplyResult{}, walRecord{}, false, errors.New("statefulset id must not be empty")
+	}
+	if _, exists := e.statefulSets[next.ID]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("statefulset %s already exists", next.ID)
+	}
+	if _, exists := e.statefulSetNames[deploymentNameKey(next.Namespace, next.Name)]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: statefulset %s/%s already exists", ErrDuplicateName, next.Namespace, next.Name)
+	}
+	now := cmd.Now.UTC()
+	if next.Revision == 0 {
+		next.Revision = 1
+	}
+	if next.Version == 0 {
+		next.Version = 1
+	}
+	if next.CreatedAt.IsZero() {
+		next.CreatedAt = now
+	}
+	if next.UpdatedAt.IsZero() {
+		next.UpdatedAt = next.CreatedAt
+	}
+	cp := domain.CloneStatefulSetRecord(next)
+	walRec := walRecord{Seq: seq, Type: walOpCreateStatefulSet, StatefulSet: &cp}
+	if scopedKey != "" {
+		walRec.Idempotencies = []domain.IdempotencyRecord{{Key: scopedKey, SpecHash: cmd.SpecHash, ContainerID: next.ID, CreatedAt: now}}
+	}
+	return ApplyResult{StatefulSet: domain.CloneStatefulSetRecord(next)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareUpdateStatefulSet(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldSTS, ok := e.statefulSets[cmd.StatefulSetID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldSTS.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	if cmd.StatefulSet == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("update statefulset command requires stateful_set")
+	}
+	if cmd.StatefulSet.ID != oldSTS.ID || domain.NormalizeNamespace(cmd.StatefulSet.Namespace) != domain.NormalizeNamespace(oldSTS.Namespace) ||
+		cmd.StatefulSet.Name != oldSTS.Name || cmd.StatefulSet.ServiceName != oldSTS.ServiceName {
+		return ApplyResult{}, walRecord{}, false, errors.New("statefulset id, namespace, name and service_name are immutable")
+	}
+	if err := domain.ValidateStatefulSetRecord(*cmd.StatefulSet); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	next := domain.NormalizeStatefulSetRecord(*cmd.StatefulSet)
+	// VolumeClaimTemplates 决定各序号副本独占持久化卷拓扑与挂载点，创建后禁止原地修改。
+	if !volumeClaimTemplatesEqual(next.VolumeClaimTemplates, oldSTS.VolumeClaimTemplates) {
+		return ApplyResult{}, walRecord{}, false, errors.New("statefulset volume_claim_templates are immutable")
+	}
+	next.Namespace = domain.NormalizeNamespace(oldSTS.Namespace)
+	next.Version = oldSTS.Version + 1
+	if next.UpdatedAt.IsZero() || next.UpdatedAt.Equal(oldSTS.UpdatedAt) {
+		next.UpdatedAt = cmd.Now.UTC()
+	}
+	cp := domain.CloneStatefulSetRecord(next)
+	return ApplyResult{StatefulSet: domain.CloneStatefulSetRecord(next)}, walRecord{Seq: seq, Type: walOpUpdateStatefulSet, StatefulSet: &cp}, false, nil
+}
+
+func (e *StateEngine) prepareFinalizeDeleteStatefulSet(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldSTS, ok := e.statefulSets[cmd.StatefulSetID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldSTS.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	if remaining := e.ownedContainerIDs(domain.OwnerKindStatefulSet, cmd.StatefulSetID); len(remaining) > 0 {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: statefulset=%s containers=%v", ErrWorkloadHasContainers, cmd.StatefulSetID, remaining)
+	}
+	walRec := walRecord{
+		Seq:                 seq,
+		Type:                walOpDeleteStatefulSet,
+		DeleteStatefulSetID: cmd.StatefulSetID,
+		Idempotencies:       e.collectWorkloadTombstones(oldSTS.Namespace, statefulSetIdempotencyPrefix, cmd.StatefulSetID),
+	}
+	return ApplyResult{StatefulSet: domain.CloneStatefulSetRecord(oldSTS)}, walRec, false, nil
+}
+
+func (e *StateEngine) ownedContainerIDs(ownerKind, ownerID string) []string {
+	var out []string
+	for id, c := range e.containers {
+		if c.OwnerKind == ownerKind && c.OwnerID == ownerID {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// GetHPA 先按 ID 匹配，未命中回退至 default 命名空间名称索引。
+func (e *StateEngine) GetHPA(idOrName string) (domain.HPARecord, error) {
+	if rec, ok := e.hpas[idOrName]; ok {
+		return domain.CloneHPARecord(rec), nil
+	}
+	if id, ok := e.hpaNames[deploymentNameKey(domain.DefaultNamespace, idOrName)]; ok {
+		if rec, exists := e.hpas[id]; exists {
+			return domain.CloneHPARecord(rec), nil
+		}
+	}
+	return domain.HPARecord{}, ErrNotFound
+}
+
+// GetHPAInNamespace 在指定命名空间内按 ID 或名称查询 HPA。
+func (e *StateEngine) GetHPAInNamespace(namespace, idOrName string) (domain.HPARecord, error) {
+	ns := domain.NormalizeNamespace(namespace)
+	if rec, ok := e.hpas[idOrName]; ok && domain.NormalizeNamespace(rec.Namespace) == ns {
+		return domain.CloneHPARecord(rec), nil
+	}
+	if id, ok := e.hpaNames[deploymentNameKey(ns, idOrName)]; ok {
+		if rec, exists := e.hpas[id]; exists && domain.NormalizeNamespace(rec.Namespace) == ns {
+			return domain.CloneHPARecord(rec), nil
+		}
+	}
+	return domain.HPARecord{}, ErrNotFound
+}
+
+// ListHPAs 按过滤条件返回 HPA 深拷贝切片（按 ID 字典序排列）。
+func (e *StateEngine) ListHPAs(filter WorkloadFilter) []domain.HPARecord {
+	wantNS := ""
+	if filter.Namespace != "" {
+		wantNS = domain.NormalizeNamespace(filter.Namespace)
+	}
+	out := make([]domain.HPARecord, 0, len(e.hpas))
+	for _, rec := range e.hpas {
+		if wantNS != "" && domain.NormalizeNamespace(rec.Namespace) != wantNS {
+			continue
+		}
+		out = append(out, domain.CloneHPARecord(rec))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// GetDaemonSet 先按 ID 匹配，未命中回退至 default 命名空间名称索引。
+func (e *StateEngine) GetDaemonSet(idOrName string) (domain.DaemonSetRecord, error) {
+	if rec, ok := e.daemonSets[idOrName]; ok {
+		return domain.CloneDaemonSetRecord(rec), nil
+	}
+	if id, ok := e.daemonSetNames[deploymentNameKey(domain.DefaultNamespace, idOrName)]; ok {
+		if rec, exists := e.daemonSets[id]; exists {
+			return domain.CloneDaemonSetRecord(rec), nil
+		}
+	}
+	return domain.DaemonSetRecord{}, ErrNotFound
+}
+
+// GetDaemonSetInNamespace 在指定命名空间内按 ID 或名称查询 DaemonSet。
+func (e *StateEngine) GetDaemonSetInNamespace(namespace, idOrName string) (domain.DaemonSetRecord, error) {
+	ns := domain.NormalizeNamespace(namespace)
+	if rec, ok := e.daemonSets[idOrName]; ok && domain.NormalizeNamespace(rec.Namespace) == ns {
+		return domain.CloneDaemonSetRecord(rec), nil
+	}
+	if id, ok := e.daemonSetNames[deploymentNameKey(ns, idOrName)]; ok {
+		if rec, exists := e.daemonSets[id]; exists && domain.NormalizeNamespace(rec.Namespace) == ns {
+			return domain.CloneDaemonSetRecord(rec), nil
+		}
+	}
+	return domain.DaemonSetRecord{}, ErrNotFound
+}
+
+// ListDaemonSets 按过滤条件返回 DaemonSet 深拷贝切片（按 ID 字典序排列）。
+func (e *StateEngine) ListDaemonSets(filter WorkloadFilter) []domain.DaemonSetRecord {
+	wantNS := ""
+	if filter.Namespace != "" {
+		wantNS = domain.NormalizeNamespace(filter.Namespace)
+	}
+	out := make([]domain.DaemonSetRecord, 0, len(e.daemonSets))
+	for _, rec := range e.daemonSets {
+		if wantNS != "" && domain.NormalizeNamespace(rec.Namespace) != wantNS {
+			continue
+		}
+		out = append(out, domain.CloneDaemonSetRecord(rec))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// GetJob 先按 ID 匹配，未命中回退至 default 命名空间名称索引。
+func (e *StateEngine) GetJob(idOrName string) (domain.JobRecord, error) {
+	if rec, ok := e.jobs[idOrName]; ok {
+		return domain.CloneJobRecord(rec), nil
+	}
+	if id, ok := e.jobNames[deploymentNameKey(domain.DefaultNamespace, idOrName)]; ok {
+		if rec, exists := e.jobs[id]; exists {
+			return domain.CloneJobRecord(rec), nil
+		}
+	}
+	return domain.JobRecord{}, ErrNotFound
+}
+
+// GetJobInNamespace 在指定命名空间内按 ID 或名称查询 Job。
+func (e *StateEngine) GetJobInNamespace(namespace, idOrName string) (domain.JobRecord, error) {
+	ns := domain.NormalizeNamespace(namespace)
+	if rec, ok := e.jobs[idOrName]; ok && domain.NormalizeNamespace(rec.Namespace) == ns {
+		return domain.CloneJobRecord(rec), nil
+	}
+	if id, ok := e.jobNames[deploymentNameKey(ns, idOrName)]; ok {
+		if rec, exists := e.jobs[id]; exists && domain.NormalizeNamespace(rec.Namespace) == ns {
+			return domain.CloneJobRecord(rec), nil
+		}
+	}
+	return domain.JobRecord{}, ErrNotFound
+}
+
+// ListJobs 按过滤条件（命名空间及可选 CronJobID）返回 Job 深拷贝切片（按 ID 字典序排列）。
+func (e *StateEngine) ListJobs(filter JobFilter) []domain.JobRecord {
+	wantNS := ""
+	if filter.Namespace != "" {
+		wantNS = domain.NormalizeNamespace(filter.Namespace)
+	}
+	out := make([]domain.JobRecord, 0, len(e.jobs))
+	for _, rec := range e.jobs {
+		if wantNS != "" && domain.NormalizeNamespace(rec.Namespace) != wantNS {
+			continue
+		}
+		if filter.CronJobID != "" && rec.CronJobID != filter.CronJobID {
+			continue
+		}
+		out = append(out, domain.CloneJobRecord(rec))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// GetCronJob 先按 ID 匹配，未命中回退至 default 命名空间名称索引。
+func (e *StateEngine) GetCronJob(idOrName string) (domain.CronJobRecord, error) {
+	if rec, ok := e.cronJobs[idOrName]; ok {
+		return domain.CloneCronJobRecord(rec), nil
+	}
+	if id, ok := e.cronJobNames[deploymentNameKey(domain.DefaultNamespace, idOrName)]; ok {
+		if rec, exists := e.cronJobs[id]; exists {
+			return domain.CloneCronJobRecord(rec), nil
+		}
+	}
+	return domain.CronJobRecord{}, ErrNotFound
+}
+
+// GetCronJobInNamespace 在指定命名空间内按 ID 或名称查询 CronJob。
+func (e *StateEngine) GetCronJobInNamespace(namespace, idOrName string) (domain.CronJobRecord, error) {
+	ns := domain.NormalizeNamespace(namespace)
+	if rec, ok := e.cronJobs[idOrName]; ok && domain.NormalizeNamespace(rec.Namespace) == ns {
+		return domain.CloneCronJobRecord(rec), nil
+	}
+	if id, ok := e.cronJobNames[deploymentNameKey(ns, idOrName)]; ok {
+		if rec, exists := e.cronJobs[id]; exists && domain.NormalizeNamespace(rec.Namespace) == ns {
+			return domain.CloneCronJobRecord(rec), nil
+		}
+	}
+	return domain.CronJobRecord{}, ErrNotFound
+}
+
+// ListCronJobs 按过滤条件返回 CronJob 深拷贝切片（按 ID 字典序排列）。
+func (e *StateEngine) ListCronJobs(filter WorkloadFilter) []domain.CronJobRecord {
+	wantNS := ""
+	if filter.Namespace != "" {
+		wantNS = domain.NormalizeNamespace(filter.Namespace)
+	}
+	out := make([]domain.CronJobRecord, 0, len(e.cronJobs))
+	for _, rec := range e.cronJobs {
+		if wantNS != "" && domain.NormalizeNamespace(rec.Namespace) != wantNS {
+			continue
+		}
+		out = append(out, domain.CloneCronJobRecord(rec))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// GetStatefulSet 先按 ID 匹配，未命中回退至 default 命名空间名称索引。
+func (e *StateEngine) GetStatefulSet(idOrName string) (domain.StatefulSetRecord, error) {
+	if rec, ok := e.statefulSets[idOrName]; ok {
+		return domain.CloneStatefulSetRecord(rec), nil
+	}
+	if id, ok := e.statefulSetNames[deploymentNameKey(domain.DefaultNamespace, idOrName)]; ok {
+		if rec, exists := e.statefulSets[id]; exists {
+			return domain.CloneStatefulSetRecord(rec), nil
+		}
+	}
+	return domain.StatefulSetRecord{}, ErrNotFound
+}
+
+// GetStatefulSetInNamespace 在指定命名空间内按 ID 或名称查询 StatefulSet。
+func (e *StateEngine) GetStatefulSetInNamespace(namespace, idOrName string) (domain.StatefulSetRecord, error) {
+	ns := domain.NormalizeNamespace(namespace)
+	if rec, ok := e.statefulSets[idOrName]; ok && domain.NormalizeNamespace(rec.Namespace) == ns {
+		return domain.CloneStatefulSetRecord(rec), nil
+	}
+	if id, ok := e.statefulSetNames[deploymentNameKey(ns, idOrName)]; ok {
+		if rec, exists := e.statefulSets[id]; exists && domain.NormalizeNamespace(rec.Namespace) == ns {
+			return domain.CloneStatefulSetRecord(rec), nil
+		}
+	}
+	return domain.StatefulSetRecord{}, ErrNotFound
+}
+
+// ListStatefulSets 按过滤条件返回 StatefulSet 深拷贝切片（按 ID 字典序排列）。
+func (e *StateEngine) ListStatefulSets(filter WorkloadFilter) []domain.StatefulSetRecord {
+	wantNS := ""
+	if filter.Namespace != "" {
+		wantNS = domain.NormalizeNamespace(filter.Namespace)
+	}
+	out := make([]domain.StatefulSetRecord, 0, len(e.statefulSets))
+	for _, rec := range e.statefulSets {
+		if wantNS != "" && domain.NormalizeNamespace(rec.Namespace) != wantNS {
+			continue
+		}
+		out = append(out, domain.CloneStatefulSetRecord(rec))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
 }
 
 // serviceIdempotencyKeyInScope 精确匹配指定命名空间的 Service 幂等键分桶，供删除墓碑化使用。
@@ -2862,6 +4414,7 @@ func cloneContainer(c domain.ContainerRecord) domain.ContainerRecord {
 	if c.AssignedPorts != nil {
 		out.AssignedPorts = append([]domain.PortMapping(nil), c.AssignedPorts...)
 	}
+	out.Ordinal = cloneInt32Ptr(c.Ordinal)
 	out.TaintEvictAfter = cloneTimePtr(c.TaintEvictAfter)
 	out.LastEvictedAt = cloneTimePtr(c.LastEvictedAt)
 	return out

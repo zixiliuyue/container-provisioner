@@ -895,3 +895,204 @@ func TestDNSServerDropsResponseReflectionAndValidatesUpstreamReply(t *testing.T)
 		}
 	})
 }
+
+func extractSRVTargets(msg dnsmessage.Message) []string {
+	var targets []string
+	for _, ans := range msg.Answers {
+		if res, ok := ans.Body.(*dnsmessage.SRVResource); ok {
+			targets = append(targets, fmt.Sprintf("%s:%d", res.Target.String(), res.Port))
+		}
+	}
+	return targets
+}
+
+func extractAdditionalARecords(msg dnsmessage.Message) map[string][]string {
+	out := make(map[string][]string)
+	for _, add := range msg.Additionals {
+		if res, ok := add.Body.(*dnsmessage.AResource); ok {
+			name := add.Header.Name.String()
+			out[name] = append(out[name], net.IP(res.A[:]).String())
+		}
+	}
+	return out
+}
+
+func TestDNSServerHeadlessPerPodAndSRV(t *testing.T) {
+	upstreamAddr, upstreamHits, stopUpstream := startMockUpstreamDNS(t, nil)
+	defer stopUpstream()
+
+	srv, err := agent.NewDNSServer(agent.DNSConfig{
+		Enabled:         true,
+		ListenAddr:      "127.0.0.1:0",
+		UpstreamServers: []string{upstreamAddr},
+	})
+	if err != nil {
+		t.Fatalf("NewDNSServer failed: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer srv.Stop()
+
+	srv.UpdateSnapshot(1, []apiv1.ServiceEndpointsSnapshot{
+		{
+			Service: domain.ServiceRecord{
+				ID:        "svc-web-hs",
+				Namespace: "default",
+				Name:      "web-hs",
+				ClusterIP: domain.ClusterIPNone,
+				Ports: []domain.ServicePort{
+					{Name: "http", Protocol: "tcp", Port: 80, TargetPort: 8080},
+				},
+			},
+			ReadyAddresses: []domain.EndpointAddress{
+				// 混排大小写、空白、重复 IP 与同 hostname 多 IP，验证归一化、去重与排序。
+				{ContainerID: "c1", NodeID: "n1", PodIP: "10.88.0.21", Hostname: "  Web-1 "},
+				{ContainerID: "c0", NodeID: "n1", PodIP: "10.88.0.20", Hostname: "web-0"},
+				{ContainerID: "c0-dup", NodeID: "n1", PodIP: "10.88.0.20", Hostname: "WEB-0"},
+				{ContainerID: "c0-extra", NodeID: "n1", PodIP: "10.88.0.19", Hostname: "web-0"},
+				// 空 Hostname 与非法 DNS 名称不得破坏有效目标。
+				{ContainerID: "c-empty", NodeID: "n2", PodIP: "10.88.0.30", Hostname: "   "},
+				{ContainerID: "c-bad", NodeID: "n2", PodIP: "10.88.0.31", Hostname: "bad..host"},
+				{ContainerID: "c-dot", NodeID: "n2", PodIP: "10.88.0.32", Hostname: "bad.dot"},
+			},
+		},
+		{
+			Service: domain.ServiceRecord{
+				ID:        "svc-hs-nohost",
+				Namespace: "default",
+				Name:      "legacy-hs",
+				ClusterIP: domain.ClusterIPNone,
+				Ports: []domain.ServicePort{
+					{Name: "pg", Protocol: "tcp", Port: 5432, TargetPort: 5432},
+				},
+			},
+			ReadyAddresses: []domain.EndpointAddress{
+				{ContainerID: "p0", NodeID: "n1", PodIP: "10.88.1.10"},
+			},
+		},
+		{
+			Service: domain.ServiceRecord{
+				ID:        "svc-hs-badonly",
+				Namespace: "default",
+				Name:      "badonly-hs",
+				ClusterIP: domain.ClusterIPNone,
+				Ports: []domain.ServicePort{
+					{Name: "pg", Protocol: "tcp", Port: 5432, TargetPort: 5432},
+				},
+			},
+			ReadyAddresses: []domain.EndpointAddress{
+				{ContainerID: "b0", NodeID: "n1", PodIP: "10.88.1.20", Hostname: "bad..name"},
+				{ContainerID: "b1", NodeID: "n1", PodIP: "10.88.1.21", Hostname: "bad.dot"},
+			},
+		},
+		{
+			Service: domain.ServiceRecord{
+				ID:        "svc-cip",
+				Namespace: "default",
+				Name:      "api",
+				ClusterIP: "10.96.0.20",
+				Ports: []domain.ServicePort{
+					{Name: "http", Protocol: "tcp", Port: 80, TargetPort: 8080},
+				},
+			},
+			ReadyAddresses: []domain.EndpointAddress{
+				{ContainerID: "a0", NodeID: "n1", PodIP: "10.88.2.10", Hostname: "api-0"},
+			},
+		},
+	})
+
+	// 1. 4 标签 Headless A 记录命中（含大小写混排），且去重排序返回。
+	hit0 := queryDNSUDP(t, srv.Addr(), "Web-0.Web-Hs.Default.Svc.Cluster.Local.", dnsmessage.TypeA)
+	if hit0.Header.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("expected NOERROR for web-0, got %v", hit0.Header.RCode)
+	}
+	if got := extractARecords(hit0); !reflect.DeepEqual(got, []string{"10.88.0.19", "10.88.0.20"}) {
+		t.Fatalf("web-0 A records = %v, want [10.88.0.19 10.88.0.20]", got)
+	}
+	hit1 := queryDNSUDP(t, srv.Addr(), "web-1.web-hs.default.svc.cluster.local.", dnsmessage.TypeA)
+	if got := extractARecords(hit1); hit1.Header.RCode != dnsmessage.RCodeSuccess || !reflect.DeepEqual(got, []string{"10.88.0.21"}) {
+		t.Fatalf("web-1 A = (%v, %v), want (NOERROR, [10.88.0.21])", hit1.Header.RCode, got)
+	}
+
+	// 2. 4 标签不存在 pod hostname 返回 NXDOMAIN；非 Headless Service 返回 NXDOMAIN；未知服务返回 NXDOMAIN。
+	for _, q := range []string{
+		"web-99.web-hs.default.svc.cluster.local.",
+		"api-0.api.default.svc.cluster.local.",
+		"pod-0.ghost.default.svc.cluster.local.",
+	} {
+		msg := queryDNSUDP(t, srv.Addr(), q, dnsmessage.TypeA)
+		if msg.Header.RCode != dnsmessage.RCodeNameError {
+			t.Fatalf("query %s expected NXDOMAIN, got %v", q, msg.Header.RCode)
+		}
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("4-label cluster queries must not hit upstream, got %d", upstreamHits.Load())
+	}
+
+	// 3. 4 标签存在的 pod hostname 查询 AAAA 或 SRV 均返回 NODATA（NOERROR + 0 Answers）。
+	for _, qt := range []dnsmessage.Type{dnsmessage.TypeAAAA, dnsmessage.TypeSRV} {
+		nodata := queryDNSUDP(t, srv.Addr(), "web-0.web-hs.default.svc.cluster.local.", qt)
+		if nodata.Header.RCode != dnsmessage.RCodeSuccess || len(nodata.Answers) != 0 {
+			t.Fatalf("4-label %v expected NOERROR empty NODATA, got rcode=%v answers=%d", qt, nodata.Header.RCode, len(nodata.Answers))
+		}
+	}
+
+	// 4. Headless SRV（5 标签精确端口与 3 标签全端口）：按唯一有效 Hostname 输出 per-pod 目标并附加 Additional A 记录。
+	srvExact := queryDNSUDP(t, srv.Addr(), "_http._tcp.web-hs.default.svc.cluster.local.", dnsmessage.TypeSRV)
+	if srvExact.Header.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("expected NOERROR for headless SRV, got %v", srvExact.Header.RCode)
+	}
+	wantSRV := []string{
+		"web-0.web-hs.default.svc.cluster.local.:80",
+		"web-1.web-hs.default.svc.cluster.local.:80",
+	}
+	if got := extractSRVTargets(srvExact); !reflect.DeepEqual(got, wantSRV) {
+		t.Fatalf("headless SRV targets = %v, want %v", got, wantSRV)
+	}
+	addA := extractAdditionalARecords(srvExact)
+	if !reflect.DeepEqual(addA["web-0.web-hs.default.svc.cluster.local."], []string{"10.88.0.19", "10.88.0.20"}) ||
+		!reflect.DeepEqual(addA["web-1.web-hs.default.svc.cluster.local."], []string{"10.88.0.21"}) {
+		t.Fatalf("unexpected headless SRV Additional A records: %+v", addA)
+	}
+	srvAll := queryDNSUDP(t, srv.Addr(), "web-hs.default.svc.cluster.local.", dnsmessage.TypeSRV)
+	if srvAll.Header.RCode != dnsmessage.RCodeSuccess || !reflect.DeepEqual(extractSRVTargets(srvAll), wantSRV) {
+		t.Fatalf("3-label headless SRV = (%v, %v), want (NOERROR, %v)", srvAll.Header.RCode, extractSRVTargets(srvAll), wantSRV)
+	}
+
+	// 5. 无 Hostname 或仅含非法 Hostname 的 Headless Service 与非 Headless Service 均回退到 3 标签目标。
+	srvLegacy := queryDNSUDP(t, srv.Addr(), "_pg._tcp.legacy-hs.default.svc.cluster.local.", dnsmessage.TypeSRV)
+	if got := extractSRVTargets(srvLegacy); !reflect.DeepEqual(got, []string{"legacy-hs.default.svc.cluster.local.:5432"}) {
+		t.Fatalf("legacy headless SRV fallback = %v", got)
+	}
+	srvBadOnly := queryDNSUDP(t, srv.Addr(), "_pg._tcp.badonly-hs.default.svc.cluster.local.", dnsmessage.TypeSRV)
+	if got := extractSRVTargets(srvBadOnly); !reflect.DeepEqual(got, []string{"badonly-hs.default.svc.cluster.local.:5432"}) {
+		t.Fatalf("invalid-only headless SRV fallback = %v", got)
+	}
+	srvCIP := queryDNSUDP(t, srv.Addr(), "_http._tcp.api.default.svc.cluster.local.", dnsmessage.TypeSRV)
+	if got := extractSRVTargets(srvCIP); !reflect.DeepEqual(got, []string{"api.default.svc.cluster.local.:80"}) {
+		t.Fatalf("ClusterIP SRV must keep 3-label target, got %v", got)
+	}
+
+	// 6. 快照更新替换 hostname 后，旧 4 标签记录返回 NXDOMAIN，新记录立即生效。
+	srv.UpdateSnapshot(2, []apiv1.ServiceEndpointsSnapshot{
+		{
+			Service: domain.ServiceRecord{
+				ID:        "svc-web-hs",
+				Namespace: "default",
+				Name:      "web-hs",
+				ClusterIP: domain.ClusterIPNone,
+				Ports:     []domain.ServicePort{{Name: "http", Protocol: "tcp", Port: 80, TargetPort: 8080}},
+			},
+			ReadyAddresses: []domain.EndpointAddress{
+				{ContainerID: "c2", NodeID: "n1", PodIP: "10.88.0.50", Hostname: "web-2"},
+			},
+		},
+	})
+	if old := queryDNSUDP(t, srv.Addr(), "web-0.web-hs.default.svc.cluster.local.", dnsmessage.TypeA); old.Header.RCode != dnsmessage.RCodeNameError {
+		t.Fatalf("expected old web-0 NXDOMAIN after snapshot update, got %v", old.Header.RCode)
+	}
+	if cur := queryDNSUDP(t, srv.Addr(), "web-2.web-hs.default.svc.cluster.local.", dnsmessage.TypeA); cur.Header.RCode != dnsmessage.RCodeSuccess || !reflect.DeepEqual(extractARecords(cur), []string{"10.88.0.50"}) {
+		t.Fatalf("expected web-2 -> 10.88.0.50 after snapshot update, got rcode=%v ips=%v", cur.Header.RCode, extractARecords(cur))
+	}
+}

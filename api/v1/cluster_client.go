@@ -842,6 +842,309 @@ func (p *LeaderPool) RemoveClusterMember(ctx context.Context, req *RemoveCluster
 	return resp, err
 }
 
+// CreateHPA 创建 HPA；仅当携带非空 IdempotencyKey 时允许 Unavailable 切主重试。
+func (p *LeaderPool) CreateHPA(ctx context.Context, req *CreateHPAReq) (*HPAResp, error) {
+	retry := req != nil && strings.TrimSpace(req.IdempotencyKey) != ""
+	var resp *HPAResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.CreateHPA(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) GetHPA(ctx context.Context, req *GetHPAReq) (*HPAResp, error) {
+	var resp *HPAResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.GetHPA(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) ListHPAs(ctx context.Context, req *ListHPAsReq) (*ListHPAsResp, error) {
+	var resp *ListHPAsResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ListHPAs(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// UpdateHPA 更新 HPA；仅当携带 ExpectedVersion > 0 时允许 Unavailable 切主重试。
+func (p *LeaderPool) UpdateHPA(ctx context.Context, req *UpdateHPAReq) (*HPAResp, error) {
+	retry := req != nil && req.ExpectedVersion > 0
+	var resp *HPAResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.UpdateHPA(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) DeleteHPA(ctx context.Context, req *DeleteHPAReq) (*HPAResp, error) {
+	var resp *HPAResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.DeleteHPA(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// CreateDaemonSet 创建 DaemonSet；仅当携带非空 IdempotencyKey 时允许 Unavailable 切主重试。
+func (p *LeaderPool) CreateDaemonSet(ctx context.Context, req *CreateDaemonSetReq) (*DaemonSetResp, error) {
+	retry := req != nil && strings.TrimSpace(req.IdempotencyKey) != ""
+	var resp *DaemonSetResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.CreateDaemonSet(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) GetDaemonSet(ctx context.Context, req *GetDaemonSetReq) (*DaemonSetResp, error) {
+	var resp *DaemonSetResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.GetDaemonSet(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) ListDaemonSets(ctx context.Context, req *ListDaemonSetsReq) (*ListDaemonSetsResp, error) {
+	var resp *ListDaemonSetsResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ListDaemonSets(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// UpdateDaemonSet 更新 DaemonSet；仅当携带 ExpectedVersion > 0 时允许 Unavailable 切主重试。
+func (p *LeaderPool) UpdateDaemonSet(ctx context.Context, req *UpdateDaemonSetReq) (*DaemonSetResp, error) {
+	retry := req != nil && req.ExpectedVersion > 0
+	var resp *DaemonSetResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.UpdateDaemonSet(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) DeleteDaemonSet(ctx context.Context, req *DeleteDaemonSetReq) (*DaemonSetResp, error) {
+	var resp *DaemonSetResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.DeleteDaemonSet(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// CreateJob 创建 Job；仅当携带非空 IdempotencyKey 时允许 Unavailable 切主重试。
+func (p *LeaderPool) CreateJob(ctx context.Context, req *CreateJobReq) (*JobResp, error) {
+	retry := req != nil && strings.TrimSpace(req.IdempotencyKey) != ""
+	var resp *JobResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.CreateJob(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) GetJob(ctx context.Context, req *GetJobReq) (*JobResp, error) {
+	var resp *JobResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.GetJob(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) ListJobs(ctx context.Context, req *ListJobsReq) (*ListJobsResp, error) {
+	var resp *ListJobsResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ListJobs(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) DeleteJob(ctx context.Context, req *DeleteJobReq) (*JobResp, error) {
+	var resp *JobResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.DeleteJob(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// CreateCronJob 创建 CronJob；仅当携带非空 IdempotencyKey 时允许 Unavailable 切主重试。
+func (p *LeaderPool) CreateCronJob(ctx context.Context, req *CreateCronJobReq) (*CronJobResp, error) {
+	retry := req != nil && strings.TrimSpace(req.IdempotencyKey) != ""
+	var resp *CronJobResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.CreateCronJob(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) GetCronJob(ctx context.Context, req *GetCronJobReq) (*CronJobResp, error) {
+	var resp *CronJobResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.GetCronJob(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) ListCronJobs(ctx context.Context, req *ListCronJobsReq) (*ListCronJobsResp, error) {
+	var resp *ListCronJobsResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ListCronJobs(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// UpdateCronJob 更新 CronJob；仅当携带 ExpectedVersion > 0 时允许 Unavailable 切主重试。
+func (p *LeaderPool) UpdateCronJob(ctx context.Context, req *UpdateCronJobReq) (*CronJobResp, error) {
+	retry := req != nil && req.ExpectedVersion > 0
+	var resp *CronJobResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.UpdateCronJob(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// SuspendCronJob 幂等切换 Suspend 状态，允许在 Unavailable 下故障转移重试。
+func (p *LeaderPool) SuspendCronJob(ctx context.Context, req *SuspendCronJobReq) (*CronJobResp, error) {
+	var resp *CronJobResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.SuspendCronJob(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// TriggerCronJob 手工触发一次 CronJob；仅当携带非空 IdempotencyKey 时允许切主重试以免重复派生 Job。
+func (p *LeaderPool) TriggerCronJob(ctx context.Context, req *TriggerCronJobReq) (*JobResp, error) {
+	retry := req != nil && strings.TrimSpace(req.IdempotencyKey) != ""
+	var resp *JobResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.TriggerCronJob(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) DeleteCronJob(ctx context.Context, req *DeleteCronJobReq) (*CronJobResp, error) {
+	var resp *CronJobResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.DeleteCronJob(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// CreateStatefulSet 创建 StatefulSet；仅当携带非空 IdempotencyKey 时允许 Unavailable 切主重试。
+func (p *LeaderPool) CreateStatefulSet(ctx context.Context, req *CreateStatefulSetReq) (*StatefulSetResp, error) {
+	retry := req != nil && strings.TrimSpace(req.IdempotencyKey) != ""
+	var resp *StatefulSetResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.CreateStatefulSet(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) GetStatefulSet(ctx context.Context, req *GetStatefulSetReq) (*StatefulSetResp, error) {
+	var resp *StatefulSetResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.GetStatefulSet(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) ListStatefulSets(ctx context.Context, req *ListStatefulSetsReq) (*ListStatefulSetsResp, error) {
+	var resp *ListStatefulSetsResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ListStatefulSets(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// UpdateStatefulSet 更新 StatefulSet；仅当携带 ExpectedVersion > 0 时允许 Unavailable 切主重试。
+func (p *LeaderPool) UpdateStatefulSet(ctx context.Context, req *UpdateStatefulSetReq) (*StatefulSetResp, error) {
+	retry := req != nil && req.ExpectedVersion > 0
+	var resp *StatefulSetResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.UpdateStatefulSet(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// ScaleStatefulSet 幂等设置期望副本数，允许在 Unavailable 下故障转移重试。
+func (p *LeaderPool) ScaleStatefulSet(ctx context.Context, req *ScaleStatefulSetReq) (*StatefulSetResp, error) {
+	var resp *StatefulSetResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ScaleStatefulSet(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// ForceDeleteStatefulSetPod 强制终结有状态副本；禁止在 Unavailable 下自动重试，防止已提交强删断连后被误报 NotFound。
+func (p *LeaderPool) ForceDeleteStatefulSetPod(ctx context.Context, req *ForceDeleteStatefulSetPodReq) (*ContainerResp, error) {
+	var resp *ContainerResp
+	err := p.CallControlPlane(ctx, false, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ForceDeleteStatefulSetPod(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+func (p *LeaderPool) DeleteStatefulSet(ctx context.Context, req *DeleteStatefulSetReq) (*StatefulSetResp, error) {
+	var resp *StatefulSetResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.DeleteStatefulSet(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
 // waitLeaderBackoff 执行受 ctx 取消控制的指数抖动退避（严格收敛在 [30ms, 300ms]），避免切主瞬间全量 Agent 同步惊群。
 func waitLeaderBackoff(ctx context.Context, attempt int) error {
 	limit := leaderRetryBaseBackoff

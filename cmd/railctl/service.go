@@ -61,7 +61,7 @@ func cmdSvcCreate(ctx context.Context, dial poolDialer, args []string, stdout, s
 	fs.Var(&selectors, "selector", "后端容器标签选择器，格式 k=v（可重复或逗号分隔，留空表示无选择器服务）")
 	clusterIP := fs.String("cluster-ip", "", "可选 ClusterIP（留空自动分配，传入 None 创建 Headless Service）")
 	sessionAffinity := fs.String("session-affinity", "", "会话亲和性: None 或 ClientIP（留空默认为 None）")
-	idempotencyKey := fs.String("idempotency-key", "", "请求幂等键（未传自动生成 UUIDv4；禁止使用 dep:/ns:/svc: 保留前缀）")
+	idempotencyKey := fs.String("idempotency-key", "", "请求幂等键（未传自动生成 UUIDv4；禁止使用 dep:/ns:/svc:/hpa:/ds:/job:/cj:/sts:/cjslot: 保留前缀）")
 	output := fs.String("output", "json", "输出格式: json 或 table")
 
 	if err := fs.Parse(args); err != nil {
@@ -93,8 +93,8 @@ func cmdSvcCreate(ctx context.Context, dial poolDialer, args []string, stdout, s
 		return fmt.Errorf("parse -selector: %w", err)
 	}
 	idemKey := strings.TrimSpace(*idempotencyKey)
-	if isReservedCLIIdempotencyPrefix(idemKey) {
-		return errors.New("idempotency_key must not start with reserved prefix \"dep:\", \"ns:\" or \"svc:\"")
+	if err := validateCLIIdempotencyKey(idemKey); err != nil {
+		return err
 	}
 
 	// 直接携带原始 *nameFlag、*clusterIP 与 *sessionAffinity 进入领域校验，
@@ -405,13 +405,6 @@ func validateOptionalNamespace(raw string) (string, error) {
 		return "", fmt.Errorf("invalid namespace: %w", err)
 	}
 	return raw, nil
-}
-
-// isReservedCLIIdempotencyPrefix 与控制面保持一致，拨号前即拒绝 "dep:"/"ns:"/"svc:" 内部幂等分桶前缀。
-func isReservedCLIIdempotencyPrefix(key string) bool {
-	return strings.HasPrefix(key, "dep:") ||
-		strings.HasPrefix(key, "ns:") ||
-		strings.HasPrefix(key, "svc:")
 }
 
 // parseServicePorts 解析可重复及逗号分隔的 [name:]port[:targetPort][/tcp|udp] 端口规格。

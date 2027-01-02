@@ -3012,3 +3012,608 @@ func TestWebUIIndexHTMLContainsReadOnlyServicesSection(t *testing.T) {
 		}
 	}
 }
+
+type workloadMockInspector struct {
+	*serviceMockInspector
+	hpas         []domain.HPARecord
+	daemonSets   []domain.DaemonSetRecord
+	jobs         []domain.JobRecord
+	cronJobs     []domain.CronJobRecord
+	statefulSets []domain.StatefulSetRecord
+}
+
+func (w *workloadMockInspector) ListHPAs() []domain.HPARecord {
+	if w.hpas == nil {
+		return nil
+	}
+	out := make([]domain.HPARecord, len(w.hpas))
+	copy(out, w.hpas)
+	return out
+}
+
+func (w *workloadMockInspector) ListDaemonSets() []domain.DaemonSetRecord {
+	if w.daemonSets == nil {
+		return nil
+	}
+	out := make([]domain.DaemonSetRecord, len(w.daemonSets))
+	copy(out, w.daemonSets)
+	return out
+}
+
+func (w *workloadMockInspector) ListJobs() []domain.JobRecord {
+	if w.jobs == nil {
+		return nil
+	}
+	out := make([]domain.JobRecord, len(w.jobs))
+	copy(out, w.jobs)
+	return out
+}
+
+func (w *workloadMockInspector) ListCronJobs() []domain.CronJobRecord {
+	if w.cronJobs == nil {
+		return nil
+	}
+	out := make([]domain.CronJobRecord, len(w.cronJobs))
+	copy(out, w.cronJobs)
+	return out
+}
+
+func (w *workloadMockInspector) ListStatefulSets() []domain.StatefulSetRecord {
+	if w.statefulSets == nil {
+		return nil
+	}
+	out := make([]domain.StatefulSetRecord, len(w.statefulSets))
+	copy(out, w.statefulSets)
+	return out
+}
+
+func TestWebUIInspectorWithoutWorkloadSupportDegradesGracefully(t *testing.T) {
+	mock := newMockInspector()
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	// 未实现 5 个可选 Workload Inspector 时，overview JSON 必须输出非 nil 空数组 [] 与零值汇总。
+	resp, err := http.Get(ts.URL + "/api/v1/overview")
+	if err != nil {
+		t.Fatalf("GET /api/v1/overview: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read overview: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	body := string(raw)
+	for _, want := range []string{
+		`"hpas":[]`,
+		`"daemon_sets":[]`,
+		`"jobs":[]`,
+		`"cron_jobs":[]`,
+		`"stateful_sets":[]`,
+		`"hpas_total":0`,
+		`"daemon_sets_total":0`,
+		`"jobs_total":0`,
+		`"jobs_active_total":0`,
+		`"cron_jobs_total":0`,
+		`"cron_jobs_active_total":0`,
+		`"stateful_sets_total":0`,
+		`"stateful_sets_ready_replicas":0`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("overview JSON missing %q: %s", want, body)
+		}
+	}
+
+	// Prometheus /metrics 仍应输出完整指标头与 0 值总数，保证告警表达式稳定求值。
+	mResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	mRaw, err := io.ReadAll(mResp.Body)
+	mResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read metrics: %v", err)
+	}
+	if mResp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200", mResp.StatusCode)
+	}
+	metrics := string(mRaw)
+	for _, want := range []string{
+		"rail_hpas_total 0",
+		"rail_daemonsets_total 0",
+		"rail_jobs_total 0",
+		"rail_jobs_active_total 0",
+		"rail_cronjobs_total 0",
+		"rail_cronjobs_active_total 0",
+		"rail_statefulsets_total 0",
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("metrics missing zero gauge %q\nfull:\n%s", want, metrics)
+		}
+	}
+}
+
+func TestWebUIOverviewWorkloadsAndNamespaceFilter(t *testing.T) {
+	now := time.Date(2027, 1, 3, 10, 0, 0, 0, time.UTC)
+	insp := &workloadMockInspector{
+		serviceMockInspector: &serviceMockInspector{
+			namespaceMockInspector: &namespaceMockInspector{
+				mockInspector: newMockInspector(),
+				namespaces: []domain.NamespaceRecord{
+					{Name: "default"},
+					{Name: "team-a"},
+					{Name: "empty-ns"},
+				},
+			},
+		},
+		hpas: []domain.HPARecord{
+			{ID: "hpa-2", Namespace: "team-a", Name: "api-hpa", TargetDeployment: "api", MinReplicas: 1, MaxReplicas: 5, CurrentReplicas: 2, DesiredReplicas: 3},
+			{ID: "hpa-1", Namespace: "", Name: "def-hpa", TargetDeployment: "web", MinReplicas: 1, MaxReplicas: 3, CurrentReplicas: 1, DesiredReplicas: 1},
+		},
+		daemonSets: []domain.DaemonSetRecord{
+			{ID: "ds-1", Namespace: "default", Name: "log-agent", DesiredNumberScheduled: 2, CurrentNumberScheduled: 2, NumberReady: 2},
+			{ID: "ds-2", Namespace: "team-a", Name: "metrics-agent", DesiredNumberScheduled: 1, CurrentNumberScheduled: 1, NumberReady: 0},
+		},
+		jobs: []domain.JobRecord{
+			{ID: "job-1", Namespace: "", Name: "migrate", Completions: 1, Parallelism: 1, Succeeded: 1, Completed: true, CompletionReason: "Complete"},
+			{ID: "job-2", Namespace: "team-a", Name: "batch-a", Completions: 2, Parallelism: 1, Active: 1, Completed: false},
+			{ID: "job-3", Namespace: "team-a", Name: "deleting-job", Completed: false, Deleting: true},
+		},
+		cronJobs: []domain.CronJobRecord{
+			{ID: "cj-1", Namespace: "default", Name: "nightly", Schedule: "0 2 * * *", ConcurrencyPolicy: domain.ConcurrencyForbid, Suspend: false, ActiveJobIDs: []string{"job-x"}},
+			{ID: "cj-2", Namespace: "team-a", Name: "paused-cj", Schedule: "*/5 * * * *", ConcurrencyPolicy: domain.ConcurrencyAllow, Suspend: true, LastScheduleTime: &now},
+		},
+		statefulSets: []domain.StatefulSetRecord{
+			{ID: "sts-1", Namespace: "", Name: "db", ServiceName: "db-headless", Replicas: 2, CurrentReplicas: 2, ReadyReplicas: 2, PodManagementPolicy: domain.OrderedReady},
+			{ID: "sts-2", Namespace: "team-a", Name: "cache", ServiceName: "cache-headless", Replicas: 3, CurrentReplicas: 2, ReadyReplicas: 1, PodManagementPolicy: domain.Parallel},
+			// Deleting 状态副本不应计入 StatefulSetsReadyReplicas，防止删除中实例虚高就绪统计。
+			{ID: "sts-3", Namespace: "team-a", Name: "old-db", ServiceName: "db-headless", Replicas: 5, CurrentReplicas: 5, ReadyReplicas: 5, Deleting: true, PodManagementPolicy: domain.OrderedReady},
+		},
+	}
+
+	ts := httptest.NewServer(webui.NewHandler(insp))
+	defer ts.Close()
+
+	// 1. 全量概览聚合统计与排序。
+	resp, err := http.Get(ts.URL + "/api/v1/overview")
+	if err != nil {
+		t.Fatalf("GET /api/v1/overview: %v", err)
+	}
+	var all struct {
+		Summary struct {
+			HPAsTotal                 int `json:"hpas_total"`
+			DaemonSetsTotal           int `json:"daemon_sets_total"`
+			JobsTotal                 int `json:"jobs_total"`
+			JobsActiveTotal           int `json:"jobs_active_total"`
+			CronJobsTotal             int `json:"cron_jobs_total"`
+			CronJobsActiveTotal       int `json:"cron_jobs_active_total"`
+			StatefulSetsTotal         int `json:"stateful_sets_total"`
+			StatefulSetsReadyReplicas int `json:"stateful_sets_ready_replicas"`
+		} `json:"summary"`
+		HPAs         []domain.HPARecord         `json:"hpas"`
+		DaemonSets   []domain.DaemonSetRecord   `json:"daemon_sets"`
+		Jobs         []domain.JobRecord         `json:"jobs"`
+		CronJobs     []domain.CronJobRecord     `json:"cron_jobs"`
+		StatefulSets []domain.StatefulSetRecord `json:"stateful_sets"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&all); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode overview: %v", err)
+	}
+	resp.Body.Close()
+	if all.Summary.HPAsTotal != 2 || all.Summary.DaemonSetsTotal != 2 ||
+		all.Summary.JobsTotal != 3 || all.Summary.JobsActiveTotal != 1 ||
+		all.Summary.CronJobsTotal != 2 || all.Summary.CronJobsActiveTotal != 1 ||
+		all.Summary.StatefulSetsTotal != 3 || all.Summary.StatefulSetsReadyReplicas != 3 {
+		t.Fatalf("unexpected workload summary: %+v", all.Summary)
+	}
+	if all.HPAs[0].ID != "hpa-1" || all.HPAs[1].ID != "hpa-2" {
+		t.Fatalf("expected HPAs sorted by ID, got %+v", all.HPAs)
+	}
+
+	// 2. ?namespace=default 应归一化空 namespace 记录。
+	defResp, err := http.Get(ts.URL + "/api/v1/overview?namespace=default")
+	if err != nil {
+		t.Fatalf("GET overview?namespace=default: %v", err)
+	}
+	var def struct {
+		Summary struct {
+			HPAsTotal                 int `json:"hpas_total"`
+			JobsTotal                 int `json:"jobs_total"`
+			JobsActiveTotal           int `json:"jobs_active_total"`
+			CronJobsActiveTotal       int `json:"cron_jobs_active_total"`
+			StatefulSetsReadyReplicas int `json:"stateful_sets_ready_replicas"`
+		} `json:"summary"`
+		HPAs         []domain.HPARecord         `json:"hpas"`
+		DaemonSets   []domain.DaemonSetRecord   `json:"daemon_sets"`
+		Jobs         []domain.JobRecord         `json:"jobs"`
+		CronJobs     []domain.CronJobRecord     `json:"cron_jobs"`
+		StatefulSets []domain.StatefulSetRecord `json:"stateful_sets"`
+	}
+	if err := json.NewDecoder(defResp.Body).Decode(&def); err != nil {
+		defResp.Body.Close()
+		t.Fatalf("decode default overview: %v", err)
+	}
+	defResp.Body.Close()
+	if def.Summary.HPAsTotal != 1 || len(def.HPAs) != 1 || def.HPAs[0].ID != "hpa-1" ||
+		def.Summary.JobsTotal != 1 || def.Summary.JobsActiveTotal != 0 ||
+		def.Summary.CronJobsActiveTotal != 1 || def.Summary.StatefulSetsReadyReplicas != 2 {
+		t.Fatalf("unexpected default namespace workload view: %+v", def)
+	}
+
+	// 3. ?namespace=empty-ns 必须返回非 nil 空数组 []。
+	emptyResp, err := http.Get(ts.URL + "/api/v1/overview?namespace=empty-ns")
+	if err != nil {
+		t.Fatalf("GET overview?namespace=empty-ns: %v", err)
+	}
+	emptyRaw, err := io.ReadAll(emptyResp.Body)
+	emptyResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read empty-ns overview: %v", err)
+	}
+	for _, want := range []string{
+		`"hpas":[]`,
+		`"daemon_sets":[]`,
+		`"jobs":[]`,
+		`"cron_jobs":[]`,
+		`"stateful_sets":[]`,
+	} {
+		if !strings.Contains(string(emptyRaw), want) {
+			t.Fatalf("empty-ns overview missing %q: %s", want, string(emptyRaw))
+		}
+	}
+}
+
+func TestWebUIMetricsWorkloadsEscaping(t *testing.T) {
+	weirdName := "w-\"q\nl\\e"
+	escaped := `w-\"q\nl\\e`
+	insp := &workloadMockInspector{
+		serviceMockInspector: &serviceMockInspector{
+			namespaceMockInspector: &namespaceMockInspector{
+				mockInspector: newMockInspector(),
+			},
+		},
+		hpas: []domain.HPARecord{
+			{ID: "hpa-1", Namespace: "team-a", Name: weirdName, CurrentReplicas: 2, DesiredReplicas: 4},
+		},
+		daemonSets: []domain.DaemonSetRecord{
+			{ID: "ds-1", Namespace: "team-a", Name: weirdName, DesiredNumberScheduled: 3, NumberReady: 2},
+		},
+		jobs: []domain.JobRecord{
+			{ID: "job-1", Namespace: "", Name: weirdName, Succeeded: 1, Failed: 2, Active: 1, Completed: false},
+		},
+		cronJobs: []domain.CronJobRecord{
+			{ID: "cj-1", Namespace: "team-a", Name: weirdName, Suspend: false, ActiveJobIDs: []string{"j1", "j2"}},
+		},
+		statefulSets: []domain.StatefulSetRecord{
+			{ID: "sts-1", Namespace: "team-a", Name: weirdName, Replicas: 3, ReadyReplicas: 2},
+		},
+	}
+
+	ts := httptest.NewServer(webui.NewHandler(insp))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /metrics: %v", err)
+	}
+	body := string(raw)
+	for _, want := range []string{
+		"rail_hpas_total 1",
+		fmt.Sprintf(`rail_hpa_replicas_current{hpa_id="hpa-1",namespace="team-a",name="%s"} 2`, escaped),
+		fmt.Sprintf(`rail_hpa_replicas_desired{hpa_id="hpa-1",namespace="team-a",name="%s"} 4`, escaped),
+		"rail_daemonsets_total 1",
+		fmt.Sprintf(`rail_daemonset_desired_scheduled{daemonset_id="ds-1",namespace="team-a",name="%s"} 3`, escaped),
+		fmt.Sprintf(`rail_daemonset_number_ready{daemonset_id="ds-1",namespace="team-a",name="%s"} 2`, escaped),
+		"rail_jobs_total 1",
+		"rail_jobs_active_total 1",
+		fmt.Sprintf(`rail_job_succeeded{job_id="job-1",namespace="default",name="%s"} 1`, escaped),
+		fmt.Sprintf(`rail_job_failed{job_id="job-1",namespace="default",name="%s"} 2`, escaped),
+		fmt.Sprintf(`rail_job_active{job_id="job-1",namespace="default",name="%s"} 1`, escaped),
+		"rail_cronjobs_total 1",
+		"rail_cronjobs_active_total 1",
+		fmt.Sprintf(`rail_cronjob_active_jobs{cronjob_id="cj-1",namespace="team-a",name="%s"} 2`, escaped),
+		"rail_statefulsets_total 1",
+		fmt.Sprintf(`rail_statefulset_replicas_desired{statefulset_id="sts-1",namespace="team-a",name="%s"} 3`, escaped),
+		fmt.Sprintf(`rail_statefulset_replicas_ready{statefulset_id="sts-1",namespace="team-a",name="%s"} 2`, escaped),
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q\nfull:\n%s", want, body)
+		}
+	}
+}
+
+func TestWebUIIndexHTMLContainsReadOnlyWorkloadsPanel(t *testing.T) {
+	mock := newMockInspector()
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /: %v", err)
+	}
+	html := string(raw)
+
+	for _, want := range []string{
+		"grid-template-columns: repeat(4, minmax(0, 1fr));",
+		`id="kpi-hpas"`,
+		`id="kpi-daemonsets"`,
+		`id="kpi-jobs"`,
+		`id="kpi-statefulsets"`,
+		`id="workloads-panel"`,
+		`id="workloads-thead"`,
+		`id="workloads-tbody"`,
+		`role="tablist"`,
+		`data-workload-tab="hpas"`,
+		`data-workload-tab="daemonsets"`,
+		`data-workload-tab="jobs"`,
+		`data-workload-tab="cronjobs"`,
+		`data-workload-tab="statefulsets"`,
+		`aria-selected="true"`,
+		`<option value="HPA">HPA</option>`,
+		`<option value="DaemonSet">DaemonSet</option>`,
+		`<option value="Job">Job</option>`,
+		`<option value="CronJob">CronJob</option>`,
+		`<option value="StatefulSet">StatefulSet</option>`,
+		"renderWorkloads",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("dashboard HTML missing workloads marker %q", want)
+		}
+	}
+
+	// 验证 DOM 顺序：#deployments-panel < #services-panel < #workloads-panel < #containers-tbody。
+	depIdx := strings.Index(html, `id="deployments-panel"`)
+	svcIdx := strings.Index(html, `id="services-panel"`)
+	wlIdx := strings.Index(html, `id="workloads-panel"`)
+	ctrIdx := strings.Index(html, `id="containers-tbody"`)
+	if !(depIdx >= 0 && depIdx < svcIdx && svcIdx < wlIdx && wlIdx < ctrIdx) {
+		t.Fatalf("expected #deployments-panel < #services-panel < #workloads-panel < #containers-tbody (dep=%d svc=%d wl=%d ctr=%d)",
+			depIdx, svcIdx, wlIdx, ctrIdx)
+	}
+
+	// 验证 #workloads-panel 严格只读：仅允许 5 个 Tab 切换 button，禁止任何表单/输入控件或内联 onclick。
+	panelEnd := strings.Index(html[wlIdx:], "</section>")
+	if panelEnd <= 0 {
+		t.Fatalf("failed to locate workloads-panel closing tag")
+	}
+	panelHTML := strings.ToLower(html[wlIdx : wlIdx+panelEnd])
+	if got := strings.Count(panelHTML, "<button"); got != 5 {
+		t.Fatalf("expected exactly 5 tab buttons in workloads-panel, got %d", got)
+	}
+	for _, forbidden := range []string{"<form", "<input", "<select", "<textarea", "onclick="} {
+		if strings.Contains(panelHTML, forbidden) {
+			t.Fatalf("workloads panel must be strictly read-only, found %q", forbidden)
+		}
+	}
+
+	lowerHTML := strings.ToLower(html)
+	for _, forbidden := range []string{
+		"/api/v1/hpas",
+		"/api/v1/daemonsets",
+		"/api/v1/jobs",
+		"/api/v1/cronjobs",
+		"/api/v1/statefulsets",
+		"onclick=",
+	} {
+		if strings.Contains(lowerHTML, forbidden) {
+			t.Fatalf("dashboard HTML contains forbidden marker %q", forbidden)
+		}
+	}
+}
+
+func TestControlPlaneAdapterWorkloadsLeaderAndFollower(t *testing.T) {
+	ctx := context.Background()
+	ids := []string{"m1", "m2", "m3"}
+	listeners := make([]net.Listener, len(ids))
+	peers := make([]raft.Peer, len(ids))
+	for i, id := range ids {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen %s: %v", id, err)
+		}
+		listeners[i] = lis
+		peers[i] = raft.Peer{ID: id, Address: lis.Addr().String()}
+	}
+
+	type node struct {
+		id     string
+		srv    *controlplane.Server
+		cancel context.CancelFunc
+		done   chan error
+	}
+	nodes := make([]*node, len(ids))
+	t.Cleanup(func() {
+		for _, n := range nodes {
+			if n == nil {
+				continue
+			}
+			n.cancel()
+			n.srv.Stop()
+			select {
+			case <-n.done:
+			case <-time.After(5 * time.Second):
+			}
+		}
+	})
+
+	for i, id := range ids {
+		srv, err := controlplane.New(controlplane.Config{
+			NodeID:                id,
+			Peers:                 peers,
+			ListenAddr:            listeners[i].Addr().String(),
+			DataDir:               t.TempDir(),
+			Strategy:              domain.StrategySpread,
+			HeartbeatInterval:     100 * time.Millisecond,
+			LeaseTTL:              5 * time.Second,
+			ReconcileInterval:     100 * time.Millisecond,
+			SnapshotThreshold:     64,
+			RaftElectionTimeout:   600 * time.Millisecond,
+			RaftHeartbeatInterval: 100 * time.Millisecond,
+		})
+		if err != nil {
+			for j := i; j < len(listeners); j++ {
+				_ = listeners[j].Close()
+			}
+			t.Fatalf("controlplane.New(%s): %v", id, err)
+		}
+		nCtx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func(s *controlplane.Server, l net.Listener) {
+			done <- s.ServeListener(nCtx, l)
+		}(srv, listeners[i])
+		nodes[i] = &node{id: id, srv: srv, cancel: cancel, done: done}
+	}
+
+	var leader, follower *node
+	electDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(electDeadline) {
+		var candLeader, candFollower *node
+		for _, n := range nodes {
+			st := n.srv.RaftStatus()
+			if st.Role == raft.RoleLeader {
+				candLeader = n
+			} else if st.LeaderID != "" && st.LeaderAddr != "" {
+				candFollower = n
+			}
+		}
+		if candLeader != nil && candFollower != nil && candLeader.id == candFollower.srv.RaftStatus().LeaderID {
+			if _, err := candLeader.srv.ListNodes(ctx, &apiv1.ListNodesReq{}); err == nil {
+				leader, follower = candLeader, candFollower
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if leader == nil || follower == nil {
+		t.Fatalf("cluster did not elect activated leader + follower in time")
+	}
+
+	if _, err := leader.srv.CreateDeployment(ctx, &apiv1.CreateDeploymentReq{
+		Namespace: "default",
+		Name:      "web",
+		Replicas:  1,
+		Template: domain.ContainerSpec{
+			Image:     "web:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 64},
+		},
+	}); err != nil {
+		t.Fatalf("CreateDeployment: %v", err)
+	}
+	hpaResp, err := leader.srv.CreateHPA(ctx, &apiv1.CreateHPAReq{
+		Namespace:        "default",
+		Name:             "web-hpa",
+		TargetDeployment: "web",
+		MinReplicas:      1,
+		MaxReplicas:      3,
+		TargetCPUPercent: 60,
+	})
+	if err != nil {
+		t.Fatalf("CreateHPA: %v", err)
+	}
+	dsResp, err := leader.srv.CreateDaemonSet(ctx, &apiv1.CreateDaemonSetReq{
+		Namespace: "default",
+		Name:      "agent-ds",
+		Template: domain.ContainerSpec{
+			Image:     "ds:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 50, MemoryMB: 32, DiskMB: 32},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDaemonSet: %v", err)
+	}
+	jobResp, err := leader.srv.CreateJob(ctx, &apiv1.CreateJobReq{
+		Namespace: "default",
+		Name:      "init-job",
+		Template: domain.ContainerSpec{
+			Image:         "job:v1",
+			RestartPolicy: domain.RestartNever,
+			Resources:     domain.ResourceSpec{CPUMillis: 50, MemoryMB: 32, DiskMB: 32},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	cjResp, err := leader.srv.CreateCronJob(ctx, &apiv1.CreateCronJobReq{
+		Namespace: "default",
+		Name:      "nightly-cj",
+		Schedule:  "0 2 * * *",
+		JobTemplate: domain.JobSpec{
+			Completions: 1,
+			Parallelism: 1,
+			Template: domain.ContainerSpec{
+				Image:         "cj:v1",
+				RestartPolicy: domain.RestartNever,
+				Resources:     domain.ResourceSpec{CPUMillis: 50, MemoryMB: 32, DiskMB: 32},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCronJob: %v", err)
+	}
+	stsResp, err := leader.srv.CreateStatefulSet(ctx, &apiv1.CreateStatefulSetReq{
+		Namespace: "default",
+		Name:      "db-sts",
+		Replicas:  1,
+		Template: domain.ContainerSpec{
+			Image:     "db:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 64},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateStatefulSet: %v", err)
+	}
+
+	leaderAdapter := webui.NewControlPlaneAdapter(leader.srv)
+	followerAdapter := webui.NewControlPlaneAdapter(follower.srv)
+	var (
+		_ webui.HPAInspector         = followerAdapter
+		_ webui.DaemonSetInspector   = followerAdapter
+		_ webui.JobInspector         = followerAdapter
+		_ webui.CronJobInspector     = followerAdapter
+		_ webui.StatefulSetInspector = followerAdapter
+	)
+
+	// 等待 Follower 本地状态机复制完全部 5 类工作负载记录后，通过 Follower ControlPlaneAdapter 断言与 Leader 一致。
+	replDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(replDeadline) {
+		if len(followerAdapter.ListHPAs()) == 1 &&
+			len(followerAdapter.ListDaemonSets()) == 1 &&
+			len(followerAdapter.ListJobs()) == 1 &&
+			len(followerAdapter.ListCronJobs()) == 1 &&
+			len(followerAdapter.ListStatefulSets()) == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if follower.srv.RaftStatus().Role == raft.RoleLeader {
+		t.Fatalf("expected follower node %s to remain non-leader during read check", follower.id)
+	}
+	if len(leaderAdapter.ListHPAs()) != 1 || len(followerAdapter.ListHPAs()) != 1 ||
+		followerAdapter.ListHPAs()[0].ID != hpaResp.HPA.ID ||
+		len(leaderAdapter.ListDaemonSets()) != 1 || len(followerAdapter.ListDaemonSets()) != 1 ||
+		followerAdapter.ListDaemonSets()[0].ID != dsResp.DaemonSet.ID ||
+		len(leaderAdapter.ListJobs()) != 1 || len(followerAdapter.ListJobs()) != 1 ||
+		followerAdapter.ListJobs()[0].ID != jobResp.Job.ID ||
+		len(leaderAdapter.ListCronJobs()) != 1 || len(followerAdapter.ListCronJobs()) != 1 ||
+		followerAdapter.ListCronJobs()[0].ID != cjResp.CronJob.ID ||
+		len(leaderAdapter.ListStatefulSets()) != 1 || len(followerAdapter.ListStatefulSets()) != 1 ||
+		followerAdapter.ListStatefulSets()[0].ID != stsResp.StatefulSet.ID {
+		t.Fatalf("follower workload snapshots did not match leader: hpa=%v ds=%v job=%v cj=%v sts=%v",
+			followerAdapter.ListHPAs(), followerAdapter.ListDaemonSets(), followerAdapter.ListJobs(),
+			followerAdapter.ListCronJobs(), followerAdapter.ListStatefulSets())
+	}
+}

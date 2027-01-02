@@ -409,7 +409,7 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	}
 
 	cfgBytes, err := json.Marshal(initConfig{
-		Hostname:          spec.ID,
+		Hostname:          resolveContainerHostname(spec),
 		RootfsDir:         rootfsDir,
 		DiskMB:            spec.Resources.DiskMB,
 		Command:           launch.Command,
@@ -940,6 +940,16 @@ func isReservedStateDirName(id string) bool {
 	default:
 		return false
 	}
+}
+
+// resolveContainerHostname 解析写入 Linux UTS Namespace 的容器主机名：
+// 显式指定非空白 Hostname（如 StatefulSet 副本名 sts-0）时裁剪空白后优先使用，
+// 否则回退为 spec.ID 以确保未指定主机名的既有容器 100% 向后兼容。
+func resolveContainerHostname(spec runtime.ContainerSpec) string {
+	if host := strings.TrimSpace(spec.Hostname); host != "" {
+		return host
+	}
+	return spec.ID
 }
 
 // buildResolvConfForSpec 解析当前驱动的 Cluster DNS 地址（显式 DNSServerIP 优先，否则回退网桥网关），

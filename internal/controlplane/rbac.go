@@ -20,12 +20,19 @@ import (
 )
 
 const (
-	reservedDepIdemPrefix    = "dep:"
-	reservedNSIdemPrefix     = "ns:"
-	reservedSvcIdemPrefix    = "svc:"
-	defaultEventListCap      = 200
-	rbacDeniedThrottleWindow = 10 * time.Second
-	maxRBACDeniedThrottleKey = 1024
+	reservedDepIdemPrefix           = "dep:"
+	reservedNSIdemPrefix            = "ns:"
+	reservedSvcIdemPrefix           = "svc:"
+	reservedHPAIdemPrefix           = "hpa:"
+	reservedDSIdemPrefix            = "ds:"
+	reservedJobIdemPrefix           = "job:"
+	reservedCJIdemPrefix            = "cj:"
+	reservedCJSlotIdemPrefix        = "cjslot:"
+	reservedSTSIdemPrefix           = "sts:"
+	reservedIdempotencyPrefixErrMsg = "idempotency_key must not start with reserved prefix \"dep:\", \"ns:\", \"svc:\", \"hpa:\", \"ds:\", \"job:\", \"cj:\", \"cjslot:\" or \"sts:\""
+	defaultEventListCap             = 200
+	rbacDeniedThrottleWindow        = 10 * time.Second
+	maxRBACDeniedThrottleKey        = 1024
 )
 
 type rbacDeniedThrottleKey struct {
@@ -44,12 +51,18 @@ type rbacDeniedInfo struct {
 	reason       string
 }
 
-// isReservedIdempotencyPrefix 拦截 "dep:"、"ns:" 与 "svc:" 内部幂等分桶前缀；
-// 这三类前缀由存储层按资源维度区分幂等键与墓碑作用域，若允许调用方显式传入将导致跨资源或跨命名空间碰撞。
+// isReservedIdempotencyPrefix 拦截存储层内部保留的 9 类幂等分桶前缀（含 CronJob 槽位隔离前缀 "cjslot:"）；
+// 这些前缀用于按资源类型区分幂等键与墓碑作用域，若允许调用方显式传入将导致跨资源碰撞或静默跳过调度。
 func isReservedIdempotencyPrefix(key string) bool {
 	return strings.HasPrefix(key, reservedDepIdemPrefix) ||
 		strings.HasPrefix(key, reservedNSIdemPrefix) ||
-		strings.HasPrefix(key, reservedSvcIdemPrefix)
+		strings.HasPrefix(key, reservedSvcIdemPrefix) ||
+		strings.HasPrefix(key, reservedHPAIdemPrefix) ||
+		strings.HasPrefix(key, reservedDSIdemPrefix) ||
+		strings.HasPrefix(key, reservedJobIdemPrefix) ||
+		strings.HasPrefix(key, reservedCJIdemPrefix) ||
+		strings.HasPrefix(key, reservedCJSlotIdemPrefix) ||
+		strings.HasPrefix(key, reservedSTSIdemPrefix)
 }
 
 func (s *Server) isLeader() bool {
@@ -451,7 +464,7 @@ func (s *Server) CreateNamespace(ctx context.Context, req *apiv1.CreateNamespace
 		return nil, err
 	}
 	if isReservedIdempotencyPrefix(req.IdempotencyKey) {
-		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\", \"ns:\" or \"svc:\"")
+		return nil, status.Error(codes.InvalidArgument, reservedIdempotencyPrefixErrMsg)
 	}
 	nsRec := domain.NamespaceRecord{
 		Name:      req.Name,

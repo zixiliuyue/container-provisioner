@@ -2735,3 +2735,39 @@ func TestLinuxDriverPruneOverlayAndContainerDirsPreservesVolumes(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveContainerHostname(t *testing.T) {
+	cases := []struct {
+		name string
+		spec runtime.ContainerSpec
+		want string
+	}{
+		{
+			name: "explicit hostname overrides container ID",
+			spec: runtime.ContainerSpec{ID: "ctr-1234", Hostname: "web-0"},
+			want: "web-0",
+		},
+		{
+			name: "whitespace around explicit hostname is trimmed",
+			spec: runtime.ContainerSpec{ID: "ctr-1234", Hostname: "  db-1 \t"},
+			want: "db-1",
+		},
+		{
+			name: "empty hostname falls back to container ID",
+			spec: runtime.ContainerSpec{ID: "ctr-1234", Hostname: ""},
+			want: "ctr-1234",
+		},
+		{
+			name: "whitespace-only hostname falls back to container ID",
+			spec: runtime.ContainerSpec{ID: "ctr-1234", Hostname: "   \t  "},
+			want: "ctr-1234",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveContainerHostname(tc.spec); got != tc.want {
+				t.Fatalf("resolveContainerHostname(%+v) = %q, want %q", tc.spec, got, tc.want)
+			}
+		})
+	}
+}

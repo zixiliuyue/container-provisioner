@@ -56,6 +56,38 @@ const (
 	OpFinalizeDeleteService CommandOp = "finalize_delete_service"
 	// OpUpsertEndpoints 在所属 Service 存在且 CAS（ExpectedVersion > 0）匹配时覆盖更新 Endpoints 记录。
 	OpUpsertEndpoints CommandOp = "upsert_endpoints"
+	// OpCreateHPA 创建 HPA 记录并按 "hpa:" 前缀校验/登记幂等键。
+	OpCreateHPA CommandOp = "create_hpa"
+	// OpUpdateHPA 在 CAS 乐观锁下更新 HPA 策略或控制面观测状态。
+	OpUpdateHPA CommandOp = "update_hpa"
+	// OpFinalizeDeleteHPA 物理移除 HPA 并墓碑化 "hpa:" 幂等键。
+	OpFinalizeDeleteHPA CommandOp = "finalize_delete_hpa"
+	// OpCreateDaemonSet 创建 DaemonSet 记录并按 "ds:" 前缀校验/登记幂等键。
+	OpCreateDaemonSet CommandOp = "create_daemonset"
+	// OpUpdateDaemonSet 在 CAS 乐观锁下更新 DaemonSet 模板或观测状态。
+	OpUpdateDaemonSet CommandOp = "update_daemonset"
+	// OpFinalizeDeleteDaemonSet 在确认无残留归属容器后物理移除 DaemonSet 并墓碑化 "ds:" 幂等键。
+	OpFinalizeDeleteDaemonSet CommandOp = "finalize_delete_daemonset"
+	// OpCreateJob 创建 Job 记录并按 "job:" 前缀校验/登记幂等键。
+	OpCreateJob CommandOp = "create_job"
+	// OpUpdateJob 在 CAS 乐观锁下更新 Job 状态计数或删除标记。
+	OpUpdateJob CommandOp = "update_job"
+	// OpFinalizeDeleteJob 在确认无残留归属容器后物理移除 Job 并墓碑化 "job:" 幂等键。
+	OpFinalizeDeleteJob CommandOp = "finalize_delete_job"
+	// OpCreateCronJob 创建 CronJob 记录并按 "cj:" 前缀校验/登记幂等键。
+	OpCreateCronJob CommandOp = "create_cronjob"
+	// OpUpdateCronJob 在 CAS 乐观锁下更新 CronJob 调度表达式、暂停标记或模板。
+	OpUpdateCronJob CommandOp = "update_cronjob"
+	// OpFinalizeDeleteCronJob 在确认无残留子 Job 后物理移除 CronJob 并墓碑化 "cj:" 幂等键。
+	OpFinalizeDeleteCronJob CommandOp = "finalize_delete_cronjob"
+	// OpScheduleCronJobRun 在单帧 WAL/Raft 条目内原子执行 CronJob 槽位校验、并发策略处置、Job 创建与 LastScheduleTime 推进。
+	OpScheduleCronJobRun CommandOp = "schedule_cronjob_run"
+	// OpCreateStatefulSet 创建 StatefulSet 记录并按 "sts:" 前缀校验/登记幂等键。
+	OpCreateStatefulSet CommandOp = "create_statefulset"
+	// OpUpdateStatefulSet 在 CAS 乐观锁下更新 StatefulSet 副本数、模板或观测状态。
+	OpUpdateStatefulSet CommandOp = "update_statefulset"
+	// OpFinalizeDeleteStatefulSet 在确认无残留归属容器后物理移除 StatefulSet 并墓碑化 "sts:" 幂等键。
+	OpFinalizeDeleteStatefulSet CommandOp = "finalize_delete_statefulset"
 	// OpAppendEvent 为集群事件分配单调 Seq 并追加至有界事件账本。
 	OpAppendEvent CommandOp = "append_event"
 )
@@ -87,20 +119,38 @@ type Command struct {
 	Service              *domain.ServiceRecord     `json:"service,omitempty"`
 	ServiceID            string                    `json:"service_id,omitempty"`
 	Endpoints            *domain.EndpointsRecord   `json:"endpoints,omitempty"`
+	HPA                  *domain.HPARecord         `json:"hpa,omitempty"`
+	HPAID                string                    `json:"hpa_id,omitempty"`
+	DaemonSet            *domain.DaemonSetRecord   `json:"daemon_set,omitempty"`
+	DaemonSetID          string                    `json:"daemon_set_id,omitempty"`
+	Job                  *domain.JobRecord         `json:"job,omitempty"`
+	JobID                string                    `json:"job_id,omitempty"`
+	JobName              string                    `json:"job_name,omitempty"`
+	CronJob              *domain.CronJobRecord     `json:"cron_job,omitempty"`
+	CronJobID            string                    `json:"cron_job_id,omitempty"`
+	ScheduledAt          time.Time                 `json:"scheduled_at,omitempty"`
+	StatefulSet          *domain.StatefulSetRecord `json:"stateful_set,omitempty"`
+	StatefulSetID        string                    `json:"stateful_set_id,omitempty"`
 	Event                *domain.EventRecord       `json:"event,omitempty"`
 }
 
 // ApplyResult 保存单次 Command 校验或应用后的确定性输出结果。
 type ApplyResult struct {
-	Container   domain.ContainerRecord
-	Node        domain.NodeRecord
-	Deployment  domain.DeploymentRecord
-	Namespace   domain.NamespaceRecord
-	Role        domain.RoleRecord
-	RoleBinding domain.RoleBindingRecord
-	Service     domain.ServiceRecord
-	Endpoints   domain.EndpointsRecord
-	Event       domain.EventRecord
-	Replayed    bool
-	Reclaimed   bool
+	Container      domain.ContainerRecord
+	Node           domain.NodeRecord
+	Deployment     domain.DeploymentRecord
+	Namespace      domain.NamespaceRecord
+	Role           domain.RoleRecord
+	RoleBinding    domain.RoleBindingRecord
+	Service        domain.ServiceRecord
+	Endpoints      domain.EndpointsRecord
+	HPA            domain.HPARecord
+	DaemonSet      domain.DaemonSetRecord
+	Job            domain.JobRecord
+	SupersededJobs []domain.JobRecord
+	CronJob        domain.CronJobRecord
+	StatefulSet    domain.StatefulSetRecord
+	Event          domain.EventRecord
+	Replayed       bool
+	Reclaimed      bool
 }

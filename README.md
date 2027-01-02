@@ -16,6 +16,7 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 - **Phase 6 — Multi-Replica Deployments, Affinity/Anti-Affinity & Node Taints/Tolerations**: First-class `DeploymentRecord` with bounded `Revisions` (`RollingUpdate` / `Recreate`, `MaxSurge`/`MaxUnavailable`, `Paused`, `Deleting`, `SpecHash` reuse on rollback), `Node.Taints` / `ContainerSpec.Tolerations` (`NoSchedule`, `PreferNoSchedule`, `NoExecute` with crash-safe `TaintEvictAfter`), `NodeAffinity` / `ContainerAffinity` / `ContainerAntiAffinity` (custom `TopologyKey` & `node`/`hostname` fallback), `schedMu` + `StateEngine` hard-constraint double-check, `ControlPlaneService` RPCs & `LeaderPool` retry matrix, `railctl deploy` / `railctl taint`, read-only Web UI & Prometheus `rail_deployment*` metrics, and 3-node Raft HA + mTLS failover integration tests.
 - **Phase 8 — Multi-Tenant Namespaces, Hard Quotas & Fine-Grained AuthN/RBAC**: `NamespaceRecord` / `ResourceQuotaSpec` / `PolicyRule` / `RoleRecord` / `RoleBindingRecord` / `Principal`, scoped idempotency buckets (`"ns:"`, `"dep:"`) & cross-tenant same-name workload coexistence, non-empty `DeleteNamespace` guard & local RBAC cascade cleanup, `tlsx.ExtractPrincipal` (`VerifiedChains[0][0]`), 38-RPC fail-closed RBAC with throttled cluster-scoped `RBACDenied` audit events, `rail-master -rbac-enabled`/`-rbac-admins`, `railctl -n` / `ns` / `role` / `rolebinding`, read-only Web UI `?namespace=` filtering + Prometheus `rail_namespace*` metrics, and 3-node Raft HA multi-tenant failover E2E tests.
 - **Phase 10 — Dynamic Raft Membership, Zero-Restart mTLS Hot Rotation & OCI GC / Disk-Pressure Eviction**: Single-step `EntryConfChange` (`AddClusterMember` / `RemoveClusterMember`, `rail-master -join`, `railctl cluster add-member|remove-member`), snapshot v2 (`0x52414632` with `SnapshotMeta.Peers`), non-member vote gating & `EvictPeer`; fail-safe `tlsx.CertReloader` (`-tls-reload-interval`, `SIGHUP`, `SessionTicketsDisabled`, connection reset hooks across Raft/Agent/WebUI); and `oci.Store` `PinRef` + 2-phase GC, `LinuxDriver` overlay/container dir pruning, Agent `IsImageReady` TOCTOU-free pull pinning, `[Low, High]` hysteresis loop (`-gc-*`), and Control Plane tri-state `DiskPressure` taint CAS (`node.rail.io/disk-pressure`).
+- **Phase 11 — Advanced Workloads & Autoscaling (`HPA` / `DaemonSet` / `Job` / `CronJob` / `StatefulSet`)**: 28 new `ControlPlaneService` RPCs (total **74** `ControlPlaneService` RPCs = `71` unary + `3` streaming; **85** RPCs across all 4 gRPC services), 9 reserved idempotency prefixes (`dep:`, `ns:`, `svc:`, `hpa:`, `ds:`, `job:`, `cj:`, `cjslot:`, `sts:`), fresh-stats `HPA` autoscaling with ±10% deadzone & cooldowns, taint-aware `DaemonSet`, `Job` & 5-field UTC `CronJob` (`Allow`/`Forbid`/`Replace` + crash-safe `cjslot:` dedup), `OrderedReady`/`Parallel` `StatefulSet` with scoped exclusive PVCs, `ContainerAssignment.Hostname` + Headless `<pod>.<svc>.<ns>.svc.<clusterDomain>` `A`/`SRV` DNS, `NoExecute` + `Unreachable` fencing with `ForceDeleteStatefulSetPod`, `railctl hpa|ds|job|cronjob|sts`, and a balanced `3×4` KPI grid + single tabbed read-only `#workloads-panel` & Prometheus `rail_hpa*`/`rail_daemonset*`/`rail_job*`/`rail_cronjob*`/`rail_statefulset*` gauges.
 
 ---
 
@@ -285,7 +286,7 @@ curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_namespace'
 Key flags & semantics:
 - `rail-master`: `-rbac-enabled` (default `false`; requires `-tls-ca`, `-tls-cert`, `-tls-key` fail-closed) and `-rbac-admins` (comma-separated bootstrap cluster-admin certificate `CN` list; empty entries rejected).
 - `railctl`: `-n`/`-namespace` scoping, plus `ns` (`create`, `get`, `list`, `update-quota`, `delete`), `role` (`apply`, `get`, `list`, `delete`, `-cluster`, `-include-cluster`), and `rolebinding` (`apply`, `get`, `list`, `delete`, `-n`, `-cluster`, `-role`, `-role-cluster`, `-subject`, `-include-cluster`).
-- Enforcement: `Principal` is extracted strictly from `VerifiedChains[0][0]` (`CN` -> user, `O` -> groups, `OU` -> roles); all 46 `ControlPlaneService` RPCs (43 Unary + 3 Streaming, including Phase 9's 6 Service/Endpoints RPCs and Phase 10's 2 Cluster membership RPCs) fail closed when RBAC is enabled; `DeleteNamespace` rejects `default` and non-empty namespaces (`FailedPrecondition`); denied requests emit throttled cluster-scoped `RBACDenied` events (`Namespace=""`). See [`docs/architecture.md`](docs/architecture.md) §12.
+- Enforcement: `Principal` is extracted strictly from `VerifiedChains[0][0]` (`CN` -> user, `O` -> groups, `OU` -> roles); all **74** `ControlPlaneService` RPCs (`71` Unary + `3` Streaming — including Phase 9's 6 Service/Endpoints RPCs, Phase 10's 2 Cluster membership RPCs, and Phase 11's 28 workload RPCs; `85` RPCs total across `ControlPlaneService`/`RaftService`/`AgentControlService`/`NodeAgentService`) fail closed when RBAC is enabled; `DeleteNamespace` rejects `default` and non-empty namespaces (`FailedPrecondition`); denied requests emit throttled cluster-scoped `RBACDenied` events (`Namespace=""`). See [`docs/architecture.md`](docs/architecture.md) §12.
 
 ### Service Discovery, Cluster DNS & L4 Proxy (`Phase 9`)
 
@@ -343,6 +344,37 @@ Key flags & safety rules:
 - `rail-master`: `-join` (requires both `-node-id` and seed `-peers`), `-tls-reload-interval` (default `5s`; `0` disables polling while keeping `SIGHUP`; negative values fail closed). Snapshot compaction writes snapshot v2 (`0x52414632`) embedding committed `SnapshotMeta.Peers` while keeping read-only compatibility with v1 (`0x52414653`).
 - `rail-agent`: `-tls-reload-interval` (default `5s`; `0` relies on `SIGHUP`), `-gc-enabled` (default `false`), `-gc-high-percent` (default `85`), `-gc-low-percent` (default `75`, requires `1 <= low < high <= 99`), `-gc-interval` (default `30s`), `-gc-max-unused-bytes` (default `0`, evicts all unreferenced images), `-gc-evict-noexecute` (default `false`; when `true`, requests `node.rail.io/disk-pressure=true:NoExecute` alongside `NoSchedule`).
 - `railctl cluster`: `status` (default when omitted), `add-member` (`-id`, `-addr`, `-output`), and `remove-member` (`-id` or positional `<node-id>`, mutually exclusive, `-output`). See [`docs/architecture.md`](docs/architecture.md) §14.
+
+### Advanced Workloads & Autoscaling (`Phase 11`)
+
+```bash
+# HPA targeting an existing Deployment (scales using fresh <=15s stats with ±10% deadzone)
+./bin/railctl -master "$MASTERS" hpa create -n default -name web-hpa -target web -min 1 -max 5 -cpu 60 -up-cooldown 60 -down-cooldown 300
+
+# DaemonSet (1 replica per eligible Ready/tolerated node)
+./bin/railctl -master "$MASTERS" ds create -n default -name node-agent -image agent:v1 -toleration dedicated=gpu:NoSchedule
+
+# One-shot Job & 5-field UTC CronJob (Allow | Forbid | Replace)
+./bin/railctl -master "$MASTERS" job create -n default -name migrate -image migrate:v1 -completions 1 -parallelism 1 -backoff-limit 0 -restart-policy Never
+./bin/railctl -master "$MASTERS" cronjob create -n default -name nightly -schedule "0 2 * * *" -concurrency Forbid -image backup:v1 -restart-policy Never
+./bin/railctl -master "$MASTERS" cronjob trigger -n default nightly
+
+# OrderedReady StatefulSet linked to a Headless Service (ClusterIP=None) with per-pod PVC & DNS
+./bin/railctl -master "$MASTERS" svc create -n default -name web-hl -port http:8080/tcp -cluster-ip None -selector app=web
+./bin/railctl -master "$MASTERS" sts create -n default -name web -service web-hl -replicas 2 -pod-management OrderedReady \
+  -image web:v1 -label app=web -volume-claim data:128:/data
+./bin/railctl -master "$MASTERS" sts scale -n default -id web -replicas 3
+./bin/railctl -master "$MASTERS" sts force-delete-pod -n default -id web -ordinal 0   # unblocks fenced Unreachable/Offline pod
+
+# Read-only Web UI workloads panel & Prometheus gauges
+curl -s "http://127.0.0.1:8081/api/v1/overview?namespace=default"
+curl -s "http://127.0.0.1:8081/metrics" | grep -E '^rail_(hpa|daemonset|job|cronjob|statefulset)'
+```
+
+Highlights:
+- Headless per-pod DNS resolves `<pod>.<svc>.<ns>.svc.<clusterDomain>` `A` records and 4-label `SRV` targets for `_<portName>._<proto>.<svc>.<ns>.svc.<clusterDomain>`.
+- `NoExecute` taints on `Unreachable`/`Offline` nodes keep StatefulSet replicas fenced (including volumeless pods) until `sts force-delete-pod`; evicting a volumeless StatefulSet replica on a `Ready` node preserves `PinnedNodeID` to prevent cross-node drift.
+- Web UI adds 4 KPI cards (`3×4` balanced grid) and one read-only tabbed `#workloads-panel` (`HPAs | DaemonSets | Jobs | CronJobs | StatefulSets`) with zero write controls. See [`docs/architecture.md`](docs/architecture.md) §15.
 
 ---
 

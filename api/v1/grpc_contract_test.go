@@ -36,39 +36,56 @@ import (
 const testBufSize = 1024 * 1024
 
 type stubControlPlaneServer struct {
-	createFn               func(context.Context, *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
-	streamFn               func(*apiv1.StreamLogsReq, apiv1.ControlPlaneService_StreamContainerLogsServer) error
-	setNodeTaintsFn        func(context.Context, *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error)
-	createDeploymentFn     func(context.Context, *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error)
-	getDeploymentFn        func(context.Context, *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error)
-	listDeploymentsFn      func(context.Context, *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error)
-	updateDeploymentFn     func(context.Context, *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error)
-	scaleDeploymentFn      func(context.Context, *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error)
-	rollbackDeployFn       func(context.Context, *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error)
-	pauseDeploymentFn      func(context.Context, *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error)
-	resumeDeploymentFn     func(context.Context, *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error)
-	deleteDeploymentFn     func(context.Context, *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error)
-	createNamespaceFn      func(context.Context, *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error)
-	getNamespaceFn         func(context.Context, *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error)
-	listNamespacesFn       func(context.Context, *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error)
-	updateNamespaceQuotaFn func(context.Context, *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error)
-	deleteNamespaceFn      func(context.Context, *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error)
-	applyRoleFn            func(context.Context, *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error)
-	getRoleFn              func(context.Context, *apiv1.GetRoleReq) (*apiv1.RoleResp, error)
-	listRolesFn            func(context.Context, *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error)
-	deleteRoleFn           func(context.Context, *apiv1.DeleteRoleReq) (*apiv1.AckResp, error)
-	applyRoleBindingFn     func(context.Context, *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error)
-	getRoleBindingFn       func(context.Context, *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error)
-	listRoleBindingsFn     func(context.Context, *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error)
-	deleteRoleBindingFn    func(context.Context, *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error)
-	createServiceFn        func(context.Context, *apiv1.CreateServiceReq) (*apiv1.ServiceResp, error)
-	getServiceFn           func(context.Context, *apiv1.GetServiceReq) (*apiv1.ServiceResp, error)
-	listServicesFn         func(context.Context, *apiv1.ListServicesReq) (*apiv1.ListServicesResp, error)
-	updateServiceFn        func(context.Context, *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error)
-	deleteServiceFn        func(context.Context, *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error)
-	getEndpointsFn         func(context.Context, *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error)
-	addClusterMemberFn     func(context.Context, *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error)
-	removeClusterMemberFn  func(context.Context, *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error)
+	createFn                    func(context.Context, *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
+	streamFn                    func(*apiv1.StreamLogsReq, apiv1.ControlPlaneService_StreamContainerLogsServer) error
+	setNodeTaintsFn             func(context.Context, *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error)
+	createDeploymentFn          func(context.Context, *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error)
+	getDeploymentFn             func(context.Context, *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error)
+	listDeploymentsFn           func(context.Context, *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error)
+	updateDeploymentFn          func(context.Context, *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error)
+	scaleDeploymentFn           func(context.Context, *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error)
+	rollbackDeployFn            func(context.Context, *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error)
+	pauseDeploymentFn           func(context.Context, *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error)
+	resumeDeploymentFn          func(context.Context, *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error)
+	deleteDeploymentFn          func(context.Context, *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error)
+	createNamespaceFn           func(context.Context, *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error)
+	getNamespaceFn              func(context.Context, *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error)
+	listNamespacesFn            func(context.Context, *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error)
+	updateNamespaceQuotaFn      func(context.Context, *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error)
+	deleteNamespaceFn           func(context.Context, *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error)
+	applyRoleFn                 func(context.Context, *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error)
+	getRoleFn                   func(context.Context, *apiv1.GetRoleReq) (*apiv1.RoleResp, error)
+	listRolesFn                 func(context.Context, *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error)
+	deleteRoleFn                func(context.Context, *apiv1.DeleteRoleReq) (*apiv1.AckResp, error)
+	applyRoleBindingFn          func(context.Context, *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error)
+	getRoleBindingFn            func(context.Context, *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error)
+	listRoleBindingsFn          func(context.Context, *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error)
+	deleteRoleBindingFn         func(context.Context, *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error)
+	createServiceFn             func(context.Context, *apiv1.CreateServiceReq) (*apiv1.ServiceResp, error)
+	getServiceFn                func(context.Context, *apiv1.GetServiceReq) (*apiv1.ServiceResp, error)
+	listServicesFn              func(context.Context, *apiv1.ListServicesReq) (*apiv1.ListServicesResp, error)
+	updateServiceFn             func(context.Context, *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error)
+	deleteServiceFn             func(context.Context, *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error)
+	getEndpointsFn              func(context.Context, *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error)
+	addClusterMemberFn          func(context.Context, *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error)
+	removeClusterMemberFn       func(context.Context, *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error)
+	createHPAFn                 func(context.Context, *apiv1.CreateHPAReq) (*apiv1.HPAResp, error)
+	updateHPAFn                 func(context.Context, *apiv1.UpdateHPAReq) (*apiv1.HPAResp, error)
+	triggerCronJobFn            func(context.Context, *apiv1.TriggerCronJobReq) (*apiv1.JobResp, error)
+	suspendCronJobFn            func(context.Context, *apiv1.SuspendCronJobReq) (*apiv1.CronJobResp, error)
+	scaleStatefulSetFn          func(context.Context, *apiv1.ScaleStatefulSetReq) (*apiv1.StatefulSetResp, error)
+	forceDeleteStatefulSetPodFn func(context.Context, *apiv1.ForceDeleteStatefulSetPodReq) (*apiv1.ContainerResp, error)
+	createDaemonSetFn           func(context.Context, *apiv1.CreateDaemonSetReq) (*apiv1.DaemonSetResp, error)
+	updateDaemonSetFn           func(context.Context, *apiv1.UpdateDaemonSetReq) (*apiv1.DaemonSetResp, error)
+	createJobFn                 func(context.Context, *apiv1.CreateJobReq) (*apiv1.JobResp, error)
+	deleteJobFn                 func(context.Context, *apiv1.DeleteJobReq) (*apiv1.JobResp, error)
+	createCronJobFn             func(context.Context, *apiv1.CreateCronJobReq) (*apiv1.CronJobResp, error)
+	updateCronJobFn             func(context.Context, *apiv1.UpdateCronJobReq) (*apiv1.CronJobResp, error)
+	deleteCronJobFn             func(context.Context, *apiv1.DeleteCronJobReq) (*apiv1.CronJobResp, error)
+	createStatefulSetFn         func(context.Context, *apiv1.CreateStatefulSetReq) (*apiv1.StatefulSetResp, error)
+	updateStatefulSetFn         func(context.Context, *apiv1.UpdateStatefulSetReq) (*apiv1.StatefulSetResp, error)
+	deleteStatefulSetFn         func(context.Context, *apiv1.DeleteStatefulSetReq) (*apiv1.StatefulSetResp, error)
+	deleteDaemonSetFn           func(context.Context, *apiv1.DeleteDaemonSetReq) (*apiv1.DaemonSetResp, error)
 }
 
 func (s *stubControlPlaneServer) CreateContainer(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
@@ -428,6 +445,142 @@ func (s *stubControlPlaneServer) RemoveClusterMember(ctx context.Context, req *a
 		return s.removeClusterMemberFn(ctx, req)
 	}
 	return &apiv1.ClusterStatusResp{NodeID: "m1", Role: "leader"}, nil
+}
+
+func (s *stubControlPlaneServer) CreateHPA(ctx context.Context, req *apiv1.CreateHPAReq) (*apiv1.HPAResp, error) {
+	if s.createHPAFn != nil {
+		return s.createHPAFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) GetHPA(context.Context, *apiv1.GetHPAReq) (*apiv1.HPAResp, error) {
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) ListHPAs(context.Context, *apiv1.ListHPAsReq) (*apiv1.ListHPAsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) UpdateHPA(ctx context.Context, req *apiv1.UpdateHPAReq) (*apiv1.HPAResp, error) {
+	if s.updateHPAFn != nil {
+		return s.updateHPAFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) DeleteHPA(context.Context, *apiv1.DeleteHPAReq) (*apiv1.HPAResp, error) {
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) CreateDaemonSet(ctx context.Context, req *apiv1.CreateDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+	if s.createDaemonSetFn != nil {
+		return s.createDaemonSetFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) GetDaemonSet(context.Context, *apiv1.GetDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) ListDaemonSets(context.Context, *apiv1.ListDaemonSetsReq) (*apiv1.ListDaemonSetsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) UpdateDaemonSet(ctx context.Context, req *apiv1.UpdateDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+	if s.updateDaemonSetFn != nil {
+		return s.updateDaemonSetFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) DeleteDaemonSet(ctx context.Context, req *apiv1.DeleteDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+	if s.deleteDaemonSetFn != nil {
+		return s.deleteDaemonSetFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) CreateJob(ctx context.Context, req *apiv1.CreateJobReq) (*apiv1.JobResp, error) {
+	if s.createJobFn != nil {
+		return s.createJobFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) GetJob(context.Context, *apiv1.GetJobReq) (*apiv1.JobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) ListJobs(context.Context, *apiv1.ListJobsReq) (*apiv1.ListJobsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) DeleteJob(ctx context.Context, req *apiv1.DeleteJobReq) (*apiv1.JobResp, error) {
+	if s.deleteJobFn != nil {
+		return s.deleteJobFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) CreateCronJob(ctx context.Context, req *apiv1.CreateCronJobReq) (*apiv1.CronJobResp, error) {
+	if s.createCronJobFn != nil {
+		return s.createCronJobFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) GetCronJob(context.Context, *apiv1.GetCronJobReq) (*apiv1.CronJobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) ListCronJobs(context.Context, *apiv1.ListCronJobsReq) (*apiv1.ListCronJobsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) UpdateCronJob(ctx context.Context, req *apiv1.UpdateCronJobReq) (*apiv1.CronJobResp, error) {
+	if s.updateCronJobFn != nil {
+		return s.updateCronJobFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) SuspendCronJob(ctx context.Context, req *apiv1.SuspendCronJobReq) (*apiv1.CronJobResp, error) {
+	if s.suspendCronJobFn != nil {
+		return s.suspendCronJobFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) TriggerCronJob(ctx context.Context, req *apiv1.TriggerCronJobReq) (*apiv1.JobResp, error) {
+	if s.triggerCronJobFn != nil {
+		return s.triggerCronJobFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) DeleteCronJob(ctx context.Context, req *apiv1.DeleteCronJobReq) (*apiv1.CronJobResp, error) {
+	if s.deleteCronJobFn != nil {
+		return s.deleteCronJobFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) CreateStatefulSet(ctx context.Context, req *apiv1.CreateStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	if s.createStatefulSetFn != nil {
+		return s.createStatefulSetFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) GetStatefulSet(context.Context, *apiv1.GetStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) ListStatefulSets(context.Context, *apiv1.ListStatefulSetsReq) (*apiv1.ListStatefulSetsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) UpdateStatefulSet(ctx context.Context, req *apiv1.UpdateStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	if s.updateStatefulSetFn != nil {
+		return s.updateStatefulSetFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) ScaleStatefulSet(ctx context.Context, req *apiv1.ScaleStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	if s.scaleStatefulSetFn != nil {
+		return s.scaleStatefulSetFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) ForceDeleteStatefulSetPod(ctx context.Context, req *apiv1.ForceDeleteStatefulSetPodReq) (*apiv1.ContainerResp, error) {
+	if s.forceDeleteStatefulSetPodFn != nil {
+		return s.forceDeleteStatefulSetPodFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
+}
+func (s *stubControlPlaneServer) DeleteStatefulSet(ctx context.Context, req *apiv1.DeleteStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	if s.deleteStatefulSetFn != nil {
+		return s.deleteStatefulSetFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "not implemented")
 }
 
 type stubRaftServer struct {
@@ -4292,4 +4445,350 @@ func TestPhase10WireContractsAndLeaderPoolReset(t *testing.T) {
 			t.Fatalf("expected fresh re-dial after ResetConns (dialCount=2), got %d", dialCount.Load())
 		}
 	})
+}
+
+func TestPhase11WorkloadsContractAndLeaderPoolRetryMatrix(t *testing.T) {
+	// 1. 验证 ControlPlaneService_ServiceDesc.Streams[0..2] 保持不变且新 RPC 路径完整注册。
+	if len(apiv1.ControlPlaneService_ServiceDesc.Streams) != 3 {
+		t.Fatalf("expected 3 streams preserved, got %d", len(apiv1.ControlPlaneService_ServiceDesc.Streams))
+	}
+	wantStreams := []struct {
+		name          string
+		clientStreams bool
+		serverStreams bool
+	}{
+		{"StreamContainerLogs", false, true},
+		{"StreamEvents", false, true},
+		{"ExecContainer", true, true},
+	}
+	for i, ws := range wantStreams {
+		got := apiv1.ControlPlaneService_ServiceDesc.Streams[i]
+		if got.StreamName != ws.name || got.ClientStreams != ws.clientStreams || got.ServerStreams != ws.serverStreams {
+			t.Fatalf("Streams[%d] mismatch: got=%+v want=%+v", i, got, ws)
+		}
+	}
+	wantMethods := map[string]bool{
+		"CreateHPA": false, "GetHPA": false, "ListHPAs": false, "UpdateHPA": false, "DeleteHPA": false,
+		"CreateDaemonSet": false, "GetDaemonSet": false, "ListDaemonSets": false, "UpdateDaemonSet": false, "DeleteDaemonSet": false,
+		"CreateJob": false, "GetJob": false, "ListJobs": false, "DeleteJob": false,
+		"CreateCronJob": false, "GetCronJob": false, "ListCronJobs": false, "UpdateCronJob": false, "SuspendCronJob": false, "TriggerCronJob": false, "DeleteCronJob": false,
+		"CreateStatefulSet": false, "GetStatefulSet": false, "ListStatefulSets": false, "UpdateStatefulSet": false, "ScaleStatefulSet": false, "ForceDeleteStatefulSetPod": false, "DeleteStatefulSet": false,
+	}
+	for _, m := range apiv1.ControlPlaneService_ServiceDesc.Methods {
+		if _, ok := wantMethods[m.MethodName]; ok {
+			wantMethods[m.MethodName] = true
+		}
+	}
+	for name, found := range wantMethods {
+		if !found {
+			t.Fatalf("missing RPC method %q in ControlPlaneService_ServiceDesc", name)
+		}
+	}
+
+	// 2. 验证 ContainerAssignment.Hostname 与 EndpointAddress.Hostname 编解码不丢失。
+	assign := apiv1.ContainerAssignment{ContainerID: "c-sts-0", Epoch: 2, Hostname: "pg-0", Namespace: "team-a"}
+	rawAssign, err := encoding.GetCodec("json").Marshal(assign)
+	if err != nil {
+		t.Fatalf("marshal assignment: %v", err)
+	}
+	var decAssign apiv1.ContainerAssignment
+	if err := encoding.GetCodec("json").Unmarshal(rawAssign, &decAssign); err != nil {
+		t.Fatalf("unmarshal assignment: %v", err)
+	}
+	if decAssign.Hostname != "pg-0" {
+		t.Fatalf("expected Hostname pg-0, got %+v", decAssign)
+	}
+	// 验证 EndpointAddress.Hostname 及指针零值/nil 语义往返保真。
+	ep := domain.EndpointAddress{ContainerID: "c-sts-0", NodeID: "n1", PodIP: "10.0.0.3", Hostname: "pg-0"}
+	rawEP, err := encoding.GetCodec("json").Marshal(ep)
+	if err != nil {
+		t.Fatalf("marshal endpoint: %v", err)
+	}
+	var decEP domain.EndpointAddress
+	if err := encoding.GetCodec("json").Unmarshal(rawEP, &decEP); err != nil || decEP.Hostname != "pg-0" {
+		t.Fatalf("endpoint hostname roundtrip failed: dec=%+v err=%v", decEP, err)
+	}
+	zeroInt := int32(0)
+	falseBool := false
+	rawJobNil, _ := encoding.GetCodec("json").Marshal(apiv1.CreateJobReq{Name: "j1"})
+	rawJobZero, _ := encoding.GetCodec("json").Marshal(apiv1.CreateJobReq{Name: "j1", BackoffLimit: &zeroInt})
+	var decJobNil, decJobZero apiv1.CreateJobReq
+	_ = encoding.GetCodec("json").Unmarshal(rawJobNil, &decJobNil)
+	_ = encoding.GetCodec("json").Unmarshal(rawJobZero, &decJobZero)
+	if decJobNil.BackoffLimit != nil || decJobZero.BackoffLimit == nil || *decJobZero.BackoffLimit != 0 {
+		t.Fatalf("CreateJobReq.BackoffLimit nil/0 mismatch: nil=%v zero=%v", decJobNil.BackoffLimit, decJobZero.BackoffLimit)
+	}
+	rawCJNil, _ := encoding.GetCodec("json").Marshal(apiv1.UpdateCronJobReq{ID: "cj"})
+	rawCJFalse, _ := encoding.GetCodec("json").Marshal(apiv1.UpdateCronJobReq{ID: "cj", Suspend: &falseBool})
+	var decCJNil, decCJFalse apiv1.UpdateCronJobReq
+	_ = encoding.GetCodec("json").Unmarshal(rawCJNil, &decCJNil)
+	_ = encoding.GetCodec("json").Unmarshal(rawCJFalse, &decCJFalse)
+	if decCJNil.Suspend != nil || decCJFalse.Suspend == nil || *decCJFalse.Suspend != false {
+		t.Fatalf("UpdateCronJobReq.Suspend nil/false mismatch: nil=%v false=%v", decCJNil.Suspend, decCJFalse.Suspend)
+	}
+	rawSTSNil, _ := encoding.GetCodec("json").Marshal(apiv1.UpdateStatefulSetReq{ID: "sts"})
+	rawSTSZero, _ := encoding.GetCodec("json").Marshal(apiv1.UpdateStatefulSetReq{ID: "sts", Replicas: &zeroInt})
+	var decSTSNil, decSTSZero apiv1.UpdateStatefulSetReq
+	_ = encoding.GetCodec("json").Unmarshal(rawSTSNil, &decSTSNil)
+	_ = encoding.GetCodec("json").Unmarshal(rawSTSZero, &decSTSZero)
+	if decSTSNil.Replicas != nil || decSTSZero.Replicas == nil || *decSTSZero.Replicas != 0 {
+		t.Fatalf("UpdateStatefulSetReq.Replicas nil/0 mismatch: nil=%v zero=%v", decSTSNil.Replicas, decSTSZero.Replicas)
+	}
+
+	// 3. 验证 LeaderPool 故障转移重试矩阵：
+	//    - 无 IdempotencyKey 的 Create*/TriggerCronJob 与 ExpectedVersion==0 的 Update* 遇 Unavailable 禁止重试；
+	//    - 带 IdempotencyKey / ExpectedVersion>0、Get*/List*/Suspend/Scale/Delete 允许切换重试；
+	//    - ForceDeleteStatefulSetPod 遇 Unavailable 严禁重试。
+	var n1Hits, n2Hits atomic.Int32
+	unavail := func() error {
+		n1Hits.Add(1)
+		return status.Error(codes.Unavailable, "leader down")
+	}
+	makeOk := func(srv *stubControlPlaneServer) {
+		srv.createHPAFn = func(context.Context, *apiv1.CreateHPAReq) (*apiv1.HPAResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.HPAResp{HPA: domain.HPARecord{ID: "hpa-ok"}}, nil
+		}
+		srv.updateHPAFn = func(context.Context, *apiv1.UpdateHPAReq) (*apiv1.HPAResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.HPAResp{HPA: domain.HPARecord{ID: "hpa-ok"}}, nil
+		}
+		srv.triggerCronJobFn = func(context.Context, *apiv1.TriggerCronJobReq) (*apiv1.JobResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.JobResp{Job: domain.JobRecord{ID: "job-ok"}}, nil
+		}
+		srv.suspendCronJobFn = func(context.Context, *apiv1.SuspendCronJobReq) (*apiv1.CronJobResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.CronJobResp{CronJob: domain.CronJobRecord{ID: "cj-ok", Suspend: true}}, nil
+		}
+		srv.scaleStatefulSetFn = func(context.Context, *apiv1.ScaleStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.StatefulSetResp{StatefulSet: domain.StatefulSetRecord{ID: "sts-ok", Replicas: 0}}, nil
+		}
+		srv.forceDeleteStatefulSetPodFn = func(context.Context, *apiv1.ForceDeleteStatefulSetPodReq) (*apiv1.ContainerResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.ContainerResp{Container: domain.ContainerRecord{ID: "c-0"}}, nil
+		}
+		srv.deleteDaemonSetFn = func(context.Context, *apiv1.DeleteDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.DaemonSetResp{DaemonSet: domain.DaemonSetRecord{ID: "ds-ok", Deleting: true}}, nil
+		}
+		srv.createDaemonSetFn = func(context.Context, *apiv1.CreateDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.DaemonSetResp{DaemonSet: domain.DaemonSetRecord{ID: "ds-ok"}}, nil
+		}
+		srv.updateDaemonSetFn = func(context.Context, *apiv1.UpdateDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.DaemonSetResp{DaemonSet: domain.DaemonSetRecord{ID: "ds-ok"}}, nil
+		}
+		srv.createJobFn = func(context.Context, *apiv1.CreateJobReq) (*apiv1.JobResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.JobResp{Job: domain.JobRecord{ID: "j-ok"}}, nil
+		}
+		srv.deleteJobFn = func(context.Context, *apiv1.DeleteJobReq) (*apiv1.JobResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.JobResp{Job: domain.JobRecord{ID: "j-ok", Deleting: true}}, nil
+		}
+		srv.createCronJobFn = func(context.Context, *apiv1.CreateCronJobReq) (*apiv1.CronJobResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.CronJobResp{CronJob: domain.CronJobRecord{ID: "cj-ok"}}, nil
+		}
+		srv.updateCronJobFn = func(context.Context, *apiv1.UpdateCronJobReq) (*apiv1.CronJobResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.CronJobResp{CronJob: domain.CronJobRecord{ID: "cj-ok"}}, nil
+		}
+		srv.deleteCronJobFn = func(context.Context, *apiv1.DeleteCronJobReq) (*apiv1.CronJobResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.CronJobResp{CronJob: domain.CronJobRecord{ID: "cj-ok", Deleting: true}}, nil
+		}
+		srv.createStatefulSetFn = func(context.Context, *apiv1.CreateStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.StatefulSetResp{StatefulSet: domain.StatefulSetRecord{ID: "sts-ok"}}, nil
+		}
+		srv.updateStatefulSetFn = func(context.Context, *apiv1.UpdateStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.StatefulSetResp{StatefulSet: domain.StatefulSetRecord{ID: "sts-ok"}}, nil
+		}
+		srv.deleteStatefulSetFn = func(context.Context, *apiv1.DeleteStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.StatefulSetResp{StatefulSet: domain.StatefulSetRecord{ID: "sts-ok", Deleting: true}}, nil
+		}
+	}
+	lis1 := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+			createHPAFn:       func(context.Context, *apiv1.CreateHPAReq) (*apiv1.HPAResp, error) { return nil, unavail() },
+			updateHPAFn:       func(context.Context, *apiv1.UpdateHPAReq) (*apiv1.HPAResp, error) { return nil, unavail() },
+			createDaemonSetFn: func(context.Context, *apiv1.CreateDaemonSetReq) (*apiv1.DaemonSetResp, error) { return nil, unavail() },
+			updateDaemonSetFn: func(context.Context, *apiv1.UpdateDaemonSetReq) (*apiv1.DaemonSetResp, error) { return nil, unavail() },
+			createJobFn:       func(context.Context, *apiv1.CreateJobReq) (*apiv1.JobResp, error) { return nil, unavail() },
+			deleteJobFn:       func(context.Context, *apiv1.DeleteJobReq) (*apiv1.JobResp, error) { return nil, unavail() },
+			createCronJobFn:   func(context.Context, *apiv1.CreateCronJobReq) (*apiv1.CronJobResp, error) { return nil, unavail() },
+			updateCronJobFn:   func(context.Context, *apiv1.UpdateCronJobReq) (*apiv1.CronJobResp, error) { return nil, unavail() },
+			deleteCronJobFn:   func(context.Context, *apiv1.DeleteCronJobReq) (*apiv1.CronJobResp, error) { return nil, unavail() },
+			createStatefulSetFn: func(context.Context, *apiv1.CreateStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+				return nil, unavail()
+			},
+			updateStatefulSetFn: func(context.Context, *apiv1.UpdateStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+				return nil, unavail()
+			},
+			deleteStatefulSetFn: func(context.Context, *apiv1.DeleteStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+				return nil, unavail()
+			},
+			triggerCronJobFn: func(context.Context, *apiv1.TriggerCronJobReq) (*apiv1.JobResp, error) { return nil, unavail() },
+			suspendCronJobFn: func(context.Context, *apiv1.SuspendCronJobReq) (*apiv1.CronJobResp, error) { return nil, unavail() },
+			scaleStatefulSetFn: func(context.Context, *apiv1.ScaleStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+				return nil, unavail()
+			},
+			forceDeleteStatefulSetPodFn: func(context.Context, *apiv1.ForceDeleteStatefulSetPodReq) (*apiv1.ContainerResp, error) {
+				return nil, unavail()
+			},
+			deleteDaemonSetFn: func(context.Context, *apiv1.DeleteDaemonSetReq) (*apiv1.DaemonSetResp, error) { return nil, unavail() },
+		})
+	})
+	lis2 := startBufconnServer(t, false, func(srv *grpc.Server) {
+		s2 := &stubControlPlaneServer{}
+		makeOk(s2)
+		apiv1.RegisterControlPlaneServiceServer(srv, s2)
+	})
+	listeners := map[string]*bufconn.Listener{"n1": lis1, "n2": lis2}
+	pool, err := apiv1.NewLeaderPool([]string{"n1", "n2"}, nil, nil, func(ctx context.Context, addr string) (*grpc.ClientConn, error) {
+		l := listeners[addr]
+		return apiv1.Dial(ctx, addr,
+			grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return l.Dial() }),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+	})
+	if err != nil {
+		t.Fatalf("NewLeaderPool: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	reset := func() { n1Hits.Store(0); n2Hits.Store(0) }
+
+	// 不允许重试的调用。
+	reset()
+	if _, err := pool.CreateHPA(context.Background(), &apiv1.CreateHPAReq{Name: "h"}); status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+		t.Fatalf("CreateHPA without key must not retry: err=%v n1=%d n2=%d", err, n1Hits.Load(), n2Hits.Load())
+	}
+	reset()
+	if _, err := pool.UpdateHPA(context.Background(), &apiv1.UpdateHPAReq{ID: "h"}); status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+		t.Fatalf("UpdateHPA without CAS must not retry: err=%v n1=%d n2=%d", err, n1Hits.Load(), n2Hits.Load())
+	}
+	reset()
+	if _, err := pool.TriggerCronJob(context.Background(), &apiv1.TriggerCronJobReq{ID: "cj"}); status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+		t.Fatalf("TriggerCronJob without key must not retry: err=%v n1=%d n2=%d", err, n1Hits.Load(), n2Hits.Load())
+	}
+	reset()
+	if _, err := pool.ForceDeleteStatefulSetPod(context.Background(), &apiv1.ForceDeleteStatefulSetPodReq{ID: "sts", Ordinal: 0}); status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+		t.Fatalf("ForceDeleteStatefulSetPod must not retry: err=%v n1=%d n2=%d", err, n1Hits.Load(), n2Hits.Load())
+	}
+
+	// 允许故障转移重试的调用。
+	reset()
+	if _, err := pool.CreateHPA(context.Background(), &apiv1.CreateHPAReq{IdempotencyKey: "k1", Name: "h"}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("CreateHPA with key must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	// Reset pool preference by using a fresh pool starting at n1 for each retry case.
+	newPool := func() *apiv1.LeaderPool {
+		p, err := apiv1.NewLeaderPool([]string{"n1", "n2"}, nil, nil, func(ctx context.Context, addr string) (*grpc.ClientConn, error) {
+			l := listeners[addr]
+			return apiv1.Dial(ctx, addr,
+				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return l.Dial() }),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			)
+		})
+		if err != nil {
+			t.Fatalf("newPool: %v", err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		return p
+	}
+	reset()
+	if _, err := newPool().UpdateHPA(context.Background(), &apiv1.UpdateHPAReq{ID: "h", ExpectedVersion: 2}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("UpdateHPA with CAS must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().TriggerCronJob(context.Background(), &apiv1.TriggerCronJobReq{IdempotencyKey: "tk1", ID: "cj"}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("TriggerCronJob with key must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().SuspendCronJob(context.Background(), &apiv1.SuspendCronJobReq{ID: "cj", Suspend: true}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("SuspendCronJob must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().ScaleStatefulSet(context.Background(), &apiv1.ScaleStatefulSetReq{ID: "sts", Replicas: 0}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("ScaleStatefulSet must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().DeleteDaemonSet(context.Background(), &apiv1.DeleteDaemonSetReq{ID: "ds"}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("DeleteDaemonSet must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().CreateDaemonSet(context.Background(), &apiv1.CreateDaemonSetReq{Name: "ds"}); status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+		t.Fatalf("CreateDaemonSet without key must not retry: err=%v n1=%d n2=%d", err, n1Hits.Load(), n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().CreateDaemonSet(context.Background(), &apiv1.CreateDaemonSetReq{IdempotencyKey: "dk", Name: "ds"}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("CreateDaemonSet with key must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().UpdateDaemonSet(context.Background(), &apiv1.UpdateDaemonSetReq{ID: "ds"}); status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+		t.Fatalf("UpdateDaemonSet without CAS must not retry: err=%v n1=%d n2=%d", err, n1Hits.Load(), n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().UpdateDaemonSet(context.Background(), &apiv1.UpdateDaemonSetReq{ID: "ds", ExpectedVersion: 1}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("UpdateDaemonSet with CAS must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().CreateJob(context.Background(), &apiv1.CreateJobReq{Name: "j"}); status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+		t.Fatalf("CreateJob without key must not retry: err=%v n1=%d n2=%d", err, n1Hits.Load(), n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().CreateJob(context.Background(), &apiv1.CreateJobReq{IdempotencyKey: "jk", Name: "j"}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("CreateJob with key must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().DeleteJob(context.Background(), &apiv1.DeleteJobReq{ID: "j"}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("DeleteJob must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().CreateCronJob(context.Background(), &apiv1.CreateCronJobReq{Name: "cj"}); status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+		t.Fatalf("CreateCronJob without key must not retry: err=%v n1=%d n2=%d", err, n1Hits.Load(), n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().CreateCronJob(context.Background(), &apiv1.CreateCronJobReq{IdempotencyKey: "ck", Name: "cj"}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("CreateCronJob with key must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().UpdateCronJob(context.Background(), &apiv1.UpdateCronJobReq{ID: "cj"}); status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+		t.Fatalf("UpdateCronJob without CAS must not retry: err=%v n1=%d n2=%d", err, n1Hits.Load(), n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().UpdateCronJob(context.Background(), &apiv1.UpdateCronJobReq{ID: "cj", ExpectedVersion: 1}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("UpdateCronJob with CAS must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().DeleteCronJob(context.Background(), &apiv1.DeleteCronJobReq{ID: "cj"}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("DeleteCronJob must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().CreateStatefulSet(context.Background(), &apiv1.CreateStatefulSetReq{Name: "sts"}); status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+		t.Fatalf("CreateStatefulSet without key must not retry: err=%v n1=%d n2=%d", err, n1Hits.Load(), n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().CreateStatefulSet(context.Background(), &apiv1.CreateStatefulSetReq{IdempotencyKey: "sk", Name: "sts"}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("CreateStatefulSet with key must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().UpdateStatefulSet(context.Background(), &apiv1.UpdateStatefulSetReq{ID: "sts"}); status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+		t.Fatalf("UpdateStatefulSet without CAS must not retry: err=%v n1=%d n2=%d", err, n1Hits.Load(), n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().UpdateStatefulSet(context.Background(), &apiv1.UpdateStatefulSetReq{ID: "sts", ExpectedVersion: 1}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("UpdateStatefulSet with CAS must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
+	reset()
+	if _, err := newPool().DeleteStatefulSet(context.Background(), &apiv1.DeleteStatefulSetReq{ID: "sts"}); err != nil || n2Hits.Load() != 1 {
+		t.Fatalf("DeleteStatefulSet must retry: err=%v n2=%d", err, n2Hits.Load())
+	}
 }

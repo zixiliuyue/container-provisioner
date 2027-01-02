@@ -48,6 +48,37 @@ type Backend interface {
 	GetEndpoints(serviceIDOrName string) (domain.EndpointsRecord, error)
 	GetEndpointsInNamespace(namespace, serviceIDOrName string) (domain.EndpointsRecord, error)
 	ListEndpoints(filter ServiceFilter) []domain.EndpointsRecord
+	CreateHPA(rec domain.HPARecord, idempotencyKey, specHash string) (domain.HPARecord, bool, error)
+	UpdateHPA(id string, expectedVersion uint64, mutate func(*domain.HPARecord) error) (domain.HPARecord, error)
+	FinalizeDeleteHPA(id string, expectedVersion uint64) error
+	GetHPA(idOrName string) (domain.HPARecord, error)
+	GetHPAInNamespace(namespace, idOrName string) (domain.HPARecord, error)
+	ListHPAs(filter WorkloadFilter) []domain.HPARecord
+	CreateDaemonSet(rec domain.DaemonSetRecord, idempotencyKey, specHash string) (domain.DaemonSetRecord, bool, error)
+	UpdateDaemonSet(id string, expectedVersion uint64, mutate func(*domain.DaemonSetRecord) error) (domain.DaemonSetRecord, error)
+	FinalizeDeleteDaemonSet(id string, expectedVersion uint64) error
+	GetDaemonSet(idOrName string) (domain.DaemonSetRecord, error)
+	GetDaemonSetInNamespace(namespace, idOrName string) (domain.DaemonSetRecord, error)
+	ListDaemonSets(filter WorkloadFilter) []domain.DaemonSetRecord
+	CreateJob(rec domain.JobRecord, idempotencyKey, specHash string) (domain.JobRecord, bool, error)
+	UpdateJob(id string, expectedVersion uint64, mutate func(*domain.JobRecord) error) (domain.JobRecord, error)
+	FinalizeDeleteJob(id string, expectedVersion uint64) error
+	GetJob(idOrName string) (domain.JobRecord, error)
+	GetJobInNamespace(namespace, idOrName string) (domain.JobRecord, error)
+	ListJobs(filter JobFilter) []domain.JobRecord
+	CreateCronJob(rec domain.CronJobRecord, idempotencyKey, specHash string) (domain.CronJobRecord, bool, error)
+	UpdateCronJob(id string, expectedVersion uint64, mutate func(*domain.CronJobRecord) error) (domain.CronJobRecord, error)
+	FinalizeDeleteCronJob(id string, expectedVersion uint64) error
+	ScheduleCronJobRun(cronJobID string, expectedVersion uint64, scheduledAt time.Time, jobID, jobName string) (ScheduleCronJobResult, error)
+	GetCronJob(idOrName string) (domain.CronJobRecord, error)
+	GetCronJobInNamespace(namespace, idOrName string) (domain.CronJobRecord, error)
+	ListCronJobs(filter WorkloadFilter) []domain.CronJobRecord
+	CreateStatefulSet(rec domain.StatefulSetRecord, idempotencyKey, specHash string) (domain.StatefulSetRecord, bool, error)
+	UpdateStatefulSet(id string, expectedVersion uint64, mutate func(*domain.StatefulSetRecord) error) (domain.StatefulSetRecord, error)
+	FinalizeDeleteStatefulSet(id string, expectedVersion uint64) error
+	GetStatefulSet(idOrName string) (domain.StatefulSetRecord, error)
+	GetStatefulSetInNamespace(namespace, idOrName string) (domain.StatefulSetRecord, error)
+	ListStatefulSets(filter WorkloadFilter) []domain.StatefulSetRecord
 	GetContainer(id string) (domain.ContainerRecord, error)
 	ListContainers(filter ContainerFilter) []domain.ContainerRecord
 	GetNode(id string) (domain.NodeRecord, error)

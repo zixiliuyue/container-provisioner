@@ -16,6 +16,7 @@
 - **Phase 6（已完成）**：一等公民多副本 `DeploymentRecord` 与有界 `Revisions`（`RollingUpdate`/`Recreate`、`MaxSurge`/`MaxUnavailable`、`Paused`、`Deleting`、回滚时按 `SpecHash` 复用健康副本）、节点 `Node.Taints` 与容器 `ContainerSpec.Tolerations`（`NoSchedule`、`PreferNoSchedule`、`NoExecute` 及跨切主崩溃安全的 `TaintEvictAfter` 宽限驱逐）、`NodeAffinity`/`ContainerAffinity`/`ContainerAntiAffinity`（自定义 `TopologyKey` 与 `node`/`hostname` 回退）、`schedMu` + `StateEngine` 硬约束双保险校验、`ControlPlaneService` 10 项新增 RPC 与 `LeaderPool` 重试矩阵、`railctl deploy`/`railctl taint`、只读 Web UI 与 Prometheus `rail_deployment*` 指标，以及 3 节点 Raft HA + mTLS 故障转移集成测试。
 - **Phase 8（已完成）**：多租户命名空间、硬配额与细粒度 RBAC（`NamespaceRecord`、`ResourceQuotaSpec`、`PolicyRule`、`RoleRecord`、`RoleBindingRecord`、`Principal`）、分桶幂等键隔离（`"ns:"`、`"dep:"`）与跨租户同名工作负载共存、非空 `DeleteNamespace` 守卫与局部 RBAC 级联清理、`tlsx.ExtractPrincipal`（仅读取 `VerifiedChains[0][0]`）、38 个 `ControlPlaneService` RPC fail-closed 鉴权与集群级节流 `RBACDenied` 审计、`rail-master -rbac-enabled`/`-rbac-admins`、`railctl -n`/`ns`/`role`/`rolebinding`、只读 Web UI `?namespace=` 筛选与 Prometheus `rail_namespace*` 指标，以及 3 节点 Raft HA 多租户故障转移 E2E 测试。
 - **Phase 10（已完成）**：动态 Raft 单步成员变更（`EntryConfChange`、`AddClusterMember`/`RemoveClusterMember`、`rail-master -join`、`railctl cluster add-member|remove-member`）、快照 v2（`0x52414632` 含 `SnapshotMeta.Peers`）、非成员投票门控与 `EvictPeer`；`tlsx.CertReloader` 零重启 mTLS 热轮换（`-tls-reload-interval`、`SIGHUP`、`SessionTicketsDisabled` 与 Raft/Agent/WebUI 连接重置钩子）；以及 `oci.Store` `PinRef` + 两阶段 GC、`LinuxDriver` overlay/容器目录清理、Agent 防 TOCTOU 拉取 Pin 保护、`[Low, High]` 滞回环路（`-gc-*`）与控制面三态 `DiskPressure` 污点 CAS（`node.rail.io/disk-pressure`）。
+- **Phase 11（已完成）**：高级工作负载与弹性伸缩（`HPA` / `DaemonSet` / `Job` / `CronJob` / `StatefulSet`），新增 28 个 `ControlPlaneService` RPC（当前 `ControlPlaneService` 共 **74** 个 RPC：**71** 个 Unary + **3** 个流式；全量 4 大 gRPC 服务合计 **85** 个 RPC），统一 9 类保留幂等前缀（`dep:`、`ns:`、`svc:`、`hpa:`、`ds:`、`job:`、`cj:`、`cjslot:`、`sts:`）；新鲜指标 `HPA`（`<=15s`、`±10%` 死区、独立升降冷却）、污点感知 `DaemonSet`、`Job` 与 5 段 UTC `CronJob`（`Allow`/`Forbid`/`Replace` + `cjslot:` 槽位去重）、`OrderedReady`/`Parallel` `StatefulSet`（独占哈希 PVC）、`ContainerAssignment.Hostname` 与 Headless 单副本 `<pod>.<svc>.<ns>.svc.<clusterDomain>` `A`/`SRV` 解析、失联/离线 `NoExecute` 围栏与 `ForceDeleteStatefulSetPod` 解锁、`railctl hpa|ds|job|cronjob|sts`，以及只读 WebUI `3×4` KPI 网格、单一 Tab 切换 `#workloads-panel` 与 Prometheus `rail_hpa*`/`rail_daemonset*`/`rail_job*`/`rail_cronjob*`/`rail_statefulset*` 指标。
 
 ---
 
@@ -346,7 +347,7 @@ curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_namespace'
 核心参数与语义：
 - `rail-master`：`-rbac-enabled`（默认 `false`；启用后 fail-closed 要求同时配置 `-tls-ca`、`-tls-cert`、`-tls-key`）与 `-rbac-admins`（逗号分隔初始集群管理员证书 `CN` 白名单，拒绝空片段）。
 - `railctl`：新增 `-n`/`-namespace` 作用域参数，以及 `ns`（`create`、`get`、`list`、`update-quota`、`delete`）、`role`（`apply`、`get`、`list`、`delete`、`-cluster`、`-include-cluster`）、`rolebinding`（`apply`、`get`、`list`、`delete`、`-n`、`-cluster`、`-role`、`-role-cluster`、`-subject`、`-include-cluster`）。
-- 鉴权语义：`Principal` 严格取自已验签证书链 `VerifiedChains[0][0]`（`CN` 为用户、`O` 为组、`OU` 为角色）；启用 RBAC 后 `ControlPlaneService` 全部 46 个 RPC（43 个 Unary + 3 个流式，含 Phase 9 新增 6 个 Service/Endpoints RPC 与 Phase 10 新增 2 个集群成员变更 RPC）默认拒绝；`DeleteNamespace` 拒绝删除 `default` 或非空命名空间（`FailedPrecondition`）；拒绝事件按 10s 窗口节流并以空 `Namespace`（集群级审计作用域）写入 `RBACDenied`。完整规范见 [docs/architecture.md](docs/architecture.md) §12。
+- 鉴权语义：`Principal` 严格取自已验签证书链 `VerifiedChains[0][0]`（`CN` 为用户、`O` 为组、`OU` 为角色）；启用 RBAC 后 `ControlPlaneService` 全部 **74** 个 RPC（**71** 个 Unary + **3** 个流式，在 Phase 8 基准上累加 Phase 9 的 6 个 Service/Endpoints RPC、Phase 10 的 2 个集群成员变更 RPC 及 Phase 11 的 28 个工作负载 RPC；全量 4 个 gRPC 服务总计 **85** 个 RPC）默认拒绝；`DeleteNamespace` 拒绝删除 `default` 或非空命名空间（`FailedPrecondition`）；拒绝事件按 10s 窗口节流并以空 `Namespace`（集群级审计作用域）写入 `RBACDenied`。完整规范见 [docs/architecture.md](docs/architecture.md) §12。
 
 ### 5.2.4 Phase 9 跨节点服务发现、Cluster DNS 与 L4 代理
 
@@ -409,6 +410,37 @@ curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_service'
 - `rail-master`：`-join`（要求同时提供 `-node-id` 与 seed `-peers`）、`-tls-reload-interval`（默认 `5s`；`0` 禁用轮询仅保留 `SIGHUP`，拒绝负数）；快照压缩采用 v2（`0x52414632`）持久化已提交 `SnapshotMeta.Peers`，并只读兼容旧版 v1（`0x52414653`）。
 - `rail-agent`：`-tls-reload-interval`（默认 `5s`；`0` 仅依赖 `SIGHUP`）、`-gc-enabled`（默认 `false`）、`-gc-high-percent`（默认 `85`）、`-gc-low-percent`（默认 `75`，要求 `1 <= low < high <= 99`）、`-gc-interval`（默认 `30s`）、`-gc-max-unused-bytes`（默认 `0`，回收全部未引用镜像）、`-gc-evict-noexecute`（默认 `false`，开启后在持续高压时请求同步施加 `node.rail.io/disk-pressure=true:NoExecute`）。
 - `railctl cluster`：支持 `status`（缺省子命令）、`add-member`（`-id`、`-addr`、`-output`）与 `remove-member`（`-id` 或位置参数 `<node-id>`，互斥，`-output`）。完整规范见 [docs/architecture.md](docs/architecture.md) §14。
+
+### 5.2.6 Phase 11 高级工作负载与弹性伸缩（HPA / DaemonSet / Job / CronJob / StatefulSet）
+
+```bash
+# HPA 自动扩缩容（仅采用 <=15s 新鲜指标，含 ±10% 死区与独立扩缩冷却）
+./bin/railctl -master "$MASTERS" hpa create -n default -name web-hpa -target web -min 1 -max 5 -cpu 60 -up-cooldown 60 -down-cooldown 300
+
+# DaemonSet（每个健康且匹配的节点恰好 1 副本）
+./bin/railctl -master "$MASTERS" ds create -n default -name node-agent -image agent:v1 -toleration dedicated=gpu:NoSchedule
+
+# 一次性批处理 Job 与 5 段 UTC CronJob（Allow | Forbid | Replace）
+./bin/railctl -master "$MASTERS" job create -n default -name migrate -image migrate:v1 -completions 1 -parallelism 1 -backoff-limit 0 -restart-policy Never
+./bin/railctl -master "$MASTERS" cronjob create -n default -name nightly -schedule "0 2 * * *" -concurrency Forbid -image backup:v1 -restart-policy Never
+./bin/railctl -master "$MASTERS" cronjob trigger -n default nightly
+
+# 关联 Headless Service（ClusterIP=None）的 OrderedReady StatefulSet（独占 PVC 与单副本 DNS）
+./bin/railctl -master "$MASTERS" svc create -n default -name web-hl -port http:8080/tcp -cluster-ip None -selector app=web
+./bin/railctl -master "$MASTERS" sts create -n default -name web -service web-hl -replicas 2 -pod-management OrderedReady \
+  -image web:v1 -label app=web -volume-claim data:128:/data
+./bin/railctl -master "$MASTERS" sts scale -n default -id web -replicas 3
+./bin/railctl -master "$MASTERS" sts force-delete-pod -n default -id web -ordinal 0   # 解锁失联/离线节点围栏副本
+
+# 只读 WebUI 工作负载面板与 Prometheus 指标
+curl -s "http://127.0.0.1:8081/api/v1/overview?namespace=default"
+curl -s "http://127.0.0.1:8081/metrics" | grep -E '^rail_(hpa|daemonset|job|cronjob|statefulset)'
+```
+
+核心语义说明：
+- Headless 单副本 DNS 支持 `<pod>.<svc>.<ns>.svc.<clusterDomain>` 的 `A` 记录，并在 `SRV` 查询 `_<portName>._<proto>.<svc>.<ns>.svc.<clusterDomain>` 时返回 4 标签单副本目标。
+- `Unreachable`/`Offline` 节点挂载 `NoExecute` 污点期间，StatefulSet 副本（含无卷副本）继续受围栏保护而不被自动驱逐重调度，直至运维显式执行 `sts force-delete-pod`；在线 `Ready` 节点因 `NoExecute` 驱逐无卷 StatefulSet 副本时仍保留 `PinnedNodeID` 防跨节点漂移。
+- 只读 WebUI 将 `.kpi-grid` 平衡扩展为 `3×4`（12 张卡片），并在 `#services-panel` 与容器表之间新增单一 Tab 切换面板 `#workloads-panel`（`HPAs | DaemonSets | Jobs | CronJobs | StatefulSets`），零写操作控件。完整规范见 [docs/architecture.md](docs/architecture.md) §15。
 
 ### 5.3 混沌验收测试套件
 
