@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -600,6 +601,99 @@ func TestRaftFullClusterReplacementRestartWithoutCompaction(t *testing.T) {
 				t.Fatalf("removed %s bumped restarted %s term: got %d want %d", rmID, target.id, gotTerm, stableTerm)
 			}
 		}
+	}
+}
+
+func TestRaftUncommittedRemoveSelfKeepsRemovedFalseAndRejectsNonMemberVotes(t *testing.T) {
+	c := newTestCluster(t, []string{"n1", "n2", "n3"}, clusterOpts{
+		electionTimeout:   350 * time.Millisecond,
+		heartbeatInterval: 50 * time.Millisecond,
+	})
+	for _, id := range []string{"n1", "n2", "n3"} {
+		c.startNode(id)
+	}
+	leader := c.waitLeader(8*time.Second, "")
+	if _, err := leader.node.Propose(context.Background(), []byte("put:seed=1")); err != nil {
+		t.Fatalf("Propose seed=1: %v", err)
+	}
+
+	var target *testNode
+	for id, tn := range c.nodes {
+		if id != leader.id {
+			target = tn
+			break
+		}
+	}
+	waitUntil(t, 5*time.Second, "target follower applies seed=1", func() bool {
+		v, ok := target.sm.get("seed")
+		return ok && v == "1"
+	})
+
+	// 暂停 target 与其余节点的网络通信，防止真实 Leader 心跳竞态干扰本用例对未提交 Remove(self) 的精准断言。
+	targetID := target.id
+	c.setBlocked(func(from, to string) bool {
+		return from == targetID || to == targetID
+	})
+
+	st := target.node.Status()
+	prevIdx, prevTerm := target.node.storage.LastLogIndexTerm()
+	rmPayload, err := json.Marshal(ConfChange{
+		Type:   ConfChangeRemoveNode,
+		NodeID: targetID,
+	})
+	if err != nil {
+		t.Fatalf("marshal Remove(self): %v", err)
+	}
+
+	// 向 Follower 复制未提交的 Remove(self)（LeaderCommit 保持在 prevIdx，绝不提交）。
+	aeResp, err := target.node.AppendEntries(context.Background(), &apiv1.AppendEntriesReq{
+		Term:         st.Term,
+		LeaderID:     leader.id,
+		PrevLogIndex: prevIdx,
+		PrevLogTerm:  prevTerm,
+		Entries: []apiv1.RaftLogEntry{
+			{Index: prevIdx + 1, Term: st.Term, Type: EntryConfChange, Data: rmPayload},
+		},
+		LeaderCommit: prevIdx,
+	})
+	if err != nil || !aeResp.Success {
+		t.Fatalf("AppendEntries uncommitted Remove(self) failed: resp=%+v err=%v", aeResp, err)
+	}
+
+	target.node.mu.Lock()
+	prematureRemoved := target.node.removed
+	selfInActive := containsPeer(target.node.activePeers, targetID)
+	target.node.mu.Unlock()
+	if selfInActive {
+		t.Fatalf("expected activePeers to adopt uncommitted Remove(%s)", targetID)
+	}
+	if prematureRemoved {
+		t.Fatalf("follower %s must not mark removed=true before Remove(self) commits", targetID)
+	}
+
+	// 在 Remove(self) 尚未提交前，非成员发起更高任期 PreVote / RequestVote 必须被拒绝且 Term 不得被抬高。
+	preResp, err := target.node.RequestVote(context.Background(), &apiv1.RequestVoteReq{
+		Term:         st.Term + 10,
+		CandidateID:  "outsider",
+		LastLogIndex: 9999,
+		LastLogTerm:  st.Term + 10,
+		PreVote:      true,
+	})
+	if err != nil || preResp.VoteGranted {
+		t.Fatalf("target %s must reject PreVote from outsider: resp=%+v err=%v", targetID, preResp, err)
+	}
+	rvResp, err := target.node.RequestVote(context.Background(), &apiv1.RequestVoteReq{
+		Term:         st.Term + 10,
+		CandidateID:  "outsider",
+		LastLogIndex: 9999,
+		LastLogTerm:  st.Term + 10,
+		PreVote:      false,
+	})
+	if err != nil || rvResp.VoteGranted {
+		t.Fatalf("target %s must reject RequestVote from outsider: resp=%+v err=%v", targetID, rvResp, err)
+	}
+	if gotTerm := target.node.Status().Term; gotTerm != st.Term {
+		t.Fatalf("outsider bumped follower %s term: got %d want %d", targetID, gotTerm, st.Term)
 	}
 }
 

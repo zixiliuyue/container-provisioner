@@ -226,11 +226,16 @@ func NewNode(cfg Config, sm StateMachine) (*Node, error) {
 		readTriggerCh:     make(chan struct{}, 1),
 		stopCh:            make(chan struct{}),
 	}
-	if _, err := n.recomputeActiveMembershipLocked(); err != nil {
+	if _, err := n.recomputeActiveMembershipLocked(true); err != nil {
 		_ = storage.Close()
 		return nil, err
 	}
 	return n, nil
+}
+
+// ResetTransportConns 清空并关闭底层 Raft 传输连接池但不停止节点，供 TLS 证书轮换等场景触发按需重拨。
+func (n *Node) ResetTransportConns() error {
+	return n.transport.ResetConns()
 }
 
 // RegisterOnGRPC 将 RaftService 服务端路由注册到共享的 gRPC Server。
@@ -668,8 +673,8 @@ func (n *Node) RequestVote(_ context.Context, req *apiv1.RequestVoteReq) (*apiv1
 		curLeader := n.leaderID
 		lastContact := n.lastLeaderContact
 		lastVoteGranted := n.lastVoteGrantedAt
-		// 非当前成员候选人直接拒绝（除非本节点配置为空或已被移出），阻止被摘除节点扰动活跃集群。
-		if len(n.activePeers) > 0 && !n.removed && !n.isMemberLocked(req.CandidateID) {
+		// 只要当前活跃配置非空，一律拒绝非成员候选人（不受 n.removed 影响），阻止被摘除节点扰动活跃集群。
+		if len(n.activePeers) > 0 && !n.isMemberLocked(req.CandidateID) {
 			n.mu.Unlock()
 			return &apiv1.RequestVoteResp{Term: curTerm, VoteGranted: false}, nil
 		}
@@ -700,8 +705,8 @@ func (n *Node) RequestVote(_ context.Context, req *apiv1.RequestVoteReq) (*apiv1
 	curRole := n.role
 	curLeader := n.leaderID
 	lastContact := n.lastLeaderContact
-	// 必须在检查 req.Term > curTerm 并触发退位之前拦截非成员候选人，避免已移除节点凭高任期抬高集群 Term。
-	if len(n.activePeers) > 0 && !n.removed && !n.isMemberLocked(req.CandidateID) {
+	// 必须在检查 req.Term > curTerm 并触发退位之前拦截非成员候选人（不受 n.removed 影响），避免已移除节点凭高任期抬高集群 Term。
+	if len(n.activePeers) > 0 && !n.isMemberLocked(req.CandidateID) {
 		n.mu.Unlock()
 		return &apiv1.RequestVoteResp{Term: curTerm, VoteGranted: false}, nil
 	}
@@ -851,7 +856,7 @@ func (n *Node) AppendEntries(_ context.Context, req *apiv1.AppendEntriesReq) (*a
 					// 截断已落盘而后续追加失败时仍须立即回滚活跃成员，防止内存态残留已删除的 C_new。
 					var rbErr error
 					n.mu.Lock()
-					evictIDs, rbErr = n.recomputeActiveMembershipLocked()
+					evictIDs, rbErr = n.recomputeActiveMembershipLocked(false)
 					n.mu.Unlock()
 					if rbErr != nil {
 						log.Printf("raft node=%s: rollback active membership after append failure failed: %v", n.cfg.NodeID, rbErr)
@@ -865,7 +870,7 @@ func (n *Node) AppendEntries(_ context.Context, req *apiv1.AppendEntriesReq) (*a
 	if membershipDirty {
 		var rcErr error
 		n.mu.Lock()
-		evictIDs, rcErr = n.recomputeActiveMembershipLocked()
+		evictIDs, rcErr = n.recomputeActiveMembershipLocked(false)
 		n.mu.Unlock()
 		if rcErr != nil {
 			log.Printf("raft node=%s: recompute active membership after AppendEntries failed: %v", n.cfg.NodeID, rcErr)
@@ -1034,7 +1039,7 @@ func (n *Node) InstallSnapshot(_ context.Context, req *apiv1.InstallSnapshotReq)
 		n.committedConfIndex = req.LastIncludedIndex
 	}
 	// 快照裁剪可能丢弃了冲突后缀中的未提交 EntryConfChange，也可能保留了后续合法配置条目，统一重算活跃视图与 removed。
-	evictIDs, rcErr := n.recomputeActiveMembershipLocked()
+	evictIDs, rcErr := n.recomputeActiveMembershipLocked(true)
 	n.broadcastApplyLocked()
 	n.mu.Unlock()
 	for _, id := range evictIDs {
@@ -1346,7 +1351,10 @@ func (n *Node) applyActiveMembershipLocked(nextActive []Peer, newPeerNextIdx uin
 // recomputeActiveMembershipLocked 必须在持有 n.mu 时调用（storage.EntriesFrom 仅持只读叶子锁 metaMu）。
 // 以 committedPeers（对应 appliedIndex）与 committedConfIndex 为基线，顺序重放其后 WAL 中的全部 EntryConfChange，
 // 统一服务于启动恢复、AppendEntries 冲突截断回滚与 InstallSnapshot 安装后的成员视图重建。
-func (n *Node) recomputeActiveMembershipLocked() ([]string, error) {
+// syncRemovedFromActive 为 true（仅用于 NewNode 权威重启重放与 InstallSnapshot 安装）时同步更新 n.removed；
+// 为 false（用于在线 AppendEntries 未提交变更或截断回滚）时绝不提前将 n.removed 置为 true，
+// 但若重放后的 activePeers 已重新包含本节点（如收到 Add(self) 或回滚了未提交 Remove(self)），则恢复 n.removed = false。
+func (n *Node) recomputeActiveMembershipLocked(syncRemovedFromActive bool) ([]string, error) {
 	startIdx := n.appliedIndex + 1
 	if base := n.storage.BaseIndex(); startIdx <= base {
 		startIdx = base + 1
@@ -1370,10 +1378,13 @@ func (n *Node) recomputeActiveMembershipLocked() ([]string, error) {
 	}
 	n.lastConfIndex = nextLastConf
 	evictIDs := n.applyActiveMembershipLocked(nextActive, 1)
-	// 以重放后的 activePeers 权威刷新 removed：避免快照仍停留在旧配置而 WAL 已替换成员时重启误判 removed=true 死锁，
-	// 同时保持 AppendEntries/InstallSnapshot 变更或截断含本节点配置时的对称性。
-	// （在线 Leader 提议未提交自移除走 applyActiveMembershipLocked 而非本函数，仍保持 removed=false 直至提交。）
-	n.removed = !containsPeer(n.activePeers, n.cfg.NodeID)
+	selfInActive := containsPeer(n.activePeers, n.cfg.NodeID)
+	if syncRemovedFromActive {
+		// 启动重放或快照安装属于权威基线重建：避免旧快照与 WAL 替换全量成员后重启误判 removed=true 死锁。
+		n.removed = !selfInActive
+	} else if selfInActive {
+		n.removed = false
+	}
 	return evictIDs, nil
 }
 
@@ -2310,16 +2321,19 @@ func (n *Node) drainCommitted() {
 			}
 			if entry.Index > n.lastConfIndex {
 				var rcErr error
-				evictIDs, rcErr = n.recomputeActiveMembershipLocked()
+				evictIDs, rcErr = n.recomputeActiveMembershipLocked(false)
 				if rcErr != nil {
 					log.Printf("raft node=%s: recompute active membership at apply index=%d failed: %v", n.cfg.NodeID, entry.Index, rcErr)
 				}
 			}
 			// 自移除提交生效：必须先摘除本条目 waiter（上方已删除），再退位并禁止后续参选，
 			// 使 ProposeConfChange(Remove self) 调用方仍可正常收到 nil 成功返回。
+			// 若后续已有未提交配置（lastConfIndex > entry.Index）且 activePeers 重新包含本节点，则不误退位。
 			if confChange.Type == ConfChangeRemoveNode && confChange.NodeID == n.cfg.NodeID {
-				n.removed = true
-				n.stepDownLocked(n.term, "", "")
+				if !(n.lastConfIndex > entry.Index && containsPeer(n.activePeers, n.cfg.NodeID)) {
+					n.removed = true
+					n.stepDownLocked(n.term, "", "")
+				}
 			}
 		}
 		// NoOp 屏障完成应用后，才正式激活 Leader 身份并通知上层开始接收业务读写。
