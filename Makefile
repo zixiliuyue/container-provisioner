@@ -1,4 +1,4 @@
-.PHONY: test test-race vet build build-testworkload build-linux-e2e test-linux-priv demo-cluster demo-cluster-ha clean
+.PHONY: test test-race vet build build-testworkload build-linux-e2e test-linux-priv test-linux-priv-strict demo-cluster demo-cluster-ha clean
 
 # 默认输出到项目根目录下已忽略的 ./bin，避免污染系统临时目录；可通过 BIN_DIR=... 覆盖。
 BIN_DIR ?= ./bin
@@ -23,14 +23,20 @@ build-testworkload:
 	mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 go build -o $(BIN_DIR)/testworkload ./cmd/testworkload
 
-# 预先构建静态靶程序与全栈 Linux E2E 测试二进制，便于离线同步到具备特权的 Linux 主机执行验收。
+# 预先构建静态靶程序、运行时测试与全栈 Linux E2E 测试二进制，便于离线同步到具备特权的 Linux 主机执行验收。
 build-linux-e2e: build-testworkload
 	mkdir -p $(BIN_DIR)
+	go test -c -o $(BIN_DIR)/linux_runtime.test ./internal/runtime/linux
 	go test -c -o $(BIN_DIR)/linux_e2e.test ./test/linux_e2e
 
 # 运行 Linux 原生运行时与全栈端到端验收；真实隔离用例需具备 CAP_SYS_ADMIN/CAP_NET_ADMIN 特权，非特权环境会自动 SKIP。
 test-linux-priv:
 	go test -v ./internal/runtime/linux/... ./test/linux_e2e/...
+
+# 特权 Linux 严格零跳过验收：依赖具备 root 与 CAP_SYS_ADMIN/CAP_NET_ADMIN 的宿主机，
+# 缺失能力或出现任意 --- SKIP: 时由 RAIL_REQUIRE_PRIVILEGED=1 与脚本强校验共同拦截失败。
+test-linux-priv-strict: build-linux-e2e
+	RAIL_REQUIRE_PRIVILEGED=1 RAIL_TESTWORKLOAD_BIN=$(abspath $(BIN_DIR)/testworkload) BIN_DIR=$(abspath $(BIN_DIR)) ./scripts/run-privileged-e2e.sh --strict --skip-build
 
 # 仅打印本地单机多进程集群（1 Master + 2 Agent + railctl）的标准演示步骤，避免后台常驻进程遗留。
 demo-cluster: build

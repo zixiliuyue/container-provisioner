@@ -342,22 +342,10 @@ func TestLinuxDriverValidationAndLifecycleUnprivileged(t *testing.T) {
 }
 
 func TestLinuxDriverPrivilegedIsolation(t *testing.T) {
-	if !HasContainerPrivileges() {
-		t.Skip("requires CAP_SYS_ADMIN")
-	}
+	RequireContainerPrivilegesOrSkip(t, "requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
 
 	tmpDir := t.TempDir()
-	workloadBin := filepath.Join(tmpDir, "testworkload")
-	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
-	if err != nil {
-		t.Fatalf("resolve repo root: %v", err)
-	}
-	buildCmd := exec.Command("go", "build", "-o", workloadBin, "./cmd/testworkload")
-	buildCmd.Dir = repoRoot
-	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build testworkload failed: %v\n%s", err, string(out))
-	}
+	workloadBin := buildTestWorkloadBinary(t)
 
 	imgDir := filepath.Join(tmpDir, "image")
 	if err := BuildMinimalRootfs(imgDir, workloadBin); err != nil {
@@ -1574,9 +1562,7 @@ func TestLinuxDriverExecValidationAndPrivileged(t *testing.T) {
 		t.Fatalf("expected 1 AttachPID call, got %d", attachCount)
 	}
 
-	if !HasContainerPrivileges() {
-		t.Skip("requires CAP_SYS_ADMIN")
-	}
+	RequireContainerPrivilegesOrSkip(t, "requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
 }
 
 // blockingExecWriter 在首次写入时通知测试并阻塞等待放行，
@@ -1908,19 +1894,17 @@ type testProbeReport struct {
 	SeccompError string               `json:"seccomp_error,omitempty"`
 }
 
-// buildTestWorkloadBinary 以 CGO_ENABLED=0 静态编译测试靶程序，确保可放入无动态库的最小 rootfs/OCI 层。
+// buildTestWorkloadBinary 优先复用 RAIL_TESTWORKLOAD_BIN 或 ./bin/testworkload，
+// 缺失时回退为 CGO_ENABLED=0 静态编译测试靶程序，确保可放入无动态库的最小 rootfs/OCI 层。
 func buildTestWorkloadBinary(t *testing.T) string {
 	t.Helper()
-	workloadBin := filepath.Join(t.TempDir(), "testworkload")
 	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
 	}
-	cmd := exec.Command("go", "build", "-o", workloadBin, "./cmd/testworkload")
-	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build testworkload failed: %v\n%s", err, string(out))
+	workloadBin, err := ResolveTestWorkloadBinary(repoRoot, t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve testworkload failed: %v", err)
 	}
 	return workloadBin
 }
@@ -2136,9 +2120,7 @@ func cleanupHostCgroupPrefix(prefix string) {
 // 双层 OCI 镜像拉取、OverlayFS whiteout/opaque 目录物化、ReadOnlyRootfs + 可写 /tmp tmpfs、
 // 只读 Bind 卷 EROFS、可写命名卷跨 Stop/Remove/CreateAndStart 持久化、UID/GID 1000:1000 与默认 Seccomp EPERM。
 func TestLinuxDriverPrivilegedOCIWhiteoutOverlayVolumesAndSeccomp(t *testing.T) {
-	if !HasContainerPrivileges() {
-		t.Skip("requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
-	}
+	RequireContainerPrivilegesOrSkip(t, "requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
 
 	tmpDir := t.TempDir()
 	workloadBin := buildTestWorkloadBinary(t)

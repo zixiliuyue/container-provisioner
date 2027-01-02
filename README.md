@@ -17,6 +17,7 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 - **Phase 8 — Multi-Tenant Namespaces, Hard Quotas & Fine-Grained AuthN/RBAC**: `NamespaceRecord` / `ResourceQuotaSpec` / `PolicyRule` / `RoleRecord` / `RoleBindingRecord` / `Principal`, scoped idempotency buckets (`"ns:"`, `"dep:"`) & cross-tenant same-name workload coexistence, non-empty `DeleteNamespace` guard & local RBAC cascade cleanup, `tlsx.ExtractPrincipal` (`VerifiedChains[0][0]`), 38-RPC fail-closed RBAC with throttled cluster-scoped `RBACDenied` audit events, `rail-master -rbac-enabled`/`-rbac-admins`, `railctl -n` / `ns` / `role` / `rolebinding`, read-only Web UI `?namespace=` filtering + Prometheus `rail_namespace*` metrics, and 3-node Raft HA multi-tenant failover E2E tests.
 - **Phase 10 — Dynamic Raft Membership, Zero-Restart mTLS Hot Rotation & OCI GC / Disk-Pressure Eviction**: Single-step `EntryConfChange` (`AddClusterMember` / `RemoveClusterMember`, `rail-master -join`, `railctl cluster add-member|remove-member`), snapshot v2 (`0x52414632` with `SnapshotMeta.Peers`), non-member vote gating & `EvictPeer`; fail-safe `tlsx.CertReloader` (`-tls-reload-interval`, `SIGHUP`, `SessionTicketsDisabled`, connection reset hooks across Raft/Agent/WebUI); and `oci.Store` `PinRef` + 2-phase GC, `LinuxDriver` overlay/container dir pruning, Agent `IsImageReady` TOCTOU-free pull pinning, `[Low, High]` hysteresis loop (`-gc-*`), and Control Plane tri-state `DiskPressure` taint CAS (`node.rail.io/disk-pressure`).
 - **Phase 11 — Advanced Workloads & Autoscaling (`HPA` / `DaemonSet` / `Job` / `CronJob` / `StatefulSet`)**: 28 new `ControlPlaneService` RPCs (total **74** `ControlPlaneService` RPCs = `71` unary + `3` streaming; **85** RPCs across all 4 gRPC services), 9 reserved idempotency prefixes (`dep:`, `ns:`, `svc:`, `hpa:`, `ds:`, `job:`, `cj:`, `cjslot:`, `sts:`), fresh-stats `HPA` autoscaling with ±10% deadzone & cooldowns, taint-aware `DaemonSet`, `Job` & 5-field UTC `CronJob` (`Allow`/`Forbid`/`Replace` + crash-safe `cjslot:` dedup), `OrderedReady`/`Parallel` `StatefulSet` with scoped exclusive PVCs, `ContainerAssignment.Hostname` + Headless `<pod>.<svc>.<ns>.svc.<clusterDomain>` `A`/`SRV` DNS, `NoExecute` + `Unreachable` fencing with `ForceDeleteStatefulSetPod`, `railctl hpa|ds|job|cronjob|sts`, and a balanced `3×4` KPI grid + single tabbed read-only `#workloads-panel` & Prometheus `rail_hpa*`/`rail_daemonset*`/`rail_job*`/`rail_cronjob*`/`rail_statefulset*` gauges.
+- **Phase 12 — Privileged Linux Zero-Skip Gate (0 SKIP) & Full-Stack Chaos E2E**: Centralized `CapEff` detection (`HasContainerPrivileges` / `HasCapSysAdmin`) & `TestingFatalSkipper` (zero `"testing"` import in `rail-agent`), fail-closed `RAIL_REQUIRE_PRIVILEGED=1` gate, offline `ResolveTestWorkloadBinary` (`RAIL_TESTWORKLOAD_BIN`), **9** privileged tests across `internal/runtime/linux` (6) and `test/linux_e2e` (3, adding `TestPrivilegedProdClusterEndToEndChaos`), `scripts/run-privileged-e2e.sh`, `Makefile` (`build-linux-e2e`, `test-linux-priv-strict`), and manual `.github/workflows/privileged-linux-e2e.yml`.
 
 ---
 
@@ -431,11 +432,28 @@ curl -i http://127.0.0.1:<assigned-host-port>/
 
 ### 3. Run Privileged Kernel E2E Tests
 
+Before expecting `0 SKIP`, confirm the host grants effective `CAP_NET_ADMIN` (bit 12) and `CAP_SYS_ADMIN` (bit 21) in both `CapEff` and `CapBnd` (containerized sandboxes that strip `CapBnd` cannot satisfy privileged isolation tests):
+
 ```bash
+grep -E '^(CapEff|CapBnd):' /proc/self/status
+
+# Non-strict mode (auto-skips privileged tests on unprivileged dev machines)
 make test-linux-priv
+
+# Strict zero-skip mode (builds ./bin/{testworkload,linux_runtime.test,linux_e2e.test}, then runs --strict --skip-build)
+make test-linux-priv-strict
+
+# Direct script usage: flags --strict | --allow-skip | --skip-build | --dry-run | -run <regex> | -h/--help
+# Note: make build-linux-e2e rebuilds bin/testworkload after changes to cmd/testworkload.
+./scripts/run-privileged-e2e.sh --dry-run
+make build-linux-e2e && sudo -E env "PATH=$PATH" BIN_DIR="$PWD/bin" ./scripts/run-privileged-e2e.sh --strict --skip-build -run 'ProdCluster'
 ```
 
-When run unprivileged, the 5 privileged tests (`TestLinuxDriverPrivilegedIsolation`, `TestLinuxDriverExecValidationAndPrivileged`, `TestNetworkSetupPrivileged`, `TestPivotRootAndMountPrivileged`, `TestLinuxE2EFullStackProvisionAndFailover`) automatically skip with `requires CAP_SYS_ADMIN`. On a privileged host, they assert real namespace, rootfs, cgroup limits/stats, netlink bridge/port forwarding, namespace `Exec`, and control-plane `DrainNode` failover.
+All **9** privileged tests guarded by `RAIL_REQUIRE_PRIVILEGED=1`:
+- **`internal/runtime/linux` (6)**: `TestLinuxDriverPrivilegedIsolation`, `TestLinuxDriverExecValidationAndPrivileged`, `TestLinuxDriverPrivilegedOCIWhiteoutOverlayVolumesAndSeccomp`, `TestLinuxDriverPrivilegedCGOExecInheritsSecurity`, `TestNetworkSetupPrivileged`, `TestPivotRootAndMountPrivileged` (`CAP_SYS_ADMIN` only).
+- **`test/linux_e2e` (3)**: `TestLinuxE2EFullStackProvisionAndFailover`, `TestPrivilegedOCIOverlayVolumesSeccompClusterE2E`, `TestPrivilegedProdClusterEndToEndChaos`.
+
+When run unprivileged without `RAIL_REQUIRE_PRIVILEGED=1`, these 9 tests skip cleanly. Under `RAIL_REQUIRE_PRIVILEGED=1` (or `--strict`), missing capabilities, any `--- SKIP:`, or zero matched tests (`-run` typo) fail closed with a non-zero exit code. For CI, trigger `.github/workflows/privileged-linux-e2e.yml` manually via `workflow_dispatch` (optional `runner` default `ubuntu-latest`, optional `test_filter`). See [`docs/architecture.md`](docs/architecture.md) §16.
 
 ### 4. Host Cleanup After Forced Termination (`SIGKILL`)
 

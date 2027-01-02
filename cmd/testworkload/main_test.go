@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestBuildInfoLine(t *testing.T) {
@@ -272,5 +275,82 @@ func TestRunProbeSeccompDisabledAndMissingRead(t *testing.T) {
 	}
 	if report.RWVolRead == nil || report.RWVolRead.Exists {
 		t.Fatalf("expected missing RWVolRead, got %+v", report.RWVolRead)
+	}
+}
+
+func TestServeWithContextNegativeDrainDelay(t *testing.T) {
+	err := serveWithContext(context.Background(), "127.0.0.1:0", -10*time.Millisecond, nil)
+	if err == nil {
+		t.Fatal("expected error for negative drain-delay")
+	}
+	if !strings.Contains(err.Error(), "drain-delay") {
+		t.Fatalf("expected drain-delay error message, got %v", err)
+	}
+}
+
+func TestServeWithContextDrainDelay(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	listenCh := make(chan string, 1)
+	doneCh := make(chan error, 1)
+	const drain = 150 * time.Millisecond
+	go func() {
+		doneCh <- serveWithContext(ctx, "127.0.0.1:0", drain, func(bound string) {
+			listenCh <- bound
+		})
+	}()
+
+	var boundAddr string
+	select {
+	case boundAddr = <-listenCh:
+	case err := <-doneCh:
+		t.Fatalf("serveWithContext exited early before listening: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for serveWithContext listener")
+	}
+
+	client := &http.Client{
+		Timeout:   time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	defer client.CloseIdleConnections()
+	url := fmt.Sprintf("http://%s/", boundAddr)
+
+	checkOK := func(stage string) {
+		t.Helper()
+		resp, err := client.Get(url)
+		if err != nil {
+			t.Fatalf("%s GET %s failed: %v", stage, url, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pid=") {
+			t.Fatalf("%s unexpected response: status=%d body=%q", stage, resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+	}
+
+	checkOK("before-cancel")
+
+	// 取消上下文模拟 SIGTERM/SIGINT；在 drain 窗口内仍应持续监听并返回 200 OK，以便上游完成摘流。
+	cancelAt := time.Now()
+	cancel()
+	checkOK("during-drain")
+
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("serveWithContext returned error after drain: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for serveWithContext shutdown after drain")
+	}
+	if elapsed := time.Since(cancelAt); elapsed < drain-30*time.Millisecond {
+		t.Fatalf("serveWithContext exited too early: elapsed=%s want~=%s", elapsed, drain)
+	}
+
+	if resp, err := client.Get(url); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected connection failure after drain shutdown, got status %d", resp.StatusCode)
 	}
 }

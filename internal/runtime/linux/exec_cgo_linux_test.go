@@ -134,9 +134,7 @@ func TestBuildExecPlanWithSecuritySerializesConfig(t *testing.T) {
 // TestLinuxDriverPrivilegedCGOExecInheritsSecurity 验证默认 CGO nsexec 路径下的 Exec 子进程
 // 严格继承容器主进程的 UID/GID 1000:1000、ReadOnlyRootfs（/ 写入 EROFS 且 /tmp tmpfs 可写）及默认 Seccomp EPERM 策略。
 func TestLinuxDriverPrivilegedCGOExecInheritsSecurity(t *testing.T) {
-	if !HasContainerPrivileges() {
-		t.Skip("requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
-	}
+	RequireContainerPrivilegesOrSkip(t, "requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
 
 	tmpDir := t.TempDir()
 	workloadBin := buildTestWorkloadBinary(t)

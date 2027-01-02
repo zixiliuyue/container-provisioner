@@ -17,6 +17,7 @@
 - **Phase 8（已完成）**：多租户命名空间、硬配额与细粒度 RBAC（`NamespaceRecord`、`ResourceQuotaSpec`、`PolicyRule`、`RoleRecord`、`RoleBindingRecord`、`Principal`）、分桶幂等键隔离（`"ns:"`、`"dep:"`）与跨租户同名工作负载共存、非空 `DeleteNamespace` 守卫与局部 RBAC 级联清理、`tlsx.ExtractPrincipal`（仅读取 `VerifiedChains[0][0]`）、38 个 `ControlPlaneService` RPC fail-closed 鉴权与集群级节流 `RBACDenied` 审计、`rail-master -rbac-enabled`/`-rbac-admins`、`railctl -n`/`ns`/`role`/`rolebinding`、只读 Web UI `?namespace=` 筛选与 Prometheus `rail_namespace*` 指标，以及 3 节点 Raft HA 多租户故障转移 E2E 测试。
 - **Phase 10（已完成）**：动态 Raft 单步成员变更（`EntryConfChange`、`AddClusterMember`/`RemoveClusterMember`、`rail-master -join`、`railctl cluster add-member|remove-member`）、快照 v2（`0x52414632` 含 `SnapshotMeta.Peers`）、非成员投票门控与 `EvictPeer`；`tlsx.CertReloader` 零重启 mTLS 热轮换（`-tls-reload-interval`、`SIGHUP`、`SessionTicketsDisabled` 与 Raft/Agent/WebUI 连接重置钩子）；以及 `oci.Store` `PinRef` + 两阶段 GC、`LinuxDriver` overlay/容器目录清理、Agent 防 TOCTOU 拉取 Pin 保护、`[Low, High]` 滞回环路（`-gc-*`）与控制面三态 `DiskPressure` 污点 CAS（`node.rail.io/disk-pressure`）。
 - **Phase 11（已完成）**：高级工作负载与弹性伸缩（`HPA` / `DaemonSet` / `Job` / `CronJob` / `StatefulSet`），新增 28 个 `ControlPlaneService` RPC（当前 `ControlPlaneService` 共 **74** 个 RPC：**71** 个 Unary + **3** 个流式；全量 4 大 gRPC 服务合计 **85** 个 RPC），统一 9 类保留幂等前缀（`dep:`、`ns:`、`svc:`、`hpa:`、`ds:`、`job:`、`cj:`、`cjslot:`、`sts:`）；新鲜指标 `HPA`（`<=15s`、`±10%` 死区、独立升降冷却）、污点感知 `DaemonSet`、`Job` 与 5 段 UTC `CronJob`（`Allow`/`Forbid`/`Replace` + `cjslot:` 槽位去重）、`OrderedReady`/`Parallel` `StatefulSet`（独占哈希 PVC）、`ContainerAssignment.Hostname` 与 Headless 单副本 `<pod>.<svc>.<ns>.svc.<clusterDomain>` `A`/`SRV` 解析、失联/离线 `NoExecute` 围栏与 `ForceDeleteStatefulSetPod` 解锁、`railctl hpa|ds|job|cronjob|sts`，以及只读 WebUI `3×4` KPI 网格、单一 Tab 切换 `#workloads-panel` 与 Prometheus `rail_hpa*`/`rail_daemonset*`/`rail_job*`/`rail_cronjob*`/`rail_statefulset*` 指标。
+- **Phase 12（已完成）**：真机特权 Linux 执行面零跳过门禁（0 SKIP）与全栈混沌 E2E，集中封装 `CapEff` 位掩码探测（`HasContainerPrivileges` / `HasCapSysAdmin`）与 `TestingFatalSkipper`（生产 `rail-agent` 零 `"testing"` 依赖）、`RAIL_REQUIRE_PRIVILEGED=1` 严格 fail-closed 门禁、离线 `ResolveTestWorkloadBinary`（`RAIL_TESTWORKLOAD_BIN`）、覆盖 `internal/runtime/linux`（6 个）与 `test/linux_e2e`（3 个，新增 `TestPrivilegedProdClusterEndToEndChaos`）共 **9** 个特权测试入口，并配套 `scripts/run-privileged-e2e.sh`、`Makefile`（`build-linux-e2e` / `test-linux-priv-strict`）及手动触发工作流 `.github/workflows/privileged-linux-e2e.yml`。
 
 ---
 
@@ -537,11 +538,28 @@ grep '^CapEff:' /proc/self/status
 curl -i http://127.0.0.1:<assigned-host-port>/
 ```
 
-运行原生 Linux 运行时与全栈端到端验收测试（`internal/runtime/linux` 与 `test/linux_e2e` 中包含 `TestLinuxDriverPrivilegedIsolation`、`TestLinuxDriverExecValidationAndPrivileged`、`TestNetworkSetupPrivileged`、`TestPivotRootAndMountPrivileged`、`TestLinuxE2EFullStackProvisionAndFailover` 等特权测试；非特权环境遇到需要 `CAP_SYS_ADMIN` 的用例会自动 `SKIP`，仅执行无特权构建、OCI/卷/Seccomp 单元测试与节点注册预检；特权主机将自动创建隔离网桥 `raile2e1`/`raile2e2`、验证隔离/日志/`Exec`/cgroup 统计/`DrainNode` 迁移并在 `t.Cleanup` 中自动清理）：
+运行原生 Linux 运行时与全栈端到端验收测试前，若期望达成 `0 SKIP`，请先核验当前宿主机 `CapEff` 与 `CapBnd` 同时保留 `CAP_NET_ADMIN`（bit 12）与 `CAP_SYS_ADMIN`（bit 21）（若容器化 Runner 或沙箱剥离了 `CapBnd`，严格模式会显式失败而不会静默跳过）：
 
 ```bash
+grep -E '^(CapEff|CapBnd):' /proc/self/status
+
+# 非严格模式（非特权开发机自动 SKIP 特权用例，仅跑无特权单测与节点注册预检）
 make test-linux-priv
+
+# 严格零跳过模式（先构建 ./bin/{testworkload,linux_runtime.test,linux_e2e.test}，再执行 --strict --skip-build）
+make test-linux-priv-strict
+
+# 直接调用脚本：支持 --strict | --allow-skip | --skip-build | --dry-run | -run <regex> | -h/--help
+# 说明：修改 cmd/testworkload 后需重新执行 make build-linux-e2e 以更新 bin/testworkload。
+./scripts/run-privileged-e2e.sh --dry-run
+make build-linux-e2e && sudo -E env "PATH=$PATH" BIN_DIR="$PWD/bin" ./scripts/run-privileged-e2e.sh --strict --skip-build -run 'ProdCluster'
 ```
+
+受 `RAIL_REQUIRE_PRIVILEGED=1` 管控的全部 **9** 个特权 Linux 测试入口如下：
+- **`internal/runtime/linux`（6 个）**：`TestLinuxDriverPrivilegedIsolation`、`TestLinuxDriverExecValidationAndPrivileged`、`TestLinuxDriverPrivilegedOCIWhiteoutOverlayVolumesAndSeccomp`、`TestLinuxDriverPrivilegedCGOExecInheritsSecurity`、`TestNetworkSetupPrivileged`、`TestPivotRootAndMountPrivileged`（仅需 `CAP_SYS_ADMIN`）。
+- **`test/linux_e2e`（3 个）**：`TestLinuxE2EFullStackProvisionAndFailover`、`TestPrivilegedOCIOverlayVolumesSeccompClusterE2E`、`TestPrivilegedProdClusterEndToEndChaos`。
+
+在默认无环境变量的非特权环境，以上 9 个用例会干净 `SKIP`；启用 `RAIL_REQUIRE_PRIVILEGED=1`（或 `--strict`）时，缺失能力、出现任意 `--- SKIP:` 或 `-run` 过滤零匹配都会立即以非零退出码 fail-closed 拦截。CI 侧可通过 `workflow_dispatch` 手动触发 `.github/workflows/privileged-linux-e2e.yml`（输入可选 `runner` 默认 `ubuntu-latest` 与 `test_filter`）。完整说明见 [docs/architecture.md](docs/architecture.md) §16。
 
 > 说明：单机多 `LinuxDriver` Agent 共存时，只要配置不同的网桥名（`-bridge`），`vethPairNames(bridgeName, containerID)` 会按 `bridgeName + "\x00" + containerID` 哈希隔离宿主机端 `veth` 命名（仍保持 `vh<10hex>` 格式，兼容下方清理正则）；仅多个 Agent 共用相同网桥名与相同网段（`-bridge` + `-bridge-cidr`）的部署不受支持。生产部署仍建议每台宿主机（独立 netns）运行一个 `rail-agent` 节点。
 

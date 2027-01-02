@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -137,9 +136,7 @@ func TestLinuxE2EPrereqsAndWorkloadBuild(t *testing.T) {
 // 验证 ControlPlane + 双 Agent(LinuxDriver) 全栈真实隔离、动态端口代理、日志流代理、
 // DrainNode 迁移（PlacementEpoch 递增与脑裂围栏）及删除后零资源残留。
 func TestLinuxE2EFullStackProvisionAndFailover(t *testing.T) {
-	if !linux.HasContainerPrivileges() {
-		t.Skip("requires CAP_SYS_ADMIN")
-	}
+	linux.RequireContainerPrivilegesOrSkip(t, "requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
 
 	tmpDir, rootfsDir := buildTestWorkloadAndRootfs(t)
 
@@ -304,17 +301,15 @@ func TestLinuxE2EFullStackProvisionAndFailover(t *testing.T) {
 func buildTestWorkloadAndRootfs(t *testing.T) (tmpDir, rootfsDir string) {
 	t.Helper()
 	tmpDir = t.TempDir()
-	workloadBin := filepath.Join(tmpDir, "testworkload")
 
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
 	}
-	cmd := exec.Command("go", "build", "-o", workloadBin, "./cmd/testworkload")
-	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build testworkload failed: %v\n%s", err, string(out))
+	// 优先复用 RAIL_TESTWORKLOAD_BIN 或预编译 ./bin/testworkload，避免离线执行测试二进制时重新调用 go build。
+	workloadBin, err := linux.ResolveTestWorkloadBinary(repoRoot, tmpDir)
+	if err != nil {
+		t.Fatalf("resolve testworkload failed: %v", err)
 	}
 
 	rootfsDir = filepath.Join(tmpDir, "rootfs")
