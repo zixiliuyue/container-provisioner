@@ -16,7 +16,6 @@ import (
 
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
-	"google.golang.org/grpc"
 )
 
 const deployUsage = `用法: railctl deploy <subcommand> [flags/args]
@@ -939,16 +938,12 @@ func cmdTaint(ctx context.Context, dial poolDialer, args []string, stdout, stder
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		var resp *apiv1.NodeResp
-		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-			var e error
-			resp, e = client.SetNodeTaints(callCtx, &apiv1.SetNodeTaintsReq{
-				NodeID: nodeID,
-				Upsert: upserts,
-				Remove: removes,
-			}, opts...)
-			return e
-		}); err != nil {
+		resp, err := pool.SetNodeTaints(rpcCtx, &apiv1.SetNodeTaintsReq{
+			NodeID: nodeID,
+			Upsert: upserts,
+			Remove: removes,
+		})
+		if err != nil {
 			return err
 		}
 		if format == "table" {
@@ -1114,19 +1109,16 @@ func cmdDeployCreate(ctx context.Context, dial poolDialer, args []string, stdout
 		}
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		var resp *apiv1.DeploymentResp
-		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-			var e error
-			resp, e = client.CreateDeployment(callCtx, &apiv1.CreateDeploymentReq{
-				IdempotencyKey:       resolvedKey,
-				Name:                 *name,
-				Replicas:             replicas32,
-				Strategy:             strategy,
-				RevisionHistoryLimit: revLimit32,
-				Template:             tmpl,
-			}, opts...)
-			return e
-		}); err != nil {
+		// 重试策略由 LeaderPool.CreateDeployment 统一把关（此处已保证 resolvedKey 非空）。
+		resp, err := pool.CreateDeployment(rpcCtx, &apiv1.CreateDeploymentReq{
+			IdempotencyKey:       resolvedKey,
+			Name:                 *name,
+			Replicas:             replicas32,
+			Strategy:             strategy,
+			RevisionHistoryLimit: revLimit32,
+			Template:             tmpl,
+		})
+		if err != nil {
 			return err
 		}
 		if format == "table" {
@@ -1151,7 +1143,7 @@ func cmdDeployGet(ctx context.Context, dial poolDialer, args []string, stdout, s
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := callGetDeployment(rpcCtx, pool, target)
+		resp, err := pool.GetDeployment(rpcCtx, &apiv1.GetDeploymentReq{ID: target})
 		if err != nil {
 			return err
 		}
@@ -1179,12 +1171,8 @@ func cmdDeployList(ctx context.Context, dial poolDialer, args []string, stdout, 
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		var resp *apiv1.ListDeploymentsResp
-		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-			var e error
-			resp, e = client.ListDeployments(callCtx, &apiv1.ListDeploymentsReq{}, opts...)
-			return e
-		}); err != nil {
+		resp, err := pool.ListDeployments(rpcCtx, &apiv1.ListDeploymentsReq{})
+		if err != nil {
 			return err
 		}
 		items := resp.Deployments
@@ -1213,7 +1201,7 @@ func cmdDeployHistory(ctx context.Context, dial poolDialer, args []string, stdou
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := callGetDeployment(rpcCtx, pool, target)
+		resp, err := pool.GetDeployment(rpcCtx, &apiv1.GetDeploymentReq{ID: target})
 		if err != nil {
 			return err
 		}
@@ -1350,7 +1338,7 @@ func cmdDeployUpdate(ctx context.Context, dial poolDialer, args []string, stdout
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		getResp, err := callGetDeployment(rpcCtx, pool, target)
+		getResp, err := pool.GetDeployment(rpcCtx, &apiv1.GetDeploymentReq{ID: target})
 		if err != nil {
 			return err
 		}
@@ -1430,21 +1418,16 @@ func cmdDeployUpdate(ctx context.Context, dial poolDialer, args []string, stdout
 			return err
 		}
 
-		// 仅当 ExpectedVersion > 0（启用 CAS 锁）时允许 LeaderPool 在 Unavailable 下安全重试。
-		retryOnUnavail := dep.Version > 0
-		var updateResp *apiv1.DeploymentResp
-		if err := pool.CallControlPlane(rpcCtx, retryOnUnavail, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-			var e error
-			updateResp, e = client.UpdateDeployment(callCtx, &apiv1.UpdateDeploymentReq{
-				ID:                   dep.ID,
-				Template:             tmpl,
-				Strategy:             strategyPtr,
-				RevisionHistoryLimit: parsedRevLimit,
-				ChangeReason:         *changeReason,
-				ExpectedVersion:      dep.Version,
-			}, opts...)
-			return e
-		}); err != nil {
+		// Unavailable 重试守卫由 LeaderPool.UpdateDeployment 统一依据 ExpectedVersion > 0 判定。
+		updateResp, err := pool.UpdateDeployment(rpcCtx, &apiv1.UpdateDeploymentReq{
+			ID:                   dep.ID,
+			Template:             tmpl,
+			Strategy:             strategyPtr,
+			RevisionHistoryLimit: parsedRevLimit,
+			ChangeReason:         *changeReason,
+			ExpectedVersion:      dep.Version,
+		})
+		if err != nil {
 			return err
 		}
 		if format == "table" {
@@ -1478,15 +1461,11 @@ func cmdDeployScale(ctx context.Context, dial poolDialer, args []string, stdout,
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		var resp *apiv1.DeploymentResp
-		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-			var e error
-			resp, e = client.ScaleDeployment(callCtx, &apiv1.ScaleDeploymentReq{
-				ID:       target,
-				Replicas: replicas32,
-			}, opts...)
-			return e
-		}); err != nil {
+		resp, err := pool.ScaleDeployment(rpcCtx, &apiv1.ScaleDeploymentReq{
+			ID:       target,
+			Replicas: replicas32,
+		})
+		if err != nil {
 			return err
 		}
 		if format == "table" {
@@ -1511,12 +1490,8 @@ func cmdDeployPause(ctx context.Context, dial poolDialer, args []string, stdout,
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		var resp *apiv1.DeploymentResp
-		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-			var e error
-			resp, e = client.PauseDeployment(callCtx, &apiv1.PauseDeploymentReq{ID: target}, opts...)
-			return e
-		}); err != nil {
+		resp, err := pool.PauseDeployment(rpcCtx, &apiv1.PauseDeploymentReq{ID: target})
+		if err != nil {
 			return err
 		}
 		if format == "table" {
@@ -1541,12 +1516,8 @@ func cmdDeployResume(ctx context.Context, dial poolDialer, args []string, stdout
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		var resp *apiv1.DeploymentResp
-		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-			var e error
-			resp, e = client.ResumeDeployment(callCtx, &apiv1.ResumeDeploymentReq{ID: target}, opts...)
-			return e
-		}); err != nil {
+		resp, err := pool.ResumeDeployment(rpcCtx, &apiv1.ResumeDeploymentReq{ID: target})
+		if err != nil {
 			return err
 		}
 		if format == "table" {
@@ -1574,22 +1545,18 @@ func cmdDeployRollback(ctx context.Context, dial poolDialer, args []string, stdo
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		getResp, err := callGetDeployment(rpcCtx, pool, target)
+		getResp, err := pool.GetDeployment(rpcCtx, &apiv1.GetDeploymentReq{ID: target})
 		if err != nil {
 			return err
 		}
 		dep := getResp.Deployment
-		retryOnUnavail := dep.Version > 0
-		var resp *apiv1.DeploymentResp
-		if err := pool.CallControlPlane(rpcCtx, retryOnUnavail, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-			var e error
-			resp, e = client.RollbackDeployment(callCtx, &apiv1.RollbackDeploymentReq{
-				ID:              dep.ID,
-				Revision:        *revision,
-				ExpectedVersion: dep.Version,
-			}, opts...)
-			return e
-		}); err != nil {
+		// Unavailable 重试守卫由 LeaderPool.RollbackDeployment 统一依据 ExpectedVersion > 0 判定。
+		resp, err := pool.RollbackDeployment(rpcCtx, &apiv1.RollbackDeploymentReq{
+			ID:              dep.ID,
+			Revision:        *revision,
+			ExpectedVersion: dep.Version,
+		})
+		if err != nil {
 			return err
 		}
 		if format == "table" {
@@ -1614,12 +1581,8 @@ func cmdDeployDelete(ctx context.Context, dial poolDialer, args []string, stdout
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		var resp *apiv1.DeploymentResp
-		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-			var e error
-			resp, e = client.DeleteDeployment(callCtx, &apiv1.DeleteDeploymentReq{ID: target}, opts...)
-			return e
-		}); err != nil {
+		resp, err := pool.DeleteDeployment(rpcCtx, &apiv1.DeleteDeploymentReq{ID: target})
+		if err != nil {
 			return err
 		}
 		if format == "table" {
@@ -1627,16 +1590,6 @@ func cmdDeployDelete(ctx context.Context, dial poolDialer, args []string, stdout
 		}
 		return printJSON(stdout, resp.Deployment)
 	})
-}
-
-func callGetDeployment(ctx context.Context, pool *apiv1.LeaderPool, target string) (*apiv1.DeploymentResp, error) {
-	var resp *apiv1.DeploymentResp
-	err := pool.CallControlPlane(ctx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
-		var e error
-		resp, e = client.GetDeployment(callCtx, &apiv1.GetDeploymentReq{ID: target}, opts...)
-		return e
-	})
-	return resp, err
 }
 
 func renderNodeTaintsTable(w io.Writer, n domain.NodeRecord) error {
