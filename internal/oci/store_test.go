@@ -884,3 +884,399 @@ func TestStoreCorruptDigestValidGzipLayerIsPermanent(t *testing.T) {
 		})
 	}
 }
+
+// newMultiImageFakeRegistry 构造支持多个 repo:tag 与共享层 blob 的测试 Registry。
+func newMultiImageFakeRegistry(t *testing.T, onBlob func(repo, digest string)) (host string, addImage func(repo, tag string, cfg ImageConfig, layers [][]byte) (ref, manifestDigest, cfgDigest string, layerDigests []string)) {
+	t.Helper()
+	var mu sync.Mutex
+	manifests := make(map[string][]byte)
+	manifestDigests := make(map[string]string)
+	blobs := make(map[string][]byte)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/v2/")
+		if idx := strings.Index(path, "/manifests/"); idx > 0 {
+			repo := path[:idx]
+			tagOrDigest := path[idx+len("/manifests/"):]
+			key := repo + "@" + tagOrDigest
+			mu.Lock()
+			data, ok := manifests[key]
+			md := manifestDigests[key]
+			mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", mediaTypeOCIManifest)
+			w.Header().Set("Docker-Content-Digest", md)
+			_, _ = w.Write(data)
+			return
+		}
+		if idx := strings.Index(path, "/blobs/"); idx > 0 {
+			repo := path[:idx]
+			digest := path[idx+len("/blobs/"):]
+			if onBlob != nil {
+				onBlob(repo, digest)
+			}
+			mu.Lock()
+			data, ok := blobs[digest]
+			mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Docker-Content-Digest", digest)
+			_, _ = w.Write(data)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse registry url: %v", err)
+	}
+	host = u.Host
+	addImage = func(repo, tag string, cfg ImageConfig, layers [][]byte) (string, string, string, []string) {
+		cfgPayload, err := json.Marshal(struct {
+			Config ImageConfig `json:"config"`
+		}{Config: cfg})
+		if err != nil {
+			t.Fatalf("marshal config: %v", err)
+		}
+		cfgDigest := digestOf(cfgPayload)
+		descs := make([]Descriptor, 0, len(layers))
+		layerDigests := make([]string, 0, len(layers))
+
+		mu.Lock()
+		blobs[cfgDigest] = cfgPayload
+		for _, data := range layers {
+			d := digestOf(data)
+			blobs[d] = data
+			layerDigests = append(layerDigests, d)
+			descs = append(descs, Descriptor{
+				MediaType: "application/vnd.oci.image.layer.v1.tar+gzip",
+				Digest:    d,
+				Size:      int64(len(data)),
+			})
+		}
+		manifest := Manifest{
+			SchemaVersion: 2,
+			MediaType:     mediaTypeOCIManifest,
+			Config: Descriptor{
+				MediaType: "application/vnd.oci.image.config.v1+json",
+				Digest:    cfgDigest,
+				Size:      int64(len(cfgPayload)),
+			},
+			Layers: descs,
+		}
+		manifestBytes, err := json.Marshal(manifest)
+		if err != nil {
+			mu.Unlock()
+			t.Fatalf("marshal manifest: %v", err)
+		}
+		md := digestOf(manifestBytes)
+		manifests[repo+"@"+tag] = manifestBytes
+		manifestDigests[repo+"@"+tag] = md
+		manifests[repo+"@"+md] = manifestBytes
+		manifestDigests[repo+"@"+md] = md
+		mu.Unlock()
+		return host + "/" + repo + ":" + tag, md, cfgDigest, layerDigests
+	}
+	return host, addImage
+}
+
+func TestOCIStoreGCCannotDeletePinnedOrPullingLayer(t *testing.T) {
+	t.Run("pinned_and_shared_layers", func(t *testing.T) {
+		host, addImage := newMultiImageFakeRegistry(t, nil)
+		sharedLayer := buildTarGzBytes(t, []tarEntrySpec{
+			{name: "shared.txt", typeflag: tar.TypeReg, mode: 0o644, body: "shared-content"},
+		})
+		layerA := buildTarGzBytes(t, []tarEntrySpec{
+			{name: "a.txt", typeflag: tar.TypeReg, mode: 0o644, body: "image-a-only"},
+		})
+		layerB := buildTarGzBytes(t, []tarEntrySpec{
+			{name: "b.txt", typeflag: tar.TypeReg, mode: 0o644, body: "image-b-only"},
+		})
+
+		refA, _, cfgA, digestsA := addImage("team/a", "v1", ImageConfig{Cmd: []string{"/bin/a"}}, [][]byte{sharedLayer, layerA})
+		refB, _, cfgB, digestsB := addImage("team/b", "v1", ImageConfig{Cmd: []string{"/bin/b"}}, [][]byte{sharedLayer, layerB})
+		sharedHex := strings.TrimPrefix(digestsA[0], "sha256:")
+		hexA := strings.TrimPrefix(digestsA[1], "sha256:")
+		hexB := strings.TrimPrefix(digestsB[1], "sha256:")
+
+		rootDir := t.TempDir()
+		store := newTestStore(t, rootDir, host)
+
+		if _, err := store.EnsureImage(context.Background(), refA); err != nil {
+			t.Fatalf("EnsureImage refA: %v", err)
+		}
+		if _, err := store.EnsureImage(context.Background(), refB); err != nil {
+			t.Fatalf("EnsureImage refB: %v", err)
+		}
+
+		// 使用 oci:// 别名 pin，验证 PinRef 规范化后可保护对应引用且 unpin 幂等。
+		unpinA, err := store.PinRef("oci://" + refA)
+		if err != nil {
+			t.Fatalf("PinRef refA: %v", err)
+		}
+
+		res, err := store.CollectGarbage(nil, 0)
+		if err != nil {
+			t.Fatalf("CollectGarbage failed: %v", err)
+		}
+		if !store.IsCached(refA) {
+			t.Fatalf("expected pinned refA to remain cached")
+		}
+		if store.IsCached(refB) {
+			t.Fatalf("expected unpinned refB to be evicted")
+		}
+		if res.ReclaimedBytes <= 0 {
+			t.Fatalf("expected ReclaimedBytes > 0, got %d", res.ReclaimedBytes)
+		}
+		if len(res.RemovedRefs) != 1 || res.RemovedRefs[0] != refB {
+			t.Fatalf("RemovedRefs = %v, want [%s]", res.RemovedRefs, refB)
+		}
+		for _, wantSurvive := range []string{
+			filepath.Join(rootDir, "images", "layers", sharedHex),
+			filepath.Join(rootDir, "images", "layers", sharedHex+".meta.json"),
+			filepath.Join(rootDir, "images", "blobs", "sha256", sharedHex),
+			filepath.Join(rootDir, "images", "layers", hexA),
+			filepath.Join(rootDir, "images", "layers", hexA+".meta.json"),
+			filepath.Join(rootDir, "images", "blobs", "sha256", hexA),
+			filepath.Join(rootDir, "images", "blobs", "sha256", strings.TrimPrefix(cfgA, "sha256:")),
+		} {
+			if _, err := os.Lstat(wantSurvive); err != nil {
+				t.Fatalf("expected pinned/shared artifact %s to survive GC: %v", wantSurvive, err)
+			}
+		}
+		for _, wantGone := range []string{
+			filepath.Join(rootDir, "images", "layers", hexB),
+			filepath.Join(rootDir, "images", "layers", hexB+".meta.json"),
+			filepath.Join(rootDir, "images", "blobs", "sha256", hexB),
+			filepath.Join(rootDir, "images", "blobs", "sha256", strings.TrimPrefix(cfgB, "sha256:")),
+		} {
+			if _, err := os.Lstat(wantGone); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected unreferenced artifact %s to be deleted, err=%v", wantGone, err)
+			}
+		}
+
+		keys, err := store.CachedLayerKeys([]string{refA})
+		if err != nil {
+			t.Fatalf("CachedLayerKeys failed: %v", err)
+		}
+		if !keys[sharedHex] || !keys[hexA] || keys[hexB] {
+			t.Fatalf("unexpected CachedLayerKeys: %v", keys)
+		}
+
+		// 重复调用 unpin 必须幂等且不引发异常计数下溢。
+		unpinA()
+		unpinA()
+		if _, err := store.CollectGarbage(nil, 0); err != nil {
+			t.Fatalf("second CollectGarbage failed: %v", err)
+		}
+		if store.IsCached(refA) {
+			t.Fatalf("expected refA evicted after unpin")
+		}
+		if _, err := os.Lstat(filepath.Join(rootDir, "images", "layers", sharedHex)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected shared layer deleted after all refs evicted, err=%v", err)
+		}
+	})
+
+	t.Run("mid_flight_multilayer_pull_protected", func(t *testing.T) {
+		layer0 := buildTarGzBytes(t, []tarEntrySpec{
+			{name: "base.txt", typeflag: tar.TypeReg, mode: 0o644, body: "layer0-ok"},
+		})
+		layer1 := buildTarGzBytes(t, []tarEntrySpec{
+			{name: "top.txt", typeflag: tar.TypeReg, mode: 0o644, body: "layer1-ok"},
+		})
+		junkLayer := buildTarGzBytes(t, []tarEntrySpec{
+			{name: "junk.txt", typeflag: tar.TypeReg, mode: 0o644, body: "remove-me"},
+		})
+
+		layer1Digest := digestOf(layer1)
+		layer1Entered := make(chan struct{})
+		releaseLayer1 := make(chan struct{})
+		var enteredOnce sync.Once
+
+		host, addImage := newMultiImageFakeRegistry(t, func(repo, digest string) {
+			if repo == "team/slow" && digest == layer1Digest {
+				enteredOnce.Do(func() { close(layer1Entered) })
+				<-releaseLayer1
+			}
+		})
+		refSlow, _, slowCfgDigest, slowDigests := addImage("team/slow", "v1", ImageConfig{Cmd: []string{"/bin/slow"}}, [][]byte{layer0, layer1})
+		refJunk, _, _, _ := addImage("team/junk", "v1", ImageConfig{Cmd: []string{"/bin/junk"}}, [][]byte{junkLayer})
+		hex0 := strings.TrimPrefix(slowDigests[0], "sha256:")
+		slowCfgHex := strings.TrimPrefix(slowCfgDigest, "sha256:")
+
+		rootDir := t.TempDir()
+		store := newTestStore(t, rootDir, host)
+
+		if _, err := store.EnsureImage(context.Background(), refJunk); err != nil {
+			t.Fatalf("EnsureImage refJunk: %v", err)
+		}
+
+		pullErrCh := make(chan error, 1)
+		go func() {
+			_, err := store.EnsureImage(context.Background(), refSlow)
+			pullErrCh <- err
+		}()
+
+		select {
+		case <-layer1Entered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for slow pull to reach layer1")
+		}
+
+		// 此时 layer0 已完整解包落盘，layer1 仍阻塞在屏障；并发 GC 绝不能删掉 layer0 或 config blob。
+		if _, err := os.Lstat(filepath.Join(rootDir, "images", "layers", hex0)); err != nil {
+			t.Fatalf("expected layer0 already extracted before layer1 barrier: %v", err)
+		}
+
+		res, err := store.CollectGarbage(nil, 0)
+		if err != nil {
+			close(releaseLayer1)
+			t.Fatalf("concurrent CollectGarbage failed: %v", err)
+		}
+		if len(res.RemovedRefs) != 1 || res.RemovedRefs[0] != refJunk {
+			t.Fatalf("expected only refJunk removed, got %v", res.RemovedRefs)
+		}
+		for _, wantAlive := range []string{
+			filepath.Join(rootDir, "images", "layers", hex0),
+			filepath.Join(rootDir, "images", "layers", hex0+".meta.json"),
+			filepath.Join(rootDir, "images", "blobs", "sha256", hex0),
+			filepath.Join(rootDir, "images", "blobs", "sha256", slowCfgHex),
+		} {
+			if _, err := os.Lstat(wantAlive); err != nil {
+				close(releaseLayer1)
+				t.Fatalf("concurrent GC deleted in-flight artifact %s: %v", wantAlive, err)
+			}
+		}
+
+		close(releaseLayer1)
+		if err := <-pullErrCh; err != nil {
+			t.Fatalf("slow EnsureImage failed after GC: %v", err)
+		}
+		if !store.IsCached(refSlow) {
+			t.Fatalf("expected refSlow cached after pull finished")
+		}
+	})
+
+	t.Run("max_unused_bytes_retains_newest_within_budget", func(t *testing.T) {
+		host, addImage := newMultiImageFakeRegistry(t, nil)
+		mkLayer := func(tag, payload string) []byte {
+			return buildTarGzBytes(t, []tarEntrySpec{
+				{name: tag + ".txt", typeflag: tar.TypeReg, mode: 0o644, body: payload},
+			})
+		}
+		payload := strings.Repeat("x", 4096)
+		refOld, _, _, oldDigests := addImage("team/old", "v1", ImageConfig{Cmd: []string{"/bin/old"}}, [][]byte{mkLayer("old", payload)})
+		refMid, _, _, midDigests := addImage("team/mid", "v1", ImageConfig{Cmd: []string{"/bin/mid"}}, [][]byte{mkLayer("mid", payload)})
+		refNew, _, _, newDigests := addImage("team/new", "v1", ImageConfig{Cmd: []string{"/bin/new"}}, [][]byte{mkLayer("new", payload)})
+
+		rootDir := t.TempDir()
+		store := newTestStore(t, rootDir, host)
+		for _, r := range []string{refOld, refMid, refNew} {
+			if _, err := store.EnsureImage(context.Background(), r); err != nil {
+				t.Fatalf("EnsureImage(%s): %v", r, err)
+			}
+		}
+
+		baseTime := time.Now().Add(-time.Minute)
+		setRefMtime := func(rawRef string, mt time.Time) {
+			ref, _ := ParseReference(rawRef)
+			p := store.refIndexPath(ref)
+			if err := os.Chtimes(p, mt, mt); err != nil {
+				t.Fatalf("Chtimes(%s): %v", p, err)
+			}
+		}
+		setRefMtime(refOld, baseTime)
+		setRefMtime(refMid, baseTime.Add(10*time.Second))
+		setRefMtime(refNew, baseTime.Add(20*time.Second))
+
+		// 计算 refNew 的实际独占字节预算（仅保留 newest，淘汰 mid 与 old）。
+		newRefObj, _ := ParseReference(refNew)
+		newRefSize := mustPathBytes(t, store.refIndexPath(newRefObj))
+		newLayerDir, newMetaPath, _ := store.layerPaths(newDigests[0])
+		newBlobPath, _ := store.blobPath(newDigests[0])
+		budget := newRefSize + mustPathBytes(t, newLayerDir) + mustPathBytes(t, newMetaPath) + mustPathBytes(t, newBlobPath) + 4096
+
+		res, err := store.CollectGarbage(nil, budget)
+		if err != nil {
+			t.Fatalf("CollectGarbage with budget failed: %v", err)
+		}
+		if !store.IsCached(refNew) {
+			t.Fatalf("expected newest refNew to survive within budget %d", budget)
+		}
+		if store.IsCached(refMid) || store.IsCached(refOld) {
+			t.Fatalf("expected older refMid and refOld evicted, removed=%v", res.RemovedRefs)
+		}
+		for _, evictedHex := range []string{
+			strings.TrimPrefix(oldDigests[0], "sha256:"),
+			strings.TrimPrefix(midDigests[0], "sha256:"),
+		} {
+			if _, err := os.Lstat(filepath.Join(rootDir, "images", "layers", evictedHex)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected evicted layer %s deleted, err=%v", evictedHex, err)
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(rootDir, "images", "layers", strings.TrimPrefix(newDigests[0], "sha256:"))); err != nil {
+			t.Fatalf("expected refNew layer preserved: %v", err)
+		}
+	})
+
+	t.Run("malformed_ref_skipped_and_orphan_meta_cleaned", func(t *testing.T) {
+		rootDir := t.TempDir()
+		store := newTestStore(t, rootDir, "")
+
+		corruptRef := filepath.Join(rootDir, "images", "refs", "corrupt.json")
+		if err := os.WriteFile(corruptRef, []byte("{bad-json"), 0o644); err != nil {
+			t.Fatalf("write corrupt ref: %v", err)
+		}
+		orphanHex := strings.Repeat("a", 64)
+		orphanMeta := filepath.Join(rootDir, "images", "layers", orphanHex+".meta.json")
+		if err := os.WriteFile(orphanMeta, []byte(`{}`), 0o644); err != nil {
+			t.Fatalf("write orphan meta: %v", err)
+		}
+		tmpLayerDir := filepath.Join(rootDir, "images", "layers", ".layer-tmp-active")
+		if err := os.MkdirAll(tmpLayerDir, 0o755); err != nil {
+			t.Fatalf("mkdir tmpLayerDir: %v", err)
+		}
+
+		if _, err := store.CollectGarbage(nil, 0); err != nil {
+			t.Fatalf("CollectGarbage failed: %v", err)
+		}
+		if _, err := os.Lstat(corruptRef); err != nil {
+			t.Fatalf("expected malformed ref file left untouched: %v", err)
+		}
+		if _, err := os.Lstat(orphanMeta); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected orphan meta removed, err=%v", err)
+		}
+		if _, err := os.Lstat(tmpLayerDir); err != nil {
+			t.Fatalf("expected in-progress .layer-tmp-* dir untouched: %v", err)
+		}
+	})
+}
+
+func mustPathBytes(t *testing.T, p string) int64 {
+	t.Helper()
+	var total int64
+	if err := filepath.WalkDir(p, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk %s: %v", p, err)
+	}
+	return total
+}

@@ -74,11 +74,20 @@ func (c CachedImage) clone() CachedImage {
 	return out
 }
 
+// GCResult 描述一次本地 OCI 镜像垃圾回收移除的引用、层、blob 及释放的总字节数。
+type GCResult struct {
+	RemovedRefs    []string
+	RemovedLayers  []string
+	RemovedBlobs   []string
+	ReclaimedBytes int64
+}
+
 // refIndex 为 refs/<safe-hash>.json 的持久化结构，通过内容寻址 layer digest 关联层目录与侧车元数据。
 type refIndex struct {
 	Ref            string      `json:"ref"`
 	ManifestDigest string      `json:"manifest_digest"`
 	Config         ImageConfig `json:"config"`
+	ConfigDigest   string      `json:"config_digest,omitempty"`
 	Layers         []string    `json:"layers"`
 }
 
@@ -112,10 +121,16 @@ type Store struct {
 	client        *Client
 	maxLayerBytes int64
 
-	mu         sync.Mutex
-	flights    map[string]*flight
-	layerMu    sync.Mutex
-	layerLocks map[string]*refCountMutex
+	// gcMu 协调 refs 索引读写/提交与 CollectGarbage 独占清理，避免 GC 在加载或提交 ref 瞬间撕裂状态。
+	// 严格锁序：gcMu -> mu；gcMu -> pinsMu；gcMu -> layerLocks[d] -> pinsMu；layerMu 仅作为获取/释放锁的叶子锁。
+	gcMu              sync.RWMutex
+	mu                sync.Mutex
+	flights           map[string]*flight
+	pinsMu            sync.Mutex
+	pinnedRefs        map[string]int
+	activePullDigests map[string]int
+	layerMu           sync.Mutex
+	layerLocks        map[string]*refCountMutex
 }
 
 // NewStore 初始化本地 OCI 镜像缓存目录结构。
@@ -141,15 +156,79 @@ func NewStore(cfg StoreConfig) (*Store, error) {
 	}
 
 	return &Store{
-		rootDir:       rootDir,
-		blobsDir:      blobsDir,
-		layersDir:     layersDir,
-		refsDir:       refsDir,
-		client:        cfg.Client,
-		maxLayerBytes: maxLayerBytes,
-		flights:       make(map[string]*flight),
-		layerLocks:    make(map[string]*refCountMutex),
+		rootDir:           rootDir,
+		blobsDir:          blobsDir,
+		layersDir:         layersDir,
+		refsDir:           refsDir,
+		client:            cfg.Client,
+		maxLayerBytes:     maxLayerBytes,
+		flights:           make(map[string]*flight),
+		pinnedRefs:        make(map[string]int),
+		activePullDigests: make(map[string]int),
+		layerLocks:        make(map[string]*refCountMutex),
 	}, nil
+}
+
+// PinRef 规整化并锁定指定镜像引用，防止其索引、层与 blob 在拉取前或拉取到挂载之间被 CollectGarbage 回收。
+// 返回的 unpin 闭包通过 sync.Once 保证并发与重复调用均幂等。
+func (s *Store) PinRef(rawRef string) (func(), error) {
+	ref, err := ParseReference(rawRef)
+	if err != nil {
+		return nil, err
+	}
+	key := ref.String()
+	s.pinsMu.Lock()
+	s.pinnedRefs[key]++
+	s.pinsMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.pinsMu.Lock()
+			if cnt := s.pinnedRefs[key]; cnt <= 1 {
+				delete(s.pinnedRefs, key)
+			} else {
+				s.pinnedRefs[key] = cnt - 1
+			}
+			s.pinsMu.Unlock()
+		})
+	}, nil
+}
+
+func (s *Store) trackActivePullDigests(digests []string) {
+	if len(digests) == 0 {
+		return
+	}
+	s.pinsMu.Lock()
+	for _, d := range digests {
+		s.activePullDigests[d]++
+	}
+	s.pinsMu.Unlock()
+}
+
+func (s *Store) untrackActivePullDigests(digests []string) {
+	if len(digests) == 0 {
+		return
+	}
+	s.pinsMu.Lock()
+	for _, d := range digests {
+		if cnt := s.activePullDigests[d]; cnt <= 1 {
+			delete(s.activePullDigests, d)
+		} else {
+			s.activePullDigests[d] = cnt - 1
+		}
+	}
+	s.pinsMu.Unlock()
+}
+
+func (s *Store) isDigestActivePull(digest string) bool {
+	if digest == "" {
+		return false
+	}
+	s.pinsMu.Lock()
+	active := s.activePullDigests[digest] > 0
+	s.pinsMu.Unlock()
+	return active
 }
 
 // IsCached 检查规整化引用索引及其全部依赖层目录和 `.meta.json` 侧车文件是否完整存在于本地磁盘。
@@ -158,7 +237,9 @@ func (s *Store) IsCached(rawRef string) bool {
 	if err != nil || ref.Registry == "" {
 		return false
 	}
+	s.gcMu.RLock()
 	_, err = s.loadCachedImage(ref)
+	s.gcMu.RUnlock()
 	return err == nil
 }
 
@@ -175,7 +256,9 @@ func (s *Store) EnsureImage(ctx context.Context, rawRef string) (CachedImage, er
 	if err := ctx.Err(); err != nil {
 		return CachedImage{}, err
 	}
+	s.gcMu.RLock()
 	if img, err := s.loadCachedImage(ref); err == nil {
+		s.gcMu.RUnlock()
 		return img, nil
 	}
 
@@ -183,12 +266,14 @@ func (s *Store) EnsureImage(ctx context.Context, rawRef string) (CachedImage, er
 	s.mu.Lock()
 	if img, err := s.loadCachedImage(ref); err == nil {
 		s.mu.Unlock()
+		s.gcMu.RUnlock()
 		return img, nil
 	}
 	f, ok := s.flights[key]
 	if !ok {
 		if s.client == nil {
 			s.mu.Unlock()
+			s.gcMu.RUnlock()
 			return CachedImage{}, domain.MarkPermanent(fmt.Errorf("oci image %q is not cached and no registry client is configured", key))
 		}
 		// 共享拉取使用独立根 context，避免单个 waiter 提前取消误杀其余并发等待方。
@@ -204,6 +289,8 @@ func (s *Store) EnsureImage(ctx context.Context, rawRef string) (CachedImage, er
 		f.waiters++
 	}
 	s.mu.Unlock()
+	// 在释放 gcMu.RLock 之前完成 flight 登记，杜绝缓存未命中到 flight 注册之间的 GC 空窗。
+	s.gcMu.RUnlock()
 
 	select {
 	case <-f.done:
@@ -251,6 +338,24 @@ func (s *Store) pullAndCache(ctx context.Context, ref Reference) (CachedImage, e
 	if err != nil {
 		return CachedImage{}, err
 	}
+
+	// 在写入 config blob 与逐层下载解包之前预先登记所有 manifest/config/layer digest；
+	// 配合下方 gcMu.RLock() 提交 refIndex 完成后再 defer 释放计数，保证多阶段拉取早落盘层不被并发 GC 误删。
+	tracked := make([]string, 0, len(manifest.Layers)+2)
+	if validateDigest(manifestDigest) == nil {
+		tracked = append(tracked, manifestDigest)
+	}
+	if validateDigest(manifest.Config.Digest) == nil {
+		tracked = append(tracked, manifest.Config.Digest)
+	}
+	for _, desc := range manifest.Layers {
+		if validateDigest(desc.Digest) == nil {
+			tracked = append(tracked, desc.Digest)
+		}
+	}
+	s.trackActivePullDigests(tracked)
+	defer s.untrackActivePullDigests(tracked)
+
 	// 顺带将原始 config blob 存入 CAS 目录，保持 blobs 仓库完整性（读取离线缓存不强依赖该文件）。
 	if len(cfgBytes) > 0 && manifest.Config.Digest != "" {
 		cfgBlobPath, pathErr := s.blobPath(manifest.Config.Digest)
@@ -278,18 +383,27 @@ func (s *Store) pullAndCache(ctx context.Context, ref Reference) (CachedImage, e
 		Ref:            ref.String(),
 		ManifestDigest: manifestDigest,
 		Config:         imgCfg,
+		ConfigDigest:   manifest.Config.Digest,
 		Layers:         layerDigests,
 	}
 	idxBytes, err := json.Marshal(idx)
 	if err != nil {
 		return CachedImage{}, fmt.Errorf("marshal ref index for %s: %w", ref.String(), err)
 	}
-	// 若全部 waiter 在最后一层解包期间已取消，不再提交 refIndex（已完整落盘的层仍可供后续复用）。
-	if err := ctx.Err(); err != nil {
+	// 在 gcMu.RLock 内检查取消并原子落盘 refs/<hash>.json，且先于 defer untrackActivePullDigests 释放读锁，
+	// 确保后续获取 gcMu.Lock 的 CollectGarbage 必然能看到新提交的 ref 索引。
+	if err := func() error {
+		s.gcMu.RLock()
+		defer s.gcMu.RUnlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := writeFileAtomic(s.refIndexPath(ref), idxBytes, 0o644); err != nil {
+			return fmt.Errorf("write ref index for %s: %w", ref.String(), err)
+		}
+		return nil
+	}(); err != nil {
 		return CachedImage{}, err
-	}
-	if err := writeFileAtomic(s.refIndexPath(ref), idxBytes, 0o644); err != nil {
-		return CachedImage{}, fmt.Errorf("write ref index for %s: %w", ref.String(), err)
 	}
 
 	return CachedImage{
@@ -507,19 +621,473 @@ func (s *Store) blobPath(digest string) (string, error) {
 	return filepath.Join(s.blobsDir, algo, hexPart), nil
 }
 
-func (s *Store) layerPaths(digest string) (layerDir string, metaPath string, err error) {
+func layerKeyForDigest(digest string) (string, error) {
 	if err := validateDigest(digest); err != nil {
-		return "", "", domain.MarkPermanent(err)
+		return "", domain.MarkPermanent(err)
 	}
 	algo, hexPart, _ := strings.Cut(digest, ":")
 	// sha256 直接使用 <hex> 以匹配标准 CAS 布局；其他算法加前缀避免跨算法目录碰撞。
-	key := hexPart
 	if algo != "sha256" {
-		key = algo + "-" + hexPart
+		return algo + "-" + hexPart, nil
+	}
+	return hexPart, nil
+}
+
+func digestFromLayerKey(key string) (string, bool) {
+	if algo, hexPart, ok := strings.Cut(key, "-"); ok {
+		d := algo + ":" + hexPart
+		if validateDigest(d) == nil {
+			return d, true
+		}
+	}
+	d := "sha256:" + key
+	if validateDigest(d) == nil {
+		return d, true
+	}
+	return "", false
+}
+
+func (s *Store) layerPaths(digest string) (layerDir string, metaPath string, err error) {
+	key, err := layerKeyForDigest(digest)
+	if err != nil {
+		return "", "", err
 	}
 	layerDir = filepath.Join(s.layersDir, key)
 	metaPath = layerDir + layerMetaSuffix
 	return layerDir, metaPath, nil
+}
+
+type refRecord struct {
+	path    string
+	normRef string
+	size    int64
+	modTime int64
+	idx     refIndex
+}
+
+// CollectGarbage 基于可达性回收未被引用的 OCI 引用索引、只读层与 CAS blob。
+// - protected 集合包含 pinnedRefs、活跃 flights 与规整化后的 keepRefs（自动跳过本地 rootfs 路径与空串）；
+// - maxUnusedBytes <= 0 时淘汰全部未引用镜像；> 0 时按 mtime 从新到旧保留预算内的未引用镜像及独占层/blob；
+// - 清理阶段二次扫描剩余 refs/*.json 与 activePullDigests，保证共享层及在途多层拉取的早落盘层绝不被误删。
+func (s *Store) CollectGarbage(keepRefs []string, maxUnusedBytes int64) (GCResult, error) {
+	var res GCResult
+
+	s.gcMu.Lock()
+	defer s.gcMu.Unlock()
+
+	protectedRefs := make(map[string]bool, len(keepRefs))
+	for _, raw := range keepRefs {
+		if norm, ok := normalizeGCRef(raw); ok {
+			protectedRefs[norm] = true
+		}
+	}
+
+	s.mu.Lock()
+	for key := range s.flights {
+		protectedRefs[key] = true
+	}
+	s.mu.Unlock()
+
+	s.pinsMu.Lock()
+	for key, cnt := range s.pinnedRefs {
+		if cnt > 0 {
+			protectedRefs[key] = true
+		}
+	}
+	activeDigests := make(map[string]bool, len(s.activePullDigests))
+	for d, cnt := range s.activePullDigests {
+		if cnt > 0 {
+			activeDigests[d] = true
+		}
+	}
+	s.pinsMu.Unlock()
+
+	records, err := s.readRefRecords()
+	if err != nil {
+		return res, err
+	}
+
+	protectedDigests := make(map[string]bool, len(activeDigests))
+	for d := range activeDigests {
+		protectedDigests[d] = true
+	}
+	var unused []refRecord
+	for _, rec := range records {
+		if protectedRefs[rec.normRef] {
+			markRefDigests(rec.idx, protectedDigests, nil)
+			continue
+		}
+		unused = append(unused, rec)
+	}
+
+	evict := selectRefsToEvict(s, unused, protectedDigests, maxUnusedBytes)
+	for _, rec := range evict {
+		if err := os.Remove(rec.path); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return res, fmt.Errorf("remove unused ref index %s: %w", rec.path, err)
+		}
+		res.RemovedRefs = append(res.RemovedRefs, rec.normRef)
+		res.ReclaimedBytes += rec.size
+	}
+
+	// 删除未引用索引后重新全量扫描剩余 refs/*.json 与在途 pull digest，防止误删共享层或刚登记的在途层。
+	surviving, err := s.readRefRecords()
+	if err != nil {
+		return res, err
+	}
+	reachableDigests := make(map[string]bool)
+	reachableLayerKeys := make(map[string]bool)
+	for _, rec := range surviving {
+		markRefDigests(rec.idx, reachableDigests, reachableLayerKeys)
+	}
+	s.pinsMu.Lock()
+	for d, cnt := range s.activePullDigests {
+		if cnt > 0 {
+			reachableDigests[d] = true
+			if key, keyErr := layerKeyForDigest(d); keyErr == nil {
+				reachableLayerKeys[key] = true
+			}
+		}
+	}
+	s.pinsMu.Unlock()
+
+	if err := s.pruneUnreachableLayers(reachableLayerKeys, &res); err != nil {
+		return res, err
+	}
+	if err := s.pruneUnreachableBlobs(reachableDigests, &res); err != nil {
+		return res, err
+	}
+	sort.Strings(res.RemovedRefs)
+	sort.Strings(res.RemovedLayers)
+	sort.Strings(res.RemovedBlobs)
+	return res, nil
+}
+
+// CachedLayerKeys 返回当前本地已缓存镜像索引及在途拉取所引用的全部 `images/layers/<key>` 目录基名集合，
+// 供上层驱动安全清理 `<StateDir>/overlay-layers/<key>` 孤儿目录。
+func (s *Store) CachedLayerKeys(refs []string) (map[string]bool, error) {
+	s.gcMu.RLock()
+	defer s.gcMu.RUnlock()
+
+	keys := make(map[string]bool)
+	records, err := s.readRefRecords()
+	if err != nil {
+		return nil, err
+	}
+	for _, rec := range records {
+		markRefDigests(rec.idx, nil, keys)
+	}
+	for _, raw := range refs {
+		if _, ok := normalizeGCRef(raw); !ok {
+			continue
+		}
+		if ref, err := ParseReference(raw); err == nil {
+			if rec, ok := readSingleRefRecord(s.refIndexPath(ref)); ok {
+				markRefDigests(rec.idx, nil, keys)
+			}
+		}
+	}
+	s.pinsMu.Lock()
+	for d, cnt := range s.activePullDigests {
+		if cnt > 0 {
+			if key, keyErr := layerKeyForDigest(d); keyErr == nil {
+				keys[key] = true
+			}
+		}
+	}
+	s.pinsMu.Unlock()
+	return keys, nil
+}
+
+func normalizeGCRef(raw string) (string, bool) {
+	if strings.TrimSpace(raw) == "" || IsLocalRootfs(raw) {
+		return "", false
+	}
+	ref, err := ParseReference(raw)
+	if err != nil || ref.Registry == "" {
+		return "", false
+	}
+	return ref.String(), true
+}
+
+func (s *Store) readRefRecords() ([]refRecord, error) {
+	entries, err := os.ReadDir(s.refsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read oci refs dir %s: %w", s.refsDir, err)
+	}
+	records := make([]refRecord, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		rec, ok := readSingleRefRecord(filepath.Join(s.refsDir, name))
+		if !ok {
+			// 损坏或非普通文件的索引直接跳过并保留现场，避免阻塞正常引用 GC。
+			continue
+		}
+		records = append(records, rec)
+	}
+	return records, nil
+}
+
+func readSingleRefRecord(p string) (refRecord, bool) {
+	info, err := os.Lstat(p)
+	if err != nil || !info.Mode().IsRegular() {
+		return refRecord{}, false
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return refRecord{}, false
+	}
+	var idx refIndex
+	if err := json.Unmarshal(data, &idx); err != nil || strings.TrimSpace(idx.Ref) == "" {
+		return refRecord{}, false
+	}
+	normRef := idx.Ref
+	if parsed, err := ParseReference(idx.Ref); err == nil && parsed.Registry != "" {
+		normRef = parsed.String()
+	}
+	return refRecord{
+		path:    p,
+		normRef: normRef,
+		size:    info.Size(),
+		modTime: info.ModTime().UnixNano(),
+		idx:     idx,
+	}, true
+}
+
+func markRefDigests(idx refIndex, digests map[string]bool, layerKeys map[string]bool) {
+	if digests != nil {
+		if validateDigest(idx.ManifestDigest) == nil {
+			digests[idx.ManifestDigest] = true
+		}
+		if validateDigest(idx.ConfigDigest) == nil {
+			digests[idx.ConfigDigest] = true
+		}
+	}
+	for _, d := range idx.Layers {
+		if validateDigest(d) != nil {
+			continue
+		}
+		if digests != nil {
+			digests[d] = true
+		}
+		if layerKeys != nil {
+			if key, err := layerKeyForDigest(d); err == nil {
+				layerKeys[key] = true
+			}
+		}
+	}
+}
+
+func selectRefsToEvict(s *Store, unused []refRecord, protectedDigests map[string]bool, maxUnusedBytes int64) []refRecord {
+	if len(unused) == 0 {
+		return nil
+	}
+	if maxUnusedBytes <= 0 {
+		return unused
+	}
+	// 按 mtime 从新到旧排序，保留最新且独占总大小不超预算的前缀，其余较旧引用整体淘汰。
+	sort.Slice(unused, func(i, j int) bool {
+		if unused[i].modTime != unused[j].modTime {
+			return unused[i].modTime > unused[j].modTime
+		}
+		return unused[i].normRef < unused[j].normRef
+	})
+	retainedDigests := make(map[string]bool, len(protectedDigests))
+	for d := range protectedDigests {
+		retainedDigests[d] = true
+	}
+	var retainedBytes int64
+	for i, rec := range unused {
+		delta := rec.size
+		seenInRec := make(map[string]bool, len(rec.idx.Layers)+1)
+		if cfg := rec.idx.ConfigDigest; validateDigest(cfg) == nil && !retainedDigests[cfg] && !seenInRec[cfg] {
+			seenInRec[cfg] = true
+			if bp, err := s.blobPath(cfg); err == nil {
+				delta += pathSizeNoFollow(bp)
+			}
+		}
+		for _, d := range rec.idx.Layers {
+			if validateDigest(d) != nil || retainedDigests[d] || seenInRec[d] {
+				continue
+			}
+			seenInRec[d] = true
+			if layerDir, metaPath, err := s.layerPaths(d); err == nil {
+				delta += pathSizeNoFollow(layerDir)
+				delta += pathSizeNoFollow(metaPath)
+			}
+			if bp, err := s.blobPath(d); err == nil {
+				delta += pathSizeNoFollow(bp)
+			}
+		}
+		if retainedBytes+delta > maxUnusedBytes {
+			return unused[i:]
+		}
+		retainedBytes += delta
+		for d := range seenInRec {
+			retainedDigests[d] = true
+		}
+	}
+	return nil
+}
+
+func (s *Store) pruneUnreachableLayers(reachableKeys map[string]bool, res *GCResult) error {
+	entries, err := os.ReadDir(s.layersDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read oci layers dir %s: %w", s.layersDir, err)
+	}
+	candidates := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		// 跳过解包与原子写入临时项（如 .layer-tmp-*、.oci-tmp-*），避免干扰在途解包。
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		key := strings.TrimSuffix(name, layerMetaSuffix)
+		if key != "" {
+			candidates[key] = struct{}{}
+		}
+	}
+	keys := make([]string, 0, len(candidates))
+	for k := range candidates {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		if reachableKeys[key] {
+			continue
+		}
+		digest, validDigest := digestFromLayerKey(key)
+		lockKey := "key:" + key
+		if validDigest {
+			lockKey = digest
+		}
+		unlock := s.acquireLayerLock(lockKey)
+		// 获取层锁后复核 activePullDigests，防止并发刚完成 manifest 获取并登记 digest 的拉取被误清。
+		if validDigest && s.isDigestActivePull(digest) {
+			unlock()
+			continue
+		}
+
+		layerDir := filepath.Join(s.layersDir, key)
+		metaPath := layerDir + layerMetaSuffix
+		var freed int64
+		removed := false
+		if _, err := os.Lstat(layerDir); err == nil {
+			freed += pathSizeNoFollow(layerDir)
+			if rmErr := removeEntryNoFollow(layerDir); rmErr != nil {
+				unlock()
+				return fmt.Errorf("remove unreachable layer dir %s: %w", layerDir, rmErr)
+			}
+			removed = true
+		}
+		if info, err := os.Lstat(metaPath); err == nil {
+			if rmErr := os.Remove(metaPath); rmErr != nil {
+				if !errors.Is(rmErr, os.ErrNotExist) {
+					unlock()
+					return fmt.Errorf("remove unreachable layer meta %s: %w", metaPath, rmErr)
+				}
+			} else {
+				freed += info.Size()
+				removed = true
+			}
+		}
+		unlock()
+		if removed {
+			res.RemovedLayers = append(res.RemovedLayers, key)
+			res.ReclaimedBytes += freed
+		}
+	}
+	return nil
+}
+
+func (s *Store) pruneUnreachableBlobs(reachableDigests map[string]bool, res *GCResult) error {
+	algoEntries, err := os.ReadDir(s.blobsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read oci blobs dir %s: %w", s.blobsDir, err)
+	}
+	for _, algoEntry := range algoEntries {
+		algo := algoEntry.Name()
+		if strings.HasPrefix(algo, ".") || !algoEntry.IsDir() {
+			continue
+		}
+		algoDir := filepath.Join(s.blobsDir, algo)
+		blobEntries, err := os.ReadDir(algoDir)
+		if err != nil {
+			return fmt.Errorf("read oci blobs subdir %s: %w", algoDir, err)
+		}
+		for _, blobEntry := range blobEntries {
+			name := blobEntry.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			digest := algo + ":" + name
+			if validateDigest(digest) != nil || reachableDigests[digest] {
+				continue
+			}
+			unlock := s.acquireLayerLock(digest)
+			if s.isDigestActivePull(digest) {
+				unlock()
+				continue
+			}
+			blobPath := filepath.Join(algoDir, name)
+			info, err := os.Lstat(blobPath)
+			if errors.Is(err, os.ErrNotExist) || err != nil || !info.Mode().IsRegular() {
+				unlock()
+				continue
+			}
+			if rmErr := os.Remove(blobPath); rmErr != nil {
+				unlock()
+				if errors.Is(rmErr, os.ErrNotExist) {
+					continue
+				}
+				return fmt.Errorf("remove unreachable blob %s: %w", blobPath, rmErr)
+			}
+			unlock()
+			res.RemovedBlobs = append(res.RemovedBlobs, digest)
+			res.ReclaimedBytes += info.Size()
+		}
+	}
+	return nil
+}
+
+func pathSizeNoFollow(root string) int64 {
+	info, err := os.Lstat(root)
+	if err != nil {
+		return 0
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return info.Size()
+	}
+	var total int64
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return nil
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			total += fi.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 func (s *Store) acquireLayerLock(digest string) func() {

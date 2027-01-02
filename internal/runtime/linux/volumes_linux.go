@@ -30,10 +30,12 @@ const (
 	// StorageDriverVFS 将 OCI 镜像层拷贝合并为独立目录（用于不支持 OverlayFS 的受限环境）。
 	StorageDriverVFS = "vfs"
 
-	volumesDirName       = "volumes"
-	overlayLayersDirName = "overlay-layers"
-	overlayReadySuffix   = ".ready"
-	overlayOpaqueXattr   = "trusted.overlay.opaque"
+	volumesDirName         = "volumes"
+	overlayLayersDirName   = "overlay-layers"
+	overlayReadySuffix     = ".ready"
+	overlayTmpDirPrefix    = ".ovl-tmp-"
+	overlayMarkerTmpPrefix = ".ovl-marker-"
+	overlayOpaqueXattr     = "trusted.overlay.opaque"
 )
 
 // volumeNamePattern 与 domain 层命名卷校验规则保持一致，防御直接调用 EnsureNamedVolume 时的路径穿越。
@@ -405,7 +407,7 @@ func materializeOverlayLayerWithOps(overlayRoot, pureLayerDir string, wo oci.Lay
 		return "", err
 	}
 
-	tmpDir, err := os.MkdirTemp(absOverlayRoot, ".ovl-tmp-*")
+	tmpDir, err := os.MkdirTemp(absOverlayRoot, overlayTmpDirPrefix+"*")
 	if err != nil {
 		return "", fmt.Errorf("create temp overlay layer dir: %w", err)
 	}
@@ -624,7 +626,7 @@ func restoreOverlayDirModes(dstRoot string, dirModes map[string]os.FileMode) err
 }
 
 func writeOverlayMarkerAtomic(dst string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".ovl-marker-*")
+	tmp, err := os.CreateTemp(filepath.Dir(dst), overlayMarkerTmpPrefix+"*")
 	if err != nil {
 		return err
 	}

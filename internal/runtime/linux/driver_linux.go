@@ -66,22 +66,24 @@ type Config struct {
 }
 
 type linuxContainer struct {
-	status       runtime.RuntimeStatus
-	containerDir string
-	workDir      string                 // 容器配置的默认工作目录（为空时 Exec 切换至 "/"）
-	env          map[string]string      // 容器显式声明的环境变量副本，供 Exec 复用且不泄漏宿主机环境
-	security     *ProcessSecurityConfig // 创建时解析完成的安全配置快照，供 CGO Exec 沿用一致的 UID/Caps/seccomp
-	pgid         int
-	sigMu        sync.Mutex // 串行化 cmd.Wait() 回收与向 -pgid 发信号，防止回收后向内核复用的 PGID 误发信号
-	reaped       bool       // 主进程已完成 cmd.Wait() 回收后置为 true（早于耗时的网络/cgroup/IO 清理）
-	exited       bool
-	removing     bool          // 标记正在锁外执行销毁，防止并发 CreateAndStart 覆盖或并发 Remove 提前返回
-	removeDone   chan struct{} // 本轮销毁尝试结束（无论成败）后关闭，用于唤醒等待中的并发 Remove
-	done         chan struct{} // 进程回收、网络/cgroup 销毁且状态更新完成后关闭
-	logs         *logBuffer
-	prevCPUNanos uint64
-	prevSampleAt time.Time
-	hasCPUSample bool
+	status           runtime.RuntimeStatus
+	containerDir     string
+	image            string                 // 创建容器时指定的原始镜像引用，供 GC 识别活跃镜像
+	overlayLayerKeys []string               // 位于 overlay-layers/ 下的只读层键列表，防止运行中层被误清
+	workDir          string                 // 容器配置的默认工作目录（为空时 Exec 切换至 "/"）
+	env              map[string]string      // 容器显式声明的环境变量副本，供 Exec 复用且不泄漏宿主机环境
+	security         *ProcessSecurityConfig // 创建时解析完成的安全配置快照，供 CGO Exec 沿用一致的 UID/Caps/seccomp
+	pgid             int
+	sigMu            sync.Mutex // 串行化 cmd.Wait() 回收与向 -pgid 发信号，防止回收后向内核复用的 PGID 误发信号
+	reaped           bool       // 主进程已完成 cmd.Wait() 回收后置为 true（早于耗时的网络/cgroup/IO 清理）
+	exited           bool
+	removing         bool          // 标记正在锁外执行销毁，防止并发 CreateAndStart 覆盖或并发 Remove 提前返回
+	removeDone       chan struct{} // 本轮销毁尝试结束（无论成败）后关闭，用于唤醒等待中的并发 Remove
+	done             chan struct{} // 进程回收、网络/cgroup 销毁且状态更新完成后关闭
+	logs             *logBuffer
+	prevCPUNanos     uint64
+	prevSampleAt     time.Time
+	hasCPUSample     bool
 }
 
 // Driver 基于 Linux Namespace（UTS/PID/Mount/IPC/Net）、pivot_root、OverlayFS、Cgroup v1/v2 与 Netlink/TCP 代理
@@ -307,6 +309,12 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 		if d.ociStore == nil {
 			return runtime.RuntimeStatus{}, domain.MarkPermanent(errors.New("oci image store is not initialized"))
 		}
+		// 拉取前先 pin 镜像引用并持有至挂载/回滚与容器条目登记完成，消除拉取到挂载之间的 GC 竞态窗口。
+		unpin, err := d.ociStore.PinRef(spec.Image)
+		if err != nil {
+			return runtime.RuntimeStatus{}, fmt.Errorf("pin oci image %s for %s: %w", spec.Image, spec.ID, err)
+		}
+		defer unpin()
 		img, err := d.ociStore.EnsureImage(ctx, spec.Image)
 		if err != nil {
 			return runtime.RuntimeStatus{}, fmt.Errorf("ensure oci image %s for %s: %w", spec.Image, spec.ID, err)
@@ -343,6 +351,7 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 			UpdatedAt: time.Now(),
 		},
 		containerDir: containerDir,
+		image:        spec.Image,
 		workDir:      launch.WorkDir,
 		env:          cloneEnvMap(launch.Env),
 		security:     cloneProcessSecurity(&secCfg),
@@ -375,6 +384,13 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 		rootfsDir, overlayOpts, err = d.prepareOCIStorage(containerDir, *cachedImg)
 		if overlayOpts != nil {
 			mergedDir = overlayOpts.MergedDir
+			if keys := extractOverlayLayerKeys(d.overlayLayersDir, overlayOpts.LowerDirs); len(keys) > 0 {
+				d.mu.Lock()
+				if d.containers[spec.ID] == entry {
+					entry.overlayLayerKeys = keys
+				}
+				d.mu.Unlock()
+			}
 		}
 	}
 	if err != nil {

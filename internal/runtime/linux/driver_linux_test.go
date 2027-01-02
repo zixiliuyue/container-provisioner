@@ -2468,3 +2468,270 @@ func TestBuildContainerResolvConfAndGatewayIP(t *testing.T) {
 		t.Fatalf("unexpected override driver resolv.conf: %q", gotOverride)
 	}
 }
+
+func TestLinuxDriverPruneOverlayAndContainerDirsPreservesVolumes(t *testing.T) {
+	stateDir := t.TempDir()
+	// 在单个轻量 HTTP Registry 中提供 keep/unused 两个镜像（共享 base 层 + 各自独占层），避免编译靶程序耗时且同时验证共享层保护。
+	sharedLayer := buildTestTarGzLayer(t, []ociTarEntry{
+		{name: "shared/", isDir: true, mode: 0o755},
+		{name: "shared/base.txt", mode: 0o644, body: []byte("shared-base")},
+	})
+	keepLayer := buildTestTarGzLayer(t, []ociTarEntry{
+		{name: "app/", isDir: true, mode: 0o755},
+		{name: "app/keep.txt", mode: 0o644, body: []byte("keep-only")},
+	})
+	unusedLayer := buildTestTarGzLayer(t, []ociTarEntry{
+		{name: "app/", isDir: true, mode: 0o755},
+		{name: "app/unused.txt", mode: 0o644, body: []byte("unused-only")},
+	})
+
+	manifests := make(map[string][]byte)
+	manifestDigests := make(map[string]string)
+	blobs := make(map[string][]byte)
+	registerImg := func(host, repo, tag string, layers [][]byte) string {
+		cfgBytes, err := json.Marshal(map[string]any{
+			"architecture": goruntime.GOARCH,
+			"os":           "linux",
+			"config":       map[string]any{"Cmd": []string{"/bin/true"}},
+		})
+		if err != nil {
+			t.Fatalf("marshal config: %v", err)
+		}
+		cfgDigest := sha256Digest(cfgBytes)
+		blobs[cfgDigest] = cfgBytes
+		layerDescs := make([]map[string]any, 0, len(layers))
+		for _, data := range layers {
+			d := sha256Digest(data)
+			blobs[d] = data
+			layerDescs = append(layerDescs, map[string]any{
+				"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+				"digest":    d,
+				"size":      len(data),
+			})
+		}
+		mb, err := json.Marshal(map[string]any{
+			"schemaVersion": 2,
+			"mediaType":     "application/vnd.oci.image.manifest.v1+json",
+			"config": map[string]any{
+				"mediaType": "application/vnd.oci.image.config.v1+json",
+				"digest":    cfgDigest,
+				"size":      len(cfgBytes),
+			},
+			"layers": layerDescs,
+		})
+		if err != nil {
+			t.Fatalf("marshal manifest: %v", err)
+		}
+		md := sha256Digest(mb)
+		manifests[repo+"@"+tag] = mb
+		manifestDigests[repo+"@"+tag] = md
+		return fmt.Sprintf("%s/%s:%s", host, repo, tag)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/v2/")
+		if idx := strings.Index(p, "/manifests/"); idx > 0 {
+			key := p[:idx] + "@" + p[idx+len("/manifests/"):]
+			mb, ok := manifests[key]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+			w.Header().Set("Docker-Content-Digest", manifestDigests[key])
+			_, _ = w.Write(mb)
+			return
+		}
+		if idx := strings.Index(p, "/blobs/"); idx > 0 {
+			digest := p[idx+len("/blobs/"):]
+			blob, ok := blobs[digest]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Docker-Content-Digest", digest)
+			_, _ = w.Write(blob)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	regHost := srv.Listener.Addr().String()
+	refKeep := registerImg(regHost, "demo/gc-keep", "v1", [][]byte{sharedLayer, keepLayer})
+	refUnused := registerImg(regHost, "demo/gc-unused", "v1", [][]byte{sharedLayer, unusedLayer})
+
+	drv, err := NewDriver(Config{
+		StateDir:              stateDir,
+		BridgeName:            "rgc0",
+		BridgeCIDR:            "10.196.0.0/24",
+		StorageDriver:         StorageDriverOverlay,
+		OCIInsecureRegistries: []string{regHost},
+	})
+	if err != nil {
+		t.Fatalf("NewDriver failed: %v", err)
+	}
+
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(stateDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+	}
+
+	// 准备保留目录、持久化卷、活跃/保留/孤儿容器目录以及 overlay-layers 测试条目。
+	mustWrite("images/sentinel.txt", "keep-images")
+	mustWrite("volumes/vol-prod/db.dat", "keep-volume-data")
+	mustWrite(".hidden-meta/info.txt", "keep-dot-dir")
+	mustWrite("ctr-active/data.txt", "active-ctr")
+	mustWrite("ctr-keep/data.txt", "keep-ctr")
+	mustWrite("ctr-dead-1/rootfs/bin/old", strings.Repeat("d", 1024))
+	mustWrite("ctr-dead-2/overlay/upper/tmp.dat", strings.Repeat("e", 512))
+	mustWrite("regular-file.txt", "keep-non-dir")
+
+	drv.mu.Lock()
+	drv.containers["ctr-active"] = &linuxContainer{
+		status:           runtime.RuntimeStatus{ID: "ctr-active", State: runtime.StateRunning},
+		image:            refKeep,
+		overlayLayerKeys: []string{"activekey"},
+	}
+	drv.mu.Unlock()
+
+	// 1. 验证 PruneUnusedContainerDirs 严格保护 images/、volumes/、overlay-layers/、点文件目录及活跃/keep ID。
+	mustWrite("overlay-layers/keepkey/f.txt", "keep-ovl")
+	mustWrite("overlay-layers/keepkey.ready", "digest-keep")
+	mustWrite("overlay-layers/activekey/f.txt", "active-ovl")
+	mustWrite("overlay-layers/activekey.ready", "digest-active")
+	mustWrite("overlay-layers/orphankey/f.txt", strings.Repeat("o", 2048))
+	mustWrite("overlay-layers/orphankey.ready", "digest-orphan")
+	mustWrite("overlay-layers/.ovl-tmp-inprogress/f.txt", "tmp-ovl")
+	mustWrite("overlay-layers/.ovl-marker-inprogress", "tmp-marker")
+
+	removedCtr, reclaimedCtr, err := drv.PruneUnusedContainerDirs(map[string]bool{"ctr-keep": true})
+	if err != nil {
+		t.Fatalf("PruneUnusedContainerDirs failed: %v", err)
+	}
+	if removedCtr != 2 || reclaimedCtr < 1536 {
+		t.Fatalf("PruneUnusedContainerDirs = (%d, %d), want (2, >=1536)", removedCtr, reclaimedCtr)
+	}
+	for _, gone := range []string{"ctr-dead-1", "ctr-dead-2"} {
+		if _, err := os.Lstat(filepath.Join(stateDir, gone)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected orphan container dir %s removed, err=%v", gone, err)
+		}
+	}
+	for _, alive := range []string{
+		"images/sentinel.txt",
+		"volumes/vol-prod/db.dat",
+		"overlay-layers/keepkey/f.txt",
+		".hidden-meta/info.txt",
+		"ctr-active/data.txt",
+		"ctr-keep/data.txt",
+		"regular-file.txt",
+	} {
+		if _, err := os.Lstat(filepath.Join(stateDir, alive)); err != nil {
+			t.Fatalf("expected protected path %s preserved: %v", alive, err)
+		}
+	}
+
+	// 2. 验证 PruneOverlayLayers 清理孤儿层及 .ready，保留 keepkey、activekey、在途临时项与 volumes/。
+	removedOvl, reclaimedOvl, err := drv.PruneOverlayLayers(map[string]bool{"keepkey": true})
+	if err != nil {
+		t.Fatalf("PruneOverlayLayers failed: %v", err)
+	}
+	if removedOvl != 1 || reclaimedOvl < 2048 {
+		t.Fatalf("PruneOverlayLayers = (%d, %d), want (1, >=2048)", removedOvl, reclaimedOvl)
+	}
+	for _, gone := range []string{"overlay-layers/orphankey", "overlay-layers/orphankey.ready"} {
+		if _, err := os.Lstat(filepath.Join(stateDir, gone)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected orphan overlay entry %s removed, err=%v", gone, err)
+		}
+	}
+	for _, alive := range []string{
+		"overlay-layers/keepkey/f.txt",
+		"overlay-layers/keepkey.ready",
+		"overlay-layers/activekey/f.txt",
+		"overlay-layers/activekey.ready",
+		"overlay-layers/.ovl-tmp-inprogress/f.txt",
+		"overlay-layers/.ovl-marker-inprogress",
+		"volumes/vol-prod/db.dat",
+	} {
+		if _, err := os.Lstat(filepath.Join(stateDir, alive)); err != nil {
+			t.Fatalf("expected protected overlay/volume path %s preserved: %v", alive, err)
+		}
+	}
+
+	// 3. 验证 PinImage / ActiveImageRefs / CollectImageGarbage 联动回收未引用镜像与独占 overlay-layers，保留共享层与卷。
+	unpinLocal, err := drv.PinImage("/tmp/local-rootfs")
+	if err != nil {
+		t.Fatalf("PinImage local rootfs failed: %v", err)
+	}
+	unpinLocal()
+
+	ctx := context.Background()
+	keepImg, err := drv.ociStore.EnsureImage(ctx, refKeep)
+	if err != nil {
+		t.Fatalf("EnsureImage refKeep: %v", err)
+	}
+	unusedImg, err := drv.ociStore.EnsureImage(ctx, refUnused)
+	if err != nil {
+		t.Fatalf("EnsureImage refUnused: %v", err)
+	}
+	sharedLayerKey := filepath.Base(keepImg.LayerDirs[0])
+	keepLayerKey := filepath.Base(keepImg.LayerDirs[1])
+	unusedLayerKey := filepath.Base(unusedImg.LayerDirs[1])
+	mustWrite(filepath.Join("overlay-layers", sharedLayerKey, "marker"), "shared-img-ovl")
+	mustWrite(filepath.Join("overlay-layers", sharedLayerKey+".ready"), "shared-ready")
+	mustWrite(filepath.Join("overlay-layers", keepLayerKey, "marker"), "keep-img-ovl")
+	mustWrite(filepath.Join("overlay-layers", keepLayerKey+".ready"), "keep-ready")
+	mustWrite(filepath.Join("overlay-layers", unusedLayerKey, "marker"), "unused-img-ovl")
+	mustWrite(filepath.Join("overlay-layers", unusedLayerKey+".ready"), "unused-ready")
+
+	drv.mu.Lock()
+	drv.containers["ctr-local"] = &linuxContainer{
+		status: runtime.RuntimeStatus{ID: "ctr-local", State: runtime.StateRunning},
+		image:  "/tmp/local-rootfs",
+	}
+	drv.containers["ctr-dup-keep"] = &linuxContainer{
+		status: runtime.RuntimeStatus{ID: "ctr-dup-keep", State: runtime.StateRunning},
+		image:  refKeep,
+	}
+	drv.mu.Unlock()
+
+	activeRefs := drv.ActiveImageRefs()
+	if !reflect.DeepEqual(activeRefs, []string{"/tmp/local-rootfs", refKeep}) {
+		t.Fatalf("ActiveImageRefs = %v, want [/tmp/local-rootfs %s]", activeRefs, refKeep)
+	}
+
+	gcRes, err := drv.CollectImageGarbage(nil, 0)
+	if err != nil {
+		t.Fatalf("CollectImageGarbage failed: %v", err)
+	}
+	if !drv.IsImageReady(refKeep) {
+		t.Fatalf("expected active refKeep to remain cached")
+	}
+	if drv.IsImageReady(refUnused) {
+		t.Fatalf("expected unused refUnused to be evicted")
+	}
+	if len(gcRes.RemovedRefs) != 1 || gcRes.RemovedRefs[0] != refUnused {
+		t.Fatalf("RemovedRefs = %v, want [%s]", gcRes.RemovedRefs, refUnused)
+	}
+	if _, err := os.Lstat(filepath.Join(stateDir, "overlay-layers", unusedLayerKey)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected unused overlay layer %s deleted, err=%v", unusedLayerKey, err)
+	}
+	if _, err := os.Lstat(filepath.Join(stateDir, "overlay-layers", unusedLayerKey+".ready")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected unused overlay marker %s.ready deleted, err=%v", unusedLayerKey, err)
+	}
+	for _, alive := range []string{
+		filepath.Join("overlay-layers", sharedLayerKey),
+		filepath.Join("overlay-layers", keepLayerKey),
+		"volumes/vol-prod/db.dat",
+	} {
+		if _, err := os.Lstat(filepath.Join(stateDir, alive)); err != nil {
+			t.Fatalf("expected %s preserved after CollectImageGarbage: %v", alive, err)
+		}
+	}
+}
