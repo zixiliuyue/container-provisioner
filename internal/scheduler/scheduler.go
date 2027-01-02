@@ -32,8 +32,9 @@ type Scheduler struct {
 }
 
 type scoredNode struct {
-	node  domain.NodeRecord
-	score float64
+	node              domain.NodeRecord
+	untoleratedPrefer int
+	score             float64
 }
 
 // New 创建绑定指定存储后端（*store.Store 或 *store.RaftStore）与布局策略的调度器；空策略默认回退为 StrategyBinPack 以降低资源碎片。
@@ -47,9 +48,20 @@ func New(st store.Backend, strategy domain.ScheduleStrategy) *Scheduler {
 	}
 }
 
-// FilterNodes 按连通性、排空状态、有效三维容量、静态 HostPort 与标签选择器筛选可承载容器 c 的候选节点。
+// FilterNodes 按连通性、排空状态、有效三维容量、静态 HostPort、标签选择器、污点容忍与硬性亲和/反亲和筛选候选节点。
+// 当容器声明容器级硬亲和或反亲和时，会从 store 读取一次活跃同伴容器并补齐同伴节点索引，因此即使传入候选子集也能正确评估跨节点约束。
 // 返回保留输入顺序的新切片，不修改传入的 nodes 切片。
 func (s *Scheduler) FilterNodes(c domain.ContainerRecord, nodes []domain.NodeRecord) []domain.NodeRecord {
+	var activePeers []domain.ContainerRecord
+	var nodesByID map[string]domain.NodeRecord
+	if len(nodes) > 0 && hasRequiredContainerAffinity(c.Spec.Affinity) {
+		nodesByID = buildNodesByID(s.store.ListNodes(), nodes)
+		activePeers = filterActivePeers(s.store.ListContainers(store.ContainerFilter{}), c.ID)
+	}
+	return s.filterNodes(c, nodes, activePeers, nodesByID)
+}
+
+func (s *Scheduler) filterNodes(c domain.ContainerRecord, nodes []domain.NodeRecord, activePeers []domain.ContainerRecord, nodesByID map[string]domain.NodeRecord) []domain.NodeRecord {
 	candidates := make([]domain.NodeRecord, 0, len(nodes))
 	for _, n := range nodes {
 		// 固定节点的持久化卷容器仅允许落点至 PinnedNodeID，防止节点故障或排空时漂移到其他节点。
@@ -69,15 +81,93 @@ func (s *Scheduler) FilterNodes(c domain.ContainerRecord, nodes []domain.NodeRec
 		if !matchesNodeSelector(c.Spec.NodeSelector, n.Labels) {
 			continue
 		}
+		// NoSchedule/NoExecute 污点及 0 秒宽限 NoExecute 在调度阶段直接拒绝，避免落地即驱逐活锁。
+		if ok, _ := domain.MatchNodeTaintsForSchedule(n.Taints, c.Spec.Tolerations); !ok {
+			continue
+		}
+		if c.Spec.Affinity != nil && !domain.MatchNodeAffinityRequired(c.Spec.Affinity.NodeAffinity, n.Labels) {
+			continue
+		}
+		if !matchesRequiredContainerAffinity(c.Spec.Affinity, n, activePeers, nodesByID) {
+			continue
+		}
 		candidates = append(candidates, n)
 	}
 	return candidates
 }
 
-// ScoreNode 计算容器 c 放置到节点 n 后的三维平均利用率得分（范围 [0, 100]）：
+// ScoreNode 保留 Phase 1–5 兼容的单节点打分接口：
+// 当无亲和配置且无未容忍 PreferNoSchedule 污点时，精确返回原有 [0, 100] 三维资源得分；
+// 声明 NodeAffinity.Preferred 时叠加 [0, 100] 归一化偏好分；存在未容忍 PreferNoSchedule 时按每个 -1000 分拉开层级。
+// 注意：该接口不接收活跃同伴容器集合，完整多规则排序打分请使用 ScoreCandidate；
+// 若传入包含未容忍 NoSchedule/NoExecute 的未过滤节点，untoleratedPrefer 遵循 MatchNodeTaintsForSchedule 的早退语义。
+func (s *Scheduler) ScoreNode(c domain.ContainerRecord, n domain.NodeRecord) float64 {
+	resScore := s.resourceScore(c, n)
+	_, untoleratedPrefer := domain.MatchNodeTaintsForSchedule(n.Taints, c.Spec.Tolerations)
+
+	var nodeAffinityPref float64
+	if c.Spec.Affinity != nil {
+		matched, total := domain.ScoreNodeAffinityPreferred(c.Spec.Affinity.NodeAffinity, n.Labels)
+		if total > 0 {
+			nodeAffinityPref = 100.0 * float64(matched) / float64(total)
+		}
+	}
+	return resScore + nodeAffinityPref - 1000.0*float64(untoleratedPrefer)
+}
+
+// ScoreCandidate 返回候选节点的双层排序指标：
+// 第一层 untoleratedPrefer 为未被容忍的 PreferNoSchedule 污点计数（升序，0 永远严格优先于 >=1）；
+// 第二层 totalScore = resScore([0,100]) + prefScore([0,100])，其中 prefScore 将 NodeAffinity、
+// ContainerAffinity 与 ContainerAntiAffinity 全部 Preferred 条目按声明总权重统一归一化。
+// 调用方通常传入已通过 FilterNodes 且已排除自身与非活跃容器的 activePeers，此处仍做防御性剔除以守住拓扑匹配契约。
+func (s *Scheduler) ScoreCandidate(c domain.ContainerRecord, n domain.NodeRecord, activePeers []domain.ContainerRecord, nodesByID map[string]domain.NodeRecord) (untoleratedPrefer int, totalScore float64) {
+	resScore := s.resourceScore(c, n)
+	_, untoleratedPrefer = domain.MatchNodeTaintsForSchedule(n.Taints, c.Spec.Tolerations)
+
+	var matchedWeight, totalWeight int64
+	if c.Spec.Affinity != nil {
+		nm, nt := domain.ScoreNodeAffinityPreferred(c.Spec.Affinity.NodeAffinity, n.Labels)
+		matchedWeight += int64(nm)
+		totalWeight += int64(nt)
+
+		if hasPreferredContainerAffinity(c.Spec.Affinity) {
+			peers := sanitizeActivePeers(activePeers, c.ID)
+			if rule := c.Spec.Affinity.ContainerAffinity; rule != nil {
+				for _, pref := range rule.PreferredDuringScheduling {
+					if pref.Weight <= 0 {
+						continue
+					}
+					totalWeight += int64(pref.Weight)
+					if domain.MatchContainerAffinityTerm(pref.Term, n, peers, nodesByID, false) {
+						matchedWeight += int64(pref.Weight)
+					}
+				}
+			}
+			if rule := c.Spec.Affinity.ContainerAntiAffinity; rule != nil {
+				for _, pref := range rule.PreferredDuringScheduling {
+					if pref.Weight <= 0 {
+						continue
+					}
+					totalWeight += int64(pref.Weight)
+					if domain.MatchContainerAffinityTerm(pref.Term, n, peers, nodesByID, true) {
+						matchedWeight += int64(pref.Weight)
+					}
+				}
+			}
+		}
+	}
+
+	var prefScore float64
+	if totalWeight > 0 {
+		prefScore = 100.0 * float64(matchedWeight) / float64(totalWeight)
+	}
+	return untoleratedPrefer, resScore + prefScore
+}
+
+// resourceScore 计算容器 c 放置到节点 n 后的三维平均利用率得分（范围 [0, 100]）：
 // 仅对容量大于 0 的维度求均值以防止除零（若全维度容量均 <= 0，则利用率视为 0）；
 // StrategyBinPack（默认）偏向高利用率紧凑装箱，StrategySpread 偏向低利用率打散部署。
-func (s *Scheduler) ScoreNode(c domain.ContainerRecord, n domain.NodeRecord) float64 {
+func (s *Scheduler) resourceScore(c domain.ContainerRecord, n domain.NodeRecord) float64 {
 	after := effectiveAllocated(c, n).Add(c.Spec.Resources)
 
 	var sum float64
@@ -168,20 +258,32 @@ func (s *Scheduler) SchedulePending() (int, error) {
 	return scheduled, nil
 }
 
-// rankCandidates 过滤节点并按得分降序排列；
-// 同分决胜时，对仍绑定原节点的 Stopped/Failed 容器优先选择原节点 c.NodeID 以避免无谓跨节点迁移与磁盘重建，
-// 其余情况按节点 ID 字典序升序决胜，保证同分结果确定可复现。
+// rankCandidates 过滤节点并按 (untoleratedPrefer 升序, totalScore 降序, preferHome, node.ID 升序) 词典序排序：
+// 这样任何无未容忍 PreferNoSchedule 污点的节点永远严格胜过带软污点的节点，不受资源分或软亲和权重反超；
+// 同层同分决胜时，对仍绑定原节点的 Stopped/Failed 容器优先选择原节点 c.NodeID 以避免无谓迁移与磁盘重建。
 func (s *Scheduler) rankCandidates(c domain.ContainerRecord, nodes []domain.NodeRecord) []scoredNode {
-	candidates := s.FilterNodes(c, nodes)
+	var activePeers []domain.ContainerRecord
+	var nodesByID map[string]domain.NodeRecord
+	if len(nodes) > 0 && hasContainerAffinityRules(c.Spec.Affinity) {
+		nodesByID = buildNodesByID(nodes, nil)
+		activePeers = filterActivePeers(s.store.ListContainers(store.ContainerFilter{}), c.ID)
+	}
+
+	candidates := s.filterNodes(c, nodes, activePeers, nodesByID)
 	ranked := make([]scoredNode, len(candidates))
 	for i, n := range candidates {
+		untoleratedPrefer, totalScore := s.ScoreCandidate(c, n, activePeers, nodesByID)
 		ranked[i] = scoredNode{
-			node:  n,
-			score: s.ScoreNode(c, n),
+			node:              n,
+			untoleratedPrefer: untoleratedPrefer,
+			score:             totalScore,
 		}
 	}
 	preferHome := (c.ActualState == domain.ActualStopped || c.ActualState == domain.ActualFailed) && c.NodeID != ""
 	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].untoleratedPrefer != ranked[j].untoleratedPrefer {
+			return ranked[i].untoleratedPrefer < ranked[j].untoleratedPrefer
+		}
 		if ranked[i].score != ranked[j].score {
 			return ranked[i].score > ranked[j].score
 		}
@@ -294,6 +396,92 @@ func dimRatio(used, capacity int64) (float64, bool) {
 		return 1, true
 	}
 	return r, true
+}
+
+func matchesRequiredContainerAffinity(aff *domain.AffinitySpec, n domain.NodeRecord, activePeers []domain.ContainerRecord, nodesByID map[string]domain.NodeRecord) bool {
+	if aff == nil {
+		return true
+	}
+	if rule := aff.ContainerAffinity; rule != nil {
+		for _, term := range rule.RequiredDuringScheduling {
+			if !domain.MatchContainerAffinityTerm(term, n, activePeers, nodesByID, false) {
+				return false
+			}
+		}
+	}
+	if rule := aff.ContainerAntiAffinity; rule != nil {
+		for _, term := range rule.RequiredDuringScheduling {
+			if !domain.MatchContainerAffinityTerm(term, n, activePeers, nodesByID, true) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func hasRequiredContainerAffinity(aff *domain.AffinitySpec) bool {
+	if aff == nil {
+		return false
+	}
+	if aff.ContainerAffinity != nil && len(aff.ContainerAffinity.RequiredDuringScheduling) > 0 {
+		return true
+	}
+	if aff.ContainerAntiAffinity != nil && len(aff.ContainerAntiAffinity.RequiredDuringScheduling) > 0 {
+		return true
+	}
+	return false
+}
+
+func hasPreferredContainerAffinity(aff *domain.AffinitySpec) bool {
+	if aff == nil {
+		return false
+	}
+	if aff.ContainerAffinity != nil && len(aff.ContainerAffinity.PreferredDuringScheduling) > 0 {
+		return true
+	}
+	if aff.ContainerAntiAffinity != nil && len(aff.ContainerAntiAffinity.PreferredDuringScheduling) > 0 {
+		return true
+	}
+	return false
+}
+
+func hasContainerAffinityRules(aff *domain.AffinitySpec) bool {
+	return hasRequiredContainerAffinity(aff) || hasPreferredContainerAffinity(aff)
+}
+
+// buildNodesByID 构建节点 ID 到记录的索引；overlay 覆盖 base 以兼顾 store 中同伴所在节点与调用方传入的候选节点视图。
+func buildNodesByID(base, overlay []domain.NodeRecord) map[string]domain.NodeRecord {
+	idx := make(map[string]domain.NodeRecord, len(base)+len(overlay))
+	for _, n := range base {
+		idx[n.ID] = n
+	}
+	for _, n := range overlay {
+		idx[n.ID] = n
+	}
+	return idx
+}
+
+// filterActivePeers 筛选除自身以外仍占据拓扑域的活跃容器；
+// 排除 Pending/Stopped/Failed 与待调度自身 selfID，避免反亲和误将已停机副本或自身视为冲突占位。
+func filterActivePeers(containers []domain.ContainerRecord, selfID string) []domain.ContainerRecord {
+	out := make([]domain.ContainerRecord, 0, len(containers))
+	for _, p := range containers {
+		if p.ID == selfID || p.NodeID == "" || !domain.IsActivePlacementState(p.ActualState) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// sanitizeActivePeers 在热点路径（peers 已过滤）保持零拷贝返回；仅在外部直接调用传入未过滤切片时复制清洗。
+func sanitizeActivePeers(peers []domain.ContainerRecord, selfID string) []domain.ContainerRecord {
+	for _, p := range peers {
+		if p.ID == selfID || p.NodeID == "" || !domain.IsActivePlacementState(p.ActualState) {
+			return filterActivePeers(peers, selfID)
+		}
+	}
+	return peers
 }
 
 func isSchedulableActualState(state domain.ActualState) bool {

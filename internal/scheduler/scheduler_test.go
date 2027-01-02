@@ -858,3 +858,553 @@ func TestSchedulerRespectsPinnedNodeID(t *testing.T) {
 		t.Fatalf("non-pinned container: ok=%v err=%v msg=%q", ok, err, plainGot.StatusMessage)
 	}
 }
+
+func int64Ptr(v int64) *int64 {
+	return &v
+}
+
+// TestSchedulerTaintsFilteringAndPreferNoScheduleTier 验证 NoSchedule/NoExecute 硬过滤（含 0 秒宽限防活锁）、
+// 容忍匹配语义以及 PreferNoSchedule 的词典序分层排序严格高于资源分与软亲和分。
+func TestSchedulerTaintsFilteringAndPreferNoScheduleTier(t *testing.T) {
+	cap3D := domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4000}
+	req := domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 1000}
+
+	t.Run("NoSchedule与NoExecute及0秒宽限硬过滤", func(t *testing.T) {
+		st := newTestStore(t)
+		sched := New(st, domain.StrategyBinPack)
+
+		nodes := []domain.NodeRecord{
+			{
+				ID:           "n-nosched",
+				Connectivity: domain.NodeReady,
+				Capacity:     cap3D,
+				Taints:       []domain.Taint{{Key: "dedicated", Value: "gpu", Effect: domain.TaintEffectNoSchedule}},
+			},
+			{
+				ID:           "n-noexec-untol",
+				Connectivity: domain.NodeReady,
+				Capacity:     cap3D,
+				Taints:       []domain.Taint{{Key: "maint", Value: "true", Effect: domain.TaintEffectNoExecute}},
+			},
+			{
+				ID:           "n-noexec-zero",
+				Connectivity: domain.NodeReady,
+				Capacity:     cap3D,
+				Taints:       []domain.Taint{{Key: "drain-soon", Value: "1", Effect: domain.TaintEffectNoExecute}},
+			},
+			{
+				ID:           "n-noexec-grace",
+				Connectivity: domain.NodeReady,
+				Capacity:     cap3D,
+				Taints:       []domain.Taint{{Key: "evict-later", Value: "1", Effect: domain.TaintEffectNoExecute}},
+			},
+			{
+				ID:           "n-noexec-inf",
+				Connectivity: domain.NodeReady,
+				Capacity:     cap3D,
+				Taints:       []domain.Taint{{Key: "infra", Value: "yes", Effect: domain.TaintEffectNoExecute}},
+			},
+		}
+
+		c := makePendingContainer("c-taints", req, time.Now().UTC())
+		c.Spec.Tolerations = []domain.Toleration{
+			{Key: "drain-soon", Operator: domain.TolerationOpEqual, Value: "1", Effect: domain.TaintEffectNoExecute, TolerationSeconds: int64Ptr(0)},
+			{Key: "evict-later", Operator: domain.TolerationOpEqual, Value: "1", Effect: domain.TaintEffectNoExecute, TolerationSeconds: int64Ptr(60)},
+			{Key: "infra", Operator: domain.TolerationOpExists, Effect: domain.TaintEffectNoExecute},
+		}
+
+		got := sched.FilterNodes(c, nodes)
+		if len(got) != 2 || got[0].ID != "n-noexec-grace" || got[1].ID != "n-noexec-inf" {
+			ids := make([]string, len(got))
+			for i, n := range got {
+				ids[i] = n.ID
+			}
+			t.Fatalf("expected [n-noexec-grace n-noexec-inf], got %v", ids)
+		}
+
+		// 容忍 NoSchedule 后应允许落点。
+		c.Spec.Tolerations = append(c.Spec.Tolerations, domain.Toleration{
+			Key: "dedicated", Value: "gpu", Effect: domain.TaintEffectNoSchedule,
+		})
+		got = sched.FilterNodes(c, nodes)
+		if len(got) != 3 || got[0].ID != "n-nosched" {
+			ids := make([]string, len(got))
+			for i, n := range got {
+				ids[i] = n.ID
+			}
+			t.Fatalf("expected n-nosched allowed when tolerated, got %v", ids)
+		}
+	})
+
+	t.Run("PreferNoSchedule词典序分层严格优于满分资源与软亲和", func(t *testing.T) {
+		st := newTestStore(t)
+		// node-tainted：BinPack 资源得分最高（放入后 100% 满载）且命中 weight=100 节点软亲和（总分 200），但有 1 个未容忍 PreferNoSchedule。
+		tainted := makeReadyNode("node-tainted", cap3D, domain.ResourceSpec{CPUMillis: 3000, MemoryMB: 3072, DiskMB: 3000})
+		tainted.Labels = map[string]string{"tier": "hot"}
+		tainted.Taints = []domain.Taint{{Key: "avoid", Value: "yes", Effect: domain.TaintEffectPreferNoSchedule}}
+
+		// node-tolerated：低资源分（放入后 25%）且无软亲和命中，但 PreferNoSchedule 污点已被容器容忍（untolerated=0）。
+		tolerated := makeReadyNode("node-tolerated", cap3D, domain.ResourceSpec{})
+		tolerated.Labels = map[string]string{"tier": "cold"}
+		tolerated.Taints = []domain.Taint{{Key: "ok-soft", Value: "yes", Effect: domain.TaintEffectPreferNoSchedule}}
+
+		// node-two-taints：2 个未容忍 PreferNoSchedule，用于验证 1 个未容忍严格优于 2 个未容忍。
+		twoTaints := makeReadyNode("node-two-taints", cap3D, domain.ResourceSpec{CPUMillis: 3000, MemoryMB: 3072, DiskMB: 3000})
+		twoTaints.Labels = map[string]string{"tier": "hot"}
+		twoTaints.Taints = []domain.Taint{
+			{Key: "avoid", Value: "yes", Effect: domain.TaintEffectPreferNoSchedule},
+			{Key: "cost", Value: "high", Effect: domain.TaintEffectPreferNoSchedule},
+		}
+
+		mustUpsertNode(t, st, tainted)
+		mustUpsertNode(t, st, twoTaints)
+		mustUpsertNode(t, st, tolerated)
+
+		c := makePendingContainer("c-prefer-tier", req, time.Now().UTC())
+		c.Spec.Tolerations = []domain.Toleration{
+			{Key: "ok-soft", Value: "yes", Effect: domain.TaintEffectPreferNoSchedule},
+		}
+		c.Spec.Affinity = &domain.AffinitySpec{
+			NodeAffinity: &domain.NodeAffinitySpec{
+				PreferredDuringScheduling: []domain.PreferredSchedulingTerm{
+					{
+						Weight: 100,
+						Preference: domain.NodeSelectorTerm{
+							MatchExpressions: []domain.LabelSelectorRequirement{
+								{Key: "tier", Operator: domain.LabelOpIn, Values: []string{"hot"}},
+							},
+						},
+					},
+				},
+			},
+		}
+		c = mustCreateContainer(t, st, c)
+
+		sched := New(st, domain.StrategyBinPack)
+		// 核验 ScoreNode 与 ScoreCandidate 数值口径：
+		// ScoreNode 对 tainted 返回 100 + 100 - 1000*1 = -800；对 tolerated 返回 25。
+		if s := sched.ScoreNode(c, tainted); math.Abs(s-(-800.0)) > 1e-9 {
+			t.Fatalf("expected ScoreNode(tainted)=-800, got %v", s)
+		}
+		if s := sched.ScoreNode(c, tolerated); math.Abs(s-25.0) > 1e-9 {
+			t.Fatalf("expected ScoreNode(tolerated)=25, got %v", s)
+		}
+		if untol, total := sched.ScoreCandidate(c, tainted, nil, nil); untol != 1 || math.Abs(total-200.0) > 1e-9 {
+			t.Fatalf("expected ScoreCandidate(tainted)=(1, 200), got (%d, %v)", untol, total)
+		}
+		if untol, total := sched.ScoreCandidate(c, tolerated, nil, nil); untol != 0 || math.Abs(total-25.0) > 1e-9 {
+			t.Fatalf("expected ScoreCandidate(tolerated)=(0, 25), got (%d, %v)", untol, total)
+		}
+
+		ranked := sched.rankCandidates(c, []domain.NodeRecord{twoTaints, tainted, tolerated})
+		if len(ranked) != 3 || ranked[0].node.ID != "node-tolerated" || ranked[1].node.ID != "node-tainted" || ranked[2].node.ID != "node-two-taints" {
+			t.Fatalf("unexpected rank order: %+v", ranked)
+		}
+
+		got, ok, err := sched.ScheduleOne(c.ID)
+		if err != nil || !ok {
+			t.Fatalf("ScheduleOne failed: ok=%v err=%v", ok, err)
+		}
+		if got.NodeID != "node-tolerated" {
+			t.Fatalf("expected node-tolerated (0 untolerated PreferNoSchedule) to win, got %s", got.NodeID)
+		}
+	})
+}
+
+// TestSchedulerNodeAffinityRequiredAndPreferred 验证节点硬亲和 OR-of-ANDs（含缺失键语义）
+// 以及软亲和按权重归一化打破资源同分平局。
+func TestSchedulerNodeAffinityRequiredAndPreferred(t *testing.T) {
+	cap3D := domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4000}
+	req := domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 1000}
+
+	st := newTestStore(t)
+	nMismatch := makeReadyNode("n-a-mismatch", cap3D, domain.ResourceSpec{})
+	nMismatch.Labels = map[string]string{"env": "dev", "gpu": "t4"}
+
+	nTerm1LowPref := makeReadyNode("n-b-term1-low", cap3D, domain.ResourceSpec{})
+	// 显式置 rack="r9"，避免缺失键按 NotIn 语义误命中 weight=80 偏好。
+	nTerm1LowPref.Labels = map[string]string{"env": "prod", "arch": "amd64", "ssd": "true", "rack": "r9"}
+
+	nTerm2HighPref := makeReadyNode("n-c-term2-high", cap3D, domain.ResourceSpec{})
+	nTerm2HighPref.Labels = map[string]string{"zone": "az2", "disk": "nvme", "rack": "r1"}
+
+	nMissingNoLegacy := makeReadyNode("n-d-missing-key", cap3D, domain.ResourceSpec{})
+	nMissingNoLegacy.Labels = map[string]string{"env": "prod", "arch": "amd64", "legacy": "true"}
+
+	mustUpsertNode(t, st, nMismatch)
+	mustUpsertNode(t, st, nTerm1LowPref)
+	mustUpsertNode(t, st, nTerm2HighPref)
+	mustUpsertNode(t, st, nMissingNoLegacy)
+
+	c := makePendingContainer("c-node-aff", req, time.Now().UTC())
+	c.Spec.Affinity = &domain.AffinitySpec{
+		NodeAffinity: &domain.NodeAffinitySpec{
+			// Term1: env In [prod] AND arch == amd64 AND legacy DoesNotExist
+			// OR Term2: zone In [az2] AND disk Exists
+			RequiredDuringScheduling: []domain.NodeSelectorTerm{
+				{
+					MatchExpressions: []domain.LabelSelectorRequirement{
+						{Key: "env", Operator: domain.LabelOpIn, Values: []string{"prod"}},
+						{Key: "arch", Operator: domain.LabelOpIn, Values: []string{"amd64"}},
+						{Key: "legacy", Operator: domain.LabelOpDoesNotExist},
+					},
+				},
+				{
+					MatchExpressions: []domain.LabelSelectorRequirement{
+						{Key: "zone", Operator: domain.LabelOpIn, Values: []string{"az2"}},
+						{Key: "disk", Operator: domain.LabelOpExists},
+					},
+				},
+			},
+			// 总权重 20 + 80 = 100：nTerm1LowPref 命中 20%，nTerm2HighPref 命中 80%。
+			PreferredDuringScheduling: []domain.PreferredSchedulingTerm{
+				{
+					Weight: 20,
+					Preference: domain.NodeSelectorTerm{
+						MatchExpressions: []domain.LabelSelectorRequirement{
+							{Key: "ssd", Operator: domain.LabelOpIn, Values: []string{"true"}},
+						},
+					},
+				},
+				{
+					Weight: 80,
+					Preference: domain.NodeSelectorTerm{
+						MatchExpressions: []domain.LabelSelectorRequirement{
+							{Key: "rack", Operator: domain.LabelOpNotIn, Values: []string{"r9"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	c = mustCreateContainer(t, st, c)
+
+	sched := New(st, domain.StrategyBinPack)
+	cands := sched.FilterNodes(c, st.ListNodes())
+	if len(cands) != 2 || cands[0].ID != "n-b-term1-low" || cands[1].ID != "n-c-term2-high" {
+		ids := make([]string, len(cands))
+		for i, n := range cands {
+			ids[i] = n.ID
+		}
+		t.Fatalf("expected [n-b-term1-low n-c-term2-high], got %v", ids)
+	}
+
+	// 资源分均为 25；nTerm1LowPref 软分 20（总 45），nTerm2HighPref 软分 80（总 105）。
+	if s := sched.ScoreNode(c, nTerm1LowPref); math.Abs(s-45.0) > 1e-9 {
+		t.Fatalf("expected nTerm1LowPref score 45, got %v", s)
+	}
+	if s := sched.ScoreNode(c, nTerm2HighPref); math.Abs(s-105.0) > 1e-9 {
+		t.Fatalf("expected nTerm2HighPref score 105, got %v", s)
+	}
+
+	got, ok, err := sched.ScheduleOne(c.ID)
+	if err != nil || !ok {
+		t.Fatalf("ScheduleOne failed: ok=%v err=%v", ok, err)
+	}
+	if got.NodeID != "n-c-term2-high" {
+		t.Fatalf("expected n-c-term2-high to win preferred tie-break, got %s", got.NodeID)
+	}
+}
+
+// TestSchedulerContainerAffinityAndAntiAffinity 覆盖隐式 node/hostname 拓扑回退、自定义 zone 拓扑、
+// 缺失拓扑键拒绝反亲和、仅活跃占位状态生效、自身排除、子集 FilterNodes 感知跨节点同伴及多规则归一化打分。
+func TestSchedulerContainerAffinityAndAntiAffinity(t *testing.T) {
+	cap3D := domain.ResourceSpec{CPUMillis: 8000, MemoryMB: 8192, DiskMB: 8000}
+	req := domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 1000}
+
+	makeNode := func(id string, labels map[string]string) domain.NodeRecord {
+		n := makeReadyNode(id, cap3D, domain.ResourceSpec{})
+		n.Labels = labels
+		return n
+	}
+
+	placePeer := func(t *testing.T, st *store.Store, id, nodeID string, labels map[string]string, state domain.ActualState) domain.ContainerRecord {
+		t.Helper()
+		p := makePendingContainer(id, req, time.Now().UTC())
+		p.Spec.Labels = labels
+		p = mustCreateContainer(t, st, p)
+		if nodeID != "" && state != domain.ActualPending {
+			var err error
+			p, err = st.AssignContainer(p.ID, nodeID, p.Version)
+			if err != nil {
+				t.Fatalf("assign peer %s to %s: %v", id, nodeID, err)
+			}
+			if state != domain.ActualScheduled {
+				p, err = st.UpdateContainerState(p.ID, p.Version, func(rec *domain.ContainerRecord) error {
+					rec.ActualState = state
+					return nil
+				})
+				if err != nil {
+					t.Fatalf("set peer %s state %s: %v", id, state, err)
+				}
+			}
+		}
+		return p
+	}
+
+	t.Run("隐式node与hostname拓扑回退及子集FilterNodes感知", func(t *testing.T) {
+		st := newTestStore(t)
+		n1 := mustUpsertNode(t, st, makeNode("node-1", map[string]string{}))
+		n2 := mustUpsertNode(t, st, makeNode("node-2", map[string]string{}))
+		n3 := mustUpsertNode(t, st, makeNode("node-3", map[string]string{"hostname": "host-shared"}))
+		n4 := mustUpsertNode(t, st, makeNode("node-4", map[string]string{"hostname": "host-shared"}))
+
+		placePeer(t, st, "web-1", "node-1", map[string]string{"app": "web"}, domain.ActualRunning)
+		placePeer(t, st, "cache-3", "node-3", map[string]string{"app": "cache"}, domain.ActualScheduled)
+
+		sched := New(st, domain.StrategyBinPack)
+
+		// AntiAffinity on implicit "node": node-1 被占用，node-2 空闲；只传入子集 [n1] 或 [n2] 也应精确判断。
+		cAntiNode := makePendingContainer("web-2", req, time.Now().UTC())
+		cAntiNode.Spec.Affinity = &domain.AffinitySpec{
+			ContainerAntiAffinity: &domain.ContainerAffinityRule{
+				RequiredDuringScheduling: []domain.ContainerAffinityTerm{
+					{
+						LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+						TopologyKey:   "node",
+					},
+				},
+			},
+		}
+		if got := sched.FilterNodes(cAntiNode, []domain.NodeRecord{n1}); len(got) != 0 {
+			t.Fatalf("expected node-1 blocked by implicit node anti-affinity, got %+v", got)
+		}
+		if got := sched.FilterNodes(cAntiNode, []domain.NodeRecord{n1, n2}); len(got) != 1 || got[0].ID != "node-2" {
+			t.Fatalf("expected only node-2 allowed, got %+v", got)
+		}
+
+		// Affinity on "hostname": 即使只传子集 [n4]，仍能从 store 看到 node-3 上共享 hostname="host-shared" 的 cache-3。
+		cAffHost := makePendingContainer("api-1", req, time.Now().UTC())
+		cAffHost.Spec.Affinity = &domain.AffinitySpec{
+			ContainerAffinity: &domain.ContainerAffinityRule{
+				RequiredDuringScheduling: []domain.ContainerAffinityTerm{
+					{
+						LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"app": "cache"}},
+						TopologyKey:   "hostname",
+					},
+				},
+			},
+		}
+		if got := sched.FilterNodes(cAffHost, []domain.NodeRecord{n4}); len(got) != 1 || got[0].ID != "node-4" {
+			t.Fatalf("expected node-4 matched via shared hostname label and subset FilterNodes, got %+v", got)
+		}
+		if got := sched.FilterNodes(cAffHost, []domain.NodeRecord{n2, n3}); len(got) != 1 || got[0].ID != "node-3" {
+			t.Fatalf("expected only node-3 matched by hostname affinity, got %+v", got)
+		}
+	})
+
+	t.Run("自定义zone拓扑_缺失zone节点在Required反亲和下严格拒绝_且仅活跃状态占位", func(t *testing.T) {
+		st := newTestStore(t)
+		nZoneA1 := mustUpsertNode(t, st, makeNode("n-az1-1", map[string]string{"zone": "az1"}))
+		nZoneA2 := mustUpsertNode(t, st, makeNode("n-az1-2", map[string]string{"zone": "az1"}))
+		nZoneB := mustUpsertNode(t, st, makeNode("n-az2-1", map[string]string{"zone": "az2"}))
+		nZoneC := mustUpsertNode(t, st, makeNode("n-az3-1", map[string]string{"zone": "az3"}))
+		nZoneD := mustUpsertNode(t, st, makeNode("n-az4-1", map[string]string{"zone": "az4"}))
+		nNoZone := mustUpsertNode(t, st, makeNode("n-no-zone", map[string]string{}))
+
+		// 在 az1..az4 放置各种生命周期状态的 db 副本：
+		// az1: Stopped / Failed / Pending -> 非活跃，不阻塞反亲和！
+		// az2: Scheduled -> 活跃，阻塞！
+		// az3: Starting -> 活跃，阻塞！
+		// az4: Stopping -> 活跃，阻塞！
+		placePeer(t, st, "db-stopped", nZoneA1.ID, map[string]string{"app": "db"}, domain.ActualStopped)
+		placePeer(t, st, "db-failed", nZoneA1.ID, map[string]string{"app": "db"}, domain.ActualFailed)
+		placePeer(t, st, "db-pending", "", map[string]string{"app": "db"}, domain.ActualPending)
+		placePeer(t, st, "db-sched", nZoneB.ID, map[string]string{"app": "db"}, domain.ActualScheduled)
+		placePeer(t, st, "db-start", nZoneC.ID, map[string]string{"app": "db"}, domain.ActualStarting)
+		placePeer(t, st, "db-stop", nZoneD.ID, map[string]string{"app": "db"}, domain.ActualStopping)
+
+		// 待调度自身若已在 az1（例如直接调用 FilterNodes 或重调度），不得阻塞自身。
+		self := placePeer(t, st, "db-self", nZoneA1.ID, map[string]string{"app": "db"}, domain.ActualRunning)
+		self.Spec.Affinity = &domain.AffinitySpec{
+			ContainerAntiAffinity: &domain.ContainerAffinityRule{
+				RequiredDuringScheduling: []domain.ContainerAffinityTerm{
+					{
+						LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"app": "db"}},
+						TopologyKey:   "zone",
+					},
+				},
+			},
+		}
+
+		sched := New(st, domain.StrategyBinPack)
+		got := sched.FilterNodes(self, []domain.NodeRecord{nZoneA1, nZoneA2, nZoneB, nZoneC, nZoneD, nNoZone})
+		// nZoneA1 与 nZoneA2 均在 az1 且自身被排除、非活跃副本忽略 -> 均允许；
+		// nZoneB/C/D 存在活跃副本 -> 拒绝；
+		// nNoZone 缺少自定义 topologyKey="zone" -> 必须严格拒绝！
+		if len(got) != 2 || got[0].ID != "n-az1-1" || got[1].ID != "n-az1-2" {
+			ids := make([]string, len(got))
+			for i, n := range got {
+				ids[i] = n.ID
+			}
+			t.Fatalf("expected [n-az1-1 n-az1-2] (missing-zone and active peers rejected, inactive/self ignored), got %v", ids)
+		}
+
+		// 验证缺失自定义 topologyKey="zone" 在 Required ContainerAffinity 下同样拒绝：
+		// 对于独立容器 client-1，db-self（Running 在 az1）与 db-sched（Scheduled 在 az2）均是活跃同伴，故 n-az1-2 与 n-az2-1 均命中。
+		cAffZone := makePendingContainer("client-1", req, time.Now().UTC())
+		cAffZone.Spec.Affinity = &domain.AffinitySpec{
+			ContainerAffinity: &domain.ContainerAffinityRule{
+				RequiredDuringScheduling: []domain.ContainerAffinityTerm{
+					{
+						LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"app": "db"}},
+						TopologyKey:   "zone",
+					},
+				},
+			},
+		}
+		affGot := sched.FilterNodes(cAffZone, []domain.NodeRecord{nZoneA2, nNoZone, nZoneB})
+		if len(affGot) != 2 || affGot[0].ID != "n-az1-2" || affGot[1].ID != "n-az2-1" {
+			ids := make([]string, len(affGot))
+			for i, n := range affGot {
+				ids[i] = n.ID
+			}
+			t.Fatalf("expected [n-az1-2 n-az2-1] matched for required zone affinity (missing zone rejected), got %v", ids)
+		}
+		// 若待调度对象为 db-self 本身，排除自身后 az1 再无其他活跃 db 同伴，故 n-az1-2 不应自匹配。
+		cAffSelf := cAffZone
+		cAffSelf.ID = self.ID
+		selfAffGot := sched.FilterNodes(cAffSelf, []domain.NodeRecord{nZoneA2, nNoZone, nZoneB})
+		if len(selfAffGot) != 1 || selfAffGot[0].ID != "n-az2-1" {
+			ids := make([]string, len(selfAffGot))
+			for i, n := range selfAffGot {
+				ids[i] = n.ID
+			}
+			t.Fatalf("expected only [n-az2-1] when self excluded in required zone affinity, got %v", ids)
+		}
+	})
+
+	t.Run("多规则Preferred归一化打分及缺失拓扑不得分", func(t *testing.T) {
+		st := newTestStore(t)
+		nBest := mustUpsertNode(t, st, makeNode("n-best", map[string]string{"zone": "az1", "tier": "fast"}))
+		nPartial := mustUpsertNode(t, st, makeNode("n-partial", map[string]string{"zone": "az2", "tier": "slow"}))
+		nNoZone := mustUpsertNode(t, st, makeNode("n-no-zone", map[string]string{"tier": "fast"}))
+
+		peerCache := placePeer(t, st, "cache-1", nBest.ID, map[string]string{"app": "cache"}, domain.ActualRunning)
+		peerBad := placePeer(t, st, "bad-1", nPartial.ID, map[string]string{"app": "noisy"}, domain.ActualRunning)
+		// 回读节点最新已分配资源视图，确保下方 ScoreCandidate 与 store 实际容量一致。
+		var err error
+		if nBest, err = st.GetNode(nBest.ID); err != nil {
+			t.Fatalf("get nBest: %v", err)
+		}
+		if nPartial, err = st.GetNode(nPartial.ID); err != nil {
+			t.Fatalf("get nPartial: %v", err)
+		}
+
+		// 声明总权重 = NodeAffinity(20) + ContainerAffinity(30) + ContainerAntiAffinity(50) = 100。
+		c := makePendingContainer("c-multi-pref", req, time.Now().UTC())
+		c.Spec.Affinity = &domain.AffinitySpec{
+			NodeAffinity: &domain.NodeAffinitySpec{
+				PreferredDuringScheduling: []domain.PreferredSchedulingTerm{
+					{
+						Weight: 20,
+						Preference: domain.NodeSelectorTerm{
+							MatchExpressions: []domain.LabelSelectorRequirement{
+								{Key: "tier", Operator: domain.LabelOpIn, Values: []string{"fast"}},
+							},
+						},
+					},
+				},
+			},
+			ContainerAffinity: &domain.ContainerAffinityRule{
+				PreferredDuringScheduling: []domain.WeightedContainerAffinityTerm{
+					{
+						Weight: 30,
+						Term: domain.ContainerAffinityTerm{
+							LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"app": "cache"}},
+							TopologyKey:   "zone",
+						},
+					},
+				},
+			},
+			ContainerAntiAffinity: &domain.ContainerAffinityRule{
+				PreferredDuringScheduling: []domain.WeightedContainerAffinityTerm{
+					{
+						Weight: 50,
+						Term: domain.ContainerAffinityTerm{
+							LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"app": "noisy"}},
+							TopologyKey:   "zone",
+						},
+					},
+				},
+			},
+		}
+		c = mustCreateContainer(t, st, c)
+
+		sched := New(st, domain.StrategySpread)
+		// 即使传入未过滤的 peers（含自身 c），ScoreCandidate 也应排除自身。
+		unfilteredPeers := []domain.ContainerRecord{peerCache, peerBad, {
+			ID:           c.ID,
+			NodeID:       nBest.ID,
+			ActualState:  domain.ActualRunning,
+			Spec:         domain.ContainerSpec{Labels: map[string]string{"app": "noisy"}},
+		}}
+		nodesByID := map[string]domain.NodeRecord{
+			nBest.ID:    nBest,
+			nPartial.ID: nPartial,
+			nNoZone.ID:  nNoZone,
+		}
+
+		// nBest: resScore = 100*(1 - 2/8) = 75（已载 peerCache 1/8 + 放入 c 1/8）; pref = 20+30+50 = 100 -> 175
+		if untol, total := sched.ScoreCandidate(c, nBest, unfilteredPeers, nodesByID); untol != 0 || math.Abs(total-175.0) > 1e-9 {
+			t.Fatalf("expected nBest ScoreCandidate=(0, 175), got (%d, %v)", untol, total)
+		}
+		// nPartial: resScore = 100*(1 - 2/8) = 75; pref = 0 -> 75
+		if untol, total := sched.ScoreCandidate(c, nPartial, unfilteredPeers, nodesByID); untol != 0 || math.Abs(total-75.0) > 1e-9 {
+			t.Fatalf("expected nPartial ScoreCandidate=(0, 75), got (%d, %v)", untol, total)
+		}
+		// nNoZone: resScore = 100*(1 - 1/8) = 87.5; pref 仅命中 NodeAffinity(20)，缺失 zone 不能拿 AntiAffinity(50) 分 -> 107.5
+		if untol, total := sched.ScoreCandidate(c, nNoZone, unfilteredPeers, nodesByID); untol != 0 || math.Abs(total-107.5) > 1e-9 {
+			t.Fatalf("expected nNoZone ScoreCandidate=(0, 107.5), got (%d, %v)", untol, total)
+		}
+
+		got, ok, err := sched.ScheduleOne(c.ID)
+		if err != nil || !ok {
+			t.Fatalf("ScheduleOne failed: ok=%v err=%v", ok, err)
+		}
+		if got.NodeID != nBest.ID {
+			t.Fatalf("expected %s to win multi-term preferred scoring, got %s", nBest.ID, got.NodeID)
+		}
+	})
+}
+
+// TestSchedulerLegacyScoreNodeUnchanged 回归验证无 Phase 6 亲和与未容忍污点时，
+// ScoreNode 与 ScoreCandidate 严格保持 Phase 1–5 既有 [0, 100] 资源得分不变。
+func TestSchedulerLegacyScoreNodeUnchanged(t *testing.T) {
+	st := newTestStore(t)
+	n := makeReadyNode("node-legacy",
+		domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4000},
+		domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 2000},
+	)
+	c := makePendingContainer("c-legacy",
+		domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 0},
+		time.Now().UTC(),
+	)
+	// 放入后利用率：(2000/4000 + 2048/4096 + 2000/4000) / 3 = 0.5 -> BinPack=50, Spread=50。
+	n2 := makeReadyNode("node-legacy-asym",
+		domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4000},
+		domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 1024, DiskMB: 0},
+	)
+	// 放入后利用率：(3000/4000 + 2048/4096 + 0/4000) / 3 = (0.75 + 0.5 + 0) / 3 = 1.25/3
+	wantBin := 100.0 * (0.75 + 0.5) / 3.0
+	wantSpread := 100.0 * (1.0 - (0.75+0.5)/3.0)
+
+	binSched := New(st, domain.StrategyBinPack)
+	spreadSched := New(st, domain.StrategySpread)
+
+	if s := binSched.ScoreNode(c, n); math.Abs(s-50.0) > 1e-9 {
+		t.Fatalf("legacy BinPack ScoreNode expected 50, got %v", s)
+	}
+	if s := binSched.ScoreNode(c, n2); math.Abs(s-wantBin) > 1e-9 {
+		t.Fatalf("legacy BinPack ScoreNode asym expected %.9f, got %.9f", wantBin, s)
+	}
+	if s := spreadSched.ScoreNode(c, n2); math.Abs(s-wantSpread) > 1e-9 {
+		t.Fatalf("legacy Spread ScoreNode asym expected %.9f, got %.9f", wantSpread, s)
+	}
+	if untol, total := binSched.ScoreCandidate(c, n2, nil, nil); untol != 0 || math.Abs(total-wantBin) > 1e-9 {
+		t.Fatalf("legacy ScoreCandidate expected (0, %.9f), got (%d, %.9f)", wantBin, untol, total)
+	}
+	if untol, total := spreadSched.ScoreCandidate(c, n2, nil, nil); untol != 0 || math.Abs(total-wantSpread) > 1e-9 {
+		t.Fatalf("legacy ScoreCandidate expected (0, %.9f), got (%d, %.9f)", wantSpread, untol, total)
+	}
+}
