@@ -1,0 +1,27 @@
+package store
+
+import "github.com/zixiliuyue/container-provisioner/internal/domain"
+
+// Backend 抽象单机 WAL 存储（*Store）与多副本 Raft 状态机存储（*RaftStore）的统一契约，
+// 使控制面与调度器可以在不感知底层复制机制的前提下复用相同的读写、订阅与生命周期接口。
+type Backend interface {
+	CreateContainer(rec domain.ContainerRecord, idempotencyKey, specHash string) (domain.ContainerRecord, bool, error)
+	AssignContainer(containerID, nodeID string, expectedContainerVersion uint64) (domain.ContainerRecord, error)
+	UpdateContainerState(containerID string, expectedVersion uint64, mutate func(*domain.ContainerRecord) error) (domain.ContainerRecord, error)
+	FinalizeDeleteContainer(containerID string, expectedVersion uint64) error
+	RollbackUnscheduledContainer(containerID string, expectedVersion uint64) (bool, error)
+	UpsertNode(node domain.NodeRecord) (domain.NodeRecord, error)
+	UpdateNode(nodeID string, expectedVersion uint64, mutate func(*domain.NodeRecord) error) (domain.NodeRecord, error)
+	GetContainer(id string) (domain.ContainerRecord, error)
+	ListContainers(filter ContainerFilter) []domain.ContainerRecord
+	GetNode(id string) (domain.NodeRecord, error)
+	ListNodes() []domain.NodeRecord
+	AppendEvent(ev domain.EventRecord) (domain.EventRecord, error)
+	ListEvents(filter EventFilter) []domain.EventRecord
+	SubscribeEvents(bufSize int) (<-chan domain.EventRecord, func())
+	Compact() error
+	Close() error
+}
+
+// 编译期断言 *Store 完整实现 Backend 统一接口。
+var _ Backend = (*Store)(nil)
