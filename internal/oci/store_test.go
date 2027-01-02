@@ -1,0 +1,764 @@
+package oci
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
+)
+
+func buildTarGzBytes(t *testing.T, entries []tarEntrySpec) []byte {
+	t.Helper()
+	rawTar := buildTarBytes(t, entries)
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	if _, err := gw.Write(rawTar); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return gzBuf.Bytes()
+}
+
+type fakeOCIRegistry struct {
+	server        *httptest.Server
+	host          string
+	manifestHits  atomic.Int64
+	configHits    atomic.Int64
+	blobHits      map[string]*atomic.Int64
+	manifestBytes []byte
+	manifestHash  string
+	configBytes   []byte
+	configHash    string
+	blobs         map[string][]byte
+	onManifest    func(r *http.Request)
+}
+
+func newFakeOCIRegistry(t *testing.T, repo, tag string, cfg ImageConfig, layers [][]byte, layerMediaTypes []string, onManifest func(r *http.Request)) *fakeOCIRegistry {
+	t.Helper()
+	cfgPayload, err := json.Marshal(struct {
+		Config ImageConfig `json:"config"`
+	}{Config: cfg})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	cfgHash := digestOf(cfgPayload)
+
+	var layerDescs []Descriptor
+	blobs := make(map[string][]byte, len(layers)+1)
+	blobHits := make(map[string]*atomic.Int64, len(layers))
+	blobs[cfgHash] = cfgPayload
+
+	for i, data := range layers {
+		d := digestOf(data)
+		mt := "application/vnd.oci.image.layer.v1.tar+gzip"
+		if i < len(layerMediaTypes) && layerMediaTypes[i] != "" {
+			mt = layerMediaTypes[i]
+		}
+		blobs[d] = data
+		blobHits[d] = &atomic.Int64{}
+		layerDescs = append(layerDescs, Descriptor{
+			MediaType: mt,
+			Digest:    d,
+			Size:      int64(len(data)),
+		})
+	}
+
+	manifest := Manifest{
+		SchemaVersion: 2,
+		MediaType:     mediaTypeOCIManifest,
+		Config: Descriptor{
+			MediaType: "application/vnd.oci.image.config.v1+json",
+			Digest:    cfgHash,
+			Size:      int64(len(cfgPayload)),
+		},
+		Layers: layerDescs,
+	}
+	manifestBytes, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	manifestHash := digestOf(manifestBytes)
+
+	reg := &fakeOCIRegistry{
+		manifestBytes: manifestBytes,
+		manifestHash:  manifestHash,
+		configBytes:   cfgPayload,
+		configHash:    cfgHash,
+		blobs:         blobs,
+		blobHits:      blobHits,
+		onManifest:    onManifest,
+	}
+
+	manifestPath := "/v2/" + repo + "/manifests/" + tag
+	blobPrefix := "/v2/" + repo + "/blobs/"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == manifestPath || r.URL.Path == "/v2/"+repo+"/manifests/"+manifestHash:
+			reg.manifestHits.Add(1)
+			if reg.onManifest != nil {
+				reg.onManifest(r)
+				if r.Context().Err() != nil {
+					return
+				}
+			}
+			w.Header().Set("Content-Type", mediaTypeOCIManifest)
+			w.Header().Set("Docker-Content-Digest", reg.manifestHash)
+			_, _ = w.Write(reg.manifestBytes)
+		case strings.HasPrefix(r.URL.Path, blobPrefix):
+			digest := strings.TrimPrefix(r.URL.Path, blobPrefix)
+			data, ok := reg.blobs[digest]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			if digest == reg.configHash {
+				reg.configHits.Add(1)
+			} else if cnt, exists := reg.blobHits[digest]; exists {
+				cnt.Add(1)
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Docker-Content-Digest", digest)
+			_, _ = w.Write(data)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		srv.Close()
+		t.Fatalf("parse httptest url: %v", err)
+	}
+	reg.server = srv
+	reg.host = u.Host
+	return reg
+}
+
+func newTestStore(t *testing.T, rootDir, insecureHost string) *Store {
+	t.Helper()
+	var insecure []string
+	if insecureHost != "" {
+		insecure = []string{insecureHost}
+	}
+	client, err := NewClient(ClientConfig{
+		InsecureRegistries: insecure,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	store, err := NewStore(StoreConfig{
+		RootDir: rootDir,
+		Client:  client,
+	})
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	return store
+}
+
+func TestStoreSingleFlightPullAndCachedOfflineRead(t *testing.T) {
+	layer0 := buildTarGzBytes(t, []tarEntrySpec{
+		{name: "bin/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "bin/app", typeflag: tar.TypeReg, body: "hello-v1", mode: 0o755},
+	})
+	layer1 := buildTarGzBytes(t, []tarEntrySpec{
+		{name: "etc/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "etc/conf", typeflag: tar.TypeReg, body: "k=v\n", mode: 0o644},
+	})
+	cfg := ImageConfig{
+		Entrypoint: []string{"/bin/app"},
+		Cmd:        []string{"--serve"},
+		Env:        []string{"MODE=prod"},
+		WorkingDir: "/app",
+		User:       "1000:1000",
+	}
+	reg := newFakeOCIRegistry(t, "team/demo", "v1", cfg, [][]byte{layer0, layer1}, nil, func(r *http.Request) {
+		// 短暂延迟让并发 waiter 稳定汇合到同一 single-flight。
+		time.Sleep(60 * time.Millisecond)
+	})
+	defer reg.server.Close()
+
+	rootDir := t.TempDir()
+	store := newTestStore(t, rootDir, reg.host)
+	ref := reg.host + "/team/demo:v1"
+
+	if store.IsCached(ref) {
+		t.Fatalf("expected ref %q not cached before pull", ref)
+	}
+
+	const waiters = 8
+	start := make(chan struct{})
+	results := make([]CachedImage, waiters)
+	errs := make([]error, waiters)
+	var wg sync.WaitGroup
+	for i := 0; i < waiters; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx], errs[idx] = store.EnsureImage(context.Background(), ref)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("waiter %d EnsureImage failed: %v", i, err)
+		}
+	}
+
+	if got := reg.manifestHits.Load(); got != 1 {
+		t.Fatalf("manifestHits = %d, want 1", got)
+	}
+	if got := reg.configHits.Load(); got != 1 {
+		t.Fatalf("configHits = %d, want 1", got)
+	}
+	for d, cnt := range reg.blobHits {
+		if got := cnt.Load(); got != 1 {
+			t.Fatalf("blobHits[%s] = %d, want 1", d, got)
+		}
+	}
+
+	first := results[0]
+	if first.Ref != ref {
+		t.Fatalf("CachedImage.Ref = %q, want %q", first.Ref, ref)
+	}
+	if first.ManifestDigest != reg.manifestHash {
+		t.Fatalf("ManifestDigest = %q, want %q", first.ManifestDigest, reg.manifestHash)
+	}
+	if len(first.LayerDirs) != 2 || len(first.LayerWhiteouts) != 2 {
+		t.Fatalf("unexpected layers count: dirs=%d whiteouts=%d", len(first.LayerDirs), len(first.LayerWhiteouts))
+	}
+	if !reflect.DeepEqual(first.Config, cfg) {
+		t.Fatalf("Config = %+v, want %+v", first.Config, cfg)
+	}
+
+	// 验证磁盘 CAS 布局与侧车隔离：layers/<hex>/ 内绝不能出现 .meta.json。
+	for _, layerDir := range first.LayerDirs {
+		hexName := filepath.Base(layerDir)
+		wantLayerDir := filepath.Join(rootDir, "images", "layers", hexName)
+		if layerDir != wantLayerDir {
+			t.Fatalf("layerDir = %q, want %q", layerDir, wantLayerDir)
+		}
+		metaPath := layerDir + ".meta.json"
+		if _, err := os.Stat(metaPath); err != nil {
+			t.Fatalf("expected sidecar meta %s to exist: %v", metaPath, err)
+		}
+		blobPath := filepath.Join(rootDir, "images", "blobs", "sha256", hexName)
+		if _, err := os.Stat(blobPath); err != nil {
+			t.Fatalf("expected CAS blob %s to exist: %v", blobPath, err)
+		}
+		if err := filepath.WalkDir(layerDir, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if strings.HasSuffix(d.Name(), ".meta.json") || strings.HasPrefix(d.Name(), ".wh.") {
+				t.Errorf("metadata leaked into layerDir: %s", p)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("walk layerDir %s: %v", layerDir, err)
+		}
+	}
+	sum := sha256.Sum256([]byte(ref))
+	refIndexPath := filepath.Join(rootDir, "images", "refs", hex.EncodeToString(sum[:])+".json")
+	if _, err := os.Stat(refIndexPath); err != nil {
+		t.Fatalf("expected ref index %s to exist: %v", refIndexPath, err)
+	}
+
+	// 校验返回结果深拷贝隔离：修改 waiter 0 返回切片不应污染其他 waiter 或后续缓存读取。
+	results[0].LayerDirs[0] = "mutated"
+	results[0].Config.Env[0] = "MUTATED=1"
+	if results[1].LayerDirs[0] == "mutated" || results[1].Config.Env[0] == "MUTATED=1" {
+		t.Fatalf("single-flight results share mutable backing slices")
+	}
+
+	if !store.IsCached(ref) {
+		t.Fatalf("expected IsCached(%q) == true", ref)
+	}
+
+	// 关闭 Registry 后依然能够完全离线命中缓存（包括只传 RootDir、不传 Client 的离线 Store）。
+	reg.server.Close()
+	offlineImg, err := store.EnsureImage(context.Background(), ref)
+	if err != nil {
+		t.Fatalf("offline EnsureImage failed: %v", err)
+	}
+	if offlineImg.ManifestDigest != reg.manifestHash || len(offlineImg.LayerDirs) != 2 {
+		t.Fatalf("unexpected offline image: %+v", offlineImg)
+	}
+
+	offlineStore, err := NewStore(StoreConfig{RootDir: rootDir})
+	if err != nil {
+		t.Fatalf("NewStore offline: %v", err)
+	}
+	if !offlineStore.IsCached(ref) {
+		t.Fatalf("expected offlineStore.IsCached == true")
+	}
+	if _, err := offlineStore.EnsureImage(context.Background(), ref); err != nil {
+		t.Fatalf("offlineStore.EnsureImage failed: %v", err)
+	}
+
+	// 删除任意一层 .meta.json 侧车文件后，IsCached 必须返回 false。
+	if err := os.Remove(offlineImg.LayerDirs[1] + ".meta.json"); err != nil {
+		t.Fatalf("remove meta sidecar: %v", err)
+	}
+	if store.IsCached(ref) {
+		t.Fatalf("expected IsCached == false when layer .meta.json is missing")
+	}
+}
+
+func TestStoreSingleFlightWaiterCancellation(t *testing.T) {
+	layer0 := buildTarGzBytes(t, []tarEntrySpec{
+		{name: "hello.txt", typeflag: tar.TypeReg, mode: 0o644, body: "ok"},
+	})
+
+	var attempt atomic.Int64
+	firstEntered := make(chan struct{})
+	firstRelease := make(chan struct{})
+	firstUpstreamCanceled := make(chan struct{}, 1)
+
+	reg := newFakeOCIRegistry(t, "team/cancel", "v1", ImageConfig{Cmd: []string{"/bin/true"}}, [][]byte{layer0}, nil, func(r *http.Request) {
+		n := attempt.Add(1)
+		if n == 1 {
+			close(firstEntered)
+			select {
+			case <-firstRelease:
+			case <-r.Context().Done():
+				select {
+				case firstUpstreamCanceled <- struct{}{}:
+				default:
+				}
+			}
+		}
+	})
+	defer reg.server.Close()
+
+	store := newTestStore(t, t.TempDir(), reg.host)
+	ref := reg.host + "/team/cancel:v1"
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := store.EnsureImage(ctx1, ref)
+		errCh1 <- err
+	}()
+	<-firstEntered
+
+	imgCh2 := make(chan CachedImage, 1)
+	errCh2 := make(chan error, 1)
+	go func() {
+		img, err := store.EnsureImage(ctx2, ref)
+		if err != nil {
+			errCh2 <- err
+			return
+		}
+		imgCh2 <- img
+	}()
+	// 等待第二个 waiter 注册到同一个 flight。
+	time.Sleep(30 * time.Millisecond)
+
+	// 取消 waiter 1 不应中断共享上游拉取，waiter 2 仍能正常完成。
+	cancel1()
+	if err := <-errCh1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiter1 err = %v, want context.Canceled", err)
+	}
+	select {
+	case <-firstUpstreamCanceled:
+		t.Fatalf("upstream pull canceled even though waiter2 is still active")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(firstRelease)
+	select {
+	case img := <-imgCh2:
+		if img.ManifestDigest != reg.manifestHash {
+			t.Fatalf("waiter2 got unexpected digest %q", img.ManifestDigest)
+		}
+	case err := <-errCh2:
+		t.Fatalf("waiter2 failed unexpectedly: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("waiter2 timed out")
+	}
+	if got := reg.manifestHits.Load(); got != 1 {
+		t.Fatalf("manifestHits = %d, want 1", got)
+	}
+
+	// 验证全部 waiter 都取消时，共享上游请求立即被取消，且后续新请求可重新拉取成功。
+	allCanceledEntered := make(chan struct{})
+	allCanceledSeen := make(chan struct{}, 1)
+	var attempt2 atomic.Int64
+	reg2 := newFakeOCIRegistry(t, "team/cancelall", "v1", ImageConfig{Cmd: []string{"/bin/true"}}, [][]byte{layer0}, nil, func(r *http.Request) {
+		if attempt2.Add(1) == 1 {
+			close(allCanceledEntered)
+			<-r.Context().Done()
+			select {
+			case allCanceledSeen <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer reg2.server.Close()
+
+	store2 := newTestStore(t, t.TempDir(), reg2.host)
+	ref2 := reg2.host + "/team/cancelall:v1"
+
+	c1, stop1 := context.WithCancel(context.Background())
+	c2, stop2 := context.WithCancel(context.Background())
+	e1 := make(chan error, 1)
+	e2 := make(chan error, 1)
+	go func() {
+		_, err := store2.EnsureImage(c1, ref2)
+		e1 <- err
+	}()
+	<-allCanceledEntered
+	go func() {
+		_, err := store2.EnsureImage(c2, ref2)
+		e2 <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	stop1()
+	stop2()
+	if err := <-e1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("e1 = %v, want context.Canceled", err)
+	}
+	if err := <-e2; !errors.Is(err, context.Canceled) {
+		t.Fatalf("e2 = %v, want context.Canceled", err)
+	}
+	select {
+	case <-allCanceledSeen:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected upstream pull context to cancel after all waiters canceled")
+	}
+
+	if _, err := store2.EnsureImage(context.Background(), ref2); err != nil {
+		t.Fatalf("retry EnsureImage after all-cancel failed: %v", err)
+	}
+	if got := attempt2.Load(); got != 2 {
+		t.Fatalf("attempt2 = %d, want 2", got)
+	}
+}
+
+func TestStoreWhiteoutsAndVFSMerge(t *testing.T) {
+	layer0 := buildTarGzBytes(t, []tarEntrySpec{
+		{name: "dir/", typeflag: tar.TypeDir, mode: 0o555},
+		{name: "dir/keep.txt", typeflag: tar.TypeReg, mode: 0o644, body: "keep"},
+		{name: "dir/remove.txt", typeflag: tar.TypeReg, mode: 0o644, body: "gone"},
+		{name: "sub/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "sub/old.txt", typeflag: tar.TypeReg, mode: 0o644, body: "old"},
+	})
+	layer1 := buildTarGzBytes(t, []tarEntrySpec{
+		{name: "dir/.wh.remove.txt", typeflag: tar.TypeReg, mode: 0o644, body: ""},
+		{name: "sub/.wh..wh..opq", typeflag: tar.TypeReg, mode: 0o644, body: ""},
+		{name: "sub/new.txt", typeflag: tar.TypeReg, mode: 0o644, body: "new"},
+	})
+
+	reg := newFakeOCIRegistry(t, "team/whiteout", "v1", ImageConfig{Cmd: []string{"/bin/true"}}, [][]byte{layer0, layer1}, nil, nil)
+	defer reg.server.Close()
+
+	store := newTestStore(t, t.TempDir(), reg.host)
+	img, err := store.EnsureImage(context.Background(), reg.host+"/team/whiteout:v1")
+	if err != nil {
+		t.Fatalf("EnsureImage failed: %v", err)
+	}
+	if len(img.LayerWhiteouts) != 2 {
+		t.Fatalf("len(LayerWhiteouts) = %d, want 2", len(img.LayerWhiteouts))
+	}
+	if !reflect.DeepEqual(img.LayerWhiteouts[1].Deleted, []string{"dir/remove.txt"}) {
+		t.Fatalf("layer1 Deleted = %v, want [dir/remove.txt]", img.LayerWhiteouts[1].Deleted)
+	}
+	if !reflect.DeepEqual(img.LayerWhiteouts[1].OpaqueDirs, []string{"sub"}) {
+		t.Fatalf("layer1 OpaqueDirs = %v, want [sub]", img.LayerWhiteouts[1].OpaqueDirs)
+	}
+
+	// 验证磁盘层目录中未残留 .wh.* 文件。
+	for _, ld := range img.LayerDirs {
+		if err := filepath.WalkDir(ld, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if strings.HasPrefix(d.Name(), ".wh.") {
+				t.Errorf("whiteout marker leaked into layer dir: %s", p)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("walk %s: %v", ld, err)
+		}
+	}
+
+	dstDir := t.TempDir()
+	if err := MergeVFSLayers(img.LayerDirs, img.LayerWhiteouts, dstDir); err != nil {
+		t.Fatalf("MergeVFSLayers failed: %v", err)
+	}
+
+	gotKeep, err := os.ReadFile(filepath.Join(dstDir, "dir/keep.txt"))
+	if err != nil || string(gotKeep) != "keep" {
+		t.Fatalf("dir/keep.txt = %q (err=%v), want keep", string(gotKeep), err)
+	}
+	if _, err := os.Lstat(filepath.Join(dstDir, "dir/remove.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected dir/remove.txt deleted, err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dstDir, "sub/old.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected sub/old.txt deleted, err=%v", err)
+	}
+	gotNew, err := os.ReadFile(filepath.Join(dstDir, "sub/new.txt"))
+	if err != nil || string(gotNew) != "new" {
+		t.Fatalf("sub/new.txt = %q (err=%v), want new", string(gotNew), err)
+	}
+
+	// 恢复目录权限为可写，避免 t.TempDir 清理只读目录告警。
+	_ = os.Chmod(filepath.Join(dstDir, "dir"), 0o755)
+	for _, ld := range img.LayerDirs {
+		_ = os.Chmod(filepath.Join(ld, "dir"), 0o755)
+	}
+}
+
+func TestStoreUncompressedTarLayer(t *testing.T) {
+	rawLayer := buildTarBytes(t, []tarEntrySpec{
+		{name: "data/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "data/raw.txt", typeflag: tar.TypeReg, mode: 0o644, body: "plain-tar"},
+	})
+	reg := newFakeOCIRegistry(t, "team/raw", "v1", ImageConfig{Cmd: []string{"/bin/true"}}, [][]byte{rawLayer}, []string{"application/vnd.oci.image.layer.v1.tar"}, nil)
+	defer reg.server.Close()
+
+	store := newTestStore(t, t.TempDir(), reg.host)
+	img, err := store.EnsureImage(context.Background(), reg.host+"/team/raw:v1")
+	if err != nil {
+		t.Fatalf("EnsureImage raw tar failed: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(img.LayerDirs[0], "data/raw.txt"))
+	if err != nil || string(got) != "plain-tar" {
+		t.Fatalf("raw.txt = %q (err=%v), want plain-tar", string(got), err)
+	}
+}
+
+func TestMergeVFSLayersRejectsSymlinkEscape(t *testing.T) {
+	outsideDir := t.TempDir()
+	victimPath := filepath.Join(outsideDir, "victim.txt")
+	if err := os.WriteFile(victimPath, []byte("must-survive"), 0o644); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+
+	layer0 := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(layer0, "escape")); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	layer1 := t.TempDir()
+
+	// 场景 1：Deleted 尝试穿透 dstDir 内已存在的 symlink 删除 dstDir 外文件（直接验证 whiteout 路径解析拒绝跟随 symlink）。
+	dst1 := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(dst1, "escape")); err != nil {
+		t.Fatalf("pre-seed dst1 symlink: %v", err)
+	}
+	err := MergeVFSLayers(
+		[]string{layer1},
+		[]LayerWhiteouts{{Deleted: []string{"escape/victim.txt"}}},
+		dst1,
+	)
+	if !domain.IsPermanent(err) {
+		t.Fatalf("expected permanent error for Deleted symlink traversal, got %v", err)
+	}
+	if data, rerr := os.ReadFile(victimPath); rerr != nil || string(data) != "must-survive" {
+		t.Fatalf("victim file altered or deleted: data=%q err=%v", string(data), rerr)
+	}
+
+	// 场景 2：OpaqueDirs 尝试穿透 dstDir 内已存在的 symlink 清空 dstDir 外目录。
+	dst2 := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(dst2, "escape")); err != nil {
+		t.Fatalf("pre-seed dst2 symlink: %v", err)
+	}
+	err = MergeVFSLayers(
+		[]string{layer1},
+		[]LayerWhiteouts{{OpaqueDirs: []string{"escape"}}},
+		dst2,
+	)
+	if !domain.IsPermanent(err) {
+		t.Fatalf("expected permanent error for OpaqueDirs symlink traversal, got %v", err)
+	}
+	if data, rerr := os.ReadFile(victimPath); rerr != nil || string(data) != "must-survive" {
+		t.Fatalf("victim file altered or deleted after opaque: data=%q err=%v", string(data), rerr)
+	}
+
+	// 场景 2b：相对 symlink 同样在 whiteout 阶段被拒绝（即使其目标位于 dstDir 内，防止绕过目录语义）。
+	relL0 := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(relL0, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(relL0, "real", "keep.txt"), []byte("keep-rel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(relL0, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	dst2b := t.TempDir()
+	if err := MergeVFSLayers(
+		[]string{relL0, layer1},
+		[]LayerWhiteouts{{}, {Deleted: []string{"alias/keep.txt"}}},
+		dst2b,
+	); !domain.IsPermanent(err) {
+		t.Fatalf("expected permanent error for relative symlink parent during whiteout, got %v", err)
+	}
+	if data, rerr := os.ReadFile(filepath.Join(dst2b, "real", "keep.txt")); rerr != nil || string(data) != "keep-rel" {
+		t.Fatalf("real/keep.txt altered through relative symlink: data=%q err=%v", string(data), rerr)
+	}
+
+	// 场景 2c：lower layer 含绝对 symlink 时在拷贝阶段即被拒绝。
+	dst2c := t.TempDir()
+	if err := MergeVFSLayers([]string{layer0, layer1}, nil, dst2c); !domain.IsPermanent(err) {
+		t.Fatalf("expected permanent error for absolute symlink in layer0, got %v", err)
+	}
+
+	// 场景 3：跨层多级相对软链接组合逃逸（单层各自合法）。
+	chainL0 := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(chainL0, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("..", filepath.Join(chainL0, "a", "sub")); err != nil {
+		t.Fatal(err)
+	}
+	chainL1 := t.TempDir()
+	if err := os.Symlink("a/sub/..", filepath.Join(chainL1, "esc")); err != nil {
+		t.Fatal(err)
+	}
+	dst3 := t.TempDir()
+	err = MergeVFSLayers([]string{chainL0, chainL1}, nil, dst3)
+	if !domain.IsPermanent(err) {
+		t.Fatalf("expected permanent error for cross-layer symlink chain escape, got %v", err)
+	}
+
+	// 场景 4：whiteout 删除安全符号链接本身，不影响其目标文件。
+	safeL0 := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(safeL0, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(safeL0, "dir", "real.txt"), []byte("keep-real"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real.txt", filepath.Join(safeL0, "dir", "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	safeL1 := t.TempDir()
+	dst4 := t.TempDir()
+	if err := MergeVFSLayers(
+		[]string{safeL0, safeL1},
+		[]LayerWhiteouts{{}, {Deleted: []string{"dir/link.txt"}}},
+		dst4,
+	); err != nil {
+		t.Fatalf("whiteout remove symlink itself failed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dst4, "dir", "link.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected symlink dir/link.txt removed, err=%v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dst4, "dir", "real.txt")); err != nil || string(data) != "keep-real" {
+		t.Fatalf("target dir/real.txt altered: data=%q err=%v", string(data), err)
+	}
+}
+
+func TestResolveLaunchSpec(t *testing.T) {
+	baseCfg := ImageConfig{
+		Entrypoint: []string{"/bin/app"},
+		Cmd:        []string{"--port=8080"},
+		Env:        []string{"FOO=img", "BAR=1", "DSN=a=b=c", "NOEQUALS", "=emptykey"},
+		WorkingDir: "/app",
+		User:       "1000:2000",
+	}
+
+	t.Run("inherit and merge env", func(t *testing.T) {
+		in := LaunchSpec{
+			Env: map[string]string{"FOO": "override", "EXTRA": "x"},
+		}
+		got, err := ResolveLaunchSpec(in, baseCfg)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := LaunchSpec{
+			Command: []string{"/bin/app"},
+			Args:    []string{"--port=8080"},
+			Env:     map[string]string{"FOO": "override", "BAR": "1", "DSN": "a=b=c", "EXTRA": "x"},
+			WorkDir: "/app",
+			User:    "1000:2000",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+		// 深拷贝隔离校验。
+		got.Command[0] = "mutated"
+		got.Args[0] = "mutated"
+		got.Env["FOO"] = "mutated"
+		if baseCfg.Entrypoint[0] != "/bin/app" || baseCfg.Cmd[0] != "--port=8080" || in.Env["FOO"] != "override" {
+			t.Fatalf("ResolveLaunchSpec mutated or shared caller slices/maps")
+		}
+	})
+
+	t.Run("command overrides entrypoint and ignores cmd", func(t *testing.T) {
+		got, err := ResolveLaunchSpec(LaunchSpec{Command: []string{"/bin/sh"}}, baseCfg)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(got.Command, []string{"/bin/sh"}) || len(got.Args) != 0 {
+			t.Fatalf("got cmd=%v args=%v, want [/bin/sh] []", got.Command, got.Args)
+		}
+	})
+
+	t.Run("args override cmd while keeping entrypoint", func(t *testing.T) {
+		got, err := ResolveLaunchSpec(LaunchSpec{Args: []string{"--port=9090"}}, baseCfg)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(got.Command, []string{"/bin/app"}) || !reflect.DeepEqual(got.Args, []string{"--port=9090"}) {
+			t.Fatalf("got cmd=%v args=%v", got.Command, got.Args)
+		}
+	})
+
+	t.Run("cmd only splits into command and args", func(t *testing.T) {
+		got, err := ResolveLaunchSpec(LaunchSpec{}, ImageConfig{Cmd: []string{"/bin/echo", "hello"}})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(got.Command, []string{"/bin/echo"}) || !reflect.DeepEqual(got.Args, []string{"hello"}) {
+			t.Fatalf("got cmd=%v args=%v", got.Command, got.Args)
+		}
+	})
+
+	t.Run("non-numeric image user fails permanent unless overridden", func(t *testing.T) {
+		cfg := ImageConfig{Entrypoint: []string{"/bin/app"}, User: "appuser"}
+		if _, err := ResolveLaunchSpec(LaunchSpec{}, cfg); !domain.IsPermanent(err) {
+			t.Fatalf("expected permanent error for non-numeric image user, got %v", err)
+		}
+		got, err := ResolveLaunchSpec(LaunchSpec{User: "1000"}, cfg)
+		if err != nil {
+			t.Fatalf("expected numeric user override to succeed, got %v", err)
+		}
+		if got.User != "1000" {
+			t.Fatalf("got User = %q, want 1000", got.User)
+		}
+	})
+
+	t.Run("missing command entrypoint and cmd fails permanent", func(t *testing.T) {
+		if _, err := ResolveLaunchSpec(LaunchSpec{}, ImageConfig{}); !domain.IsPermanent(err) {
+			t.Fatalf("expected permanent error for empty command/entrypoint/cmd, got %v", err)
+		}
+	})
+}
