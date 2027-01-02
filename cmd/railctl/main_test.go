@@ -873,14 +873,25 @@ func TestRunExecSessionCancelsBlockedWinchSendBeforeWait(t *testing.T) {
 }
 
 // fakeClusterNode 模拟多 Master 场景下的单个控制面节点，支持按需脚本化 CreateContainer、
-// StreamContainerLogs、StreamEvents、ExecContainer 与 GetClusterStatus 响应以验证 railctl 寻主与续传行为。
+// StreamContainerLogs、StreamEvents、ExecContainer、GetClusterStatus 及 Phase 6 Deployment/Taint 响应，
+// 以验证 railctl 寻主、续传、CAS 更新与命令输出行为。
 type fakeClusterNode struct {
 	fakeExecControlPlane
-	createFn  func(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
-	logsFn    func(req *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error
-	streamFn  func(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error
-	execFn    func(stream apiv1.ControlPlaneService_ExecContainerServer) error
-	clusterFn func(ctx context.Context, req *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error)
+	createFn      func(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
+	logsFn        func(req *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error
+	streamFn      func(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error
+	execFn        func(stream apiv1.ControlPlaneService_ExecContainerServer) error
+	clusterFn     func(ctx context.Context, req *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error)
+	setTaintsFn   func(ctx context.Context, req *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error)
+	createDepFn   func(ctx context.Context, req *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error)
+	getDepFn      func(ctx context.Context, req *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error)
+	listDepsFn    func(ctx context.Context, req *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error)
+	updateDepFn   func(ctx context.Context, req *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error)
+	scaleDepFn    func(ctx context.Context, req *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error)
+	rollbackDepFn func(ctx context.Context, req *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error)
+	pauseDepFn    func(ctx context.Context, req *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error)
+	resumeDepFn   func(ctx context.Context, req *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error)
+	deleteDepFn   func(ctx context.Context, req *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error)
 }
 
 func (n *fakeClusterNode) StreamContainerLogs(req *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error {
@@ -916,6 +927,76 @@ func (n *fakeClusterNode) GetClusterStatus(ctx context.Context, req *apiv1.Clust
 		return n.clusterFn(ctx, req)
 	}
 	return nil, status.Error(codes.Unimplemented, "GetClusterStatus unimplemented")
+}
+
+func (n *fakeClusterNode) SetNodeTaints(ctx context.Context, req *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error) {
+	if n.setTaintsFn != nil {
+		return n.setTaintsFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "SetNodeTaints unimplemented")
+}
+
+func (n *fakeClusterNode) CreateDeployment(ctx context.Context, req *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if n.createDepFn != nil {
+		return n.createDepFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "CreateDeployment unimplemented")
+}
+
+func (n *fakeClusterNode) GetDeployment(ctx context.Context, req *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if n.getDepFn != nil {
+		return n.getDepFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "GetDeployment unimplemented")
+}
+
+func (n *fakeClusterNode) ListDeployments(ctx context.Context, req *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error) {
+	if n.listDepsFn != nil {
+		return n.listDepsFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "ListDeployments unimplemented")
+}
+
+func (n *fakeClusterNode) UpdateDeployment(ctx context.Context, req *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if n.updateDepFn != nil {
+		return n.updateDepFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "UpdateDeployment unimplemented")
+}
+
+func (n *fakeClusterNode) ScaleDeployment(ctx context.Context, req *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if n.scaleDepFn != nil {
+		return n.scaleDepFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "ScaleDeployment unimplemented")
+}
+
+func (n *fakeClusterNode) RollbackDeployment(ctx context.Context, req *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if n.rollbackDepFn != nil {
+		return n.rollbackDepFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "RollbackDeployment unimplemented")
+}
+
+func (n *fakeClusterNode) PauseDeployment(ctx context.Context, req *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if n.pauseDepFn != nil {
+		return n.pauseDepFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "PauseDeployment unimplemented")
+}
+
+func (n *fakeClusterNode) ResumeDeployment(ctx context.Context, req *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if n.resumeDepFn != nil {
+		return n.resumeDepFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "ResumeDeployment unimplemented")
+}
+
+func (n *fakeClusterNode) DeleteDeployment(ctx context.Context, req *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error) {
+	if n.deleteDepFn != nil {
+		return n.deleteDepFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "DeleteDeployment unimplemented")
 }
 
 func startFakeClusterNode(t *testing.T, node *fakeClusterNode) string {
@@ -1670,4 +1751,714 @@ func TestRailctlCreateVolumesSecurityAndBackwardCompat(t *testing.T) {
 			}
 		})
 	}
+}
+
+func int64Ptr(v int64) *int64 { return &v }
+func int32Ptr(v int32) *int32 { return &v }
+
+// TestParseTaintExprsAndValidation 验证污点增删表达式解析与同命令冲突拦截。
+func TestParseTaintExprsAndValidation(t *testing.T) {
+	upserts, removes, err := parseTaintExprs([]string{
+		"env=prod:NoSchedule",
+		"gpu:PreferNoSchedule",
+		"maintenance:NoExecute",
+		"team=:NoSchedule",
+		"old-",
+		"env:NoExecute-",
+	})
+	if err != nil {
+		t.Fatalf("parseTaintExprs valid mixed failed: %v", err)
+	}
+	wantUpserts := []domain.Taint{
+		{Key: "env", Value: "prod", Effect: domain.TaintEffectNoSchedule},
+		{Key: "gpu", Value: "", Effect: domain.TaintEffectPreferNoSchedule},
+		{Key: "maintenance", Value: "", Effect: domain.TaintEffectNoExecute},
+		{Key: "team", Value: "", Effect: domain.TaintEffectNoSchedule},
+	}
+	wantRemoves := []domain.Taint{
+		{Key: "old", Effect: ""},
+		{Key: "env", Effect: domain.TaintEffectNoExecute},
+	}
+	if !reflect.DeepEqual(upserts, wantUpserts) {
+		t.Fatalf("upserts = %+v, want %+v", upserts, wantUpserts)
+	}
+	if !reflect.DeepEqual(removes, wantRemoves) {
+		t.Fatalf("removes = %+v, want %+v", removes, wantRemoves)
+	}
+
+	invalidCases := []struct {
+		name  string
+		exprs []string
+	}{
+		{"empty slice", nil},
+		{"blank expr", []string{"   "}},
+		{"missing effect", []string{"env=prod"}},
+		{"invalid effect", []string{"env=prod:BlockAll"}},
+		{"empty key upsert", []string{"=prod:NoSchedule"}},
+		{"empty key colon upsert", []string{":NoSchedule"}},
+		{"empty key remove", []string{"-"}},
+		{"empty effect remove", []string{"env:-"}},
+		{"invalid effect remove", []string{"env:Unknown-"}},
+		{"value in remove", []string{"env=prod:NoSchedule-"}},
+		{"value in bare remove", []string{"env=prod-"}},
+		{"colon in key", []string{"a:b:NoSchedule"}},
+		{"conflict exact upsert and remove", []string{"env=prod:NoSchedule", "env:NoSchedule-"}},
+		{"conflict upsert and remove all key", []string{"env=prod:NoSchedule", "env-"}},
+		{"conflict remove all key then upsert", []string{"env-", "env:PreferNoSchedule"}},
+		{"duplicate upsert same key effect", []string{"env=prod:NoSchedule", "env=dev:NoSchedule"}},
+		{"duplicate identical upsert", []string{"env=prod:NoSchedule", "env=prod:NoSchedule"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, r, gotErr := parseTaintExprs(tc.exprs)
+			if gotErr == nil {
+				t.Fatalf("expected error for %v, got upserts=%+v removes=%+v", tc.exprs, u, r)
+			}
+		})
+	}
+}
+
+// TestParseAffinityAndTolerationExprs 验证 Spec §3.5(2) 定义的全部节点亲和、容器亲和/反亲和及容忍度表达式语法。
+func TestParseAffinityAndTolerationExprs(t *testing.T) {
+	t.Run("node affinity valid and merge", func(t *testing.T) {
+		na, err := parseNodeAffinityExprs([]string{
+			"required:zone In ap-1,ap-2",
+			"zone NotIn us-1",
+			"zone Exists",
+			"deprecated DoesNotExist",
+			"preferred:80:disk In ssd,nvme",
+			"preferred:25:gpu Exists",
+		})
+		if err != nil {
+			t.Fatalf("parseNodeAffinityExprs failed: %v", err)
+		}
+		want := &domain.NodeAffinitySpec{
+			RequiredDuringScheduling: []domain.NodeSelectorTerm{
+				{
+					MatchExpressions: []domain.LabelSelectorRequirement{
+						{Key: "zone", Operator: domain.LabelOpIn, Values: []string{"ap-1", "ap-2"}},
+						{Key: "zone", Operator: domain.LabelOpNotIn, Values: []string{"us-1"}},
+						{Key: "zone", Operator: domain.LabelOpExists},
+						{Key: "deprecated", Operator: domain.LabelOpDoesNotExist},
+					},
+				},
+			},
+			PreferredDuringScheduling: []domain.PreferredSchedulingTerm{
+				{
+					Weight: 80,
+					Preference: domain.NodeSelectorTerm{
+						MatchExpressions: []domain.LabelSelectorRequirement{
+							{Key: "disk", Operator: domain.LabelOpIn, Values: []string{"ssd", "nvme"}},
+						},
+					},
+				},
+				{
+					Weight: 25,
+					Preference: domain.NodeSelectorTerm{
+						MatchExpressions: []domain.LabelSelectorRequirement{
+							{Key: "gpu", Operator: domain.LabelOpExists},
+						},
+					},
+				},
+			},
+		}
+		if !reflect.DeepEqual(na, want) {
+			t.Fatalf("nodeAffinity = %+v, want %+v", na, want)
+		}
+
+		empty, err := parseNodeAffinityExprs(nil)
+		if err != nil || empty != nil {
+			t.Fatalf("expected (nil, nil) for empty node affinity, got (%+v, %v)", empty, err)
+		}
+	})
+
+	t.Run("node affinity invalid", func(t *testing.T) {
+		bad := []string{
+			"",
+			"zone In",
+			"zone NotIn",
+			"zone In ap-1,",
+			"zone Exists extra",
+			"zone DoesNotExist extra",
+			"zone Equal ap-1",
+			"preferred:0:zone Exists",
+			"preferred:101:zone Exists",
+			"preferred:abc:zone Exists",
+			"preferred:50",
+			"required:",
+			"zone=1 Exists",
+			"zone In ap-1, ap-2",
+		}
+		for _, expr := range bad {
+			if got, err := parseNodeAffinityExprs([]string{expr}); err == nil {
+				t.Fatalf("expected error for node-affinity %q, got %+v", expr, got)
+			}
+		}
+	})
+
+	t.Run("container affinity valid and invalid", func(t *testing.T) {
+		rule, err := parseContainerAffinityExprs([]string{
+			"node:app=web",
+			"required:zone:app=web,tier=api",
+			"preferred:60:rack:team=core",
+		})
+		if err != nil {
+			t.Fatalf("parseContainerAffinityExprs failed: %v", err)
+		}
+		want := &domain.ContainerAffinityRule{
+			RequiredDuringScheduling: []domain.ContainerAffinityTerm{
+				{TopologyKey: "node", LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"app": "web"}}},
+				{TopologyKey: "zone", LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"app": "web", "tier": "api"}}},
+			},
+			PreferredDuringScheduling: []domain.WeightedContainerAffinityTerm{
+				{
+					Weight: 60,
+					Term:   domain.ContainerAffinityTerm{TopologyKey: "rack", LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"team": "core"}}},
+				},
+			},
+		}
+		if !reflect.DeepEqual(rule, want) {
+			t.Fatalf("containerAffinity = %+v, want %+v", rule, want)
+		}
+
+		bad := []string{
+			"",
+			"node",
+			":app=web",
+			"node:",
+			"node:broken",
+			"node:app=web,",
+			"required:app=web",
+			"preferred:0:rack:team=core",
+			"preferred:101:rack:team=core",
+			"preferred:x:rack:team=core",
+			"preferred:50:rack",
+			"bad=topo:app=web",
+		}
+		for _, expr := range bad {
+			if got, err := parseContainerAffinityExprs([]string{expr}); err == nil {
+				t.Fatalf("expected error for container-affinity %q, got %+v", expr, got)
+			}
+		}
+	})
+
+	t.Run("toleration valid and invalid", func(t *testing.T) {
+		tols, err := parseTolerationExprs([]string{
+			"*:NoSchedule",
+			"*::30",
+			"*:NoExecute:30",
+			"env=prod:NoSchedule",
+			"env=prod::30",
+			"env=:NoSchedule",
+			"maintenance:NoExecute",
+			"dedicated::15",
+			"gpu:PreferNoSchedule",
+			"env=canary:NoExecute:0",
+		})
+		if err != nil {
+			t.Fatalf("parseTolerationExprs failed: %v", err)
+		}
+		want := []domain.Toleration{
+			{Key: "", Operator: domain.TolerationOpExists, Effect: domain.TaintEffectNoSchedule},
+			{Key: "", Operator: domain.TolerationOpExists, Effect: "", TolerationSeconds: int64Ptr(30)},
+			{Key: "", Operator: domain.TolerationOpExists, Effect: domain.TaintEffectNoExecute, TolerationSeconds: int64Ptr(30)},
+			{Key: "env", Operator: domain.TolerationOpEqual, Value: "prod", Effect: domain.TaintEffectNoSchedule},
+			{Key: "env", Operator: domain.TolerationOpEqual, Value: "prod", Effect: "", TolerationSeconds: int64Ptr(30)},
+			{Key: "env", Operator: domain.TolerationOpEqual, Value: "", Effect: domain.TaintEffectNoSchedule},
+			{Key: "maintenance", Operator: domain.TolerationOpExists, Effect: domain.TaintEffectNoExecute},
+			{Key: "dedicated", Operator: domain.TolerationOpExists, Effect: "", TolerationSeconds: int64Ptr(15)},
+			{Key: "gpu", Operator: domain.TolerationOpExists, Effect: domain.TaintEffectPreferNoSchedule},
+			{Key: "env", Operator: domain.TolerationOpEqual, Value: "canary", Effect: domain.TaintEffectNoExecute, TolerationSeconds: int64Ptr(0)},
+		}
+		if !reflect.DeepEqual(tols, want) {
+			t.Fatalf("tolerations = %+v, want %+v", tols, want)
+		}
+
+		bad := []string{
+			"",
+			":NoSchedule",
+			"=prod:NoSchedule",
+			"env=prod:Unknown",
+			"env=prod:NoSchedule:30",
+			"env=prod:PreferNoSchedule:10",
+			"env=prod:NoExecute:-1",
+			"env=prod:NoExecute:abc",
+			"env=prod:NoExecute:",
+			"env=prod:",
+			"env=prod:NoExecute:10:extra",
+		}
+		for _, expr := range bad {
+			if got, err := parseTolerationExprs([]string{expr}); err == nil {
+				t.Fatalf("expected error for toleration %q, got %+v", expr, got)
+			}
+		}
+	})
+}
+
+// TestDeployCommandsEndToEndMockPool 验证 railctl deploy 全生命周期子命令与 railctl taint
+// 在模拟 gRPC LeaderPool 上的请求契约、CAS 更新合并、Failover 幂等键及 table/json 输出格式。
+func TestDeployCommandsEndToEndMockPool(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	existingDep := domain.DeploymentRecord{
+		ID:       "dep-1",
+		Name:     "web",
+		Replicas: 3,
+		Strategy: domain.DeploymentStrategy{
+			Type: domain.StrategyRollingUpdate,
+			RollingUpdate: &domain.RollingUpdateStrategy{
+				MaxUnavailable: int32Ptr(1),
+				MaxSurge:       int32Ptr(1),
+			},
+		},
+		RevisionHistoryLimit: 10,
+		CurrentRevision:      2,
+		SpecHash:             "abcdef1234567890",
+		Version:              7,
+		Template: domain.ContainerSpec{
+			Image:         "nginx:1.25",
+			Command:       []string{"nginx", "-g", "daemon off;"},
+			Resources:     domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 512},
+			Ports:         []domain.PortMapping{{ContainerPort: 80, HostPort: 0, Protocol: "tcp"}},
+			Volumes:       []domain.VolumeMount{{Type: domain.VolumeTypeVolume, Name: "cfg", Target: "/etc/nginx"}},
+			Labels:        map[string]string{"app": "web", "tier": "frontend"},
+			NodeSelector:  map[string]string{"zone": "ap-1"},
+			RestartPolicy: domain.RestartAlways,
+			MaxRestarts:   0,
+			ReadinessProbe: &domain.ProbeSpec{
+				Type:   domain.ProbeHTTP,
+				Port:   80,
+				Path:   "/healthz",
+				Period: 5 * time.Second,
+			},
+			Security: &domain.SecuritySpec{
+				User:           "1000:1000",
+				SeccompProfile: domain.SeccompDefault,
+				NoNewPrivs:     func() *bool { b := true; return &b }(),
+			},
+			Affinity: &domain.AffinitySpec{
+				NodeAffinity: &domain.NodeAffinitySpec{
+					RequiredDuringScheduling: []domain.NodeSelectorTerm{
+						{MatchExpressions: []domain.LabelSelectorRequirement{{Key: "zone", Operator: domain.LabelOpIn, Values: []string{"ap-1"}}}},
+					},
+				},
+				ContainerAntiAffinity: &domain.ContainerAffinityRule{
+					RequiredDuringScheduling: []domain.ContainerAffinityTerm{
+						{TopologyKey: "node", LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"app": "web"}}},
+					},
+				},
+			},
+			Tolerations: []domain.Toleration{
+				{Key: "env", Operator: domain.TolerationOpEqual, Value: "prod", Effect: domain.TaintEffectNoSchedule},
+			},
+		},
+		Revisions: []domain.DeploymentRevision{
+			{Revision: 1, SpecHash: "111111111111aaaa", Template: domain.ContainerSpec{Image: "nginx:1.24"}, ChangeReason: "initial create", CreatedAt: now.Add(-time.Hour)},
+			{Revision: 2, SpecHash: "abcdef1234567890", Template: domain.ContainerSpec{Image: "nginx:1.25"}, ChangeReason: "upgrade 1.25", CreatedAt: now},
+		},
+		Status: domain.DeploymentStatus{
+			ObservedRevision:    2,
+			Replicas:            3,
+			UpdatedReplicas:     3,
+			ReadyReplicas:       3,
+			AvailableReplicas:   3,
+			UnavailableReplicas: 0,
+		},
+		CreatedAt: now.Add(-time.Hour),
+		UpdatedAt: now,
+	}
+
+	var (
+		mu             sync.Mutex
+		callOrder      []string
+		gotTaintReq    *apiv1.SetNodeTaintsReq
+		gotCreateReq   *apiv1.CreateDeploymentReq
+		gotUpdateReq   *apiv1.UpdateDeploymentReq
+		gotScaleReq    *apiv1.ScaleDeploymentReq
+		gotRollbackReq *apiv1.RollbackDeploymentReq
+		gotPauseReq    *apiv1.PauseDeploymentReq
+		gotResumeReq   *apiv1.ResumeDeploymentReq
+		gotDeleteReq   *apiv1.DeleteDeploymentReq
+	)
+
+	node := &fakeClusterNode{
+		setTaintsFn: func(_ context.Context, req *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error) {
+			mu.Lock()
+			copied := *req
+			gotTaintReq = &copied
+			mu.Unlock()
+			return &apiv1.NodeResp{
+				Node: domain.NodeRecord{
+					ID:           req.NodeID,
+					Connectivity: domain.NodeReady,
+					Taints:       req.Upsert,
+				},
+			}, nil
+		},
+		createDepFn: func(_ context.Context, req *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			copied := *req
+			gotCreateReq = &copied
+			mu.Unlock()
+			dep := existingDep
+			dep.Name = req.Name
+			dep.Replicas = req.Replicas
+			dep.Template = req.Template
+			return &apiv1.DeploymentResp{Deployment: dep}, nil
+		},
+		getDepFn: func(_ context.Context, req *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			callOrder = append(callOrder, "get:"+req.ID)
+			mu.Unlock()
+			return &apiv1.DeploymentResp{Deployment: domain.CloneDeploymentRecord(existingDep)}, nil
+		},
+		listDepsFn: func(context.Context, *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error) {
+			return &apiv1.ListDeploymentsResp{Deployments: []domain.DeploymentRecord{existingDep}}, nil
+		},
+		updateDepFn: func(_ context.Context, req *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			callOrder = append(callOrder, "update:"+req.ID)
+			copied := *req
+			gotUpdateReq = &copied
+			mu.Unlock()
+			updated := domain.CloneDeploymentRecord(existingDep)
+			updated.Version++
+			updated.CurrentRevision++
+			updated.Template = req.Template
+			return &apiv1.DeploymentResp{Deployment: updated}, nil
+		},
+		scaleDepFn: func(_ context.Context, req *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			copied := *req
+			gotScaleReq = &copied
+			mu.Unlock()
+			dep := domain.CloneDeploymentRecord(existingDep)
+			dep.Replicas = req.Replicas
+			return &apiv1.DeploymentResp{Deployment: dep}, nil
+		},
+		rollbackDepFn: func(_ context.Context, req *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			callOrder = append(callOrder, "rollback:"+req.ID)
+			copied := *req
+			gotRollbackReq = &copied
+			mu.Unlock()
+			dep := domain.CloneDeploymentRecord(existingDep)
+			dep.CurrentRevision++
+			dep.Version++
+			return &apiv1.DeploymentResp{Deployment: dep}, nil
+		},
+		pauseDepFn: func(_ context.Context, req *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			copied := *req
+			gotPauseReq = &copied
+			mu.Unlock()
+			dep := domain.CloneDeploymentRecord(existingDep)
+			dep.Paused = true
+			return &apiv1.DeploymentResp{Deployment: dep}, nil
+		},
+		resumeDepFn: func(_ context.Context, req *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			copied := *req
+			gotResumeReq = &copied
+			mu.Unlock()
+			dep := domain.CloneDeploymentRecord(existingDep)
+			dep.Paused = false
+			return &apiv1.DeploymentResp{Deployment: dep}, nil
+		},
+		deleteDepFn: func(_ context.Context, req *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			copied := *req
+			gotDeleteReq = &copied
+			mu.Unlock()
+			dep := domain.CloneDeploymentRecord(existingDep)
+			dep.Deleting = true
+			return &apiv1.DeploymentResp{Deployment: dep}, nil
+		},
+	}
+	addr := startFakeClusterNode(t, node)
+
+	// 1) deploy create: 校验自动 UUIDv4 幂等键、默认 RestartPolicy=""（不覆盖为 OnFailure）、全量模板字段。
+	t.Run("deploy create", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := run([]string{
+			"-master", addr, "deploy", "create",
+			"-name", "web",
+			"-image", "nginx:1.25",
+			"-replicas", "3",
+			"-max-unavailable", "0",
+			"-max-surge", "2",
+			"-revision-history-limit", "12",
+			"-port", "8080/tcp",
+			"-volume", "data:/var/data:ro",
+			"-label", "app=web,tier=api",
+			"-selector", "env=prod",
+			"-readiness-http", ":8080/healthz",
+			"-liveness-tcp", ":8080",
+			"-node-affinity", "required:zone In ap-1,ap-2",
+			"-node-affinity", "zone Exists",
+			"-node-affinity", "preferred:80:disk In ssd",
+			"-affinity", "zone:tier=cache",
+			"-anti-affinity", "required:node:app=web",
+			"-toleration", "env=prod:NoSchedule",
+			"-toleration", "*:NoExecute:30",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("deploy create failed: %v (stderr=%s)", err, stderr.String())
+		}
+		mu.Lock()
+		req := gotCreateReq
+		mu.Unlock()
+		if req == nil {
+			t.Fatal("missing CreateDeploymentReq")
+		}
+		if !uuidv4Re.MatchString(req.IdempotencyKey) {
+			t.Fatalf("expected auto UUIDv4 idempotency key, got %q", req.IdempotencyKey)
+		}
+		if req.Name != "web" || req.Replicas != 3 || req.RevisionHistoryLimit != 12 {
+			t.Fatalf("unexpected create header: %+v", req)
+		}
+		if req.Strategy.Type != domain.StrategyRollingUpdate || req.Strategy.RollingUpdate == nil ||
+			*req.Strategy.RollingUpdate.MaxUnavailable != 0 || *req.Strategy.RollingUpdate.MaxSurge != 2 {
+			t.Fatalf("unexpected strategy: %+v", req.Strategy)
+		}
+		if req.Template.RestartPolicy != "" || req.Template.MaxRestarts != 0 {
+			t.Fatalf("expected deploy create default restart='' max=0 so server fills Always, got %q/%d", req.Template.RestartPolicy, req.Template.MaxRestarts)
+		}
+		if len(req.Template.Ports) != 1 || len(req.Template.Volumes) != 1 ||
+			req.Template.Labels["tier"] != "api" || req.Template.NodeSelector["env"] != "prod" ||
+			req.Template.ReadinessProbe == nil || req.Template.LivenessProbe == nil ||
+			req.Template.Affinity == nil || req.Template.Affinity.NodeAffinity == nil ||
+			len(req.Template.Affinity.NodeAffinity.RequiredDuringScheduling) != 1 ||
+			len(req.Template.Affinity.NodeAffinity.RequiredDuringScheduling[0].MatchExpressions) != 2 ||
+			req.Template.Affinity.ContainerAffinity == nil || req.Template.Affinity.ContainerAntiAffinity == nil ||
+			len(req.Template.Tolerations) != 2 {
+			t.Fatalf("unexpected deploy template: %+v", req.Template)
+		}
+	})
+
+	// 2) deploy update: 先 GetDeployment 再携 ExpectedVersion=dep.Version 仅覆盖 visited 字段，未传字段原样保留。
+	t.Run("deploy update merges only visited flags with CAS", func(t *testing.T) {
+		mu.Lock()
+		callOrder = nil
+		gotUpdateReq = nil
+		mu.Unlock()
+		var stdout, stderr bytes.Buffer
+		err := run([]string{
+			"-master", addr, "deploy", "update", "web",
+			"-image", "nginx:1.26",
+			"-label", "version=1.26",
+			"-max-unavailable", "0",
+			"-change-reason", "bump to 1.26",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("deploy update failed: %v (stderr=%s)", err, stderr.String())
+		}
+		mu.Lock()
+		order := append([]string(nil), callOrder...)
+		req := gotUpdateReq
+		mu.Unlock()
+		if !reflect.DeepEqual(order, []string{"get:web", "update:dep-1"}) {
+			t.Fatalf("callOrder = %v, want [get:web update:dep-1]", order)
+		}
+		if req.ExpectedVersion != existingDep.Version {
+			t.Fatalf("ExpectedVersion = %d, want %d", req.ExpectedVersion, existingDep.Version)
+		}
+		if req.ChangeReason != "bump to 1.26" {
+			t.Fatalf("ChangeReason = %q, want bump to 1.26", req.ChangeReason)
+		}
+		if req.Strategy == nil || req.Strategy.RollingUpdate == nil ||
+			*req.Strategy.RollingUpdate.MaxUnavailable != 0 || *req.Strategy.RollingUpdate.MaxSurge != 1 {
+			t.Fatalf("expected strategy patched to 0/1 preserving surge=1, got %+v", req.Strategy)
+		}
+		if req.Template.Image != "nginx:1.26" {
+			t.Fatalf("Image = %q, want nginx:1.26", req.Template.Image)
+		}
+		// 确认未传字段完整保留。
+		if !reflect.DeepEqual(req.Template.Ports, existingDep.Template.Ports) ||
+			!reflect.DeepEqual(req.Template.Volumes, existingDep.Template.Volumes) ||
+			!reflect.DeepEqual(req.Template.Tolerations, existingDep.Template.Tolerations) ||
+			!reflect.DeepEqual(req.Template.Affinity, existingDep.Template.Affinity) ||
+			!reflect.DeepEqual(req.Template.ReadinessProbe, existingDep.Template.ReadinessProbe) ||
+			!reflect.DeepEqual(req.Template.Security, existingDep.Template.Security) ||
+			!reflect.DeepEqual(req.Template.Command, existingDep.Template.Command) ||
+			req.Template.Labels["app"] != "web" || req.Template.Labels["tier"] != "frontend" || req.Template.Labels["version"] != "1.26" {
+			t.Fatalf("untouched template fields were not preserved: %+v", req.Template)
+		}
+	})
+
+	// 2b) deploy update 支持 -clear-affinity / -clear-tolerations。
+	t.Run("deploy update clears affinity and tolerations explicitly", func(t *testing.T) {
+		mu.Lock()
+		gotUpdateReq = nil
+		mu.Unlock()
+		var stdout, stderr bytes.Buffer
+		err := run([]string{"-master", addr, "deploy", "update", "dep-1", "-clear-affinity", "-clear-tolerations"}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("deploy update clear flags failed: %v", err)
+		}
+		mu.Lock()
+		req := gotUpdateReq
+		mu.Unlock()
+		if req.Template.Affinity != nil || len(req.Template.Tolerations) != 0 || req.Strategy != nil {
+			t.Fatalf("expected affinity/tolerations cleared and strategy nil, got aff=%+v tols=%+v strat=%+v", req.Template.Affinity, req.Template.Tolerations, req.Strategy)
+		}
+	})
+
+	// 3) deploy rollback: 先 GetDeployment 再携 ExpectedVersion=dep.Version。
+	t.Run("deploy rollback uses CAS", func(t *testing.T) {
+		mu.Lock()
+		callOrder = nil
+		gotRollbackReq = nil
+		mu.Unlock()
+		var stdout, stderr bytes.Buffer
+		err := run([]string{"-master", addr, "deploy", "rollback", "web", "-revision", "1"}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("deploy rollback failed: %v (stderr=%s)", err, stderr.String())
+		}
+		mu.Lock()
+		order := append([]string(nil), callOrder...)
+		req := gotRollbackReq
+		mu.Unlock()
+		if !reflect.DeepEqual(order, []string{"get:web", "rollback:dep-1"}) {
+			t.Fatalf("callOrder = %v, want [get:web rollback:dep-1]", order)
+		}
+		if req.Revision != 1 || req.ExpectedVersion != existingDep.Version {
+			t.Fatalf("unexpected rollback req: %+v", req)
+		}
+	})
+
+	// 4) scale / pause / resume / delete / get / list / history / taint table & json 格式化。
+	t.Run("lifecycle commands and formatting", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if err := run([]string{"-master", addr, "deploy", "scale", "web", "-replicas", "5"}, &stdout, &stderr); err != nil {
+			t.Fatalf("deploy scale failed: %v", err)
+		}
+		if gotScaleReq == nil || gotScaleReq.ID != "web" || gotScaleReq.Replicas != 5 {
+			t.Fatalf("unexpected scale req: %+v", gotScaleReq)
+		}
+
+		stdout.Reset()
+		if err := run([]string{"-master", addr, "deploy", "pause", "web"}, &stdout, &stderr); err != nil {
+			t.Fatalf("deploy pause failed: %v", err)
+		}
+		if gotPauseReq == nil || gotPauseReq.ID != "web" {
+			t.Fatalf("unexpected pause req: %+v", gotPauseReq)
+		}
+
+		stdout.Reset()
+		if err := run([]string{"-master", addr, "deploy", "resume", "web"}, &stdout, &stderr); err != nil {
+			t.Fatalf("deploy resume failed: %v", err)
+		}
+		if gotResumeReq == nil || gotResumeReq.ID != "web" {
+			t.Fatalf("unexpected resume req: %+v", gotResumeReq)
+		}
+
+		stdout.Reset()
+		if err := run([]string{"-master", addr, "deploy", "delete", "web"}, &stdout, &stderr); err != nil {
+			t.Fatalf("deploy delete failed: %v", err)
+		}
+		if gotDeleteReq == nil || gotDeleteReq.ID != "web" {
+			t.Fatalf("unexpected delete req: %+v", gotDeleteReq)
+		}
+
+		stdout.Reset()
+		if err := run([]string{"-master", addr, "deploy", "get", "web", "-output", "table"}, &stdout, &stderr); err != nil {
+			t.Fatalf("deploy get table failed: %v", err)
+		}
+		for _, want := range []string{"ID", "NAME", "DESIRED", "UPDATED", "READY", "AVAILABLE", "UNAVAILABLE", "dep-1", "web", "RollingUpdate(1/1)", "nginx:1.25"} {
+			if !strings.Contains(stdout.String(), want) {
+				t.Fatalf("deploy get table missing %q:\n%s", want, stdout.String())
+			}
+		}
+
+		stdout.Reset()
+		if err := run([]string{"-master", addr, "deploy", "list", "-output", "table"}, &stdout, &stderr); err != nil {
+			t.Fatalf("deploy list table failed: %v", err)
+		}
+		if !strings.Contains(stdout.String(), "dep-1") {
+			t.Fatalf("deploy list table missing dep-1:\n%s", stdout.String())
+		}
+
+		stdout.Reset()
+		if err := run([]string{"-master", addr, "deploy", "list", "-output", "json"}, &stdout, &stderr); err != nil {
+			t.Fatalf("deploy list json failed: %v", err)
+		}
+		var listItems []domain.DeploymentRecord
+		if err := json.Unmarshal(stdout.Bytes(), &listItems); err != nil || len(listItems) != 1 || listItems[0].ID != "dep-1" {
+			t.Fatalf("deploy list json unexpected: err=%v items=%+v raw=%s", err, listItems, stdout.String())
+		}
+
+		stdout.Reset()
+		if err := run([]string{"-master", addr, "deploy", "history", "web", "-output", "table"}, &stdout, &stderr); err != nil {
+			t.Fatalf("deploy history table failed: %v", err)
+		}
+		for _, want := range []string{"REVISION", "SPEC_HASH", "IMAGE", "CHANGE_REASON", "initial create", "upgrade 1.25", "nginx:1.24", "nginx:1.25"} {
+			if !strings.Contains(stdout.String(), want) {
+				t.Fatalf("deploy history table missing %q:\n%s", want, stdout.String())
+			}
+		}
+
+		stdout.Reset()
+		if err := run([]string{"-master", addr, "deploy", "history", "web", "-output", "json"}, &stdout, &stderr); err != nil {
+			t.Fatalf("deploy history json failed: %v", err)
+		}
+		var revs []domain.DeploymentRevision
+		if err := json.Unmarshal(stdout.Bytes(), &revs); err != nil || len(revs) != 2 {
+			t.Fatalf("deploy history json unexpected: err=%v revs=%+v", err, revs)
+		}
+
+		stdout.Reset()
+		if err := run([]string{"-master", addr, "taint", "node-1", "env=prod:NoSchedule", "old-", "-output", "table"}, &stdout, &stderr); err != nil {
+			t.Fatalf("taint table failed: %v (stderr=%s)", err, stderr.String())
+		}
+		if gotTaintReq == nil || gotTaintReq.NodeID != "node-1" || len(gotTaintReq.Upsert) != 1 || len(gotTaintReq.Remove) != 1 {
+			t.Fatalf("unexpected taint req: %+v", gotTaintReq)
+		}
+		for _, want := range []string{"NODE_ID", "TAINTS", "node-1", "env=prod:NoSchedule"} {
+			if !strings.Contains(stdout.String(), want) {
+				t.Fatalf("taint table missing %q:\n%s", want, stdout.String())
+			}
+		}
+
+		stdout.Reset()
+		if err := run([]string{"-master", addr, "taint", "-output", "json", "node-1", "gpu:PreferNoSchedule"}, &stdout, &stderr); err != nil {
+			t.Fatalf("taint json failed: %v", err)
+		}
+		var nodeResp domain.NodeRecord
+		if err := json.Unmarshal(stdout.Bytes(), &nodeResp); err != nil || nodeResp.ID != "node-1" || len(nodeResp.Taints) != 1 {
+			t.Fatalf("taint json unexpected: err=%v node=%+v raw=%s", err, nodeResp, stdout.String())
+		}
+	})
+
+	// 5) fail-fast 校验：非法参数与 update -replicas 在拨号不可达地址前立即失败。
+	t.Run("fail-fast without dialing", func(t *testing.T) {
+		failCases := []struct {
+			name    string
+			args    []string
+			wantSub string
+		}{
+			{"deploy missing subcommand", []string{"-master", "127.0.0.1:1", "deploy"}, "missing deploy subcommand"},
+			{"deploy unknown subcommand", []string{"-master", "127.0.0.1:1", "deploy", "bogus"}, "unknown deploy subcommand"},
+			{"deploy create missing name", []string{"-master", "127.0.0.1:1", "deploy", "create", "-image", "nginx"}, "-name is required"},
+			{"deploy create missing image", []string{"-master", "127.0.0.1:1", "deploy", "create", "-name", "web"}, "-image is required"},
+			{"deploy create surge and unavail zero", []string{"-master", "127.0.0.1:1", "deploy", "create", "-name", "web", "-image", "nginx", "-max-surge", "0", "-max-unavailable", "0"}, "cannot both be 0"},
+			{"deploy update rejects replicas", []string{"-master", "127.0.0.1:1", "deploy", "update", "web", "-replicas", "4"}, "scale"},
+			{"deploy scale requires replicas", []string{"-master", "127.0.0.1:1", "deploy", "scale", "web"}, "-replicas"},
+			{"deploy scale negative replicas", []string{"-master", "127.0.0.1:1", "deploy", "scale", "web", "-replicas", "-1"}, "replicas"},
+			{"taint missing args", []string{"-master", "127.0.0.1:1", "taint", "node-1"}, "usage: railctl taint"},
+			{"taint conflicting exprs", []string{"-master", "127.0.0.1:1", "taint", "node-1", "env=prod:NoSchedule", "env:NoSchedule-"}, "conflict"},
+		}
+		for _, tc := range failCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				start := time.Now()
+				err := run(tc.args, &stdout, &stderr)
+				if time.Since(start) >= 500*time.Millisecond {
+					t.Fatalf("expected fail-fast <500ms, took %v (err=%v)", time.Since(start), err)
+				}
+				if err == nil || strings.Contains(err.Error(), "dial master") || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantSub)) {
+					t.Fatalf("expected error containing %q without dialing, got %v", tc.wantSub, err)
+				}
+			})
+		}
+	})
 }

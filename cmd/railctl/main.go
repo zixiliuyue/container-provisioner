@@ -161,6 +161,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return cmdDrain(ctx, buildPool, subArgs, stdout, stderr)
 	case "uncordon":
 		return cmdUncordon(ctx, buildPool, subArgs, stdout, stderr)
+	case "taint":
+		return cmdTaint(ctx, buildPool, subArgs, stdout, stderr)
+	case "deploy":
+		return cmdDeploy(ctx, buildPool, subArgs, stdout, stderr)
 	case "events":
 		return cmdEvents(ctx, buildPool, subArgs, stdout, stderr)
 	case "exec":
@@ -212,7 +216,7 @@ func withControlPlanePool(dial poolDialer, fn func(*apiv1.LeaderPool) error) err
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "用法: railctl [-master host1:port,host2:port] [-tls-ca ca -tls-cert cert -tls-key key] <subcommand> [flags/args]")
-	fmt.Fprintln(w, "子命令: create（支持卷挂载与安全策略）, get, list, stop, start, delete, logs, nodes, drain, uncordon, events, exec, top, cluster")
+	fmt.Fprintln(w, "子命令: create（支持卷挂载与安全策略）, get, list, stop, start, delete, logs, nodes, drain, uncordon, taint, deploy, events, exec, top, cluster")
 }
 
 // newUUIDv4 使用加密安全随机源生成 RFC 4122 v4 UUID，作为 create 未指定 -idempotency-key 时的单次调用幂等键。
@@ -230,148 +234,18 @@ func newUUIDv4() (string, error) {
 func cmdCreate(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	image := fs.String("image", "", "镜像名称（必填）")
-	cmdRaw := fs.String("cmd", "", "启动命令（可选，OCI 镜像可留空使用默认 Entrypoint/Cmd；支持单/双引号切分）")
-	cpu := fs.Int64("cpu", 500, "CPU 请求（毫核）")
-	mem := fs.Int64("mem", 256, "内存请求（MB）")
-	disk := fs.Int64("disk", 512, "磁盘请求（MB）")
-	var portFlags multiStringFlag
-	fs.Var(&portFlags, "port", "端口映射，支持 containerPort 或 hostPort:containerPort[/tcp|udp]（可重复或逗号分隔）")
-	var volumeFlags multiStringFlag
-	fs.Var(&volumeFlags, "volume", "卷挂载，格式 vol-name:/container/path[:ro|rw] 或 /host/path:/container/path:bind[:ro|rw]（可重复传入）")
-	seccompProfile := fs.String("seccomp", "", "seccomp 策略: default 或 unconfined（仅在显式指定任一安全参数时生效，默认 default）")
-	readOnlyRootfs := fs.Bool("read-only-rootfs", false, "以只读模式挂载容器根文件系统")
-	userSpec := fs.String("user", "", "容器运行用户（纯数值格式 uid 或 uid:gid）")
-	var capDropFlags multiStringFlag
-	fs.Var(&capDropFlags, "cap-drop", "丢弃 Linux capability，如 ALL、CHOWN（可重复传入）")
-	var capAddFlags multiStringFlag
-	fs.Var(&capAddFlags, "cap-add", "添加允许的安全 Linux capability，如 NET_BIND_SERVICE（可重复传入）")
-	noNewPrivs := fs.Bool("no-new-privs", true, "禁止进程通过 setuid/file capability 提权（default seccomp 要求为 true）")
-	restartRaw := fs.String("restart", string(domain.RestartOnFailure), "重启策略: OnFailure, Always, Never")
-	maxRestarts := fs.Int("max-restarts", 3, "最大重启次数（Always 下 <=0 表示不限）")
-	var selectorFlags multiStringFlag
-	fs.Var(&selectorFlags, "selector", "节点标签选择器，格式 k=v（可重复或逗号分隔）")
+	var specFlags containerSpecFlags
+	specFlags.register(fs, string(domain.RestartOnFailure), 3)
 	idempotencyKey := fs.String("idempotency-key", "", "请求幂等键")
 	failFast := fs.Bool("fail-fast", false, "无可用容量时立即失败返回 ResourceExhausted")
 	name := fs.String("name", "", "容器可读名称")
-	livenessHTTP := fs.String("liveness-http", "", "存活 HTTP 探针，格式 [:port][/path]")
-	livenessTCP := fs.String("liveness-tcp", "", "存活 TCP 探针，格式 [:port]")
-	livenessCmd := fs.String("liveness-cmd", "", "存活 Exec 探针命令（支持引号切分）")
-	readinessHTTP := fs.String("readiness-http", "", "就绪 HTTP 探针，格式 [:port][/path]")
-	readinessTCP := fs.String("readiness-tcp", "", "就绪 TCP 探针，格式 [:port]")
-	readinessCmd := fs.String("readiness-cmd", "", "就绪 Exec 探针命令（支持引号切分）")
-	probeInitialDelay := fs.Duration("probe-initial-delay", 0, "探针首次延迟时间（>=0）")
-	probePeriod := fs.Duration("probe-period", 0, "探针执行周期（0 使用服务端默认 5s）")
-	probeTimeout := fs.Duration("probe-timeout", 0, "单次探针超时时间（0 使用服务端默认 1s）")
-	probeFailureThreshold := fs.Int("probe-failure-threshold", 0, "探针连续失败判定阈值（0 使用服务端默认 3）")
-	probeSuccessThreshold := fs.Int("probe-success-threshold", 0, "探针连续成功判定阈值（0 使用服务端默认 1）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	if strings.TrimSpace(*image) == "" {
-		return errors.New("-image is required")
-	}
-	cmdSlice, err := splitCommand(*cmdRaw)
-	if err != nil {
-		return fmt.Errorf("parse -cmd: %w", err)
-	}
-	ports, err := parsePorts(portFlags)
+	reqSpec, err := specFlags.build(fs, false)
 	if err != nil {
 		return err
-	}
-	volumes, err := parseVolumes(volumeFlags)
-	if err != nil {
-		return err
-	}
-	capDrop, err := copyNonEmptyTrimmed("cap-drop", capDropFlags)
-	if err != nil {
-		return err
-	}
-	capAdd, err := copyNonEmptyTrimmed("cap-add", capAddFlags)
-	if err != nil {
-		return err
-	}
-	selector, err := parseKVList(selectorFlags)
-	if err != nil {
-		return fmt.Errorf("parse -selector: %w", err)
-	}
-	policy, err := parseRestartPolicy(*restartRaw)
-	if err != nil {
-		return err
-	}
-	livenessProbe, err := buildProbeSpec(
-		"liveness",
-		*livenessHTTP, *livenessTCP, *livenessCmd,
-		*probeInitialDelay, *probePeriod, *probeTimeout,
-		*probeFailureThreshold, *probeSuccessThreshold,
-	)
-	if err != nil {
-		return err
-	}
-	readinessProbe, err := buildProbeSpec(
-		"readiness",
-		*readinessHTTP, *readinessTCP, *readinessCmd,
-		*probeInitialDelay, *probePeriod, *probeTimeout,
-		*probeFailureThreshold, *probeSuccessThreshold,
-	)
-	if err != nil {
-		return err
-	}
-
-	// 若用户选择 RestartAlways 且未显式传入 -max-restarts，则默认按“不封顶”语义设为 0；
-	// 同时记录是否显式传入任一 -probe-* 或安全策略标志：
-	// - 未显式指定任何安全参数时必须保持 Spec.Security == nil，确保 Phase 1-4 SpecHash 与 -driver proc 完全向后兼容。
-	resolvedMaxRestarts := *maxRestarts
-	explicitMaxRestarts := false
-	probeFlagsSet := false
-	securityFlagsSet := false
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "max-restarts":
-			explicitMaxRestarts = true
-		case "probe-initial-delay", "probe-period", "probe-timeout", "probe-failure-threshold", "probe-success-threshold":
-			probeFlagsSet = true
-		case "seccomp", "read-only-rootfs", "user", "cap-drop", "cap-add", "no-new-privs":
-			securityFlagsSet = true
-		}
-	})
-	if probeFlagsSet && livenessProbe == nil && readinessProbe == nil {
-		return errors.New("-probe-* flags require at least one of -liveness-http/-liveness-tcp/-liveness-cmd or -readiness-http/-readiness-tcp/-readiness-cmd")
-	}
-	if policy == domain.RestartAlways && !explicitMaxRestarts {
-		resolvedMaxRestarts = 0
-	}
-
-	var securitySpec *domain.SecuritySpec
-	if securityFlagsSet {
-		nnp := *noNewPrivs
-		profile := strings.TrimSpace(*seccompProfile)
-		if profile == "" {
-			profile = domain.SeccompDefault
-		}
-		securitySpec = &domain.SecuritySpec{
-			User:           strings.TrimSpace(*userSpec),
-			NoNewPrivs:     &nnp,
-			CapDrop:        capDrop,
-			CapAdd:         capAdd,
-			SeccompProfile: profile,
-			ReadOnlyRootfs: *readOnlyRootfs,
-		}
-	}
-
-	reqSpec := domain.ContainerSpec{
-		Image:          *image,
-		Command:        cmdSlice,
-		Resources:      domain.ResourceSpec{CPUMillis: *cpu, MemoryMB: *mem, DiskMB: *disk},
-		Ports:          ports,
-		NodeSelector:   selector,
-		RestartPolicy:  policy,
-		MaxRestarts:    resolvedMaxRestarts,
-		LivenessProbe:  livenessProbe,
-		ReadinessProbe: readinessProbe,
-		Volumes:        volumes,
-		Security:       securitySpec,
 	}
 	// 拨号控制面前先执行完整的领域契约校验，使非法卷路径、安全策略或资源配额立即 fail-fast。
 	if err := domain.ValidateContainerSpec(reqSpec); err != nil {
