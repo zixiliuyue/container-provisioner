@@ -619,8 +619,10 @@
         // 避免轮询/防抖的 /api/v1/overview 提前抬高去重游标而静默丢弃后续到达的 SSE 事件。
         overviewSeq: 0,
         sseCursorSeq: 0,
-        // overviewReqSeq 递增用于丢弃切换 Namespace 期间迟到的旧概览响应，防止跨租户数据短暂回写覆盖。
+        // overviewReqSeq 与 eventsReqSeq 分别递增用于丢弃切换 Namespace 或筛选条件期间迟到的旧响应，
+        // 防止跨租户数据、旧事件或旧 latest_seq 回写覆盖新视图。
         overviewReqSeq: 0,
+        eventsReqSeq: 0,
         selectedNamespace: "",
         events: [],
         eventSource: null,
@@ -1225,12 +1227,23 @@
       }
 
       async function fetchFilteredEvents() {
+        const evReqSeq = state.eventsReqSeq + 1;
+        state.eventsReqSeq = evReqSeq;
         const params = buildFilterParams({ limit: MAX_EVENTS });
-        const resp = await fetch("/api/v1/events?" + params.toString(), { cache: "no-store" });
-        if (!resp.ok) {
-          throw new Error("查询事件失败: HTTP " + resp.status);
+        let data;
+        try {
+          const resp = await fetch("/api/v1/events?" + params.toString(), { cache: "no-store" });
+          if (state.eventsReqSeq !== evReqSeq) return false;
+          if (!resp.ok) {
+            throw new Error("查询事件失败: HTTP " + resp.status);
+          }
+          data = await resp.json();
+        } catch (err) {
+          // 已被更新的 Namespace 切换或筛选提交淘汰的在途请求直接静默放弃，避免旧错误覆盖当前状态。
+          if (state.eventsReqSeq !== evReqSeq) return false;
+          throw err;
         }
-        const data = await resp.json();
+        if (state.eventsReqSeq !== evReqSeq) return false;
         const items = Array.isArray(data.events) ? data.events.slice() : [];
         items.reverse();
         state.events = items;
@@ -1239,6 +1252,7 @@
         state.sseCursorSeq = typeof data.latest_seq === "number" ? data.latest_seq : 0;
         el.kpiSeqSub.textContent = "Seq " + displaySeq();
         renderEvents();
+        return true;
       }
 
       async function fetchOverview(reconnectSSE) {
@@ -1279,8 +1293,8 @@
             el.kpiSeqSub.textContent = "Seq " + displaySeq();
           } else if (reconnectSSE) {
             // 带筛选条件下手动刷新或切换 Namespace 时同步重拉筛选事件列表，防止事件表停留在旧结果且重连游标失真。
-            await fetchFilteredEvents();
-            if (state.overviewReqSeq !== reqSeq) return;
+            const applied = await fetchFilteredEvents();
+            if (!applied || state.overviewReqSeq !== reqSeq) return;
           }
 
           el.lastUpdated.textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
@@ -1430,14 +1444,18 @@
 
       el.namespaceSelect.addEventListener("change", async function () {
         state.selectedNamespace = el.namespaceSelect.value;
-        // 切换全局 Namespace 后先关闭旧 SSE 并清空事件表/游标，防止旧租户事件混入或高 Seq 阻塞新租户回放。
+        // 切换全局 Namespace 后立即失效在途事件请求、关闭旧 SSE 并重置事件表与游标，
+        // 防止旧租户事件响应回写覆盖或旧高 Seq 污染新租户视图与 KPI 展示。
+        state.eventsReqSeq += 1;
         closeEventStream();
         if (state.refreshTimer) {
           window.clearTimeout(state.refreshTimer);
           state.refreshTimer = null;
         }
+        state.overviewSeq = 0;
         state.events = [];
         state.sseCursorSeq = 0;
+        el.kpiSeqSub.textContent = "Seq 0";
         renderEvents();
         await fetchOverview(true);
       });
@@ -1455,7 +1473,8 @@
           reason: el.filterReason.value.trim()
         };
         try {
-          await fetchFilteredEvents();
+          const applied = await fetchFilteredEvents();
+          if (!applied) return;
           showError("");
           connectEventStream();
         } catch (err) {
