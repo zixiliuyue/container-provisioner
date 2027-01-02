@@ -124,9 +124,10 @@ func (s *grpcServer) StopContainer(ctx context.Context, req *apiv1.StopReq) (*ap
 		if req.Epoch > 0 && entryEpoch != req.Epoch {
 			return &apiv1.AckResp{Accepted: false, Message: "epoch mismatch ignored"}, nil
 		}
-		// 停机前先失效并取消该容器探针，避免在宽限期停机过程中误触发 liveness 重启。
+		// 停机前先失效并取消该容器探针与在途异步镜像拉取，避免宽限期停机过程中误触发 liveness 重启或拉取完成后复活。
 		a.mu.Lock()
 		if a.managed[req.ContainerID] == entry {
+			a.cancelPullLocked(entry)
 			a.cancelProbeLocked(entry, true)
 			entry.Ready = false
 		}

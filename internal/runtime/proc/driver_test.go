@@ -967,3 +967,87 @@ func TestCountPgroupProcessesRespectsContextCancel(t *testing.T) {
 		t.Fatalf("期望已取消 ctx 返回 (0, context.Canceled)，实际 cnt=%d err=%v", cnt, err)
 	}
 }
+
+// TestProcDriverFailClosedVolumesAndSecurity 验证 ProcDriver 对普通无卷/无安全覆盖负载保持可用，
+// 而对任何声明 Volumes 或 Security 的请求必须在占位、建目录与分配端口前 fail-closed 返回 ErrPermanent。
+func TestProcDriverFailClosedVolumesAndSecurity(t *testing.T) {
+	baseDir := t.TempDir()
+	alloc := runtime.NewPortAllocator(23400, 23410, false)
+	drv, err := NewDriver(baseDir, alloc)
+	if err != nil {
+		t.Fatalf("创建 ProcDriver 失败: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. 既有工作负载（Volumes=nil, Security=nil）必须继续成功启动与退出。
+	st, err := drv.CreateAndStart(ctx, runtime.ContainerSpec{
+		ID:      "p-plain",
+		Epoch:   1,
+		Command: []string{"/bin/sh", "-c", "sleep 5"},
+	})
+	if err != nil {
+		t.Fatalf("期望普通容器启动成功，实际 err=%v", err)
+	}
+	if st.State != runtime.StateRunning {
+		t.Fatalf("期望容器处于 Running，实际 %+v", st)
+	}
+	t.Cleanup(func() {
+		_ = drv.Remove(context.Background(), "p-plain")
+	})
+
+	// 2. 声明 Volumes 或 Security 时必须返回永久错误且不创建目录、占位或占用端口。
+	nnp := true
+	cases := []struct {
+		name string
+		spec runtime.ContainerSpec
+	}{
+		{
+			name: "with_volumes",
+			spec: runtime.ContainerSpec{
+				ID:      "p-vol",
+				Epoch:   1,
+				Image:   "busybox",
+				Ports:   []domain.PortMapping{{ContainerPort: 80, HostPort: 23405}},
+				Volumes: []domain.VolumeMount{{Type: domain.VolumeTypeBind, Source: baseDir, Target: "/data"}},
+			},
+		},
+		{
+			name: "with_security",
+			spec: runtime.ContainerSpec{
+				ID:       "p-sec",
+				Epoch:    1,
+				Image:    "busybox",
+				Ports:    []domain.PortMapping{{ContainerPort: 80, HostPort: 23406}},
+				Security: &domain.SecuritySpec{NoNewPrivs: &nnp},
+			},
+		},
+		{
+			name: "with_empty_security_struct",
+			spec: runtime.ContainerSpec{
+				ID:       "p-sec-empty",
+				Epoch:    1,
+				Image:    "busybox",
+				Ports:    []domain.PortMapping{{ContainerPort: 80, HostPort: 23407}},
+				Security: &domain.SecuritySpec{},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := drv.CreateAndStart(ctx, tc.spec); !domain.IsPermanent(err) {
+				t.Fatalf("期望返回 domain.ErrPermanent，实际 %v", err)
+			}
+			if _, err := drv.Inspect(ctx, tc.spec.ID); !errors.Is(err, runtime.ErrContainerNotFound) {
+				t.Fatalf("fail-closed 拒绝后不应留下容器占位记录，实际 %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(baseDir, tc.spec.ID)); !os.IsNotExist(err) {
+				t.Fatalf("fail-closed 拒绝前不应创建工作目录，实际 err=%v", err)
+			}
+			if _, err := alloc.Allocate("check-"+tc.spec.ID, tc.spec.Ports); err != nil {
+				t.Fatalf("fail-closed 拒绝前不应占用端口，实际 %v", err)
+			}
+			alloc.Release("check-" + tc.spec.ID)
+		})
+	}
+}

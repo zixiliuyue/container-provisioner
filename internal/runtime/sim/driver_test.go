@@ -294,3 +294,77 @@ func TestSimDriverStatsExecAndProbeOverrides(t *testing.T) {
 		t.Fatalf("已停止容器 Exec 应返回 ErrContainerNotRunning，实际 %v", err)
 	}
 }
+
+// TestSimDriverFailClosedVolumesAndSecurity 验证 SimDriver 对普通无卷/无安全覆盖负载保持可用，
+// 而对任何声明 Volumes 或 Security 的请求必须在占用端口与占位记录前 fail-closed 返回 ErrPermanent。
+func TestSimDriverFailClosedVolumesAndSecurity(t *testing.T) {
+	alloc := runtime.NewPortAllocator(22100, 22110, false)
+	drv := NewDriver(SimConfig{PortAllocator: alloc})
+	ctx := context.Background()
+
+	// 1. 既有工作负载（Volumes=nil, Security=nil）必须继续正常启动。
+	st, err := drv.CreateAndStart(ctx, runtime.ContainerSpec{
+		ID:    "c-plain",
+		Epoch: 1,
+		Image: "busybox",
+	})
+	if err != nil {
+		t.Fatalf("期望普通 busybox 容器启动成功，实际 err=%v", err)
+	}
+	if st.State != runtime.StateRunning {
+		t.Fatalf("期望容器处于 Running，实际 %+v", st)
+	}
+
+	// 2. 携带 Volumes 或 Security 时必须返回永久错误且不泄漏端口或容器占位记录。
+	nnp := true
+	cases := []struct {
+		name string
+		spec runtime.ContainerSpec
+	}{
+		{
+			name: "with_volumes",
+			spec: runtime.ContainerSpec{
+				ID:      "c-vol",
+				Epoch:   1,
+				Image:   "busybox",
+				Ports:   []domain.PortMapping{{ContainerPort: 80, HostPort: 22105}},
+				Volumes: []domain.VolumeMount{{Type: domain.VolumeTypeVolume, Name: "data", Target: "/data"}},
+			},
+		},
+		{
+			name: "with_security",
+			spec: runtime.ContainerSpec{
+				ID:       "c-sec",
+				Epoch:    1,
+				Image:    "busybox",
+				Ports:    []domain.PortMapping{{ContainerPort: 80, HostPort: 22106}},
+				Security: &domain.SecuritySpec{NoNewPrivs: &nnp},
+			},
+		},
+		{
+			name: "with_empty_security_struct",
+			spec: runtime.ContainerSpec{
+				ID:       "c-sec-empty",
+				Epoch:    1,
+				Image:    "busybox",
+				Ports:    []domain.PortMapping{{ContainerPort: 80, HostPort: 22107}},
+				Security: &domain.SecuritySpec{},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := drv.CreateAndStart(ctx, tc.spec); !domain.IsPermanent(err) {
+				t.Fatalf("期望返回 domain.ErrPermanent，实际 %v", err)
+			}
+			if _, err := drv.Inspect(ctx, tc.spec.ID); !errors.Is(err, runtime.ErrContainerNotFound) {
+				t.Fatalf("fail-closed 拒绝后不应留下容器占位记录，实际 %v", err)
+			}
+			if _, err := alloc.Allocate("check-"+tc.spec.ID, tc.spec.Ports); err != nil {
+				t.Fatalf("fail-closed 拒绝前不应占用端口，实际 %v", err)
+			}
+			alloc.Release("check-" + tc.spec.ID)
+		})
+	}
+}

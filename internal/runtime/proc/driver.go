@@ -94,6 +94,14 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	if err := validateContainerID(spec.ID); err != nil {
 		return runtime.RuntimeStatus{}, err
 	}
+	// ProcDriver 仅直接拉起宿主机子进程，无法落实卷挂载隔离与 seccomp/capability 约束；
+	// 必须在校验命令、占位、分配端口与创建目录之前 fail-closed 返回永久错误，防止安全降级。
+	if len(spec.Volumes) > 0 || spec.Security != nil {
+		return runtime.RuntimeStatus{}, domain.MarkPermanent(
+			fmt.Errorf("proc driver does not support volumes or security specs (volumes=%d, security=%t)",
+				len(spec.Volumes), spec.Security != nil),
+		)
+	}
 	exe, args, err := resolveCommand(spec)
 	if err != nil {
 		return runtime.RuntimeStatus{}, err

@@ -4392,3 +4392,590 @@ func TestAgentInboundMTLSRejectsNonMasterCert(t *testing.T) {
 		}
 	})
 }
+
+// fakeImageDriver 包装 sim.Driver 并实现 runtime.ImageDriver，用于确定性控制镜像就绪状态、
+// 阻塞异步拉取过程、捕获拉取上下文取消以及记录启动时的 ContainerSpec 快照。
+type fakeImageDriver struct {
+	*sim.Driver
+
+	mu           sync.Mutex
+	readyImages  map[string]bool
+	ensureHook   func(ctx context.Context, image string) error
+	ensureCalls  map[string]int
+	capturedSpec []runtime.ContainerSpec
+}
+
+var _ runtime.ImageDriver = (*fakeImageDriver)(nil)
+
+func newFakeImageDriver(simCfg sim.SimConfig) *fakeImageDriver {
+	return &fakeImageDriver{
+		Driver:      sim.NewDriver(simCfg),
+		readyImages: make(map[string]bool),
+		ensureCalls: make(map[string]int),
+	}
+}
+
+func (d *fakeImageDriver) setReady(image string, ready bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.readyImages[image] = ready
+}
+
+func (d *fakeImageDriver) IsImageReady(image string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.readyImages[image]
+}
+
+func (d *fakeImageDriver) EnsureImage(ctx context.Context, image string) error {
+	d.mu.Lock()
+	d.ensureCalls[image]++
+	hook := d.ensureHook
+	d.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, image)
+	}
+	d.setReady(image, true)
+	return nil
+}
+
+func (d *fakeImageDriver) ensureCallCount(image string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.ensureCalls[image]
+}
+
+func (d *fakeImageDriver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec) (runtime.RuntimeStatus, error) {
+	d.mu.Lock()
+	d.capturedSpec = append(d.capturedSpec, spec)
+	d.mu.Unlock()
+	return d.Driver.CreateAndStart(ctx, spec)
+}
+
+func (d *fakeImageDriver) lastCapturedSpec() (runtime.ContainerSpec, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.capturedSpec) == 0 {
+		return runtime.ContainerSpec{}, false
+	}
+	return d.capturedSpec[len(d.capturedSpec)-1], true
+}
+
+func startAgentWithBufconn(t *testing.T, master *fakeMaster, drv runtime.RuntimeDriver, backoffBase, backoffMax time.Duration) (apiv1.NodeAgentServiceClient, func()) {
+	t.Helper()
+	_, masterDialOpts, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+
+	ag, err := agent.New(agent.Config{
+		NodeID:      "node-img",
+		MasterAddr:  "passthrough:///bufconn",
+		Capacity:    domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4096},
+		BackoffBase: backoffBase,
+		BackoffMax:  backoffMax,
+		DialOpts:    masterDialOpts,
+	}, drv)
+	if err != nil {
+		stopMaster()
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	_, agentDialOpts, stopAgentGRPC := startBufconnServer(t, func(gs *grpc.Server) {
+		ag.RegisterOnGRPC(gs)
+	})
+	cc, err := apiv1.Dial(context.Background(), "passthrough:///bufconn", agentDialOpts...)
+	if err != nil {
+		stopAgentGRPC()
+		stopMaster()
+		t.Fatalf("dial agent failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- ag.Run(ctx)
+	}()
+
+	waitFor(t, 3*time.Second, "agent registered with fake master", func() bool {
+		return master.heartbeatCount() >= 1
+	})
+
+	cleanup := func() {
+		cancel()
+		select {
+		case err := <-runDone:
+			if err != nil {
+				t.Errorf("agent.Run returned error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Errorf("timed out waiting for agent.Run exit")
+		}
+		_ = cc.Close()
+		stopAgentGRPC()
+		stopMaster()
+	}
+	return apiv1.NewNodeAgentServiceClient(cc), cleanup
+}
+
+// TestAgentAsyncImagePullNonBlockingAndWakeup 验证 Agent 对未就绪镜像执行异步拉取时：
+// 1. DispatchContainer 立即返回（< 50ms），不持有 reconcileMu 阻塞其他容器调度；
+// 2. 心跳在拉取期间持续上报 ActualStarting + "pulling image ..." 并触发 ImagePulling 事件，且不被重复拉取或重启；
+// 3. 放行拉取后自动发射 ImagePulled 并唤醒进入 ActualRunning，同时深拷贝 Volumes/Security。
+func TestAgentAsyncImagePullNonBlockingAndWakeup(t *testing.T) {
+	master := newFakeMaster(20 * time.Millisecond)
+	drv := newFakeImageDriver(sim.SimConfig{})
+
+	pullStarted := make(chan struct{})
+	releasePull := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	drv.ensureHook = func(ctx context.Context, image string) error {
+		if image != "repo/slow:v1" {
+			drv.setReady(image, true)
+			return nil
+		}
+		startOnce.Do(func() { close(pullStarted) })
+		select {
+		case <-releasePull:
+			drv.setReady(image, true)
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	drv.setReady("repo/fast:v1", true)
+
+	client, cleanup := startAgentWithBufconn(t, master, drv, 20*time.Millisecond, 80*time.Millisecond)
+	defer cleanup()
+	defer releaseOnce.Do(func() { close(releasePull) })
+
+	slowSpec := baseSpec("repo/slow:v1", domain.RestartOnFailure, 2)
+	fastSpec := baseSpec("repo/fast:v1", domain.RestartNever, 0)
+	master.setDesired(
+		apiv1.ContainerAssignment{ContainerID: "ctr-slow", Epoch: 1, Spec: slowSpec},
+		apiv1.ContainerAssignment{ContainerID: "ctr-fast", Epoch: 1, Spec: fastSpec},
+	)
+
+	start := time.Now()
+	ack, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+		Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-slow", Epoch: 1, Spec: slowSpec},
+	})
+	elapsed := time.Since(start)
+	if err != nil || !ack.Accepted {
+		t.Fatalf("DispatchContainer ctr-slow failed: ack=%+v err=%v", ack, err)
+	}
+	if elapsed >= 50*time.Millisecond {
+		t.Fatalf("DispatchContainer blocked during async image pull: elapsed=%v", elapsed)
+	}
+
+	select {
+	case <-pullStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EnsureImage to start")
+	}
+
+	// 拉取阻塞期间调度第二个已就绪容器必须立刻成功，证明 reconcileMu 未被 EnsureImage 持有。
+	fastStart := time.Now()
+	fastAck, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+		Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-fast", Epoch: 1, Spec: fastSpec},
+	})
+	if err != nil || !fastAck.Accepted {
+		t.Fatalf("DispatchContainer ctr-fast failed during slow pull: ack=%+v err=%v", fastAck, err)
+	}
+	if fastElapsed := time.Since(fastStart); fastElapsed >= 50*time.Millisecond {
+		t.Fatalf("reconcileMu appeared blocked by slow pull: fast dispatch elapsed=%v", fastElapsed)
+	}
+
+	waitFor(t, 2*time.Second, "heartbeat reports ActualStarting pulling image and ImagePulling event", func() bool {
+		rep, ok := master.latestReport("ctr-slow")
+		return ok &&
+			rep.ActualState == domain.ActualStarting &&
+			strings.Contains(rep.Message, "pulling image repo/slow:v1") &&
+			master.hasEvent("ctr-slow", "ImagePulling")
+	})
+
+	// 连续多个心跳周期内不得重复触发 EnsureImage 或误拉起。
+	time.Sleep(80 * time.Millisecond)
+	if got := drv.ensureCallCount("repo/slow:v1"); got != 1 {
+		t.Fatalf("expected exactly 1 EnsureImage call while pulling, got %d", got)
+	}
+	if got := drv.StartCount("ctr-slow"); got != 0 {
+		t.Fatalf("container must not start before pull finishes, got StartCount=%d", got)
+	}
+
+	releaseOnce.Do(func() { close(releasePull) })
+
+	waitFor(t, 2*time.Second, "ImagePulled emitted and ctr-slow auto-woke to ActualRunning", func() bool {
+		rep, ok := master.latestReport("ctr-slow")
+		return ok && rep.ActualState == domain.ActualRunning && master.hasEvent("ctr-slow", "ImagePulled")
+	})
+	if got := drv.StartCount("ctr-slow"); got != 1 {
+		t.Fatalf("expected ctr-slow StartCount=1 after pull completed, got %d", got)
+	}
+	master.assertNoInvalidState(t)
+
+	// 验证 launchContainerLocked 对 Volumes 与 Security（含 NoNewPrivs/CapDrop/CapAdd）执行深拷贝。
+	captureDrv := newFakeImageDriver(sim.SimConfig{})
+	captureDrv.setReady("repo/sec:v1", true)
+	master2 := newFakeMaster(20 * time.Millisecond)
+	client2, cleanup2 := startAgentWithBufconn(t, master2, captureDrv, 20*time.Millisecond, 80*time.Millisecond)
+	defer cleanup2()
+
+	nnp := true
+	origVols := []domain.VolumeMount{{Type: domain.VolumeTypeVolume, Name: "data", Target: "/data"}}
+	origCapDrop := []string{"ALL"}
+	origCapAdd := []string{"NET_BIND_SERVICE"}
+	secSpec := baseSpec("repo/sec:v1", domain.RestartNever, 0)
+	secSpec.Volumes = origVols
+	secSpec.Security = &domain.SecuritySpec{
+		User:       "1000:1000",
+		NoNewPrivs: &nnp,
+		CapDrop:    origCapDrop,
+		CapAdd:     origCapAdd,
+	}
+	master2.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-sec", Epoch: 1, Spec: secSpec})
+	_, _ = client2.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+		Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-sec", Epoch: 1, Spec: secSpec},
+	})
+	// 修改原始调用方切片/指针，确保未污染运行时收到的 spec。
+	origVols[0].Target = "/mutated"
+	origCapDrop[0] = "MUTATED"
+	origCapAdd[0] = "MUTATED"
+	nnp = false
+
+	gotSpec, ok := captureDrv.lastCapturedSpec()
+	if !ok {
+		t.Fatal("expected captured ContainerSpec for ctr-sec")
+	}
+	if len(gotSpec.Volumes) != 1 || gotSpec.Volumes[0].Target != "/data" {
+		t.Fatalf("Volumes deep copy mismatch: %+v", gotSpec.Volumes)
+	}
+	if gotSpec.Security == nil || gotSpec.Security.NoNewPrivs == nil || !*gotSpec.Security.NoNewPrivs {
+		t.Fatalf("Security.NoNewPrivs deep copy mismatch: %+v", gotSpec.Security)
+	}
+	if len(gotSpec.Security.CapDrop) != 1 || gotSpec.Security.CapDrop[0] != "ALL" ||
+		len(gotSpec.Security.CapAdd) != 1 || gotSpec.Security.CapAdd[0] != "NET_BIND_SERVICE" {
+		t.Fatalf("Security caps deep copy mismatch: %+v", gotSpec.Security)
+	}
+}
+
+// TestAgentAsyncPullCancelOnStopAndEpochBump 验证拉取阻塞期间收到 Stop、Epoch 提升、
+// 隐式停机与围栏指令时会立即取消 pullCtx，且旧拉取滞后返回成功也不会启动已取消或旧代次容器。
+func TestAgentAsyncPullCancelOnStopAndEpochBump(t *testing.T) {
+	t.Run("cancel_on_stop", func(t *testing.T) {
+		master := newFakeMaster(25 * time.Millisecond)
+		drv := newFakeImageDriver(sim.SimConfig{})
+		pullStarted := make(chan context.Context, 1)
+		releasePull := make(chan struct{})
+		drv.ensureHook = func(ctx context.Context, image string) error {
+			pullStarted <- ctx
+			<-releasePull
+			return nil
+		}
+
+		client, cleanup := startAgentWithBufconn(t, master, drv, 20*time.Millisecond, 80*time.Millisecond)
+		defer cleanup()
+		defer close(releasePull)
+
+		spec := baseSpec("repo/stop-pull:v1", domain.RestartAlways, 0)
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-stop", Epoch: 1, Spec: spec})
+		if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+			Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-stop", Epoch: 1, Spec: spec},
+		}); err != nil {
+			t.Fatalf("DispatchContainer failed: %v", err)
+		}
+
+		var pullCtx context.Context
+		select {
+		case pullCtx = <-pullStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for pull start")
+		}
+
+		master.setDesired()
+		if _, err := client.StopContainer(context.Background(), &apiv1.StopReq{
+			ContainerID: "ctr-stop",
+			Epoch:       1,
+			Remove:      true,
+		}); err != nil {
+			t.Fatalf("StopContainer failed: %v", err)
+		}
+
+		select {
+		case <-pullCtx.Done():
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("expected pullCtx to be canceled immediately on StopContainer")
+		}
+
+		// 旧拉取滞后返回 nil 不得发射 ImagePulled 或拉起容器。
+		releasePull <- struct{}{}
+		time.Sleep(80 * time.Millisecond)
+		if got := drv.StartCount("ctr-stop"); got != 0 {
+			t.Fatalf("canceled pull must not start container, got StartCount=%d", got)
+		}
+		if master.hasEvent("ctr-stop", "ImagePulled") {
+			t.Fatalf("canceled pull must not emit ImagePulled, events=%+v", master.allEvents())
+		}
+	})
+
+	t.Run("cancel_on_epoch_bump", func(t *testing.T) {
+		master := newFakeMaster(25 * time.Millisecond)
+		drv := newFakeImageDriver(sim.SimConfig{})
+		oldPullStarted := make(chan context.Context, 1)
+		releaseOldPull := make(chan struct{})
+		drv.ensureHook = func(ctx context.Context, image string) error {
+			if image == "repo/epoch-old:v1" {
+				oldPullStarted <- ctx
+				<-releaseOldPull
+				return nil
+			}
+			drv.setReady(image, true)
+			return nil
+		}
+		drv.setReady("repo/epoch-new:v2", true)
+
+		client, cleanup := startAgentWithBufconn(t, master, drv, 20*time.Millisecond, 80*time.Millisecond)
+		defer cleanup()
+		defer close(releaseOldPull)
+
+		oldSpec := baseSpec("repo/epoch-old:v1", domain.RestartAlways, 0)
+		newSpec := baseSpec("repo/epoch-new:v2", domain.RestartNever, 0)
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-epoch", Epoch: 1, Spec: oldSpec})
+		if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+			Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-epoch", Epoch: 1, Spec: oldSpec},
+		}); err != nil {
+			t.Fatalf("DispatchContainer epoch 1 failed: %v", err)
+		}
+
+		var oldPullCtx context.Context
+		select {
+		case oldPullCtx = <-oldPullStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for epoch 1 pull start")
+		}
+
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-epoch", Epoch: 2, Spec: newSpec})
+		if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+			Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-epoch", Epoch: 2, Spec: newSpec},
+		}); err != nil {
+			t.Fatalf("DispatchContainer epoch 2 failed: %v", err)
+		}
+
+		select {
+		case <-oldPullCtx.Done():
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("expected old pullCtx to be canceled immediately on epoch bump")
+		}
+
+		waitFor(t, 2*time.Second, "epoch 2 container running", func() bool {
+			st, err := drv.Inspect(context.Background(), "ctr-epoch")
+			return err == nil && st.Epoch == 2 && st.State == runtime.StateRunning
+		})
+
+		// 放行旧 Epoch 拉取并确认不会覆盖或重启新 Epoch 容器。
+		releaseOldPull <- struct{}{}
+		time.Sleep(80 * time.Millisecond)
+		if got := drv.StartCount("ctr-epoch"); got != 1 {
+			t.Fatalf("late old pull must not trigger extra start, got StartCount=%d", got)
+		}
+		if master.hasEvent("ctr-epoch", "ImagePulled") {
+			t.Fatalf("late old pull must not emit ImagePulled, events=%+v", master.allEvents())
+		}
+		st, err := drv.Inspect(context.Background(), "ctr-epoch")
+		if err != nil || st.Epoch != 2 || st.State != runtime.StateRunning {
+			t.Fatalf("expected epoch 2 container to remain running, got st=%+v err=%v", st, err)
+		}
+	})
+
+	t.Run("cancel_on_fence_and_implicit_stop", func(t *testing.T) {
+		master := newFakeMaster(20 * time.Millisecond)
+		drv := newFakeImageDriver(sim.SimConfig{})
+		pullStarted := make(chan struct {
+			image string
+			ctx   context.Context
+		}, 4)
+		releasePull := make(chan struct{})
+		drv.ensureHook = func(ctx context.Context, image string) error {
+			pullStarted <- struct {
+				image string
+				ctx   context.Context
+			}{image: image, ctx: ctx}
+			<-releasePull
+			return nil
+		}
+
+		client, cleanup := startAgentWithBufconn(t, master, drv, 20*time.Millisecond, 80*time.Millisecond)
+		defer cleanup()
+		defer close(releasePull)
+
+		fenceSpec := baseSpec("repo/fence:v1", domain.RestartAlways, 0)
+		implicitSpec := baseSpec("repo/implicit:v1", domain.RestartAlways, 0)
+		master.setDesired(
+			apiv1.ContainerAssignment{ContainerID: "ctr-fence", Epoch: 1, Spec: fenceSpec},
+			apiv1.ContainerAssignment{ContainerID: "ctr-implicit", Epoch: 1, Spec: implicitSpec},
+		)
+		for _, item := range []apiv1.ContainerAssignment{
+			{ContainerID: "ctr-fence", Epoch: 1, Spec: fenceSpec},
+			{ContainerID: "ctr-implicit", Epoch: 1, Spec: implicitSpec},
+		} {
+			if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{Assignment: item}); err != nil {
+				t.Fatalf("DispatchContainer %s failed: %v", item.ContainerID, err)
+			}
+		}
+
+		ctxs := make(map[string]context.Context, 2)
+		for len(ctxs) < 2 {
+			select {
+			case p := <-pullStarted:
+				ctxs[p.image] = p.ctx
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for pulls, got=%v", ctxs)
+			}
+		}
+
+		// 等待一轮心跳后移除 desired 并下发围栏停机，同时验证隐式停机与围栏都会取消 pullCtx。
+		waitFor(t, 1*time.Second, "heartbeat observed both pulling containers", func() bool {
+			_, ok1 := master.latestReport("ctr-fence")
+			_, ok2 := master.latestReport("ctr-implicit")
+			return ok1 && ok2
+		})
+		master.setDesired()
+		master.queueFences(apiv1.FenceStop{ContainerID: "ctr-fence", Epoch: 1, Reason: "test-fence"})
+
+		for img, pCtx := range ctxs {
+			select {
+			case <-pCtx.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatalf("expected pullCtx for %s to be canceled", img)
+			}
+		}
+		if got := drv.StartCount("ctr-fence"); got != 0 {
+			t.Fatalf("fenced container must not start, got %d", got)
+		}
+		if got := drv.StartCount("ctr-implicit"); got != 0 {
+			t.Fatalf("implicitly stopped container must not start, got %d", got)
+		}
+	})
+
+	t.Run("cancel_on_shutdown", func(t *testing.T) {
+		master := newFakeMaster(25 * time.Millisecond)
+		drv := newFakeImageDriver(sim.SimConfig{})
+		pullStarted := make(chan context.Context, 1)
+		releasePull := make(chan struct{})
+		drv.ensureHook = func(ctx context.Context, _ string) error {
+			pullStarted <- ctx
+			<-releasePull
+			return nil
+		}
+
+		client, cleanup := startAgentWithBufconn(t, master, drv, 20*time.Millisecond, 80*time.Millisecond)
+		defer close(releasePull)
+
+		spec := baseSpec("repo/shutdown:v1", domain.RestartAlways, 0)
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-shutdown", Epoch: 1, Spec: spec})
+		if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+			Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-shutdown", Epoch: 1, Spec: spec},
+		}); err != nil {
+			t.Fatalf("DispatchContainer failed: %v", err)
+		}
+
+		var pullCtx context.Context
+		select {
+		case pullCtx = <-pullStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for pull start")
+		}
+
+		cleanup()
+		select {
+		case <-pullCtx.Done():
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("expected pullCtx to be canceled on agent shutdown")
+		}
+		if got := drv.StartCount("ctr-shutdown"); got != 0 {
+			t.Fatalf("shutdown-canceled pull must not start container, got %d", got)
+		}
+	})
+}
+
+// TestAgentPermanentStartErrorSkipsRestartAlways 验证 RestartAlways 策略下：
+// 1. 镜像拉取返回 ErrPermanent 时直接进入 ActualFailed（0 次重启、不再重试）；
+// 2. 临时错误则触发指数退避异步重试，并在后续成功时拉起进入 ActualRunning。
+func TestAgentPermanentStartErrorSkipsRestartAlways(t *testing.T) {
+	t.Run("permanent_error_fast_fail", func(t *testing.T) {
+		master := newFakeMaster(20 * time.Millisecond)
+		drv := newFakeImageDriver(sim.SimConfig{})
+		drv.ensureHook = func(_ context.Context, _ string) error {
+			return domain.MarkPermanent(errors.New("404 not found"))
+		}
+
+		client, cleanup := startAgentWithBufconn(t, master, drv, 20*time.Millisecond, 60*time.Millisecond)
+		defer cleanup()
+
+		spec := baseSpec("repo/missing:404", domain.RestartAlways, 0)
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-404", Epoch: 1, Spec: spec})
+		if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+			Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-404", Epoch: 1, Spec: spec},
+		}); err != nil {
+			t.Fatalf("DispatchContainer failed: %v", err)
+		}
+
+		waitFor(t, 2*time.Second, "permanent pull error transitions directly to ActualFailed", func() bool {
+			rep, ok := master.latestReport("ctr-404")
+			return ok && rep.ActualState == domain.ActualFailed && master.hasEvent("ctr-404", "Failed")
+		})
+
+		time.Sleep(120 * time.Millisecond)
+		rep, _ := master.latestReport("ctr-404")
+		if rep.RestartCount != 0 {
+			t.Fatalf("permanent failure must not increment RestartCount, got %d", rep.RestartCount)
+		}
+		if got := drv.ensureCallCount("repo/missing:404"); got != 1 {
+			t.Fatalf("permanent failure must not retry EnsureImage, got %d calls", got)
+		}
+		if got := drv.StartCount("ctr-404"); got != 0 {
+			t.Fatalf("permanent failure must not start container, got %d", got)
+		}
+		if master.hasEvent("ctr-404", "Restarting") {
+			t.Fatalf("permanent failure must not emit Restarting event, got %+v", master.allEvents())
+		}
+	})
+
+	t.Run("transient_error_triggers_backoff_retry", func(t *testing.T) {
+		master := newFakeMaster(20 * time.Millisecond)
+		drv := newFakeImageDriver(sim.SimConfig{})
+		var attempts atomic.Int32
+		drv.ensureHook = func(_ context.Context, image string) error {
+			if attempts.Add(1) == 1 {
+				return errors.New("temporary registry 503")
+			}
+			drv.setReady(image, true)
+			return nil
+		}
+
+		client, cleanup := startAgentWithBufconn(t, master, drv, 30*time.Millisecond, 90*time.Millisecond)
+		defer cleanup()
+
+		spec := baseSpec("repo/flaky:v1", domain.RestartAlways, 0)
+		master.setDesired(apiv1.ContainerAssignment{ContainerID: "ctr-flaky", Epoch: 1, Spec: spec})
+		if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+			Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-flaky", Epoch: 1, Spec: spec},
+		}); err != nil {
+			t.Fatalf("DispatchContainer failed: %v", err)
+		}
+
+		waitFor(t, 2*time.Second, "transient error schedules backoff restart then succeeds", func() bool {
+			rep, ok := master.latestReport("ctr-flaky")
+			return ok &&
+				rep.ActualState == domain.ActualRunning &&
+				rep.RestartCount >= 1 &&
+				master.hasEvent("ctr-flaky", "Restarting") &&
+				master.hasEvent("ctr-flaky", "ImagePulled")
+		})
+		if got := drv.ensureCallCount("repo/flaky:v1"); got < 2 {
+			t.Fatalf("expected at least 2 EnsureImage calls on transient error, got %d", got)
+		}
+		if got := drv.StartCount("ctr-flaky"); got != 1 {
+			t.Fatalf("expected ctr-flaky StartCount=1 after retry succeeded, got %d", got)
+		}
+	})
+}

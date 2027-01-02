@@ -74,6 +74,8 @@ type managedContainer struct {
 	PermanentFail     bool   // 已因重启策略、MaxRestarts 上限或不可恢复启动错误进入终态，本 Epoch 内不再拉起
 	mutationSeq       uint64 // 单调变更序号，防止在途心跳响应误停刚刚由 DispatchContainer 下发的新容器
 	runGeneration     uint64 // 每次进入/离开 ActualRunning 时递增，隔离旧代次滞后探针结果
+	pulling           bool   // 异步镜像拉取进行中标记，期间禁止心跳或退避定时器重复触发拉取/重启
+	pullCancel        context.CancelFunc
 	probeCancel       context.CancelFunc
 	livenessFailedGen uint64 // 非零且等于 runGeneration 时表示存活探针耗尽，交由 reconcileWorker 停机与重启
 	livenessFailedMsg string
@@ -114,6 +116,7 @@ type Agent struct {
 	eventSeq             atomic.Uint64
 	mutationSeq          uint64
 	stopping             bool
+	lifeCtx              context.Context // Agent.Run 传入的生命周期上下文；未经过 Run 的直调单测回退至 context.Background()
 
 	// wakeCh 用于在收到新 HeartbeatResp、DispatchContainer 或状态进入退避等待后唤醒 reconcileWorker。
 	wakeCh chan struct{}
@@ -238,6 +241,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	a.mu.Lock()
+	a.lifeCtx = ctx
 	a.stopping = false
 	a.pendingHB = pendingHeartbeat{}
 	a.mu.Unlock()
@@ -754,9 +758,10 @@ func (a *Agent) applyHeartbeatRespLocked(ctx context.Context, resp *apiv1.Heartb
 		if ctx.Err() != nil {
 			return
 		}
-		// 停机前立即失效并取消该容器探针，防止停机窗口内误触发 liveness 重启或覆盖 Ready 状态。
+		// 停机前立即失效并取消该容器探针与在途异步镜像拉取，防止停机窗口内误触发 liveness 重启、拉取复活或覆盖 Ready 状态。
 		a.mu.Lock()
 		if a.managed[entry.ID] == entry {
+			a.cancelPullLocked(entry)
 			a.cancelProbeLocked(entry, true)
 			entry.Ready = false
 		}
@@ -802,12 +807,14 @@ func (a *Agent) applyHeartbeatRespLocked(ctx context.Context, resp *apiv1.Heartb
 			entryEpoch uint64
 			entryState domain.ActualState
 			permFail   bool
+			pulling    bool
 			nextRetry  time.Time
 		)
 		if exists {
 			entryEpoch = entry.Epoch
 			entryState = entry.State
 			permFail = entry.PermanentFail
+			pulling = entry.pulling
 			nextRetry = entry.NextRestartAt
 		}
 		a.mu.Unlock()
@@ -828,7 +835,8 @@ func (a *Agent) applyHeartbeatRespLocked(ctx context.Context, resp *apiv1.Heartb
 		if permFail || entryState == domain.ActualStopped || entryState == domain.ActualFailed {
 			continue
 		}
-		if entryState == domain.ActualStarting && (nextRetry.IsZero() || !now.Before(nextRetry)) {
+		// 异步镜像拉取期间跳过心跳重试触发，避免重复派生 EnsureImage 或误清理在途拉取状态。
+		if entryState == domain.ActualStarting && !pulling && (nextRetry.IsZero() || !now.Before(nextRetry)) {
 			a.restartBackoffEntryLocked(ctx, entry)
 		}
 	}
@@ -865,6 +873,7 @@ func (a *Agent) executeFenceStopLocked(ctx context.Context, fs apiv1.FenceStop) 
 		}
 		a.mu.Lock()
 		if a.managed[fs.ContainerID] == entry {
+			a.cancelPullLocked(entry)
 			a.cancelProbeLocked(entry, true)
 			entry.Ready = false
 		}
@@ -922,9 +931,10 @@ func (a *Agent) executeFenceStopLocked(ctx context.Context, fs apiv1.FenceStop) 
 
 func (a *Agent) startNewAssignmentLocked(ctx context.Context, assign apiv1.ContainerAssignment, oldEntry *managedContainer) (string, bool) {
 	if oldEntry != nil {
-		// 替换旧 Epoch 前先失效旧代次探针，避免旧探针在停机/移除期间回写状态。
+		// 替换旧 Epoch 前先取消旧代次在途镜像拉取并失效旧探针，避免旧拉取/旧探针在停机移除期间回写状态。
 		a.mu.Lock()
 		if a.managed[assign.ContainerID] == oldEntry {
+			a.cancelPullLocked(oldEntry)
 			a.cancelProbeLocked(oldEntry, true)
 			oldEntry.Ready = false
 		}
@@ -956,18 +966,25 @@ func (a *Agent) startNewAssignmentLocked(ctx context.Context, assign apiv1.Conta
 	delete(a.removedAfterStart, entry.ID)
 	a.mu.Unlock()
 
-	msg := a.launchContainerLocked(ctx, entry)
+	msg := a.dispatchOrPullLocked(ctx, entry)
 	return msg, true
 }
 
 func (a *Agent) restartBackoffEntryLocked(ctx context.Context, entry *managedContainer) {
+	a.mu.Lock()
+	if a.managed[entry.ID] != entry || entry.State != domain.ActualStarting || entry.PermanentFail || entry.pulling {
+		a.mu.Unlock()
+		return
+	}
+	a.mu.Unlock()
+
 	if err := a.drv.Remove(ctx, entry.ID); err != nil {
 		if ctx.Err() != nil {
 			return
 		}
 		log.Printf("agent[%s]: remove exited container %s before restart failed: %v", a.cfg.NodeID, entry.ID, err)
 		a.mu.Lock()
-		if a.managed[entry.ID] == entry && entry.State == domain.ActualStarting && !entry.PermanentFail {
+		if a.managed[entry.ID] == entry && entry.State == domain.ActualStarting && !entry.PermanentFail && !entry.pulling {
 			entry.NextRestartAt = time.Now().Add(defaultRetryInterval)
 			entry.LastMessage = fmt.Sprintf("remove before restart failed: %v", err)
 			entry.mutationSeq = a.nextSeqLocked()
@@ -976,7 +993,107 @@ func (a *Agent) restartBackoffEntryLocked(ctx context.Context, entry *managedCon
 		a.signalWake()
 		return
 	}
-	a.launchContainerLocked(ctx, entry)
+	// 退避重试同样经由 dispatchOrPullLocked，确保临时拉取失败后的重试也异步执行而不阻塞 reconcileMu。
+	a.dispatchOrPullLocked(ctx, entry)
+}
+
+// dispatchOrPullLocked 在持有 reconcileMu 的前提下决定同步启动或发起异步镜像拉取。
+// 严禁在持有 reconcileMu 或 a.mu 期间调用 EnsureImage，避免慢速网络下载卡住心跳收敛与围栏清理。
+func (a *Agent) dispatchOrPullLocked(ctx context.Context, entry *managedContainer) string {
+	a.mu.Lock()
+	if a.managed[entry.ID] != entry || entry.PermanentFail || entry.State != domain.ActualStarting {
+		a.mu.Unlock()
+		return ""
+	}
+	if entry.pulling {
+		msg := entry.LastMessage
+		a.mu.Unlock()
+		return msg
+	}
+	image := entry.Spec.Image
+	a.mu.Unlock()
+
+	imgDrv, hasImgDrv := a.drv.(runtime.ImageDriver)
+	if !hasImgDrv || imgDrv.IsImageReady(image) {
+		return a.launchContainerLocked(ctx, entry)
+	}
+
+	a.mu.Lock()
+	if a.managed[entry.ID] != entry || entry.PermanentFail || entry.State != domain.ActualStarting || a.stopping {
+		a.mu.Unlock()
+		return ""
+	}
+	if entry.pulling {
+		msg := entry.LastMessage
+		a.mu.Unlock()
+		return msg
+	}
+	// 拉取上下文派生自 Agent 生命周期上下文（而非单次 Dispatch RPC 或短周期 backoff ctx），
+	// 避免 RPC 返回后拉取被误取消，同时确保 Agent 优雅退出时联动中止在途下载。
+	parentCtx := a.lifeCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		a.mu.Unlock()
+		return parentCtx.Err().Error()
+	}
+	pullCtx, pullCancel := context.WithCancel(parentCtx)
+	msg := fmt.Sprintf("pulling image %s", image)
+	entry.pulling = true
+	entry.pullCancel = pullCancel
+	entry.NextRestartAt = time.Time{}
+	entry.LastMessage = msg
+	entry.mutationSeq = a.nextSeqLocked()
+	a.recordEventLocked(domain.EventNormal, "ImagePulling", entry.ID, entry.Epoch, msg)
+	a.mu.Unlock()
+
+	go a.runAsyncPull(pullCtx, pullCancel, imgDrv, entry, image)
+	return msg
+}
+
+// runAsyncPull 在锁外执行镜像拉取；返回后在单一 a.mu 临界区内完成代次/取消/停机核验与状态转移，
+// 防止与 Stop、Fence、Epoch 替换或退避定时器产生竞态。
+func (a *Agent) runAsyncPull(pullCtx context.Context, pullCancel context.CancelFunc, imgDrv runtime.ImageDriver, entry *managedContainer, image string) {
+	defer pullCancel()
+
+	err := imgDrv.EnsureImage(pullCtx, image)
+	now := time.Now()
+
+	a.mu.Lock()
+	if a.managed[entry.ID] != entry || pullCtx.Err() != nil || a.stopping || entry.State != domain.ActualStarting || entry.PermanentFail {
+		a.mu.Unlock()
+		return
+	}
+	entry.pulling = false
+	entry.pullCancel = nil
+	if err != nil {
+		// 与清理 pulling 同临界区裁决永久/临时错误，杜绝空窗期被心跳误判为立即重拉。
+		a.handleStartErrorUnderLock(entry, err, now)
+		a.mu.Unlock()
+		a.signalWake()
+		return
+	}
+	// 置 NextRestartAt 为当前时刻并唤醒 reconcileWorker，使容器在无新心跳时也能立刻自动拉起进入 Running。
+	entry.NextRestartAt = now
+	entry.LastMessage = fmt.Sprintf("image %s pulled", image)
+	entry.mutationSeq = a.nextSeqLocked()
+	a.recordEventLocked(domain.EventNormal, "ImagePulled", entry.ID, entry.Epoch, fmt.Sprintf("image %s pulled", image))
+	a.mu.Unlock()
+	a.signalWake()
+}
+
+// cancelPullLocked 在持有 a.mu 时非阻塞取消容器在途的异步镜像拉取并复位 pulling 标记。
+// 不在此等待拉取协程退出，避免卡住的 Registry 连接阻塞 reconcileMu 与优雅停机。
+func (a *Agent) cancelPullLocked(entry *managedContainer) {
+	if entry == nil {
+		return
+	}
+	if entry.pullCancel != nil {
+		entry.pullCancel()
+		entry.pullCancel = nil
+	}
+	entry.pulling = false
 }
 
 func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContainer) string {
@@ -990,6 +1107,9 @@ func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContain
 		Env:       cloneStringMap(entry.Spec.Env),
 		Resources: entry.Spec.Resources,
 		Ports:     clonePorts(entry.Spec.Ports),
+		// 深拷贝卷挂载与安全配置（含 NoNewPrivs/CapDrop/CapAdd），隔离驱动侧潜在修改。
+		Volumes:  cloneVolumes(entry.Spec.Volumes),
+		Security: cloneSecuritySpec(entry.Spec.Security),
 	}
 	a.mu.Unlock()
 
@@ -1031,16 +1151,23 @@ func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContain
 }
 
 func (a *Agent) handleStartErrorLocked(entry *managedContainer, startErr error, now time.Time) {
-	const startFailExitCode = -1
 	a.mu.Lock()
+	a.handleStartErrorUnderLock(entry, startErr, now)
+	a.mu.Unlock()
+	a.signalWake()
+}
+
+func (a *Agent) handleStartErrorUnderLock(entry *managedContainer, startErr error, now time.Time) {
+	const startFailExitCode = -1
 	if a.managed[entry.ID] != entry {
-		a.mu.Unlock()
 		return
 	}
 	a.cancelProbeLocked(entry, true)
 	entry.Ready = false
 	entry.ProbeMessage = ""
-	if domain.ShouldRestart(entry.Spec.RestartPolicy, startFailExitCode, entry.RestartCount, entry.Spec.MaxRestarts) {
+	// 永久性错误（如 404 镜像、非法用户、驱动不支持卷/安全配置）无法通过重启恢复，
+	// 即使 RestartPolicy=Always 也必须绕过 ShouldRestart 直接收敛为 ActualFailed。
+	if !domain.IsPermanent(startErr) && domain.ShouldRestart(entry.Spec.RestartPolicy, startFailExitCode, entry.RestartCount, entry.Spec.MaxRestarts) {
 		wait := domain.CalcRestartBackoff(entry.RestartCount, a.cfg.BackoffBase, a.cfg.BackoffMax)
 		entry.RestartCount++
 		entry.State = domain.ActualStarting
@@ -1067,8 +1194,6 @@ func (a *Agent) handleStartErrorLocked(entry *managedContainer, startErr error, 
 			fmt.Sprintf("start failed permanently: %v", startErr))
 		log.Printf("agent[%s]: start container %s failed permanently (%v)", a.cfg.NodeID, entry.ID, startErr)
 	}
-	a.mu.Unlock()
-	a.signalWake()
 }
 
 func (a *Agent) handleExitLocked(entry *managedContainer, st runtime.RuntimeStatus, now time.Time, keepProbeMsg bool) {
@@ -1255,6 +1380,7 @@ func (a *Agent) retryDueBackoffs(ctx context.Context) {
 	for _, entry := range a.managed {
 		if entry.State == domain.ActualStarting &&
 			!entry.PermanentFail &&
+			!entry.pulling &&
 			!entry.NextRestartAt.IsZero() &&
 			!now.Before(entry.NextRestartAt) {
 			due = append(due, entry)
@@ -1281,6 +1407,7 @@ func (a *Agent) stopAllManaged() {
 	var targets []*managedContainer
 	for _, entry := range a.managed {
 		if entry.State == domain.ActualStarting || entry.State == domain.ActualRunning || entry.State == domain.ActualStopping {
+			a.cancelPullLocked(entry)
 			a.cancelProbeLocked(entry, true)
 			entry.Ready = false
 			targets = append(targets, entry)
@@ -1351,7 +1478,7 @@ func (a *Agent) earliestBackoff() (time.Time, bool) {
 		found    bool
 	)
 	for _, entry := range a.managed {
-		if entry.State == domain.ActualStarting && !entry.PermanentFail && !entry.NextRestartAt.IsZero() {
+		if entry.State == domain.ActualStarting && !entry.PermanentFail && !entry.pulling && !entry.NextRestartAt.IsZero() {
 			if !found || entry.NextRestartAt.Before(earliest) {
 				earliest = entry.NextRestartAt
 				found = true
@@ -1429,6 +1556,7 @@ func (a *Agent) ackPendingEventsLocked(dropBase uint64, sentCount int) {
 func (a *Agent) markStoppedOnRemoveFailure(entry *managedContainer, msg string) {
 	a.mu.Lock()
 	if a.managed[entry.ID] == entry {
+		a.cancelPullLocked(entry)
 		a.cancelProbeLocked(entry, true)
 		entry.State = domain.ActualStopped
 		entry.Ready = false
@@ -1522,6 +1650,35 @@ func clonePorts(in []domain.PortMapping) []domain.PortMapping {
 	out := make([]domain.PortMapping, len(in))
 	copy(out, in)
 	return out
+}
+
+func cloneVolumes(in []domain.VolumeMount) []domain.VolumeMount {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]domain.VolumeMount, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneSecuritySpec(in *domain.SecuritySpec) *domain.SecuritySpec {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if in.NoNewPrivs != nil {
+		v := *in.NoNewPrivs
+		cp.NoNewPrivs = &v
+	}
+	if in.CapDrop != nil {
+		cp.CapDrop = make([]string, len(in.CapDrop))
+		copy(cp.CapDrop, in.CapDrop)
+	}
+	if in.CapAdd != nil {
+		cp.CapAdd = make([]string, len(in.CapAdd))
+		copy(cp.CapAdd, in.CapAdd)
+	}
+	return &cp
 }
 
 // resolveMasterAddrs 优先使用 MasterAddrs，否则按逗号拆分 MasterAddr，并做空白裁剪与去重。

@@ -18,7 +18,19 @@ var (
 	ErrContainerNotRunning = errors.New("container is not running")
 	// ErrPortInUse 表示请求的宿主机静态端口已被占用，或动态端口池已耗尽。
 	ErrPortInUse = errors.New("port already in use")
+	// ErrPermanent 复用领域层永久错误哨兵，便于驱动与 Agent 统一识别不可通过重试恢复的失败。
+	ErrPermanent = domain.ErrPermanent
 )
+
+// MarkPermanent 将底层错误包装为不可重试的永久错误，透传至领域层以保持 errors.Is 语义一致。
+func MarkPermanent(err error) error {
+	return domain.MarkPermanent(err)
+}
+
+// IsPermanent 判断错误链中是否包含 ErrPermanent。
+func IsPermanent(err error) bool {
+	return domain.IsPermanent(err)
+}
 
 // ContainerRuntimeState 表示单机 RuntimeDriver 视角的容器瞬时状态，
 // 独立于控制面 ActualState，便于后续无缝替换 SimDriver、ProcDriver 与 LinuxDriver。
@@ -46,6 +58,8 @@ type ContainerSpec struct {
 	Env       map[string]string
 	Resources domain.ResourceSpec
 	Ports     []domain.PortMapping
+	Volumes   []domain.VolumeMount
+	Security  *domain.SecuritySpec
 	PidsMax   int64
 	WorkDir   string
 }
@@ -99,6 +113,16 @@ type ExecOptions struct {
 // 未实现该接口的真实驱动（Proc/Linux）由 Agent 直接执行 HTTP/TCP/Exec 探测。
 type ProbeExecutor interface {
 	ExecuteProbe(ctx context.Context, containerID, kind string, spec domain.ProbeSpec) (handled bool, err error)
+}
+
+// ImageDriver 是可选的镜像预拉取接口。
+// 实现该接口的驱动允许 Agent 在释放 reconcileMu 与 a.mu 锁后异步拉取镜像，
+// 防止慢速 Registry 下载阻塞心跳续租、围栏清理或其他容器调度。
+type ImageDriver interface {
+	// IsImageReady 快速判断指定镜像是否已在本地就绪且无需发起网络拉取。
+	IsImageReady(image string) bool
+	// EnsureImage 阻塞拉取并校验指定镜像直至本地可用或 ctx 取消。
+	EnsureImage(ctx context.Context, image string) error
 }
 
 // RuntimeDriver 是 Phase 1（Sim/Proc）与 Phase 2（Linux 原生隔离）的唯一解耦边界。

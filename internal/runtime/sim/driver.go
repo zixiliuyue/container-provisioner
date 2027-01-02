@@ -101,6 +101,14 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	if spec.ID == "" {
 		return runtime.RuntimeStatus{}, fmt.Errorf("container id must not be empty")
 	}
+	// SimDriver 仅在内存中模拟生命周期，无法落实卷挂载或 seccomp/降权约束；
+	// 必须在占位与分配端口前 fail-closed 返回永久错误，杜绝静默忽略安全配置或泄漏资源。
+	if len(spec.Volumes) > 0 || spec.Security != nil {
+		return runtime.RuntimeStatus{}, domain.MarkPermanent(
+			fmt.Errorf("sim driver does not support volumes or security specs (volumes=%d, security=%t)",
+				len(spec.Volumes), spec.Security != nil),
+		)
+	}
 	if err := ctx.Err(); err != nil {
 		return runtime.RuntimeStatus{}, err
 	}
