@@ -12,6 +12,7 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 - **Phase 2 — Native Linux Runtime (`LinuxDriver`)**: Pure-Go OS-primitives runtime (`//go:build linux`) behind the exact same `RuntimeDriver` contract — `/proc/self/exe` 3-pipe namespace bootstrap (`PID/UTS/IPC/Mount/Net`), `pivot_root` rootfs isolation, adaptive cgroup v1/v2 limits, and `vishvananda/netlink` bridge/IPAM/`veth` + user-space TCP port proxy.
 - **Phase 3 — Observability, Health Probes, Stats & Interactive Exec**: `http`/`tcp`/`exec` `LivenessProbe` and `ReadinessProbe`, bounded cluster `EventRecord` ledger (`ListEvents` / `StreamEvents`), live CPU/Memory/PID `Stats` across `Sim`/`Proc`/`Linux` drivers (`GetContainerStats` + heartbeat telemetry cache), bidirectional streaming `Exec` (PTY + CGO `nsexec` / `!cgo` `nsenter`), opt-in embedded Web dashboard & Prometheus `/metrics` (`-http-listen`), and `railctl` `events` / `exec` / `top` / `-output table` extensions.
 - **Phase 4 — Multi-Master Raft HA & Full-Link mTLS**: Pure-Go Raft consensus (`PreVote`, `CheckQuorum`, `ReadIndex`, CRC32 WAL, chunked snapshots) via `store.RaftStore`, leader lease grace window, `GetClusterStatus` + `x-rail-leader-addr` failover hints, `api/v1.LeaderPool`, end-to-end mTLS with role/NodeID binding (`internal/tlsx`), Follower HTTP `409 Conflict` log guarding & HTTPS/mTLS Web UI (`-http-tls-*`), `railctl cluster` / auto-UUID `create` / reconnecting `events -follow` / non-replaying `exec` disconnect, and 3-node mTLS failover + `PreVote` chaos tests.
+- **Phase 5 — Pure-Go OCI Pull, OverlayFS, Volumes & Seccomp-BPF Isolation**: Pure-Go OCI Distribution v2 client (`internal/oci`) with TLS/CA/`auth.json`/Bearer challenge, local CAS cache (`images/blobs`, `layers/<hex>.meta.json` whiteouts, `refs`), single-flight pull & `ImageConfig` inheritance; Agent `ImageDriver` async pull outside `reconcileMu` with `domain.ErrPermanent` fast-fail; OverlayFS (`-storage-driver=auto|overlay|vfs`) without silent VFS fallback, allowlisted bind mounts (`-volume-allowed-prefixes`) & persistent named volumes (`PinnedNodeID` scheduling affinity), `ReadOnlyRootfs`; and pure-Go cBPF Seccomp-BPF (`amd64`/`arm64`), curated capability drop/ambient chain & `SimDriver`/`ProcDriver` fail-closed guards.
 
 ---
 
@@ -55,7 +56,8 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 | `cmd/rail-agent` | Node Agent entrypoint (`-driver=sim\|proc\|linux`, init/exec sentinels) |
 | `cmd/railctl` | CLI for containers, probes, logs, events, interactive exec, top, nodes, drain, uncordon & `cluster` |
 | `cmd/testworkload` | Zero-CGO static test workload (`info`, `serve`, `exit`, `alloc`, `echo`) |
-| `internal/domain` | Core types (`ProbeSpec`, `EventRecord`, `ContainerStats`), dual state machine & rules |
+| `internal/domain` | Core types (`ProbeSpec`, `EventRecord`, `ContainerStats`, `VolumeMount`, `SecuritySpec`, `ErrPermanent`), dual state machine & rules |
+| `internal/oci` | Pure-Go OCI Distribution v2 client, reference parser, local CAS cache, single-flight pull, `.wh.*` whiteout & `ImageConfig` resolution |
 | `internal/raft` | Pure-Go Raft engine (`PreVote`, `CheckQuorum`, `ReadIndex`, CRC32 WAL, chunked snapshots) |
 | `internal/tlsx` | Zero-dependency TLS 1.2+ / mTLS builders, role/NodeID gRPC interceptors & `GenerateTestPKI` |
 | `internal/store` | `StateEngine`, `Backend` interface, standalone WAL store, `RaftStore` & bounded event ledger |
@@ -63,10 +65,10 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 | `internal/controlplane` | gRPC API handlers, reconciler, event stream, stats cache, bidi `Exec` proxy |
 | `internal/agent` | Heartbeat/reconcile loops, probe runner, stats sampler, event buffer, `Exec` server |
 | `internal/webui` | Embedded zero-build HTML/CSS/JS dashboard, JSON/SSE APIs & Prometheus `/metrics` |
-| `internal/runtime/...` | `RuntimeDriver` (`Stats`/`Exec`), `PortAllocator`, `pty_linux`, `sim`, `proc`, `linux` |
+| `internal/runtime/...` | `RuntimeDriver` (`Stats`/`Exec`/`ImageDriver`), `PortAllocator`, `pty_linux`, `sim`, `proc`, `linux` (OverlayFS, Volumes, Seccomp-BPF) |
 | `test/chaos` | Oversubscription, partition fencing, WAL recovery, CLI smoke, Phase 3 & Phase 4 Raft HA/mTLS failover chaos tests |
 | `test/linux_e2e` | Full-stack `LinuxDriver` E2E test suite incl. `Exec` & cgroup stats (auto-skips unprivileged) |
-| `docs/architecture.md` | Full architecture, WAL format, probes/events/exec/webui design & rationale |
+| `docs/architecture.md` | Full architecture, WAL format, probes/events/exec/webui, Raft HA & Phase 5 OCI/OverlayFS/Seccomp-BPF design |
 
 For deep dives on dual-state separation, WAL frame layout, and `PlacementEpoch` fencing semantics, see [`docs/architecture.md`](docs/architecture.md).
 
@@ -156,6 +158,10 @@ make demo-cluster-ha
 
 `railctl create` also accepts optional health probe flags: `-liveness-http`, `-liveness-tcp`, `-liveness-cmd`, `-readiness-http`, `-readiness-tcp`, `-readiness-cmd` (supporting `:8080/healthz`, `8080/healthz`, `:8080`, `8080`, or quoted shell commands), plus `-probe-initial-delay`, `-probe-period`, `-probe-timeout`, `-probe-failure-threshold`, and `-probe-success-threshold`.
 
+For `LinuxDriver` Phase 5 workloads (`Spec.Security` stays `nil` unless any security flag is explicitly provided, keeping `sim`/`proc` backward compatible):
+- **Storage & Volumes (`rail-agent`)**: `-storage-driver` (`auto|overlay|vfs`, `auto` resolves to `overlay` fail-closed), `-volume-allowed-prefixes` (comma-separated host bind allowlist; empty disables binds fail-closed), `-oci-insecure-registries`, `-oci-tls-ca`, `-oci-auth-file`.
+- **Volumes & Security (`railctl create`)**: `-cmd` is optional for OCI images (inherits `Entrypoint`/`Cmd`, `Env`, `WorkingDir`, numeric `User`); `-volume` (`vol-name:/path[:ro|rw]` or `/host/path:/path:bind[:ro|rw]`), `-seccomp` (`default|unconfined`), `-read-only-rootfs`, `-user` (`uid` or `uid:gid`), `-cap-drop`, `-cap-add`, `-no-new-privs` (`true` required by `default` seccomp).
+
 ### Embedded Web Dashboard & Prometheus `/metrics`
 
 When `rail-master` is started with `-http-listen 127.0.0.1:8080` (disabled by default when empty):
@@ -220,7 +226,7 @@ printf 'container\n' > /tmp/rail-rootfs/etc/hostname
 
 ### 2. Verify Privileges & Launch Agent with `-driver=linux`
 
-Requires effective `CAP_NET_ADMIN` (bit 12) and `CAP_SYS_ADMIN` (bit 21):
+Requires effective `CAP_NET_ADMIN` (bit 12) and `CAP_SYS_ADMIN` (bit 21); partial-capability hosts running OCI `.wh.*` whiteout materialization and UID/capability drop also require `CAP_MKNOD`, `CAP_SETPCAP`, `CAP_SETUID`, and `CAP_SETGID`. Keep default CGO enabled on production `rail-agent` builds so `Exec` inherits full Seccomp + Capabilities + UID/GID isolation identically to PID 1 (`CGO_ENABLED=0` static builds fall back to `nsenter` without Go-side Seccomp/Capability injection on `Exec`, while PID 1 still enforces full isolation). Note that `SYS_CHROOT` is in the curated safe capability dictionary while the `chroot` syscall remains blocked by default Seccomp unless `-seccomp=unconfined`.
 
 ```bash
 grep '^CapEff:' /proc/self/status

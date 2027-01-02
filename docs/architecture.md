@@ -217,3 +217,53 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
   - `/provisioner.v1.ControlPlaneService/` -> `OU=cli` or `OU=master`.
 - Agent `NodeAgentService` mTLS restricts callers to `OU=master`.
 - Web UI optional HTTPS/mTLS (`-http-tls-cert`, `-http-tls-key`, `-http-tls-client-ca`) serves `409 Conflict` JSON with `leader_id`/`leader_addr` on Follower log requests, exposes Raft state in `/api/v1/overview` and `/metrics`, and restricts client certificates to `cli`/`master` OUs via `RequireClientCertOU` (valid CA `agent` certs receive HTTP `403 Forbidden`).
+
+---
+
+## 10. Phase 5：纯 Go OCI 拉取、OverlayFS、持久化卷与 Seccomp-BPF 安全隔离
+
+### 10.1 纯 Go OCI Distribution v2 客户端与本地 CAS 缓存 (`internal/oci`)
+- **OCI v2 拉取客户端 (`oci.Client`)**：基于 Go 标准库实现只读 OCI v1 / Docker v2 Schema 2 清单与多架构 Index（自动选择 `linux/<GOARCH>`，拒绝嵌套 Index）及 Blob 流式拉取（默认 `DisableCompression=true` 确保字节流与 `sha256`/`sha512` 内容摘要一致，单 Manifest/Config 上限 4 MiB、单 Blob 上限 512 MiB）。
+- **TLS、鉴权与重定向策略**：
+  - 支持自定义 PEM CA（`-oci-tls-ca` / `ClientConfig.TLSCAFile`，TLS 1.2+）、Docker/OCI `auth.json`（`-oci-auth-file` / `ClientConfig.AuthFile`，错误消息严格脱敏绝不输出凭据原文）与 RFC 6750 `WWW-Authenticate: Bearer` 引号参数解析及 Token 缓存（未配置 Bearer 时回退 Basic）。
+  - 仅在目标属于回环地址且对端返回明文 HTTP 响应时回退 HTTP（TLS 证书校验失败绝不降级），以及显式匹配 `-oci-insecure-registries`（支持 `host` 或精确 `host:port`）时允许 HTTP；每次 HTTP 重定向（上限 10 跳）均重新校验策略，跨主机跳转或 `https -> http` 降级时强制剥离 `Authorization` 头。
+- **内容寻址缓存 (`oci.Store`) 与 Single-Flight**：
+  - 落盘布局位于 `<StateDir>/images/{blobs/<algo>/<hex>, layers/<hex>/, refs/<sha256(ref)>.json}`，并支持 `oci:///...` 与本地目录/tar 区分（`oci.IsLocalRootfs`）。
+  - 并发拉取同一规整化 `Reference.String()` 时通过 `flights` 执行 Single-Flight 去重：共享拉取绑定独立 `context.Background()`，仅当所有等待方均取消时才中止上游下载；不同镜像共享同一 layer digest 时通过 `acquireLayerLock` 串行解包。
+- **Whiteout 提取与 `ImageConfig` 继承**：
+  - `ExtractTarSafe`（`HandleWhiteouts: true`）防御 tar-slip、多级符号链接逃逸、硬链接越界、setuid/setgid 残留与解压炸弹，并将 `.wh.<name>` / `.wh..wh..opq` 写入兄弟侧车文件 `layers/<hex>.meta.json`（`LayerWhiteouts{Deleted, OpaqueDirs}`），确保 `layers/<hex>/` 保持纯净以供 OverlayFS 只读 `lowerdir` 复用。
+  - `ResolveLaunchSpec` 按 OCI/K8s 惯例合并 `Entrypoint`/`Cmd`、`Env`、`WorkingDir` 与 `User`；若合并后缺少可执行命令，或 `User` 非纯数值 `uid` / `uid:gid`（范围 `[0, 65534]`），直接以 `domain.ErrPermanent`（`MarkPermanent`）Fail-Closed 拒绝。
+
+### 10.2 Agent `ImageDriver` 异步拉取与永久错误快速失败 (`internal/agent`, `internal/runtime`)
+- **锁外异步拉取**：`runtime.ImageDriver`（`IsImageReady`、`EnsureImage`）由 `linux.Driver` 实现。Agent `dispatchOrPullLocked` 检查本地镜像未就绪时，仅在锁内登记 `entry.pulling = true` 与 `pullCancel`（派生自 `a.lifeCtx`），随后立即释放 `reconcileMu` 与 `a.mu` 并启动 `runAsyncPull`，避免慢速镜像下载阻塞心跳续租、其他容器调度或 `FenceStops` 清理。
+- **竞态取消与止重拉保护**：`Stop`、`Fence`、新 `Epoch` 替换或 Agent 优雅停机通过 `cancelPullLocked` 非阻塞取消在途拉取；若取消后底层 `Stop` 临时失败，`deferRestartAfterStopFailure` 将重试推迟至 `defaultRetryInterval`，防止下一拍心跳误触发立即重拉。
+- **永久失败短路 vs. 可重试退避**：`runAsyncPull` 与 `CreateAndStart` 失败统一进入 `handleStartErrorUnderLock`：
+  - 命中 `domain.IsPermanent`（如 `4xx` 除 `408`/`429` 外的 HTTP 错误、校验和/大小不匹配、非法用户、空命令、驱动不支持卷/安全配置）时，绕过 `ShouldRestart`（包括 `RestartAlways`）直接收敛至 `ActualFailed`（`PermanentFail = true`）。
+  - 网络超时、`408`、`429` 与 `5xx` 保留普通错误语义，继续沿指数退避重试链路恢复。
+
+### 10.3 OverlayFS、持久化卷与 `PinnedNodeID` 调度亲和 (`internal/runtime/linux`, `internal/scheduler`, `internal/store`, `internal/controlplane`)
+- **存储驱动策略**：`-storage-driver` 支持 `auto`（默认解析为 `overlay`）、`overlay` 与 `vfs`。`auto`/`overlay` 下挂载 `overlay` 失败时直接报错 Fail-Closed，绝不静默降级至 `vfs`；含 whiteout 的层经 `materializeOverlayLayer` 在 `<StateDir>/overlay-layers/<key>`（配对 `.ready` 兄弟标记文件）生成含 `0/0` 字符设备节点与 `trusted.overlay.opaque` xattr 的兼容层，无 whiteout 层零拷贝复用 `layers/<hex>/`；`BuildOverlayMountData` 将 bottom-up 层序反转为内核要求的 `lowerdir=top:...:base`。显式指定 `-storage-driver=vfs` 时通过 `oci.MergeVFSLayers` 按 `os.Lstat` 无符号链接检查合并至 `<containerDir>/rootfs`。
+- **受控 Bind 挂载与持久化命名卷**：
+  - **Bind 白名单**：`-volume-allowed-prefixes` 默认为空（Fail-Closed 禁用全部 bind）。配置后 `ValidateBindSource` 对源路径与各前缀均执行 `filepath.EvalSymlinks` 并通过 `filepath.Rel` 校验目录包含关系，拦截 `".."`、`/`、符号链接逃逸及兄弟前缀绕过。
+  - **Named Volume 持久化**：`EnsureNamedVolume` 在 `<StateDir>/volumes/<name>` 下托管命名卷；容器 `Stop`/`Remove`/`Delete` 调用 `CleanupRootfs` 仅清理 `<containerDir>/{rootfs,overlay}`，保留命名卷与共享镜像层；仅在首次全新创建目录且 `uid > 0 && writable` 时执行 `Chown`（`Chown` 失败回滚删除空目录），绝不篡改既有卷或只读卷属主。
+- **挂载与 `ReadOnlyRootfs` 顺序**：`PivotRootAndMount` 在私有挂载命名空间内严格按序执行：`/` 递归 `MS_PRIVATE` -> 可选 `overlay` 挂载至 `MergedDir` -> `MS_BIND|MS_REC` 自绑定 -> `/proc`、只读 `/sys`、受限 `tmpfs /dev`（含 `null`/`zero`/`random`/`urandom`） -> `/tmp` `tmpfs`（按 `DiskMB` 限容） -> 逐条卷挂载（`ResolveContainerMountTarget` 逐段 `os.Lstat` 禁符号链接并拒绝 `/`、`/tmp`、`/proc*`、`/sys*`、`/dev*`，只读卷追加 `MS_REMOUNT|MS_RDONLY`） -> `PivotRoot` + `Chdir("/")` + `Unmount("/.pivot_old", MNT_DETACH)` -> 若 `ReadOnlyRootfs` 为 true，对 `/` 执行非递归 `MS_BIND|MS_REMOUNT|MS_RDONLY`（保持 `/tmp` `tmpfs` 与可写卷可写）。
+- **控制面 `PinnedNodeID` 调度亲和**：含卷容器在首次 `Store.AssignContainer` 时自动记录 `PinnedNodeID`（`reconciler.go` 与 `server.go` 对历史记录亦做防御性补全）。当节点进入 `Unreachable`/`Offline`、`DrainNode` 排空或 `StartContainer` 容量不足停泊回 `ActualPending` 清空 `NodeID` 时，均保留 `PinnedNodeID`；`Scheduler.FilterNodes` 严格禁止跨节点漂移，原节点不可用时 `markInsufficientCapacity` 明确上报 `pinned node <id> unavailable`。
+
+### 10.4 纯 Go cBPF Seccomp-BPF、最小权限降权与边界约束 (`internal/runtime/linux`, `internal/domain`)
+- **纯 Go cBPF Seccomp 白名单 (`seccomp_linux.go`, `seccomp_amd64_linux.go`, `seccomp_arm64_linux.go`)**：零 CGO / 零 `libseccomp` 依赖，在 `amd64`（`AUDIT_ARCH_X86_64`）与 `arm64`（`AUDIT_ARCH_AARCH64`）上校验 `seccomp_data.arch`（不匹配触发 `SECCOMP_RET_KILL_PROCESS`）、阻断 `>= 0x40000000` 的 x32 ABI / 高位绕过（返回 `EPERM`），并以分块 `JEQ`（块大小 255 规避 cBPF `uint8` 跳转偏移溢出）放行精选 Go runtime/glibc/BusyBox 系统调用，其余默认返回 `SECCOMP_RET_ERRNO | EPERM`。
+- **不可逆降权顺序 (`ApplyProcessSecurity`)**：在 `runtime.LockOSThread()` 锁定线程且完成 `PivotRootAndMount` 与可执行文件解析之后、紧贴 `syscall.Exec` 之前依次执行：
+  1. `capget` 预检必需特权（`CAP_SETPCAP`、`CAP_SETUID`/`CAP_SETGID`）；
+  2. `PR_CAPBSET_DROP` 裁剪 bounding set；
+  3. 切向非 root 且需要保留 `AmbientCapsMask` 时，先设置 `PR_SET_KEEPCAPS=1` 并执行预备 `capset`（暂留 `CAP_SETUID`/`CAP_SETGID`）；
+  4. 严格按 `Setgroups(nil)` -> `Setgid` -> `Setuid` 切换身份；
+  5. 执行最终 `capset`（root 清空 Inheritable；non-root 仅保留 `AmbientCapsMask`、关闭 `PR_SET_KEEPCAPS=0` 并逐位 `PR_CAP_AMBIENT_RAISE`）；
+  6. 设置 `PR_SET_NO_NEW_PRIVS=1`（`seccomp=default` 强制要求为 `true`）；
+  7. 安装 `PR_SET_SECCOMP`（`SECCOMP_MODE_FILTER`）。
+- **向后兼容与多驱动 Fail-Closed**：`railctl create` 通过 `fs.Visit` 仅在显式传入安全标志时填充 `Spec.Security`，未传时保持 `nil` 以兼容 Phase 1–4 `SpecHash` 与 `-driver=sim`/`proc`；`SimDriver` 与 `ProcDriver` 在收到 `len(spec.Volumes) > 0 || spec.Security != nil` 时一律以 `domain.ErrPermanent` Fail-Closed 拒绝。
+- **运维与权限边界说明**：
+  - **CGO 与 `!cgo` `Exec` 差异**：生产环境 `rail-agent` 应保持默认开启 CGO 构建，使 `Exec`（`exec_cgo_linux.go`）在 `setns` + `fork` 后通过 `RunContainerExec` 执行与 PID 1 完全一致的 `ApplyProcessSecurity`（Seccomp + Capabilities + UID/GID）；`CGO_ENABLED=0` 静态测试构建会退化为 `exec_nocgo_linux.go` 调用宿主机 `nsenter`（会过滤 `LD_*` 环境变量且无法在 Go 侧对 `Exec` 注入 Seccomp/Capability/UID 降权，但 PID 1 自身在两种构建下均强制实施完整隔离）。
+  - **`SYS_CHROOT` 双重护栏**：`SYS_CHROOT` 保留在 `domain.safeCapabilities` 10 项安全能力字典中，但默认 Seccomp 白名单（`defaultSeccompSyscalls`）刻意未放行 `chroot` 系统调用；仅当显式配置 `-seccomp=unconfined` 时才允许执行 `chroot`。
+  - **宿主机能力要求**：在部分能力受限宿主机上，若需执行 whiteout `.wh.*` 物化（字符设备 `0/0` / `/dev` 回退）及容器 UID/Capability 降权，除 `CAP_NET_ADMIN` 与 `CAP_SYS_ADMIN` 外，还必须具备 `CAP_MKNOD`、`CAP_SETPCAP`、`CAP_SETUID` 与 `CAP_SETGID`。
+  - **Phase 5 CLI 参数汇总**：
+    - `rail-agent`：`-storage-driver`（`auto|overlay|vfs`）、`-volume-allowed-prefixes`、`-oci-insecure-registries`、`-oci-tls-ca`、`-oci-auth-file`。
+    - `railctl create`：`-volume`、`-seccomp`（`default|unconfined`）、`-read-only-rootfs`、`-user`（`uid` 或 `uid:gid`）、`-cap-drop`、`-cap-add`、`-no-new-privs`。
