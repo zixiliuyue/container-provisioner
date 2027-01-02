@@ -25,6 +25,13 @@ type nocgoExecConfig struct {
 	Env         map[string]string `json:"env"`
 }
 
+// buildExecPlanWithSecurity 在 !cgo 构建路径下保持与 CGO 路径统一的调用签名。
+// nsenter 路径无法在 setns 后、目标命令 exec 前运行 Go ApplyProcessSecurity，
+// 因此容器 Exec 的 UID/Capabilities/seccomp 降权约束必须依赖默认 CGO nsexec 构建路径。
+func buildExecPlanWithSecurity(initExe string, pid int, workDir string, command []string, env map[string]string, _ *ProcessSecurityConfig) (*execPlan, error) {
+	return buildExecPlan(initExe, pid, workDir, command, env)
+}
+
 // buildExecPlan 在 CGO_ENABLED=0 构建路径下经 initExe + ExecSentinel 包装器启动 nsenter：
 // 包装进程先阻塞等待 syncPipe（fd 3）放行，使父进程能在 nsenter 执行与 fork 之前完成 cgroup.AttachPID，
 // 从根源消除 !cgo 路径下 nsenter 提前 fork 导致的永久 cgroup 逃逸问题。

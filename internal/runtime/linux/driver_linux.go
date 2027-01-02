@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/oci"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 )
 
@@ -33,27 +34,36 @@ const (
 	ioDrainTimeout     = 300 * time.Millisecond
 )
 
-// 编译期断言确保 LinuxDriver 严格满足 RuntimeDriver 契约。
-var _ runtime.RuntimeDriver = (*Driver)(nil)
+// 编译期断言确保 LinuxDriver 严格满足 RuntimeDriver 与 ImageDriver 契约。
+var (
+	_ runtime.RuntimeDriver = (*Driver)(nil)
+	_ runtime.ImageDriver   = (*Driver)(nil)
+)
 
 // Config 描述 LinuxDriver 的初始化参数；未指定的可选字段均回退到安全默认值。
 type Config struct {
-	StateDir      string
-	BridgeName    string
-	BridgeCIDR    string
-	CgroupRoot    string
-	CgroupPrefix  string
-	PortAllocator *runtime.PortAllocator
-	PidsMax       int64
-	InitExe       string
-	LogCapacity   int
+	StateDir              string
+	BridgeName            string
+	BridgeCIDR            string
+	CgroupRoot            string
+	CgroupPrefix          string
+	PortAllocator         *runtime.PortAllocator
+	PidsMax               int64
+	InitExe               string
+	LogCapacity           int
+	StorageDriver         string
+	VolumeAllowedPrefixes []string
+	OCIInsecureRegistries []string
+	OCITLSCAFile          string
+	OCIAuthFile           string
 }
 
 type linuxContainer struct {
 	status       runtime.RuntimeStatus
 	containerDir string
-	workDir      string            // 容器配置的默认工作目录（为空时 Exec 切换至 "/"）
-	env          map[string]string // 容器显式声明的环境变量副本，供 Exec 复用且不泄漏宿主机环境
+	workDir      string                 // 容器配置的默认工作目录（为空时 Exec 切换至 "/"）
+	env          map[string]string      // 容器显式声明的环境变量副本，供 Exec 复用且不泄漏宿主机环境
+	security     *ProcessSecurityConfig // 创建时解析完成的安全配置快照，供 CGO Exec 沿用一致的 UID/Caps/seccomp
 	pgid         int
 	sigMu        sync.Mutex // 串行化 cmd.Wait() 回收与向 -pgid 发信号，防止回收后向内核复用的 PGID 误发信号
 	reaped       bool       // 主进程已完成 cmd.Wait() 回收后置为 true（早于耗时的网络/cgroup/IO 清理）
@@ -67,17 +77,24 @@ type linuxContainer struct {
 	hasCPUSample bool
 }
 
-// Driver 基于 Linux Namespace（UTS/PID/Mount/IPC/Net）、pivot_root、Cgroup v1/v2 与 Netlink/TCP 代理
+// Driver 基于 Linux Namespace（UTS/PID/Mount/IPC/Net）、pivot_root、OverlayFS、Cgroup v1/v2 与 Netlink/TCP 代理
 // 实现原生容器隔离运行时。
 type Driver struct {
-	mu         sync.Mutex
-	stateDir   string
-	cgroup     CgroupManager
-	network    *NetworkManager
-	pidsMax    int64
-	initExe    string
-	logCap     int
-	containers map[string]*linuxContainer
+	mu                    sync.Mutex
+	volMu                 sync.Mutex // 串行化命名卷首次创建与新建属主 Chown，避免并发竞态
+	overlayMu             sync.Mutex // 串行化含 whiteout 的 OCI 只读层物化与 .ready 提交
+	stateDir              string
+	volumesDir            string
+	overlayLayersDir      string
+	storageDriver         string
+	volumeAllowedPrefixes []string
+	ociStore              *oci.Store
+	cgroup                CgroupManager
+	network               *NetworkManager
+	pidsMax               int64
+	initExe               string
+	logCap                int
+	containers            map[string]*linuxContainer
 
 	// 以下可选钩子仅用于无特权单测注入权限判断、进程属性、网络清理、信号发送、waitid 与 exec 计划，生产路径均为 nil。
 	hasPrivilegesFn    func() bool
@@ -88,14 +105,22 @@ type Driver struct {
 	execCmdFn          func(pid int, workDir string, command []string, env map[string]string) (*execPlan, error)
 }
 
-// NewDriver 初始化 LinuxDriver 及其 Cgroup/Network 管理器，并确保 StateDir 存在。
-// 构造阶段不主动触发内核特权操作，使无特权环境也可完成校验与单测。
+// NewDriver 初始化 LinuxDriver 及其 Cgroup/Network/OCI 存储管理器，并确保 StateDir 存在。
+// 构造阶段提前校验存储驱动、OCI TLS CA 与 Auth 配置（Fail-Closed），但不触发内核特权操作。
 func NewDriver(cfg Config) (*Driver, error) {
 	if strings.TrimSpace(cfg.StateDir) == "" {
 		return nil, fmt.Errorf("StateDir must not be empty")
 	}
 	if cfg.PidsMax < 0 {
 		return nil, fmt.Errorf("PidsMax must be non-negative, got %d", cfg.PidsMax)
+	}
+	storageDriver, err := ValidateStorageDriver(cfg.StorageDriver)
+	if err != nil {
+		return nil, err
+	}
+	// Linux 下 auto 固定解析为 overlay；若运行期内核不支持 OverlayFS 则 Fail-Closed 报错，绝不静默降级至 vfs。
+	if storageDriver == StorageDriverAuto {
+		storageDriver = StorageDriverOverlay
 	}
 
 	absStateDir, err := filepath.Abs(cfg.StateDir)
@@ -104,6 +129,22 @@ func NewDriver(cfg Config) (*Driver, error) {
 	}
 	if err := os.MkdirAll(absStateDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create StateDir %s: %w", absStateDir, err)
+	}
+
+	ociClient, err := oci.NewClient(oci.ClientConfig{
+		InsecureRegistries: cfg.OCIInsecureRegistries,
+		TLSCAFile:          cfg.OCITLSCAFile,
+		AuthFile:           cfg.OCIAuthFile,
+	})
+	if err != nil {
+		return nil, domain.MarkPermanent(fmt.Errorf("init oci client: %w", err))
+	}
+	ociStore, err := oci.NewStore(oci.StoreConfig{
+		RootDir: absStateDir,
+		Client:  ociClient,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init oci store: %w", err)
 	}
 
 	pidsMax := cfg.PidsMax
@@ -128,20 +169,54 @@ func NewDriver(cfg Config) (*Driver, error) {
 		return nil, fmt.Errorf("init network manager: %w", err)
 	}
 
+	var allowedPrefixes []string
+	if len(cfg.VolumeAllowedPrefixes) > 0 {
+		allowedPrefixes = make([]string, len(cfg.VolumeAllowedPrefixes))
+		copy(allowedPrefixes, cfg.VolumeAllowedPrefixes)
+	}
+
 	return &Driver{
-		stateDir:   absStateDir,
-		cgroup:     cgMgr,
-		network:    netMgr,
-		pidsMax:    pidsMax,
-		initExe:    initExe,
-		logCap:     logCap,
-		containers: make(map[string]*linuxContainer),
+		stateDir:              absStateDir,
+		volumesDir:            filepath.Join(absStateDir, volumesDirName),
+		overlayLayersDir:      filepath.Join(absStateDir, overlayLayersDirName),
+		storageDriver:         storageDriver,
+		volumeAllowedPrefixes: allowedPrefixes,
+		ociStore:              ociStore,
+		cgroup:                cgMgr,
+		network:               netMgr,
+		pidsMax:               pidsMax,
+		initExe:               initExe,
+		logCap:                logCap,
+		containers:            make(map[string]*linuxContainer),
 	}, nil
 }
 
 // Name 返回驱动标识 "linux"。
 func (d *Driver) Name() string {
 	return "linux"
+}
+
+// IsImageReady 快速判断指定镜像是否已在本地就绪；本地目录/归档源始终视为就绪，无需网络拉取。
+func (d *Driver) IsImageReady(image string) bool {
+	if oci.IsLocalRootfs(image) {
+		return true
+	}
+	if d.ociStore == nil {
+		return false
+	}
+	return d.ociStore.IsCached(image)
+}
+
+// EnsureImage 拉取并校验指定 OCI 镜像至本地内容寻址缓存；本地目录/归档源直接跳过。
+func (d *Driver) EnsureImage(ctx context.Context, image string) error {
+	if oci.IsLocalRootfs(image) {
+		return nil
+	}
+	if d.ociStore == nil {
+		return domain.MarkPermanent(errors.New("oci image store is not initialized"))
+	}
+	_, err := d.ociStore.EnsureImage(ctx, image)
+	return err
 }
 
 // CreateAndStart 完成 rootfs 准备、命名空间子进程派生、Cgroup/Network 配置与双管道握手：
@@ -153,11 +228,15 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	if err := validateContainerID(spec.ID); err != nil {
 		return runtime.RuntimeStatus{}, err
 	}
+	if isReservedStateDirName(spec.ID) {
+		return runtime.RuntimeStatus{}, domain.MarkPermanent(fmt.Errorf("container ID %q collides with reserved state directory", spec.ID))
+	}
 	if strings.TrimSpace(spec.Image) == "" {
 		return runtime.RuntimeStatus{}, fmt.Errorf("container %s requires Image (rootfs dir or tar archive)", spec.ID)
 	}
-	if len(spec.Command) == 0 || strings.TrimSpace(spec.Command[0]) == "" {
-		return runtime.RuntimeStatus{}, fmt.Errorf("container %s requires Command", spec.ID)
+	isLocal := oci.IsLocalRootfs(spec.Image)
+	if isLocal && (len(spec.Command) == 0 || strings.TrimSpace(spec.Command[0]) == "") {
+		return runtime.RuntimeStatus{}, domain.MarkPermanent(fmt.Errorf("container %s requires Command", spec.ID))
 	}
 	if spec.PidsMax < 0 {
 		return runtime.RuntimeStatus{}, fmt.Errorf("container %s PidsMax must be non-negative, got %d", spec.ID, spec.PidsMax)
@@ -166,16 +245,51 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	if pidsMax == 0 {
 		pidsMax = d.pidsMax
 	}
-	// 在检查权限、复制 rootfs 与 fork 子进程之前前置校验资源负数及配额/字节溢出，
-	// 避免无效规格产生无谓的磁盘拷贝或子进程派生。
+	// 在检查权限、拉取镜像、复制 rootfs 与 fork 子进程之前前置校验资源与显式安全规格，
+	// 使非法用户/能力/配额立即以确定性错误收敛，避免无谓的磁盘/网络开销。
 	if _, _, err := validateApplyArgs(0, spec.Resources, pidsMax); err != nil {
 		return runtime.RuntimeStatus{}, fmt.Errorf("container %s has invalid resources: %w", spec.ID, err)
+	}
+	secCfg, err := ResolveProcessSecurity(spec.Security, "")
+	if err != nil {
+		return runtime.RuntimeStatus{}, fmt.Errorf("container %s invalid security spec: %w", spec.ID, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return runtime.RuntimeStatus{}, err
 	}
 	if !d.hasContainerPrivileges() {
 		return runtime.RuntimeStatus{}, fmt.Errorf("linux driver requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
+	}
+
+	// OCI 镜像允许直接绕过 Agent 调用 CreateAndStart：先在占位锁外完成拉取与启动参数/安全上下文解析。
+	launch := oci.LaunchSpec{
+		Command: spec.Command,
+		Args:    spec.Args,
+		Env:     spec.Env,
+		WorkDir: spec.WorkDir,
+	}
+	if spec.Security != nil {
+		launch.User = spec.Security.User
+	}
+	var cachedImg *oci.CachedImage
+	if !isLocal {
+		if d.ociStore == nil {
+			return runtime.RuntimeStatus{}, domain.MarkPermanent(errors.New("oci image store is not initialized"))
+		}
+		img, err := d.ociStore.EnsureImage(ctx, spec.Image)
+		if err != nil {
+			return runtime.RuntimeStatus{}, fmt.Errorf("ensure oci image %s for %s: %w", spec.Image, spec.ID, err)
+		}
+		launch, err = oci.ResolveLaunchSpec(launch, img.Config)
+		if err != nil {
+			return runtime.RuntimeStatus{}, fmt.Errorf("resolve oci launch spec for %s: %w", spec.ID, err)
+		}
+		// 合并镜像 Config.User 后重新解析进程安全上下文，确保镜像自带的非数值用户或非 root 能力规则生效。
+		secCfg, err = ResolveProcessSecurity(spec.Security, launch.User)
+		if err != nil {
+			return runtime.RuntimeStatus{}, fmt.Errorf("container %s invalid resolved security spec: %w", spec.ID, err)
+		}
+		cachedImg = &img
 	}
 
 	containerDir := filepath.Join(d.stateDir, spec.ID)
@@ -198,8 +312,9 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 			UpdatedAt: time.Now(),
 		},
 		containerDir: containerDir,
-		workDir:      spec.WorkDir,
-		env:          cloneEnvMap(spec.Env),
+		workDir:      launch.WorkDir,
+		env:          cloneEnvMap(launch.Env),
+		security:     cloneProcessSecurity(&secCfg),
 		done:         make(chan struct{}),
 		logs:         newLogBuffer(d.logCap),
 	}
@@ -218,21 +333,47 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 		entry.logs.Close()
 	}
 
-	rootfsDir, err := PrepareContainerRootfs(containerDir, spec.Image)
+	var (
+		rootfsDir   string
+		overlayOpts *OverlayMountConfig
+		mergedDir   string
+	)
+	if isLocal {
+		rootfsDir, err = PrepareContainerRootfs(containerDir, spec.Image)
+	} else {
+		rootfsDir, overlayOpts, err = d.prepareOCIStorage(containerDir, *cachedImg)
+		if overlayOpts != nil {
+			mergedDir = overlayOpts.MergedDir
+		}
+	}
 	if err != nil {
+		_ = CleanupRootfs(containerDir)
 		_ = os.RemoveAll(containerDir)
 		cleanupPlaceholder()
 		return runtime.RuntimeStatus{}, fmt.Errorf("prepare rootfs for %s: %w", spec.ID, err)
 	}
 
+	preparedMounts, err := d.prepareVolumes(spec.Volumes, secCfg)
+	if err != nil {
+		_ = CleanupRootfs(containerDir)
+		_ = os.RemoveAll(containerDir)
+		cleanupPlaceholder()
+		return runtime.RuntimeStatus{}, fmt.Errorf("prepare volumes for %s: %w", spec.ID, err)
+	}
+
 	cfgBytes, err := json.Marshal(initConfig{
-		Hostname:  spec.ID,
-		RootfsDir: rootfsDir,
-		DiskMB:    spec.Resources.DiskMB,
-		Command:   spec.Command,
-		Args:      spec.Args,
-		Env:       spec.Env,
-		WorkDir:   spec.WorkDir,
+		Hostname:       spec.ID,
+		RootfsDir:      rootfsDir,
+		DiskMB:         spec.Resources.DiskMB,
+		Command:        launch.Command,
+		Args:           launch.Args,
+		Env:            launch.Env,
+		WorkDir:        launch.WorkDir,
+		Mounts:         preparedMounts,
+		OverlayOpts:    overlayOpts,
+		MergedDir:      mergedDir,
+		ReadOnlyRootfs: secCfg.ReadOnlyRootfs,
+		Security:       cloneProcessSecurity(&secCfg),
 	})
 	if err != nil {
 		_ = CleanupRootfs(containerDir)
@@ -641,6 +782,115 @@ func (d *Driver) removeContainerResources(id string, entry *linuxContainer, cont
 	return errors.Join(errs...)
 }
 
+func (d *Driver) prepareOCIStorage(containerDir string, img oci.CachedImage) (string, *OverlayMountConfig, error) {
+	if len(img.LayerDirs) == 0 {
+		return "", nil, domain.MarkPermanent(fmt.Errorf("oci image %q contains no layers", img.Ref))
+	}
+	if d.storageDriver == StorageDriverVFS {
+		rootfsDir := filepath.Join(containerDir, "rootfs")
+		if err := oci.MergeVFSLayers(img.LayerDirs, img.LayerWhiteouts, rootfsDir); err != nil {
+			return "", nil, err
+		}
+		return rootfsDir, nil, nil
+	}
+
+	lowerDirs := make([]string, len(img.LayerDirs))
+	for i, layerDir := range img.LayerDirs {
+		var wo oci.LayerWhiteouts
+		if i < len(img.LayerWhiteouts) {
+			wo = img.LayerWhiteouts[i]
+		}
+		matDir, err := materializeOverlayLayer(d.overlayLayersDir, layerDir, wo, &d.overlayMu)
+		if err != nil {
+			return "", nil, err
+		}
+		lowerDirs[i] = matDir
+	}
+
+	overlayDir := filepath.Join(containerDir, "overlay")
+	upperDir := filepath.Join(overlayDir, "upper")
+	workDir := filepath.Join(overlayDir, "work")
+	mergedDir := filepath.Join(overlayDir, "merged")
+	for _, dir := range []string{upperDir, workDir, mergedDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", nil, fmt.Errorf("create overlay dir %s: %w", dir, err)
+		}
+	}
+	if _, err := BuildOverlayMountData(lowerDirs, upperDir, workDir); err != nil {
+		return "", nil, err
+	}
+	return mergedDir, &OverlayMountConfig{
+		LowerDirs: lowerDirs,
+		UpperDir:  upperDir,
+		WorkDir:   workDir,
+		MergedDir: mergedDir,
+	}, nil
+}
+
+func (d *Driver) prepareVolumes(volumes []domain.VolumeMount, secCfg ProcessSecurityConfig) ([]PreparedMount, error) {
+	if len(volumes) == 0 {
+		return nil, nil
+	}
+	mounts := make([]PreparedMount, 0, len(volumes))
+	seenTargets := make(map[string]struct{}, len(volumes))
+	for i, raw := range volumes {
+		if strings.ContainsRune(raw.Target, 0) || hasDotDotSegmentRaw(raw.Target) {
+			return nil, domain.MarkPermanent(fmt.Errorf("volumes[%d].target %q must not contain NUL or '..'", i, raw.Target))
+		}
+		nm := raw.Normalized()
+		if nm.Target == "" || !strings.HasPrefix(nm.Target, "/") || isForbiddenMountTargetPath(nm.Target) {
+			return nil, domain.MarkPermanent(fmt.Errorf("volumes[%d].target %q is invalid or forbidden", i, raw.Target))
+		}
+		if _, dup := seenTargets[nm.Target]; dup {
+			return nil, domain.MarkPermanent(fmt.Errorf("duplicate volume target %q", nm.Target))
+		}
+		seenTargets[nm.Target] = struct{}{}
+
+		switch nm.Type {
+		case domain.VolumeTypeBind:
+			if strings.TrimSpace(raw.Name) != "" {
+				return nil, domain.MarkPermanent(fmt.Errorf("volumes[%d].name must be empty for bind mount", i))
+			}
+			resolvedSrc, err := ValidateBindSource(raw.Source, d.volumeAllowedPrefixes)
+			if err != nil {
+				return nil, fmt.Errorf("volumes[%d] invalid bind source: %w", i, err)
+			}
+			mounts = append(mounts, PreparedMount{
+				Source:   resolvedSrc,
+				Target:   nm.Target,
+				ReadOnly: nm.ReadOnly,
+			})
+		case domain.VolumeTypeVolume:
+			if strings.TrimSpace(raw.Source) != "" {
+				return nil, domain.MarkPermanent(fmt.Errorf("volumes[%d].source must be empty for volume mount", i))
+			}
+			volPath, err := EnsureNamedVolume(d.volumesDir, nm.Name, secCfg.UID, secCfg.GID, !nm.ReadOnly, &d.volMu)
+			if err != nil {
+				return nil, fmt.Errorf("volumes[%d] ensure named volume %q: %w", i, nm.Name, err)
+			}
+			mounts = append(mounts, PreparedMount{
+				Source:   volPath,
+				Target:   nm.Target,
+				ReadOnly: nm.ReadOnly,
+			})
+		default:
+			return nil, domain.MarkPermanent(fmt.Errorf("volumes[%d].type %q must be volume or bind", i, raw.Type))
+		}
+	}
+	return mounts, nil
+}
+
+// isReservedStateDirName 阻止容器 ID 与 StateDir 下的持久化卷/镜像缓存/Overlay 层目录同名，
+// 防止回滚或 Remove 执行 os.RemoveAll(containerDir) 时误删共享持久化数据。
+func isReservedStateDirName(id string) bool {
+	switch id {
+	case volumesDirName, overlayLayersDirName, "images":
+		return true
+	default:
+		return false
+	}
+}
+
 func (d *Driver) hasContainerPrivileges() bool {
 	if d.hasPrivilegesFn != nil {
 		return d.hasPrivilegesFn()
@@ -780,6 +1030,7 @@ func (d *Driver) Exec(ctx context.Context, id string, opts runtime.ExecOptions) 
 	pid := entry.status.Pid
 	baseEnv := cloneEnvMap(entry.env)
 	workDir := entry.workDir
+	sec := cloneProcessSecurity(entry.security)
 	cg := d.cgroup
 	d.mu.Unlock()
 
@@ -806,7 +1057,7 @@ func (d *Driver) Exec(ctx context.Context, id string, opts runtime.ExecOptions) 
 	if d.execCmdFn != nil {
 		plan, err = d.execCmdFn(pid, workDir, opts.Command, mergedEnv)
 	} else {
-		plan, err = buildExecPlan(d.initExe, pid, workDir, opts.Command, mergedEnv)
+		plan, err = buildExecPlanWithSecurity(d.initExe, pid, workDir, opts.Command, mergedEnv, sec)
 	}
 	if err != nil {
 		return -1, err

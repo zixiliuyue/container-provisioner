@@ -3,11 +3,14 @@
 package linux
 
 import (
+	"encoding/json"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
 
 func TestCGONsexecEnvValidationUsesCopiedBuffers(t *testing.T) {
@@ -90,5 +93,34 @@ func TestCGONsexecEnvValidationUsesCopiedBuffers(t *testing.T) {
 				t.Fatalf("ready error = %q, want substring %q", string(rawErr), tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestBuildExecPlanWithSecuritySerializesConfig(t *testing.T) {
+	sec := &ProcessSecurityConfig{
+		SeccompProfile:  domain.SeccompDefault,
+		ReadOnlyRootfs:  true,
+		NoNewPrivs:      true,
+		UID:             1000,
+		GID:             1000,
+		HasUser:         true,
+		CapsMask:        1 << 10,
+		AmbientCapsMask: 1 << 10,
+	}
+	plan, err := buildExecPlanWithSecurity(defaultInitExe, 12345, "/app", []string{"/bin/id"}, map[string]string{"FOO": "bar"}, sec)
+	if err != nil {
+		t.Fatalf("buildExecPlanWithSecurity failed: %v", err)
+	}
+	defer plan.pipes.closeAll()
+
+	var decoded execConfig
+	if err := json.Unmarshal(plan.cfgBytes, &decoded); err != nil {
+		t.Fatalf("unmarshal execConfig: %v", err)
+	}
+	if decoded.Security == nil || *decoded.Security != *sec {
+		t.Fatalf("decoded Security = %+v, want %+v", decoded.Security, sec)
+	}
+	if decoded.WorkDir != "/app" || decoded.Env["FOO"] != "bar" {
+		t.Fatalf("unexpected execConfig fields: %+v", decoded)
 	}
 }

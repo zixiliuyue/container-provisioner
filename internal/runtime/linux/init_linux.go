@@ -48,20 +48,44 @@ const (
 // initConfig 通过独立匿名管道（fd 4）以 JSON 形式从父进程传递至容器自举子进程，
 // 避免大容量 Env 或路径参数污染宿主机/子进程 os.Environ() 或触发 ARG_MAX 限制。
 type initConfig struct {
-	Hostname  string            `json:"hostname"`
-	RootfsDir string            `json:"rootfs_dir"`
-	DiskMB    int64             `json:"disk_mb"`
-	Command   []string          `json:"command"`
-	Args      []string          `json:"args"`
-	Env       map[string]string `json:"env"`
-	WorkDir   string            `json:"work_dir"`
+	Hostname       string                 `json:"hostname"`
+	RootfsDir      string                 `json:"rootfs_dir"`
+	DiskMB         int64                  `json:"disk_mb"`
+	Command        []string               `json:"command"`
+	Args           []string               `json:"args"`
+	Env            map[string]string      `json:"env"`
+	WorkDir        string                 `json:"work_dir"`
+	Mounts         []PreparedMount        `json:"mounts,omitempty"`
+	OverlayOpts    *OverlayMountConfig    `json:"overlay_opts,omitempty"`
+	MergedDir      string                 `json:"merged_dir,omitempty"`
+	ReadOnlyRootfs bool                   `json:"read_only_rootfs,omitempty"`
+	Security       *ProcessSecurityConfig `json:"security,omitempty"`
 }
 
 // execConfig 通过独立匿名管道（fd 4）传递进入命名空间后的 Exec 参数，避免环境变量长度或 ARG_MAX 限制。
+// 置于 init_linux.go 中供 CGO 与 !cgo 构建共享定义，确保 CGO_ENABLED=0 静态编译一致。
 type execConfig struct {
-	Command []string          `json:"command"`
-	Env     map[string]string `json:"env"`
-	WorkDir string            `json:"work_dir"`
+	Command  []string               `json:"command"`
+	Env      map[string]string      `json:"env"`
+	WorkDir  string                 `json:"work_dir"`
+	Security *ProcessSecurityConfig `json:"security,omitempty"`
+}
+
+func cloneProcessSecurity(sec *ProcessSecurityConfig) *ProcessSecurityConfig {
+	if sec == nil {
+		return nil
+	}
+	cp := *sec
+	return &cp
+}
+
+func buildExecConfig(command []string, env map[string]string, workDir string, sec *ProcessSecurityConfig) execConfig {
+	return execConfig{
+		Command:  command,
+		Env:      env,
+		WorkDir:  workDir,
+		Security: cloneProcessSecurity(sec),
+	}
 }
 
 // execPipes 管理 Exec 辅助握手（CGO nsexec 与 !cgo nsenter 包装器共用）所需的 3 组匿名管道。
@@ -187,7 +211,10 @@ func RunContainerInit() {
 		failInit(readyFile, fmt.Sprintf("decode init config: %v", err))
 	}
 
-	if strings.TrimSpace(cfg.RootfsDir) == "" {
+	if cfg.OverlayOpts != nil && strings.TrimSpace(cfg.OverlayOpts.MergedDir) == "" && strings.TrimSpace(cfg.MergedDir) != "" {
+		cfg.OverlayOpts.MergedDir = cfg.MergedDir
+	}
+	if strings.TrimSpace(cfg.RootfsDir) == "" && (cfg.OverlayOpts == nil || strings.TrimSpace(cfg.OverlayOpts.MergedDir) == "") {
 		failInit(readyFile, "init config missing rootfs_dir")
 	}
 	if len(cfg.Command) == 0 || strings.TrimSpace(cfg.Command[0]) == "" {
@@ -200,7 +227,8 @@ func RunContainerInit() {
 		}
 	}
 
-	if err := PivotRootAndMount(cfg.RootfsDir, cfg.DiskMB); err != nil {
+	readOnlyRootfs := cfg.ReadOnlyRootfs || (cfg.Security != nil && cfg.Security.ReadOnlyRootfs)
+	if err := PivotRootAndMount(cfg.RootfsDir, cfg.DiskMB, cfg.Mounts, cfg.OverlayOpts, readOnlyRootfs); err != nil {
 		failInit(readyFile, fmt.Sprintf("pivot_root and mount: %v", err))
 	}
 
@@ -217,6 +245,14 @@ func RunContainerInit() {
 	execPath, err := resolveExecutable(cfg.Command[0], pathVal)
 	if err != nil {
 		failInit(readyFile, err.Error())
+	}
+
+	// 在已 LockOSThread 绑定的线程上、紧贴 syscall.Exec 之前落地降权链与 seccomp；
+	// 置于 resolveExecutable 之后可确保拒绝错误仍可在安装 seccomp 前经 readyPipe 正常回传。
+	if cfg.Security != nil {
+		if err := ApplyProcessSecurity(*cfg.Security); err != nil {
+			failInit(readyFile, fmt.Sprintf("apply process security: %v", err))
+		}
 	}
 
 	argv := make([]string, 0, len(cfg.Command)+len(cfg.Args))

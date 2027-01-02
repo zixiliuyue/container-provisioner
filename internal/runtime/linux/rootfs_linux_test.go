@@ -503,7 +503,7 @@ func TestPivotRootAndMountPrivileged(t *testing.T) {
 	// 特权环境下通过独立 mount namespace 子进程验证，避免 pivot_root 切换测试进程自身根目录。
 	if os.Getenv("TEST_PIVOT_CHILD") == "1" {
 		rootfsDir := os.Getenv("TEST_PIVOT_ROOTFS")
-		if err := PivotRootAndMount(rootfsDir, 8); err != nil {
+		if err := PivotRootAndMount(rootfsDir, 8, nil, nil, false); err != nil {
 			t.Fatalf("PivotRootAndMount failed: %v", err)
 		}
 		entries, err := os.ReadDir("/")

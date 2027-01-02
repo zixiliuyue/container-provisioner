@@ -314,20 +314,29 @@ func RunContainerExec() {
 		failInit(readyFile, err.Error())
 	}
 
+	// 与 RunContainerInit 保持一致：在 LockOSThread 绑定的 OS 线程上紧贴 syscall.Exec 前执行降权与 seccomp 安装，
+	// 避免中间出现 goroutine 调度或 fork 导致线程状态分叉，并使失败诊断在 seccomp 生效前回传 readyPipe。
+	if cfg.Security != nil {
+		if err := ApplyProcessSecurity(*cfg.Security); err != nil {
+			failInit(readyFile, fmt.Sprintf("apply process security: %v", err))
+		}
+	}
+
 	if err := syscall.Exec(execPath, cfg.Command, envSlice); err != nil {
 		failInit(readyFile, fmt.Sprintf("exec %s: %v", execPath, err))
 	}
 }
 
-// buildExecPlan 构造 CGO nsexec 辅助启动计划：
+// buildExecPlan 构造不含额外安全覆盖参数的 CGO nsexec 启动计划（保持既有调用签名兼容）。
+func buildExecPlan(initExe string, pid int, workDir string, command []string, env map[string]string) (*execPlan, error) {
+	return buildExecPlanWithSecurity(initExe, pid, workDir, command, env, nil)
+}
+
+// buildExecPlanWithSecurity 构造 CGO nsexec 辅助启动计划，并将容器解析后的 ProcessSecurityConfig 序列化进 execConfig：
 // 通过 /proc/self/exe __container-exec__ 配合引导环境变量触发单线程 C 构造函数 setns，
 // 并以匿名管道（fd 3/4/5）完成 cgroup 附着放行、参数传递及就绪/错误握手。
-func buildExecPlan(initExe string, pid int, workDir string, command []string, env map[string]string) (*execPlan, error) {
-	cfgBytes, err := json.Marshal(execConfig{
-		Command: command,
-		Env:     env,
-		WorkDir: workDir,
-	})
+func buildExecPlanWithSecurity(initExe string, pid int, workDir string, command []string, env map[string]string, sec *ProcessSecurityConfig) (*execPlan, error) {
+	cfgBytes, err := json.Marshal(buildExecConfig(command, env, workDir, sec))
 	if err != nil {
 		return nil, fmt.Errorf("marshal exec config: %w", err)
 	}

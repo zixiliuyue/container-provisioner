@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/zixiliuyue/container-provisioner/internal/oci"
 )
 
@@ -129,16 +131,55 @@ func PrepareContainerRootfs(containerDir, imageSource string) (string, error) {
 	return rootfsDir, nil
 }
 
-// PivotRootAndMount 必须在子进程新建的 mount namespace 内调用：
+// PivotRootAndMount 必须在子进程新建的 mount namespace 内调用，挂载顺序严格如下：
 // 1. 将 `/` 递归设为 MS_PRIVATE，阻断容器挂载事件向宿主机共享传播；
-// 2. 对 rootfsDir 自绑定 MS_BIND|MS_REC，满足 pivot_root(2) 对 new_root 必须是独立挂载点的内核要求（否则报 EINVAL）；
-// 3. 挂载独立 proc、只读 sysfs、干净 tmpfs /dev 及最小设备节点，并按需限制 /tmp 容量；
-// 4. 调用 PivotRoot 切换根后 chdir("/") 再以 MNT_DETACH 卸载旧根，彻底剥离宿主机文件系统可见性。
-func PivotRootAndMount(rootfsDir string, diskMB int64) error {
-	if strings.TrimSpace(rootfsDir) == "" {
+// 2. 若启用 OverlayFS，先挂载 overlay 至 overlayOpts.MergedDir 并切换根路径至 MergedDir（失败直接报错，绝不静默降级）；
+// 3. 对 rootfsDir 自绑定 MS_BIND|MS_REC，满足 pivot_root(2) 对 new_root 必须是独立挂载点的内核要求；
+// 4. 挂载独立 proc、只读 sysfs、干净 tmpfs /dev 及最小设备节点，并按需限制 /tmp 容量；
+// 5. 在 /tmp tmpfs 之后、pivot_root 之前，按无符号链接方式逐条 bind-mount 卷（只读卷追加 MS_REMOUNT|MS_RDONLY）；
+// 6. 调用 PivotRoot 切换根后 chdir("/") 并以 MNT_DETACH 卸载移除 /.pivot_old；
+// 7. 若 readOnlyRootfs 为 true，仅对 `/` 非递归 remount 只读，保留 /tmp tmpfs 与可写卷可写。
+func PivotRootAndMount(rootfsDir string, diskMB int64, mounts []PreparedMount, overlayOpts *OverlayMountConfig, readOnlyRootfs bool) error {
+	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("remount / as private: %w", err)
+	}
+
+	effectiveRoot := strings.TrimSpace(rootfsDir)
+	if overlayOpts != nil {
+		if strings.TrimSpace(overlayOpts.MergedDir) == "" {
+			return fmt.Errorf("overlay merged_dir must not be empty")
+		}
+		absUpper, err := filepath.Abs(overlayOpts.UpperDir)
+		if err != nil {
+			return fmt.Errorf("resolve overlay upper_dir: %w", err)
+		}
+		absWork, err := filepath.Abs(overlayOpts.WorkDir)
+		if err != nil {
+			return fmt.Errorf("resolve overlay work_dir: %w", err)
+		}
+		absMerged, err := filepath.Abs(overlayOpts.MergedDir)
+		if err != nil {
+			return fmt.Errorf("resolve overlay merged_dir: %w", err)
+		}
+		for _, dir := range []string{absUpper, absWork, absMerged} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return fmt.Errorf("ensure overlay dir %s: %w", dir, err)
+			}
+		}
+		data, err := BuildOverlayMountData(overlayOpts.LowerDirs, absUpper, absWork)
+		if err != nil {
+			return fmt.Errorf("build overlay mount data: %w", err)
+		}
+		if err := syscall.Mount("overlay", absMerged, "overlay", 0, data); err != nil {
+			return fmt.Errorf("mount overlay on %s: %w (specify -storage-driver=vfs if overlayfs is unavailable)", absMerged, err)
+		}
+		effectiveRoot = absMerged
+	}
+
+	if effectiveRoot == "" {
 		return fmt.Errorf("rootfsDir must not be empty")
 	}
-	absRoot, err := filepath.Abs(rootfsDir)
+	absRoot, err := filepath.Abs(effectiveRoot)
 	if err != nil {
 		return fmt.Errorf("resolve rootfsDir: %w", err)
 	}
@@ -150,9 +191,6 @@ func PivotRootAndMount(rootfsDir string, diskMB int64) error {
 		return fmt.Errorf("rootfsDir %s is not a directory", absRoot)
 	}
 
-	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
-		return fmt.Errorf("remount / as private: %w", err)
-	}
 	if err := syscall.Mount(absRoot, absRoot, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
 		return fmt.Errorf("bind mount rootfs %s: %w", absRoot, err)
 	}
@@ -191,6 +229,26 @@ func PivotRootAndMount(rootfsDir string, diskMB int64) error {
 		}
 	}
 
+	// 卷挂载必须置于 /tmp tmpfs 之后（以免 /tmp/<subdir> 被覆盖）且置于 pivot_root 之前（此时仍可见宿主机源路径）。
+	for _, m := range mounts {
+		if strings.TrimSpace(m.Source) == "" {
+			return fmt.Errorf("mount source for target %q must not be empty", m.Target)
+		}
+		target, err := ResolveContainerMountTarget(absRoot, m.Target)
+		if err != nil {
+			return fmt.Errorf("resolve mount target %q: %w", m.Target, err)
+		}
+		if err := syscall.Mount(m.Source, target, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+			return fmt.Errorf("bind mount %s -> %s: %w", m.Source, target, err)
+		}
+		if m.ReadOnly {
+			// Linux bind 挂载的只读属性必须在绑定后通过二次 remount 生效。
+			if err := syscall.Mount("", target, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_REC, ""); err != nil {
+				return fmt.Errorf("remount %s read-only: %w", target, err)
+			}
+		}
+	}
+
 	putOld := filepath.Join(absRoot, ".pivot_old")
 	if err := os.MkdirAll(putOld, 0o700); err != nil {
 		return fmt.Errorf("create pivot old root dir: %w", err)
@@ -208,28 +266,39 @@ func PivotRootAndMount(rootfsDir string, diskMB int64) error {
 	if err := os.Remove("/.pivot_old"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove /.pivot_old: %w", err)
 	}
+	if readOnlyRootfs {
+		// 非递归 remount 仅冻结根文件系统本身，确保 /tmp tmpfs 及可写卷子挂载仍保持可写。
+		if err := syscall.Mount("", "/", "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, ""); err != nil {
+			return fmt.Errorf("remount root / read-only: %w", err)
+		}
+	}
 	return nil
 }
 
-// CleanupRootfs 按叶子优先顺序尽力卸载残留挂载点后删除 <containerDir>/rootfs；
-// 对未挂载、已删除或无权限场景幂等忽略，避免影响容器兄弟元数据文件。
+// CleanupRootfs 按叶子优先顺序尽力卸载残留挂载点后删除 <containerDir>/rootfs 与 <containerDir>/overlay；
+// 对未挂载、已删除或无权限场景幂等忽略，且绝不触碰持久化的 <StateDir>/volumes 或共享镜像层。
 func CleanupRootfs(containerDir string) error {
 	if strings.TrimSpace(containerDir) == "" {
 		return fmt.Errorf("containerDir must not be empty")
 	}
 	rootfsDir := filepath.Join(containerDir, "rootfs")
+	overlayDir := filepath.Join(containerDir, "overlay")
+	mergedDir := filepath.Join(overlayDir, "merged")
 
-	unmountTargets := []string{
-		filepath.Join(rootfsDir, ".pivot_old"),
-		filepath.Join(rootfsDir, "dev", "null"),
-		filepath.Join(rootfsDir, "dev", "zero"),
-		filepath.Join(rootfsDir, "dev", "random"),
-		filepath.Join(rootfsDir, "dev", "urandom"),
-		filepath.Join(rootfsDir, "dev"),
-		filepath.Join(rootfsDir, "proc"),
-		filepath.Join(rootfsDir, "sys"),
-		filepath.Join(rootfsDir, "tmp"),
-		rootfsDir,
+	var unmountTargets []string
+	for _, root := range []string{mergedDir, rootfsDir} {
+		unmountTargets = append(unmountTargets,
+			filepath.Join(root, ".pivot_old"),
+			filepath.Join(root, "dev", "null"),
+			filepath.Join(root, "dev", "zero"),
+			filepath.Join(root, "dev", "random"),
+			filepath.Join(root, "dev", "urandom"),
+			filepath.Join(root, "dev"),
+			filepath.Join(root, "proc"),
+			filepath.Join(root, "sys"),
+			filepath.Join(root, "tmp"),
+			root,
+		)
 	}
 	for _, target := range unmountTargets {
 		err := syscall.Unmount(target, syscall.MNT_DETACH)
@@ -240,6 +309,9 @@ func CleanupRootfs(containerDir string) error {
 
 	if err := os.RemoveAll(rootfsDir); err != nil {
 		return fmt.Errorf("remove rootfs %s: %w", rootfsDir, err)
+	}
+	if err := os.RemoveAll(overlayDir); err != nil {
+		return fmt.Errorf("remove overlay dir %s: %w", overlayDir, err)
 	}
 	return nil
 }
@@ -259,6 +331,10 @@ func mountDevNodes(devDir string) error {
 		if bindErr := syscall.Mount(hostPath, target, "", syscall.MS_BIND, ""); bindErr == nil {
 			continue
 		} else {
+			// bind 失败回退 mknod 前显式核验 CAP_MKNOD，便于给出明确的权限不足根因。
+			if capErr := CheckEffectiveCapabilities(unix.CAP_MKNOD); capErr != nil {
+				return fmt.Errorf("create dev node %s failed (bind: %v, mknod cap check: %w)", node.name, bindErr, capErr)
+			}
 			// bind 失败时先删占位文件再回退 mknod，否则 mknod 会因 EEXIST 失败。
 			_ = os.Remove(target)
 			dev := int(makeLinuxDev(node.major, node.minor))
