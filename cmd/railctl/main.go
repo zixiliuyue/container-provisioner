@@ -179,6 +179,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return cmdRole(ctx, buildPool, subArgs, stdout, stderr)
 	case "rolebinding":
 		return cmdRoleBinding(ctx, buildPool, subArgs, stdout, stderr)
+	case "svc", "service":
+		return cmdSvc(ctx, buildPool, subArgs, stdout, stderr)
 	default:
 		printUsage(stderr)
 		return fmt.Errorf("unknown subcommand %q", sub)
@@ -222,7 +224,7 @@ func withControlPlanePool(dial poolDialer, fn func(*apiv1.LeaderPool) error) err
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "用法: railctl [-master host1:port,host2:port] [-tls-ca ca -tls-cert cert -tls-key key] <subcommand> [flags/args]")
-	fmt.Fprintln(w, "子命令: create（支持卷挂载与安全策略）, get, list, stop, start, delete, logs, nodes, drain, uncordon, taint, deploy, events, exec, top, cluster, ns, role, rolebinding（工作负载与可观测性子命令支持 -n/-namespace）")
+	fmt.Fprintln(w, "子命令: create（支持卷挂载与安全策略）, get, list, stop, start, delete, logs, nodes, drain, uncordon, taint, deploy, events, exec, top, cluster, ns, role, rolebinding, svc（工作负载与可观测性子命令支持 -n/-namespace）")
 }
 
 // registerNamespaceFlag 同时注册 -namespace 与简写 -n 绑定至 dst，
