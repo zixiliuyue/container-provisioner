@@ -1501,3 +1501,330 @@ func TestControlPlaneAdapterRaftFollowerLocalRead(t *testing.T) {
 		t.Fatalf("unexpected follower 409 payload: %+v (want leader=%s addr=%s)", notLeader, leader.id, leader.addr)
 	}
 }
+
+type deploymentMockInspector struct {
+	*mockInspector
+	deployments []domain.DeploymentRecord
+}
+
+func (d *deploymentMockInspector) ListDeployments() []domain.DeploymentRecord {
+	if d.deployments == nil {
+		return nil
+	}
+	out := make([]domain.DeploymentRecord, len(d.deployments))
+	copy(out, d.deployments)
+	return out
+}
+
+func TestWebUIOverviewAndMetricsDeploymentsAndNodeTaints(t *testing.T) {
+	// 编译期断言 ControlPlaneAdapter 实现可选 DeploymentInspector 接口，且 nil 实例安全降级。
+	var _ webui.DeploymentInspector = (*webui.ControlPlaneAdapter)(nil)
+	if got := webui.NewControlPlaneAdapter(nil).ListDeployments(); got != nil {
+		t.Fatalf("nil adapter ListDeployments() = %v, want nil", got)
+	}
+
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	weirdDepName := "api-\"v1\n\\prod"
+	base := newMockInspector()
+	base.nodes = []domain.NodeRecord{
+		{
+			ID:           "node-gpu",
+			Address:      "10.0.1.1:9091",
+			Connectivity: domain.NodeReady,
+			Capacity:     domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 8192, DiskMB: 40960},
+			Taints: []domain.Taint{
+				{Key: "gpu", Value: "true", Effect: domain.TaintEffectNoSchedule},
+				{Key: "maintenance", Effect: domain.TaintEffectNoExecute},
+			},
+			LastHeartbeat: now,
+		},
+		{
+			ID:           "node-plain",
+			Address:      "10.0.1.2:9091",
+			Connectivity: domain.NodeReady,
+			Capacity:     domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 4096, DiskMB: 20480},
+			Taints: []domain.Taint{
+				{Key: "spot", Value: "yes", Effect: domain.TaintEffectPreferNoSchedule},
+			},
+			LastHeartbeat: now,
+		},
+	}
+
+	// 故意按 dep-b 在前的逆序传入，验证 /api/v1/overview 与 /metrics 均按 Deployment ID 稳定排序。
+	mock := &deploymentMockInspector{
+		mockInspector: base,
+		deployments: []domain.DeploymentRecord{
+			{
+				ID:              "dep-b",
+				Name:            "worker",
+				Replicas:        2,
+				Paused:          true,
+				CurrentRevision: 1,
+				Strategy:        domain.DeploymentStrategy{Type: domain.StrategyRecreate},
+				Status: domain.DeploymentStatus{
+					ObservedRevision:    1,
+					Replicas:            1,
+					UpdatedReplicas:     1,
+					ReadyReplicas:       1,
+					AvailableReplicas:   1,
+					UnavailableReplicas: 1,
+				},
+				CreatedAt: now,
+				UpdatedAt: now,
+			},
+			{
+				ID:              "dep-a",
+				Name:            weirdDepName,
+				Replicas:        3,
+				CurrentRevision: 4,
+				Strategy:        domain.DeploymentStrategy{Type: domain.StrategyRollingUpdate}.Normalized(),
+				Status: domain.DeploymentStatus{
+					ObservedRevision:    4,
+					Replicas:            3,
+					UpdatedReplicas:     3,
+					ReadyReplicas:       2,
+					AvailableReplicas:   2,
+					UnavailableReplicas: 1,
+				},
+				CreatedAt: now,
+				UpdatedAt: now,
+			},
+		},
+	}
+
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	// 1. 校验 /api/v1/overview 返回 deployments_total、确定性排序的 deployments 与 nodes[].taints。
+	resp, err := http.Get(ts.URL + "/api/v1/overview")
+	if err != nil {
+		t.Fatalf("GET /api/v1/overview: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("overview status = %d, want 200", resp.StatusCode)
+	}
+	var payload struct {
+		Summary struct {
+			DeploymentsTotal int `json:"deployments_total"`
+		} `json:"summary"`
+		Nodes       []domain.NodeRecord       `json:"nodes"`
+		Deployments []domain.DeploymentRecord `json:"deployments"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if payload.Summary.DeploymentsTotal != 2 {
+		t.Fatalf("summary.deployments_total = %d, want 2", payload.Summary.DeploymentsTotal)
+	}
+	if len(payload.Deployments) != 2 || payload.Deployments[0].ID != "dep-a" || payload.Deployments[1].ID != "dep-b" {
+		t.Fatalf("deployments not deterministically sorted by ID: %+v", payload.Deployments)
+	}
+	if payload.Deployments[0].Status.ReadyReplicas != 2 || payload.Deployments[0].Replicas != 3 || !payload.Deployments[1].Paused {
+		t.Fatalf("unexpected deployment payloads: %+v", payload.Deployments)
+	}
+	if len(payload.Nodes) != 2 || len(payload.Nodes[0].Taints) != 2 || payload.Nodes[0].Taints[0].Key != "gpu" ||
+		payload.Nodes[0].Taints[1].Effect != domain.TaintEffectNoExecute || len(payload.Nodes[1].Taints) != 1 {
+		t.Fatalf("unexpected nodes[].taints: %+v", payload.Nodes)
+	}
+
+	// 2. 校验 /metrics 导出 4 项 Deployment 指标、标签转义与按 ID 确定性排序。
+	mResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer mResp.Body.Close()
+	if mResp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200", mResp.StatusCode)
+	}
+	rawMetrics, err := io.ReadAll(mResp.Body)
+	if err != nil {
+		t.Fatalf("read metrics: %v", err)
+	}
+	body := string(rawMetrics)
+	escapedDepName := `api-\"v1\n\\prod`
+	for _, want := range []string{
+		"# TYPE rail_deployments_total gauge\nrail_deployments_total 2\n",
+		fmt.Sprintf(`rail_deployment_replicas_desired{deployment_id="dep-a",name="%s"} 3`, escapedDepName),
+		`rail_deployment_replicas_desired{deployment_id="dep-b",name="worker"} 2`,
+		fmt.Sprintf(`rail_deployment_replicas_ready{deployment_id="dep-a",name="%s"} 2`, escapedDepName),
+		`rail_deployment_replicas_ready{deployment_id="dep-b",name="worker"} 1`,
+		fmt.Sprintf(`rail_deployment_replicas_updated{deployment_id="dep-a",name="%s"} 3`, escapedDepName),
+		`rail_deployment_replicas_updated{deployment_id="dep-b",name="worker"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q\nfull output:\n%s", want, body)
+		}
+	}
+	idxA := strings.Index(body, `rail_deployment_replicas_desired{deployment_id="dep-a"`)
+	idxB := strings.Index(body, `rail_deployment_replicas_desired{deployment_id="dep-b"`)
+	if idxA < 0 || idxB < 0 || idxA > idxB {
+		t.Fatalf("expected dep-a before dep-b in metrics (idxA=%d, idxB=%d)", idxA, idxB)
+	}
+
+	// 3. 校验真实 ControlPlaneAdapter 经 SnapshotDeployments 打通 overview 与 metrics。
+	t.Run("controlplane adapter exposes deployments", func(t *testing.T) {
+		srv, err := controlplane.New(controlplane.Config{DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("controlplane.New: %v", err)
+		}
+		defer srv.Stop()
+
+		created, err := srv.CreateDeployment(context.Background(), &apiv1.CreateDeploymentReq{
+			Name:     "web-adapter",
+			Replicas: 2,
+			Template: domain.ContainerSpec{
+				Image:     "busybox:latest",
+				Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 128},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateDeployment: %v", err)
+		}
+		adapterTS := httptest.NewServer(webui.NewHandler(webui.NewControlPlaneAdapter(srv)))
+		defer adapterTS.Close()
+
+		aResp, err := http.Get(adapterTS.URL + "/api/v1/overview")
+		if err != nil {
+			t.Fatalf("GET adapter overview: %v", err)
+		}
+		defer aResp.Body.Close()
+		var ov struct {
+			Summary struct {
+				DeploymentsTotal int `json:"deployments_total"`
+			} `json:"summary"`
+			Deployments []domain.DeploymentRecord `json:"deployments"`
+		}
+		if err := json.NewDecoder(aResp.Body).Decode(&ov); err != nil {
+			t.Fatalf("decode adapter overview: %v", err)
+		}
+		if ov.Summary.DeploymentsTotal != 1 || len(ov.Deployments) != 1 || ov.Deployments[0].ID != created.Deployment.ID {
+			t.Fatalf("unexpected adapter overview deployments: %+v", ov)
+		}
+	})
+}
+
+func TestWebUIInspectorWithoutDeploymentSupportDegradesGracefully(t *testing.T) {
+	// mockInspector 仅实现 ClusterInspector，未实现 DeploymentInspector。
+	mock := newMockInspector()
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/v1/overview")
+	if err != nil {
+		t.Fatalf("GET /api/v1/overview: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read overview: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("overview status = %d, want 200", resp.StatusCode)
+	}
+	rawStr := string(raw)
+	// 确认 JSON 中显式输出非 null 空数组 [] 而非 null 或缺失字段。
+	if !strings.Contains(rawStr, `"deployments":[]`) {
+		t.Fatalf("expected non-nil empty deployments array in overview JSON, got: %s", rawStr)
+	}
+	var payload struct {
+		Summary struct {
+			DeploymentsTotal int `json:"deployments_total"`
+		} `json:"summary"`
+		Deployments []domain.DeploymentRecord `json:"deployments"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal overview: %v", err)
+	}
+	if payload.Summary.DeploymentsTotal != 0 || payload.Deployments == nil || len(payload.Deployments) != 0 {
+		t.Fatalf("unexpected degraded overview payload: %+v", payload)
+	}
+
+	mResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	mRaw, err := io.ReadAll(mResp.Body)
+	mResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read metrics: %v", err)
+	}
+	if mResp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200", mResp.StatusCode)
+	}
+	mBody := string(mRaw)
+	for _, want := range []string{
+		"rail_deployments_total 0\n",
+		"# TYPE rail_deployment_replicas_desired gauge\n",
+		"# TYPE rail_deployment_replicas_ready gauge\n",
+		"# TYPE rail_deployment_replicas_updated gauge\n",
+	} {
+		if !strings.Contains(mBody, want) {
+			t.Fatalf("degraded metrics missing %q\nfull output:\n%s", want, mBody)
+		}
+	}
+}
+
+func TestWebUIIndexHTMLContainsReadOnlyDeploymentsSection(t *testing.T) {
+	mock := newMockInspector()
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	html := string(raw)
+
+	for _, want := range []string{
+		`id="kpi-deployments"`,
+		`id="deployments-panel"`,
+		`id="deployments-tbody"`,
+		"renderDeployments",
+		"node.taints",
+		"taints-cell",
+		"Ready / Updated / Desired",
+		"Strategy",
+		"Revision",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("dashboard HTML missing marker %q", want)
+		}
+	}
+
+	// 校验 Deployments 面板本身严格只读，不包含任何表单或写操作控件。
+	panelStart := strings.Index(html, `id="deployments-panel"`)
+	panelEnd := strings.Index(html[panelStart:], "</section>")
+	if panelStart < 0 || panelEnd <= 0 {
+		t.Fatalf("failed to locate deployments-panel boundaries")
+	}
+	panelHTML := html[panelStart : panelStart+panelEnd]
+	for _, forbidden := range []string{"<form", "<button", "<input", "<select", "<textarea"} {
+		if strings.Contains(strings.ToLower(panelHTML), forbidden) {
+			t.Fatalf("deployments panel must be strictly read-only, found %q", forbidden)
+		}
+	}
+
+	// 校验整页脚本不含任何 POST/PUT/DELETE 写请求或非只读 API。
+	lowerHTML := strings.ToLower(html)
+	for _, forbidden := range []string{
+		`method: "post"`, `method: 'post'`,
+		`method: "put"`, `method: 'put'`,
+		`method: "delete"`, `method: 'delete'`,
+		`method:"post"`, `method:'post'`,
+		"/api/v1/deployments",
+		"/api/v1/taints",
+	} {
+		if strings.Contains(lowerHTML, forbidden) {
+			t.Fatalf("dashboard HTML contains forbidden write pattern %q", forbidden)
+		}
+	}
+}

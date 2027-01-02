@@ -51,7 +51,13 @@ type RaftInspector interface {
 	RaftStatus() raft.Status
 }
 
-// ControlPlaneAdapter 将 *controlplane.Server 适配为 ClusterInspector 与 RaftInspector。
+// DeploymentInspector 为可选接口，供支持多副本编排的控制面适配器向监控看板与指标暴露部署列表。
+// 通过类型断言接入以保持既有 ClusterInspector 实现与只读单测夹具向后兼容。
+type DeploymentInspector interface {
+	ListDeployments() []domain.DeploymentRecord
+}
+
+// ControlPlaneAdapter 将 *controlplane.Server 适配为 ClusterInspector、RaftInspector 与 DeploymentInspector。
 // 直接复用控制面本地只读快照方法与日志代理流，避免在进程内额外建立本地 gRPC loopback 连接，
 // 同时确保 Follower 节点上的 /api/v1/overview 与 /metrics 仍能展示已复制的集群状态。
 type ControlPlaneAdapter struct {
@@ -77,6 +83,15 @@ func (a *ControlPlaneAdapter) ListContainers() []domain.ContainerRecord {
 		return nil
 	}
 	return a.srv.SnapshotContainers()
+}
+
+// ListDeployments 读取控制面本地状态机视图下的全部 Deployment 记录，
+// 确保 Follower 节点上的 /api/v1/overview 与 /metrics 仍能展示已复制的部署状态。
+func (a *ControlPlaneAdapter) ListDeployments() []domain.DeploymentRecord {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	return a.srv.SnapshotDeployments()
 }
 
 // RaftStatus 返回控制面当前的 Raft 共识状态快照；未注入控制面实例时返回零值状态。
@@ -150,6 +165,7 @@ type OverviewSummary struct {
 	ContainersReady    int   `json:"containers_ready"`
 	ContainersPending  int   `json:"containers_pending"`
 	ContainersFailed   int   `json:"containers_failed"`
+	DeploymentsTotal   int   `json:"deployments_total"`
 	CPUCapacityMillis  int64 `json:"cpu_capacity_millis"`
 	CPUAllocatedMillis int64 `json:"cpu_allocated_millis"`
 	MemoryCapacityMB   int64 `json:"memory_capacity_mb"`
@@ -186,13 +202,14 @@ type RaftSummary struct {
 
 // OverviewResponse 封装 /api/v1/overview 一次拉取所需的全部只读集群状态。
 type OverviewResponse struct {
-	Summary    OverviewSummary                  `json:"summary"`
-	Nodes      []domain.NodeRecord              `json:"nodes"`
-	Containers []domain.ContainerRecord         `json:"containers"`
-	Stats      map[string]domain.ContainerStats `json:"stats"`
-	Events     []domain.EventRecord             `json:"events"`
-	LatestSeq  uint64                           `json:"latest_seq"`
-	Raft       *RaftSummary                     `json:"raft,omitempty"`
+	Summary     OverviewSummary                  `json:"summary"`
+	Nodes       []domain.NodeRecord              `json:"nodes"`
+	Containers  []domain.ContainerRecord         `json:"containers"`
+	Deployments []domain.DeploymentRecord        `json:"deployments"`
+	Stats       map[string]domain.ContainerStats `json:"stats"`
+	Events      []domain.EventRecord             `json:"events"`
+	LatestSeq   uint64                           `json:"latest_seq"`
+	Raft        *RaftSummary                     `json:"raft,omitempty"`
 }
 
 type eventsResponse struct {
@@ -258,6 +275,7 @@ func (s *server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 func (s *server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	nodes := s.sortedNodes()
 	containers := s.sortedContainers()
+	deployments := s.sortedDeployments()
 	stats := s.snapshotStatsNonNil()
 	events := s.inspector.SnapshotEvents(store.EventFilter{Limit: defaultOverviewEventsLimit})
 	if events == nil {
@@ -297,6 +315,7 @@ func (s *server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		}
 		summary.TotalRestarts += c.RestartCount
 	}
+	summary.DeploymentsTotal = len(deployments)
 
 	var latestSeq uint64
 	if len(events) > 0 {
@@ -309,13 +328,14 @@ func (s *server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, OverviewResponse{
-		Summary:    summary,
-		Nodes:      nodes,
-		Containers: containers,
-		Stats:      stats,
-		Events:     events,
-		LatestSeq:  latestSeq,
-		Raft:       raftSummary,
+		Summary:     summary,
+		Nodes:       nodes,
+		Containers:  containers,
+		Deployments: deployments,
+		Stats:       stats,
+		Events:      events,
+		LatestSeq:   latestSeq,
+		Raft:        raftSummary,
 	})
 }
 
@@ -577,6 +597,7 @@ func (s *server) serveContainerLogsSSE(w http.ResponseWriter, r *http.Request, r
 func (s *server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	nodes := s.sortedNodes()
 	containers := s.sortedContainers()
+	deployments := s.sortedDeployments()
 	stats := s.snapshotStatsNonNil()
 	// 控制面事件账本上限默认 1000，与 store 最大查询页保持一致以统计当前保留窗口。
 	events := s.inspector.SnapshotEvents(store.EventFilter{Limit: eventReplayPageSize})
@@ -742,6 +763,28 @@ func (s *server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			escapePromLabel(k.reason), escapePromLabel(k.evType), eventGroups[k])
 	}
 
+	// 即使未实现 DeploymentInspector 或暂无 Deployment，也显式输出 0 值总数与指标头，便于采集端告警表达式稳定求值。
+	writeMetricHeader(&b, "rail_deployments_total", "Total number of deployments.", "gauge")
+	fmt.Fprintf(&b, "rail_deployments_total %d\n", len(deployments))
+
+	writeMetricHeader(&b, "rail_deployment_replicas_desired", "Desired replica count per deployment.", "gauge")
+	for _, d := range deployments {
+		fmt.Fprintf(&b, "rail_deployment_replicas_desired{deployment_id=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(d.ID), escapePromLabel(d.Name), d.Replicas)
+	}
+
+	writeMetricHeader(&b, "rail_deployment_replicas_ready", "Ready replica count per deployment.", "gauge")
+	for _, d := range deployments {
+		fmt.Fprintf(&b, "rail_deployment_replicas_ready{deployment_id=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(d.ID), escapePromLabel(d.Name), d.Status.ReadyReplicas)
+	}
+
+	writeMetricHeader(&b, "rail_deployment_replicas_updated", "Updated replica count per deployment.", "gauge")
+	for _, d := range deployments {
+		fmt.Fprintf(&b, "rail_deployment_replicas_updated{deployment_id=\"%s\",name=\"%s\"} %d\n",
+			escapePromLabel(d.ID), escapePromLabel(d.Name), d.Status.UpdatedReplicas)
+	}
+
 	if st, ok := s.raftStatus(); ok {
 		nodeLabel := escapePromLabel(st.NodeID)
 		writeMetricHeader(&b, "rail_raft_role", "Current Raft role of this master node (1 for active role).", "gauge")
@@ -839,6 +882,24 @@ func (s *server) sortedContainers() []domain.ContainerRecord {
 	containers := s.inspector.ListContainers()
 	out := make([]domain.ContainerRecord, len(containers))
 	copy(out, containers)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *server) sortedDeployments() []domain.DeploymentRecord {
+	di, ok := s.inspector.(DeploymentInspector)
+	if !ok || di == nil {
+		// 兼容未实现 DeploymentInspector 的旧桩对象，始终返回非 nil 空切片以便 JSON 输出 []。
+		return []domain.DeploymentRecord{}
+	}
+	deps := di.ListDeployments()
+	if len(deps) == 0 {
+		return []domain.DeploymentRecord{}
+	}
+	out := make([]domain.DeploymentRecord, len(deps))
+	copy(out, deps)
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].ID < out[j].ID
 	})
