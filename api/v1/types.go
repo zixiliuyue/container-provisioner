@@ -9,10 +9,11 @@ import (
 // 本文件定义与 api/proto/v1/provisioner.proto 一一对应的强类型 Go 消息结构体。
 // 直接复用 internal/domain 的核心类型可消除冗余 DTO 转换层，并保证 JSON 线上契约与持久化字段口径一致。
 
-// ContainerAssignment 表示控制面向节点下发的容器期望分配，包含用于脑裂围栏的 Epoch。
+// ContainerAssignment 表示控制面向节点下发的容器期望分配，包含用于脑裂围栏的 Epoch 及可选所属命名空间。
 type ContainerAssignment struct {
 	ContainerID string               `json:"container_id"`
 	Epoch       uint64               `json:"epoch"`
+	Namespace   string               `json:"namespace,omitempty"`
 	Spec        domain.ContainerSpec `json:"spec"`
 }
 

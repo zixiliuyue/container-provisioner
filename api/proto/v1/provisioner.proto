@@ -398,6 +398,7 @@ message ContainerAssignment {
   string container_id = 1;
   uint64 epoch = 2;
   ContainerSpec spec = 3;
+  string namespace = 4;
 }
 
 // FenceStop 指示节点立即停止并清理已过期 Epoch 的僵尸容器实例。
