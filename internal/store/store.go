@@ -35,6 +35,14 @@ var (
 	ErrDeploymentDeleting = errors.New("deployment is deleting")
 	// ErrDeploymentHasContainers 表示目标 Deployment 仍存在未终结删除的关联容器，拒绝摘除主记录。
 	ErrDeploymentHasContainers = errors.New("deployment still has containers")
+	// ErrDeploymentReferencedByHPA 表示目标 Deployment 仍被未删除的 HPA 引用，拒绝终结删除以免悬空。
+	ErrDeploymentReferencedByHPA = errors.New("deployment is referenced by hpa")
+	// ErrWorkloadDeleting 表示目标工作负载已进入删除流程，拒绝继续创建子容器或子 Job。
+	ErrWorkloadDeleting = errors.New("workload is deleting")
+	// ErrWorkloadHasContainers 表示 DaemonSet/Job/StatefulSet 仍存在未终结删除的归属容器，拒绝摘除主记录。
+	ErrWorkloadHasContainers = errors.New("workload still has containers")
+	// ErrCronJobHasJobs 表示 CronJob 仍存在未终结删除的子 Job，拒绝摘除主记录。
+	ErrCronJobHasJobs = errors.New("cronjob still has jobs")
 	// ErrQuotaExceeded 表示目标命名空间内容器/部署数量或三维资源申请超出 HardQuota 上限。
 	ErrQuotaExceeded = errors.New("namespace resource quota exceeded")
 	// ErrNamespaceNotEmpty 表示目标命名空间仍存在未终结删除的容器、Deployment 或 Service，拒绝物理删除。
@@ -90,6 +98,8 @@ type ContainerFilter struct {
 	Namespace    string
 	NodeID       string
 	DeploymentID string
+	OwnerKind    string
+	OwnerID      string
 	DesiredState domain.DesiredState
 	ActualState  domain.ActualState
 }
@@ -102,6 +112,26 @@ type DeploymentFilter struct {
 // ServiceFilter 定义 Service 与 Endpoints 列表查询的等值过滤条件；空字段表示不限制该维度。
 type ServiceFilter struct {
 	Namespace string
+}
+
+// WorkloadFilter 定义 HPA/DaemonSet/CronJob/StatefulSet 列表查询的等值过滤条件。
+type WorkloadFilter struct {
+	Namespace string
+}
+
+// JobFilter 定义 Job 列表查询的等值过滤条件（支持按命名空间与所属 CronJobID 过滤）。
+type JobFilter struct {
+	Namespace string
+	CronJobID string
+}
+
+// ScheduleCronJobResult 描述 CronJob 单帧原子调度的输出结果。
+type ScheduleCronJobResult struct {
+	Job            domain.JobRecord
+	CronJob        domain.CronJobRecord
+	SupersededJobs []domain.JobRecord
+	Created        bool
+	Replayed       bool
 }
 
 // Store 提供基于 StateEngine + CRC32 WAL 先写刷盘 + 原子快照压缩的单机强一致事务存储。
@@ -1001,6 +1031,501 @@ func (s *Store) ListEndpoints(filter ServiceFilter) []domain.EndpointsRecord {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.engine.ListEndpoints(filter)
+}
+
+// CreateHPA 创建 HPA 记录并按 "hpa:" 分桶登记幂等键。
+func (s *Store) CreateHPA(rec domain.HPARecord, idempotencyKey, specHash string) (domain.HPARecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.HPARecord{}, false, errStoreClosed
+	}
+	res, walRec, noOp, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpCreateHPA, Now: time.Now().UTC(), HPA: &rec, IdempotencyKey: idempotencyKey, SpecHash: specHash,
+	})
+	if err != nil {
+		return domain.HPARecord{}, false, err
+	}
+	if noOp {
+		return res.HPA, res.Replayed, nil
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.HPARecord{}, false, err
+	}
+	return res.HPA, false, compactErr
+}
+
+// UpdateHPA 在 CAS 乐观锁保护下执行 mutate 并持久化 HPA 变更。
+func (s *Store) UpdateHPA(id string, expectedVersion uint64, mutate func(*domain.HPARecord) error) (domain.HPARecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.HPARecord{}, errStoreClosed
+	}
+	oldH, ok := s.engine.hpas[id]
+	if !ok {
+		return domain.HPARecord{}, ErrNotFound
+	}
+	if oldH.Version != expectedVersion {
+		return domain.HPARecord{}, ErrVersionConflict
+	}
+	nextH := domain.CloneHPARecord(oldH)
+	if err := mutate(&nextH); err != nil {
+		return domain.HPARecord{}, err
+	}
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpUpdateHPA, Now: time.Now().UTC(), HPAID: id, ExpectedVersion: expectedVersion, HPA: &nextH,
+	})
+	if err != nil {
+		return domain.HPARecord{}, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.HPARecord{}, err
+	}
+	return res.HPA, compactErr
+}
+
+// FinalizeDeleteHPA 物理移除 HPA 并墓碑化 "hpa:" 幂等键。
+func (s *Store) FinalizeDeleteHPA(id string, expectedVersion uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errStoreClosed
+	}
+	_, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpFinalizeDeleteHPA, Now: time.Now().UTC(), HPAID: id, ExpectedVersion: expectedVersion,
+	})
+	if err != nil {
+		return err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return err
+	}
+	return compactErr
+}
+
+func (s *Store) GetHPA(idOrName string) (domain.HPARecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetHPA(idOrName)
+}
+
+func (s *Store) GetHPAInNamespace(namespace, idOrName string) (domain.HPARecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetHPAInNamespace(namespace, idOrName)
+}
+
+func (s *Store) ListHPAs(filter WorkloadFilter) []domain.HPARecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.ListHPAs(filter)
+}
+
+// CreateDaemonSet 创建 DaemonSet 记录并按 "ds:" 分桶登记幂等键。
+func (s *Store) CreateDaemonSet(rec domain.DaemonSetRecord, idempotencyKey, specHash string) (domain.DaemonSetRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.DaemonSetRecord{}, false, errStoreClosed
+	}
+	res, walRec, noOp, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpCreateDaemonSet, Now: time.Now().UTC(), DaemonSet: &rec, IdempotencyKey: idempotencyKey, SpecHash: specHash,
+	})
+	if err != nil {
+		return domain.DaemonSetRecord{}, false, err
+	}
+	if noOp {
+		return res.DaemonSet, res.Replayed, nil
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.DaemonSetRecord{}, false, err
+	}
+	return res.DaemonSet, false, compactErr
+}
+
+// UpdateDaemonSet 在 CAS 乐观锁保护下执行 mutate 并持久化 DaemonSet 变更。
+func (s *Store) UpdateDaemonSet(id string, expectedVersion uint64, mutate func(*domain.DaemonSetRecord) error) (domain.DaemonSetRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.DaemonSetRecord{}, errStoreClosed
+	}
+	oldDS, ok := s.engine.daemonSets[id]
+	if !ok {
+		return domain.DaemonSetRecord{}, ErrNotFound
+	}
+	if oldDS.Version != expectedVersion {
+		return domain.DaemonSetRecord{}, ErrVersionConflict
+	}
+	nextDS := domain.CloneDaemonSetRecord(oldDS)
+	if err := mutate(&nextDS); err != nil {
+		return domain.DaemonSetRecord{}, err
+	}
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpUpdateDaemonSet, Now: time.Now().UTC(), DaemonSetID: id, ExpectedVersion: expectedVersion, DaemonSet: &nextDS,
+	})
+	if err != nil {
+		return domain.DaemonSetRecord{}, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.DaemonSetRecord{}, err
+	}
+	return res.DaemonSet, compactErr
+}
+
+// FinalizeDeleteDaemonSet 在确认无残留归属容器后物理移除 DaemonSet 并墓碑化 "ds:" 幂等键。
+func (s *Store) FinalizeDeleteDaemonSet(id string, expectedVersion uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errStoreClosed
+	}
+	_, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpFinalizeDeleteDaemonSet, Now: time.Now().UTC(), DaemonSetID: id, ExpectedVersion: expectedVersion,
+	})
+	if err != nil {
+		return err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return err
+	}
+	return compactErr
+}
+
+func (s *Store) GetDaemonSet(idOrName string) (domain.DaemonSetRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetDaemonSet(idOrName)
+}
+
+func (s *Store) GetDaemonSetInNamespace(namespace, idOrName string) (domain.DaemonSetRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetDaemonSetInNamespace(namespace, idOrName)
+}
+
+func (s *Store) ListDaemonSets(filter WorkloadFilter) []domain.DaemonSetRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.ListDaemonSets(filter)
+}
+
+// CreateJob 创建 Job 记录并按 "job:" 分桶登记幂等键。
+func (s *Store) CreateJob(rec domain.JobRecord, idempotencyKey, specHash string) (domain.JobRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.JobRecord{}, false, errStoreClosed
+	}
+	res, walRec, noOp, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpCreateJob, Now: time.Now().UTC(), Job: &rec, IdempotencyKey: idempotencyKey, SpecHash: specHash,
+	})
+	if err != nil {
+		return domain.JobRecord{}, false, err
+	}
+	if noOp {
+		return res.Job, res.Replayed, nil
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.JobRecord{}, false, err
+	}
+	return res.Job, false, compactErr
+}
+
+// UpdateJob 在 CAS 乐观锁保护下执行 mutate 并持久化 Job 状态变更。
+func (s *Store) UpdateJob(id string, expectedVersion uint64, mutate func(*domain.JobRecord) error) (domain.JobRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.JobRecord{}, errStoreClosed
+	}
+	oldJ, ok := s.engine.jobs[id]
+	if !ok {
+		return domain.JobRecord{}, ErrNotFound
+	}
+	if oldJ.Version != expectedVersion {
+		return domain.JobRecord{}, ErrVersionConflict
+	}
+	nextJ := domain.CloneJobRecord(oldJ)
+	if err := mutate(&nextJ); err != nil {
+		return domain.JobRecord{}, err
+	}
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpUpdateJob, Now: time.Now().UTC(), JobID: id, ExpectedVersion: expectedVersion, Job: &nextJ,
+	})
+	if err != nil {
+		return domain.JobRecord{}, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.JobRecord{}, err
+	}
+	return res.Job, compactErr
+}
+
+// FinalizeDeleteJob 在确认无残留归属容器后物理移除 Job 并墓碑化 "job:" 幂等键。
+func (s *Store) FinalizeDeleteJob(id string, expectedVersion uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errStoreClosed
+	}
+	_, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpFinalizeDeleteJob, Now: time.Now().UTC(), JobID: id, ExpectedVersion: expectedVersion,
+	})
+	if err != nil {
+		return err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return err
+	}
+	return compactErr
+}
+
+func (s *Store) GetJob(idOrName string) (domain.JobRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetJob(idOrName)
+}
+
+func (s *Store) GetJobInNamespace(namespace, idOrName string) (domain.JobRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetJobInNamespace(namespace, idOrName)
+}
+
+func (s *Store) ListJobs(filter JobFilter) []domain.JobRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.ListJobs(filter)
+}
+
+// CreateCronJob 创建 CronJob 记录并按 "cj:" 分桶登记幂等键。
+func (s *Store) CreateCronJob(rec domain.CronJobRecord, idempotencyKey, specHash string) (domain.CronJobRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.CronJobRecord{}, false, errStoreClosed
+	}
+	res, walRec, noOp, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpCreateCronJob, Now: time.Now().UTC(), CronJob: &rec, IdempotencyKey: idempotencyKey, SpecHash: specHash,
+	})
+	if err != nil {
+		return domain.CronJobRecord{}, false, err
+	}
+	if noOp {
+		return res.CronJob, res.Replayed, nil
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.CronJobRecord{}, false, err
+	}
+	return res.CronJob, false, compactErr
+}
+
+// UpdateCronJob 在 CAS 乐观锁保护下执行 mutate 并持久化 CronJob 变更。
+func (s *Store) UpdateCronJob(id string, expectedVersion uint64, mutate func(*domain.CronJobRecord) error) (domain.CronJobRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.CronJobRecord{}, errStoreClosed
+	}
+	oldCJ, ok := s.engine.cronJobs[id]
+	if !ok {
+		return domain.CronJobRecord{}, ErrNotFound
+	}
+	if oldCJ.Version != expectedVersion {
+		return domain.CronJobRecord{}, ErrVersionConflict
+	}
+	nextCJ := domain.CloneCronJobRecord(oldCJ)
+	if err := mutate(&nextCJ); err != nil {
+		return domain.CronJobRecord{}, err
+	}
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpUpdateCronJob, Now: time.Now().UTC(), CronJobID: id, ExpectedVersion: expectedVersion, CronJob: &nextCJ,
+	})
+	if err != nil {
+		return domain.CronJobRecord{}, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.CronJobRecord{}, err
+	}
+	return res.CronJob, compactErr
+}
+
+// FinalizeDeleteCronJob 在确认无残留子 Job 后物理移除 CronJob 并墓碑化 "cj:" 幂等键。
+func (s *Store) FinalizeDeleteCronJob(id string, expectedVersion uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errStoreClosed
+	}
+	_, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpFinalizeDeleteCronJob, Now: time.Now().UTC(), CronJobID: id, ExpectedVersion: expectedVersion,
+	})
+	if err != nil {
+		return err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return err
+	}
+	return compactErr
+}
+
+// ScheduleCronJobRun 在单条 WAL 帧中原子执行 CronJob 槽位校验、并发策略处置、子 Job 派生与 LastScheduleTime 推进。
+func (s *Store) ScheduleCronJobRun(cronJobID string, expectedVersion uint64, scheduledAt time.Time, jobID, jobName string) (ScheduleCronJobResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ScheduleCronJobResult{}, errStoreClosed
+	}
+	res, walRec, noOp, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:              OpScheduleCronJobRun,
+		Now:             time.Now().UTC(),
+		CronJobID:       cronJobID,
+		ExpectedVersion: expectedVersion,
+		ScheduledAt:     scheduledAt.UTC().Truncate(time.Minute),
+		JobID:           jobID,
+		JobName:         jobName,
+	})
+	if err != nil {
+		return ScheduleCronJobResult{}, err
+	}
+	if noOp {
+		return ScheduleCronJobResult{CronJob: res.CronJob, Replayed: res.Replayed}, nil
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return ScheduleCronJobResult{}, err
+	}
+	return ScheduleCronJobResult{
+		Job:            res.Job,
+		CronJob:        res.CronJob,
+		SupersededJobs: res.SupersededJobs,
+		Created:        !res.Replayed,
+		Replayed:       res.Replayed,
+	}, compactErr
+}
+
+func (s *Store) GetCronJob(idOrName string) (domain.CronJobRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetCronJob(idOrName)
+}
+
+func (s *Store) GetCronJobInNamespace(namespace, idOrName string) (domain.CronJobRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetCronJobInNamespace(namespace, idOrName)
+}
+
+func (s *Store) ListCronJobs(filter WorkloadFilter) []domain.CronJobRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.ListCronJobs(filter)
+}
+
+// CreateStatefulSet 创建 StatefulSet 记录并按 "sts:" 分桶登记幂等键。
+func (s *Store) CreateStatefulSet(rec domain.StatefulSetRecord, idempotencyKey, specHash string) (domain.StatefulSetRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.StatefulSetRecord{}, false, errStoreClosed
+	}
+	res, walRec, noOp, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpCreateStatefulSet, Now: time.Now().UTC(), StatefulSet: &rec, IdempotencyKey: idempotencyKey, SpecHash: specHash,
+	})
+	if err != nil {
+		return domain.StatefulSetRecord{}, false, err
+	}
+	if noOp {
+		return res.StatefulSet, res.Replayed, nil
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.StatefulSetRecord{}, false, err
+	}
+	return res.StatefulSet, false, compactErr
+}
+
+// UpdateStatefulSet 在 CAS 乐观锁保护下执行 mutate 并持久化 StatefulSet 变更。
+func (s *Store) UpdateStatefulSet(id string, expectedVersion uint64, mutate func(*domain.StatefulSetRecord) error) (domain.StatefulSetRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.StatefulSetRecord{}, errStoreClosed
+	}
+	oldSTS, ok := s.engine.statefulSets[id]
+	if !ok {
+		return domain.StatefulSetRecord{}, ErrNotFound
+	}
+	if oldSTS.Version != expectedVersion {
+		return domain.StatefulSetRecord{}, ErrVersionConflict
+	}
+	nextSTS := domain.CloneStatefulSetRecord(oldSTS)
+	if err := mutate(&nextSTS); err != nil {
+		return domain.StatefulSetRecord{}, err
+	}
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpUpdateStatefulSet, Now: time.Now().UTC(), StatefulSetID: id, ExpectedVersion: expectedVersion, StatefulSet: &nextSTS,
+	})
+	if err != nil {
+		return domain.StatefulSetRecord{}, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.StatefulSetRecord{}, err
+	}
+	return res.StatefulSet, compactErr
+}
+
+// FinalizeDeleteStatefulSet 在确认无残留归属容器后物理移除 StatefulSet 并墓碑化 "sts:" 幂等键。
+func (s *Store) FinalizeDeleteStatefulSet(id string, expectedVersion uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errStoreClosed
+	}
+	_, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op: OpFinalizeDeleteStatefulSet, Now: time.Now().UTC(), StatefulSetID: id, ExpectedVersion: expectedVersion,
+	})
+	if err != nil {
+		return err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return err
+	}
+	return compactErr
+}
+
+func (s *Store) GetStatefulSet(idOrName string) (domain.StatefulSetRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetStatefulSet(idOrName)
+}
+
+func (s *Store) GetStatefulSetInNamespace(namespace, idOrName string) (domain.StatefulSetRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetStatefulSetInNamespace(namespace, idOrName)
+}
+
+func (s *Store) ListStatefulSets(filter WorkloadFilter) []domain.StatefulSetRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.ListStatefulSets(filter)
 }
 
 // AppendEvent 为事件分配单调递增的 Seq，经 WAL 同步落盘后更新有界事件账本并向订阅者非阻塞广播。

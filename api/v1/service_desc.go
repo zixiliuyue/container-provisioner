@@ -9,52 +9,80 @@ import (
 
 // 服务全限定名称与方法路径常量，必须与 api/proto/v1/provisioner.proto 中的声明保持 100% 一致。
 const (
-	ControlPlaneService_CreateContainer_FullMethodName      = "/provisioner.v1.ControlPlaneService/CreateContainer"
-	ControlPlaneService_GetContainer_FullMethodName         = "/provisioner.v1.ControlPlaneService/GetContainer"
-	ControlPlaneService_ListContainers_FullMethodName       = "/provisioner.v1.ControlPlaneService/ListContainers"
-	ControlPlaneService_StopContainer_FullMethodName        = "/provisioner.v1.ControlPlaneService/StopContainer"
-	ControlPlaneService_StartContainer_FullMethodName       = "/provisioner.v1.ControlPlaneService/StartContainer"
-	ControlPlaneService_DeleteContainer_FullMethodName      = "/provisioner.v1.ControlPlaneService/DeleteContainer"
-	ControlPlaneService_StreamContainerLogs_FullMethodName  = "/provisioner.v1.ControlPlaneService/StreamContainerLogs"
-	ControlPlaneService_ListNodes_FullMethodName            = "/provisioner.v1.ControlPlaneService/ListNodes"
-	ControlPlaneService_DrainNode_FullMethodName            = "/provisioner.v1.ControlPlaneService/DrainNode"
-	ControlPlaneService_UncordonNode_FullMethodName         = "/provisioner.v1.ControlPlaneService/UncordonNode"
-	ControlPlaneService_ListEvents_FullMethodName           = "/provisioner.v1.ControlPlaneService/ListEvents"
-	ControlPlaneService_StreamEvents_FullMethodName         = "/provisioner.v1.ControlPlaneService/StreamEvents"
-	ControlPlaneService_GetContainerStats_FullMethodName    = "/provisioner.v1.ControlPlaneService/GetContainerStats"
-	ControlPlaneService_ExecContainer_FullMethodName        = "/provisioner.v1.ControlPlaneService/ExecContainer"
-	ControlPlaneService_GetClusterStatus_FullMethodName     = "/provisioner.v1.ControlPlaneService/GetClusterStatus"
-	ControlPlaneService_SetNodeTaints_FullMethodName        = "/provisioner.v1.ControlPlaneService/SetNodeTaints"
-	ControlPlaneService_CreateDeployment_FullMethodName     = "/provisioner.v1.ControlPlaneService/CreateDeployment"
-	ControlPlaneService_GetDeployment_FullMethodName        = "/provisioner.v1.ControlPlaneService/GetDeployment"
-	ControlPlaneService_ListDeployments_FullMethodName      = "/provisioner.v1.ControlPlaneService/ListDeployments"
-	ControlPlaneService_UpdateDeployment_FullMethodName     = "/provisioner.v1.ControlPlaneService/UpdateDeployment"
-	ControlPlaneService_ScaleDeployment_FullMethodName      = "/provisioner.v1.ControlPlaneService/ScaleDeployment"
-	ControlPlaneService_RollbackDeployment_FullMethodName   = "/provisioner.v1.ControlPlaneService/RollbackDeployment"
-	ControlPlaneService_PauseDeployment_FullMethodName      = "/provisioner.v1.ControlPlaneService/PauseDeployment"
-	ControlPlaneService_ResumeDeployment_FullMethodName     = "/provisioner.v1.ControlPlaneService/ResumeDeployment"
-	ControlPlaneService_DeleteDeployment_FullMethodName     = "/provisioner.v1.ControlPlaneService/DeleteDeployment"
-	ControlPlaneService_CreateNamespace_FullMethodName      = "/provisioner.v1.ControlPlaneService/CreateNamespace"
-	ControlPlaneService_GetNamespace_FullMethodName         = "/provisioner.v1.ControlPlaneService/GetNamespace"
-	ControlPlaneService_ListNamespaces_FullMethodName       = "/provisioner.v1.ControlPlaneService/ListNamespaces"
-	ControlPlaneService_UpdateNamespaceQuota_FullMethodName = "/provisioner.v1.ControlPlaneService/UpdateNamespaceQuota"
-	ControlPlaneService_DeleteNamespace_FullMethodName      = "/provisioner.v1.ControlPlaneService/DeleteNamespace"
-	ControlPlaneService_ApplyRole_FullMethodName            = "/provisioner.v1.ControlPlaneService/ApplyRole"
-	ControlPlaneService_GetRole_FullMethodName              = "/provisioner.v1.ControlPlaneService/GetRole"
-	ControlPlaneService_ListRoles_FullMethodName            = "/provisioner.v1.ControlPlaneService/ListRoles"
-	ControlPlaneService_DeleteRole_FullMethodName           = "/provisioner.v1.ControlPlaneService/DeleteRole"
-	ControlPlaneService_ApplyRoleBinding_FullMethodName     = "/provisioner.v1.ControlPlaneService/ApplyRoleBinding"
-	ControlPlaneService_GetRoleBinding_FullMethodName       = "/provisioner.v1.ControlPlaneService/GetRoleBinding"
-	ControlPlaneService_ListRoleBindings_FullMethodName     = "/provisioner.v1.ControlPlaneService/ListRoleBindings"
-	ControlPlaneService_DeleteRoleBinding_FullMethodName    = "/provisioner.v1.ControlPlaneService/DeleteRoleBinding"
-	ControlPlaneService_CreateService_FullMethodName        = "/provisioner.v1.ControlPlaneService/CreateService"
-	ControlPlaneService_GetService_FullMethodName           = "/provisioner.v1.ControlPlaneService/GetService"
-	ControlPlaneService_ListServices_FullMethodName         = "/provisioner.v1.ControlPlaneService/ListServices"
-	ControlPlaneService_UpdateService_FullMethodName        = "/provisioner.v1.ControlPlaneService/UpdateService"
-	ControlPlaneService_DeleteService_FullMethodName        = "/provisioner.v1.ControlPlaneService/DeleteService"
-	ControlPlaneService_GetEndpoints_FullMethodName         = "/provisioner.v1.ControlPlaneService/GetEndpoints"
-	ControlPlaneService_AddClusterMember_FullMethodName     = "/provisioner.v1.ControlPlaneService/AddClusterMember"
-	ControlPlaneService_RemoveClusterMember_FullMethodName  = "/provisioner.v1.ControlPlaneService/RemoveClusterMember"
+	ControlPlaneService_CreateContainer_FullMethodName           = "/provisioner.v1.ControlPlaneService/CreateContainer"
+	ControlPlaneService_GetContainer_FullMethodName              = "/provisioner.v1.ControlPlaneService/GetContainer"
+	ControlPlaneService_ListContainers_FullMethodName            = "/provisioner.v1.ControlPlaneService/ListContainers"
+	ControlPlaneService_StopContainer_FullMethodName             = "/provisioner.v1.ControlPlaneService/StopContainer"
+	ControlPlaneService_StartContainer_FullMethodName            = "/provisioner.v1.ControlPlaneService/StartContainer"
+	ControlPlaneService_DeleteContainer_FullMethodName           = "/provisioner.v1.ControlPlaneService/DeleteContainer"
+	ControlPlaneService_StreamContainerLogs_FullMethodName       = "/provisioner.v1.ControlPlaneService/StreamContainerLogs"
+	ControlPlaneService_ListNodes_FullMethodName                 = "/provisioner.v1.ControlPlaneService/ListNodes"
+	ControlPlaneService_DrainNode_FullMethodName                 = "/provisioner.v1.ControlPlaneService/DrainNode"
+	ControlPlaneService_UncordonNode_FullMethodName              = "/provisioner.v1.ControlPlaneService/UncordonNode"
+	ControlPlaneService_ListEvents_FullMethodName                = "/provisioner.v1.ControlPlaneService/ListEvents"
+	ControlPlaneService_StreamEvents_FullMethodName              = "/provisioner.v1.ControlPlaneService/StreamEvents"
+	ControlPlaneService_GetContainerStats_FullMethodName         = "/provisioner.v1.ControlPlaneService/GetContainerStats"
+	ControlPlaneService_ExecContainer_FullMethodName             = "/provisioner.v1.ControlPlaneService/ExecContainer"
+	ControlPlaneService_GetClusterStatus_FullMethodName          = "/provisioner.v1.ControlPlaneService/GetClusterStatus"
+	ControlPlaneService_SetNodeTaints_FullMethodName             = "/provisioner.v1.ControlPlaneService/SetNodeTaints"
+	ControlPlaneService_CreateDeployment_FullMethodName          = "/provisioner.v1.ControlPlaneService/CreateDeployment"
+	ControlPlaneService_GetDeployment_FullMethodName             = "/provisioner.v1.ControlPlaneService/GetDeployment"
+	ControlPlaneService_ListDeployments_FullMethodName           = "/provisioner.v1.ControlPlaneService/ListDeployments"
+	ControlPlaneService_UpdateDeployment_FullMethodName          = "/provisioner.v1.ControlPlaneService/UpdateDeployment"
+	ControlPlaneService_ScaleDeployment_FullMethodName           = "/provisioner.v1.ControlPlaneService/ScaleDeployment"
+	ControlPlaneService_RollbackDeployment_FullMethodName        = "/provisioner.v1.ControlPlaneService/RollbackDeployment"
+	ControlPlaneService_PauseDeployment_FullMethodName           = "/provisioner.v1.ControlPlaneService/PauseDeployment"
+	ControlPlaneService_ResumeDeployment_FullMethodName          = "/provisioner.v1.ControlPlaneService/ResumeDeployment"
+	ControlPlaneService_DeleteDeployment_FullMethodName          = "/provisioner.v1.ControlPlaneService/DeleteDeployment"
+	ControlPlaneService_CreateNamespace_FullMethodName           = "/provisioner.v1.ControlPlaneService/CreateNamespace"
+	ControlPlaneService_GetNamespace_FullMethodName              = "/provisioner.v1.ControlPlaneService/GetNamespace"
+	ControlPlaneService_ListNamespaces_FullMethodName            = "/provisioner.v1.ControlPlaneService/ListNamespaces"
+	ControlPlaneService_UpdateNamespaceQuota_FullMethodName      = "/provisioner.v1.ControlPlaneService/UpdateNamespaceQuota"
+	ControlPlaneService_DeleteNamespace_FullMethodName           = "/provisioner.v1.ControlPlaneService/DeleteNamespace"
+	ControlPlaneService_ApplyRole_FullMethodName                 = "/provisioner.v1.ControlPlaneService/ApplyRole"
+	ControlPlaneService_GetRole_FullMethodName                   = "/provisioner.v1.ControlPlaneService/GetRole"
+	ControlPlaneService_ListRoles_FullMethodName                 = "/provisioner.v1.ControlPlaneService/ListRoles"
+	ControlPlaneService_DeleteRole_FullMethodName                = "/provisioner.v1.ControlPlaneService/DeleteRole"
+	ControlPlaneService_ApplyRoleBinding_FullMethodName          = "/provisioner.v1.ControlPlaneService/ApplyRoleBinding"
+	ControlPlaneService_GetRoleBinding_FullMethodName            = "/provisioner.v1.ControlPlaneService/GetRoleBinding"
+	ControlPlaneService_ListRoleBindings_FullMethodName          = "/provisioner.v1.ControlPlaneService/ListRoleBindings"
+	ControlPlaneService_DeleteRoleBinding_FullMethodName         = "/provisioner.v1.ControlPlaneService/DeleteRoleBinding"
+	ControlPlaneService_CreateService_FullMethodName             = "/provisioner.v1.ControlPlaneService/CreateService"
+	ControlPlaneService_GetService_FullMethodName                = "/provisioner.v1.ControlPlaneService/GetService"
+	ControlPlaneService_ListServices_FullMethodName              = "/provisioner.v1.ControlPlaneService/ListServices"
+	ControlPlaneService_UpdateService_FullMethodName             = "/provisioner.v1.ControlPlaneService/UpdateService"
+	ControlPlaneService_DeleteService_FullMethodName             = "/provisioner.v1.ControlPlaneService/DeleteService"
+	ControlPlaneService_GetEndpoints_FullMethodName              = "/provisioner.v1.ControlPlaneService/GetEndpoints"
+	ControlPlaneService_AddClusterMember_FullMethodName          = "/provisioner.v1.ControlPlaneService/AddClusterMember"
+	ControlPlaneService_RemoveClusterMember_FullMethodName       = "/provisioner.v1.ControlPlaneService/RemoveClusterMember"
+	ControlPlaneService_CreateHPA_FullMethodName                 = "/provisioner.v1.ControlPlaneService/CreateHPA"
+	ControlPlaneService_GetHPA_FullMethodName                    = "/provisioner.v1.ControlPlaneService/GetHPA"
+	ControlPlaneService_ListHPAs_FullMethodName                  = "/provisioner.v1.ControlPlaneService/ListHPAs"
+	ControlPlaneService_UpdateHPA_FullMethodName                 = "/provisioner.v1.ControlPlaneService/UpdateHPA"
+	ControlPlaneService_DeleteHPA_FullMethodName                 = "/provisioner.v1.ControlPlaneService/DeleteHPA"
+	ControlPlaneService_CreateDaemonSet_FullMethodName           = "/provisioner.v1.ControlPlaneService/CreateDaemonSet"
+	ControlPlaneService_GetDaemonSet_FullMethodName              = "/provisioner.v1.ControlPlaneService/GetDaemonSet"
+	ControlPlaneService_ListDaemonSets_FullMethodName            = "/provisioner.v1.ControlPlaneService/ListDaemonSets"
+	ControlPlaneService_UpdateDaemonSet_FullMethodName           = "/provisioner.v1.ControlPlaneService/UpdateDaemonSet"
+	ControlPlaneService_DeleteDaemonSet_FullMethodName           = "/provisioner.v1.ControlPlaneService/DeleteDaemonSet"
+	ControlPlaneService_CreateJob_FullMethodName                 = "/provisioner.v1.ControlPlaneService/CreateJob"
+	ControlPlaneService_GetJob_FullMethodName                    = "/provisioner.v1.ControlPlaneService/GetJob"
+	ControlPlaneService_ListJobs_FullMethodName                  = "/provisioner.v1.ControlPlaneService/ListJobs"
+	ControlPlaneService_DeleteJob_FullMethodName                 = "/provisioner.v1.ControlPlaneService/DeleteJob"
+	ControlPlaneService_CreateCronJob_FullMethodName             = "/provisioner.v1.ControlPlaneService/CreateCronJob"
+	ControlPlaneService_GetCronJob_FullMethodName                = "/provisioner.v1.ControlPlaneService/GetCronJob"
+	ControlPlaneService_ListCronJobs_FullMethodName              = "/provisioner.v1.ControlPlaneService/ListCronJobs"
+	ControlPlaneService_UpdateCronJob_FullMethodName             = "/provisioner.v1.ControlPlaneService/UpdateCronJob"
+	ControlPlaneService_SuspendCronJob_FullMethodName            = "/provisioner.v1.ControlPlaneService/SuspendCronJob"
+	ControlPlaneService_TriggerCronJob_FullMethodName            = "/provisioner.v1.ControlPlaneService/TriggerCronJob"
+	ControlPlaneService_DeleteCronJob_FullMethodName             = "/provisioner.v1.ControlPlaneService/DeleteCronJob"
+	ControlPlaneService_CreateStatefulSet_FullMethodName         = "/provisioner.v1.ControlPlaneService/CreateStatefulSet"
+	ControlPlaneService_GetStatefulSet_FullMethodName            = "/provisioner.v1.ControlPlaneService/GetStatefulSet"
+	ControlPlaneService_ListStatefulSets_FullMethodName          = "/provisioner.v1.ControlPlaneService/ListStatefulSets"
+	ControlPlaneService_UpdateStatefulSet_FullMethodName         = "/provisioner.v1.ControlPlaneService/UpdateStatefulSet"
+	ControlPlaneService_ScaleStatefulSet_FullMethodName          = "/provisioner.v1.ControlPlaneService/ScaleStatefulSet"
+	ControlPlaneService_ForceDeleteStatefulSetPod_FullMethodName = "/provisioner.v1.ControlPlaneService/ForceDeleteStatefulSetPod"
+	ControlPlaneService_DeleteStatefulSet_FullMethodName         = "/provisioner.v1.ControlPlaneService/DeleteStatefulSet"
 
 	RaftService_RequestVote_FullMethodName     = "/provisioner.v1.RaftService/RequestVote"
 	RaftService_AppendEntries_FullMethodName   = "/provisioner.v1.RaftService/AppendEntries"
@@ -119,6 +147,34 @@ type ControlPlaneServiceClient interface {
 	GetEndpoints(ctx context.Context, in *GetEndpointsReq, opts ...grpc.CallOption) (*EndpointsResp, error)
 	AddClusterMember(ctx context.Context, in *AddClusterMemberReq, opts ...grpc.CallOption) (*ClusterStatusResp, error)
 	RemoveClusterMember(ctx context.Context, in *RemoveClusterMemberReq, opts ...grpc.CallOption) (*ClusterStatusResp, error)
+	CreateHPA(ctx context.Context, in *CreateHPAReq, opts ...grpc.CallOption) (*HPAResp, error)
+	GetHPA(ctx context.Context, in *GetHPAReq, opts ...grpc.CallOption) (*HPAResp, error)
+	ListHPAs(ctx context.Context, in *ListHPAsReq, opts ...grpc.CallOption) (*ListHPAsResp, error)
+	UpdateHPA(ctx context.Context, in *UpdateHPAReq, opts ...grpc.CallOption) (*HPAResp, error)
+	DeleteHPA(ctx context.Context, in *DeleteHPAReq, opts ...grpc.CallOption) (*HPAResp, error)
+	CreateDaemonSet(ctx context.Context, in *CreateDaemonSetReq, opts ...grpc.CallOption) (*DaemonSetResp, error)
+	GetDaemonSet(ctx context.Context, in *GetDaemonSetReq, opts ...grpc.CallOption) (*DaemonSetResp, error)
+	ListDaemonSets(ctx context.Context, in *ListDaemonSetsReq, opts ...grpc.CallOption) (*ListDaemonSetsResp, error)
+	UpdateDaemonSet(ctx context.Context, in *UpdateDaemonSetReq, opts ...grpc.CallOption) (*DaemonSetResp, error)
+	DeleteDaemonSet(ctx context.Context, in *DeleteDaemonSetReq, opts ...grpc.CallOption) (*DaemonSetResp, error)
+	CreateJob(ctx context.Context, in *CreateJobReq, opts ...grpc.CallOption) (*JobResp, error)
+	GetJob(ctx context.Context, in *GetJobReq, opts ...grpc.CallOption) (*JobResp, error)
+	ListJobs(ctx context.Context, in *ListJobsReq, opts ...grpc.CallOption) (*ListJobsResp, error)
+	DeleteJob(ctx context.Context, in *DeleteJobReq, opts ...grpc.CallOption) (*JobResp, error)
+	CreateCronJob(ctx context.Context, in *CreateCronJobReq, opts ...grpc.CallOption) (*CronJobResp, error)
+	GetCronJob(ctx context.Context, in *GetCronJobReq, opts ...grpc.CallOption) (*CronJobResp, error)
+	ListCronJobs(ctx context.Context, in *ListCronJobsReq, opts ...grpc.CallOption) (*ListCronJobsResp, error)
+	UpdateCronJob(ctx context.Context, in *UpdateCronJobReq, opts ...grpc.CallOption) (*CronJobResp, error)
+	SuspendCronJob(ctx context.Context, in *SuspendCronJobReq, opts ...grpc.CallOption) (*CronJobResp, error)
+	TriggerCronJob(ctx context.Context, in *TriggerCronJobReq, opts ...grpc.CallOption) (*JobResp, error)
+	DeleteCronJob(ctx context.Context, in *DeleteCronJobReq, opts ...grpc.CallOption) (*CronJobResp, error)
+	CreateStatefulSet(ctx context.Context, in *CreateStatefulSetReq, opts ...grpc.CallOption) (*StatefulSetResp, error)
+	GetStatefulSet(ctx context.Context, in *GetStatefulSetReq, opts ...grpc.CallOption) (*StatefulSetResp, error)
+	ListStatefulSets(ctx context.Context, in *ListStatefulSetsReq, opts ...grpc.CallOption) (*ListStatefulSetsResp, error)
+	UpdateStatefulSet(ctx context.Context, in *UpdateStatefulSetReq, opts ...grpc.CallOption) (*StatefulSetResp, error)
+	ScaleStatefulSet(ctx context.Context, in *ScaleStatefulSetReq, opts ...grpc.CallOption) (*StatefulSetResp, error)
+	ForceDeleteStatefulSetPod(ctx context.Context, in *ForceDeleteStatefulSetPodReq, opts ...grpc.CallOption) (*ContainerResp, error)
+	DeleteStatefulSet(ctx context.Context, in *DeleteStatefulSetReq, opts ...grpc.CallOption) (*StatefulSetResp, error)
 }
 
 type controlPlaneServiceClient struct {
@@ -551,6 +607,230 @@ func (c *controlPlaneServiceClient) RemoveClusterMember(ctx context.Context, in 
 	return out, nil
 }
 
+func (c *controlPlaneServiceClient) CreateHPA(ctx context.Context, in *CreateHPAReq, opts ...grpc.CallOption) (*HPAResp, error) {
+	out := new(HPAResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_CreateHPA_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) GetHPA(ctx context.Context, in *GetHPAReq, opts ...grpc.CallOption) (*HPAResp, error) {
+	out := new(HPAResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetHPA_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ListHPAs(ctx context.Context, in *ListHPAsReq, opts ...grpc.CallOption) (*ListHPAsResp, error) {
+	out := new(ListHPAsResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListHPAs_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) UpdateHPA(ctx context.Context, in *UpdateHPAReq, opts ...grpc.CallOption) (*HPAResp, error) {
+	out := new(HPAResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_UpdateHPA_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) DeleteHPA(ctx context.Context, in *DeleteHPAReq, opts ...grpc.CallOption) (*HPAResp, error) {
+	out := new(HPAResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_DeleteHPA_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) CreateDaemonSet(ctx context.Context, in *CreateDaemonSetReq, opts ...grpc.CallOption) (*DaemonSetResp, error) {
+	out := new(DaemonSetResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_CreateDaemonSet_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) GetDaemonSet(ctx context.Context, in *GetDaemonSetReq, opts ...grpc.CallOption) (*DaemonSetResp, error) {
+	out := new(DaemonSetResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetDaemonSet_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ListDaemonSets(ctx context.Context, in *ListDaemonSetsReq, opts ...grpc.CallOption) (*ListDaemonSetsResp, error) {
+	out := new(ListDaemonSetsResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListDaemonSets_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) UpdateDaemonSet(ctx context.Context, in *UpdateDaemonSetReq, opts ...grpc.CallOption) (*DaemonSetResp, error) {
+	out := new(DaemonSetResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_UpdateDaemonSet_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) DeleteDaemonSet(ctx context.Context, in *DeleteDaemonSetReq, opts ...grpc.CallOption) (*DaemonSetResp, error) {
+	out := new(DaemonSetResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_DeleteDaemonSet_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) CreateJob(ctx context.Context, in *CreateJobReq, opts ...grpc.CallOption) (*JobResp, error) {
+	out := new(JobResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_CreateJob_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) GetJob(ctx context.Context, in *GetJobReq, opts ...grpc.CallOption) (*JobResp, error) {
+	out := new(JobResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetJob_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ListJobs(ctx context.Context, in *ListJobsReq, opts ...grpc.CallOption) (*ListJobsResp, error) {
+	out := new(ListJobsResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListJobs_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) DeleteJob(ctx context.Context, in *DeleteJobReq, opts ...grpc.CallOption) (*JobResp, error) {
+	out := new(JobResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_DeleteJob_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) CreateCronJob(ctx context.Context, in *CreateCronJobReq, opts ...grpc.CallOption) (*CronJobResp, error) {
+	out := new(CronJobResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_CreateCronJob_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) GetCronJob(ctx context.Context, in *GetCronJobReq, opts ...grpc.CallOption) (*CronJobResp, error) {
+	out := new(CronJobResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetCronJob_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ListCronJobs(ctx context.Context, in *ListCronJobsReq, opts ...grpc.CallOption) (*ListCronJobsResp, error) {
+	out := new(ListCronJobsResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListCronJobs_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) UpdateCronJob(ctx context.Context, in *UpdateCronJobReq, opts ...grpc.CallOption) (*CronJobResp, error) {
+	out := new(CronJobResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_UpdateCronJob_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) SuspendCronJob(ctx context.Context, in *SuspendCronJobReq, opts ...grpc.CallOption) (*CronJobResp, error) {
+	out := new(CronJobResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_SuspendCronJob_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) TriggerCronJob(ctx context.Context, in *TriggerCronJobReq, opts ...grpc.CallOption) (*JobResp, error) {
+	out := new(JobResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_TriggerCronJob_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) DeleteCronJob(ctx context.Context, in *DeleteCronJobReq, opts ...grpc.CallOption) (*CronJobResp, error) {
+	out := new(CronJobResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_DeleteCronJob_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) CreateStatefulSet(ctx context.Context, in *CreateStatefulSetReq, opts ...grpc.CallOption) (*StatefulSetResp, error) {
+	out := new(StatefulSetResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_CreateStatefulSet_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) GetStatefulSet(ctx context.Context, in *GetStatefulSetReq, opts ...grpc.CallOption) (*StatefulSetResp, error) {
+	out := new(StatefulSetResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetStatefulSet_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ListStatefulSets(ctx context.Context, in *ListStatefulSetsReq, opts ...grpc.CallOption) (*ListStatefulSetsResp, error) {
+	out := new(ListStatefulSetsResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListStatefulSets_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) UpdateStatefulSet(ctx context.Context, in *UpdateStatefulSetReq, opts ...grpc.CallOption) (*StatefulSetResp, error) {
+	out := new(StatefulSetResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_UpdateStatefulSet_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ScaleStatefulSet(ctx context.Context, in *ScaleStatefulSetReq, opts ...grpc.CallOption) (*StatefulSetResp, error) {
+	out := new(StatefulSetResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ScaleStatefulSet_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ForceDeleteStatefulSetPod(ctx context.Context, in *ForceDeleteStatefulSetPodReq, opts ...grpc.CallOption) (*ContainerResp, error) {
+	out := new(ContainerResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ForceDeleteStatefulSetPod_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) DeleteStatefulSet(ctx context.Context, in *DeleteStatefulSetReq, opts ...grpc.CallOption) (*StatefulSetResp, error) {
+	out := new(StatefulSetResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_DeleteStatefulSet_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ControlPlaneService_ExecContainerClient 封装控制面双向流式 Exec 客户端读写通道。
 type ControlPlaneService_ExecContainerClient interface {
 	Send(*ExecFrame) error
@@ -622,6 +902,34 @@ type ControlPlaneServiceServer interface {
 	GetEndpoints(context.Context, *GetEndpointsReq) (*EndpointsResp, error)
 	AddClusterMember(context.Context, *AddClusterMemberReq) (*ClusterStatusResp, error)
 	RemoveClusterMember(context.Context, *RemoveClusterMemberReq) (*ClusterStatusResp, error)
+	CreateHPA(context.Context, *CreateHPAReq) (*HPAResp, error)
+	GetHPA(context.Context, *GetHPAReq) (*HPAResp, error)
+	ListHPAs(context.Context, *ListHPAsReq) (*ListHPAsResp, error)
+	UpdateHPA(context.Context, *UpdateHPAReq) (*HPAResp, error)
+	DeleteHPA(context.Context, *DeleteHPAReq) (*HPAResp, error)
+	CreateDaemonSet(context.Context, *CreateDaemonSetReq) (*DaemonSetResp, error)
+	GetDaemonSet(context.Context, *GetDaemonSetReq) (*DaemonSetResp, error)
+	ListDaemonSets(context.Context, *ListDaemonSetsReq) (*ListDaemonSetsResp, error)
+	UpdateDaemonSet(context.Context, *UpdateDaemonSetReq) (*DaemonSetResp, error)
+	DeleteDaemonSet(context.Context, *DeleteDaemonSetReq) (*DaemonSetResp, error)
+	CreateJob(context.Context, *CreateJobReq) (*JobResp, error)
+	GetJob(context.Context, *GetJobReq) (*JobResp, error)
+	ListJobs(context.Context, *ListJobsReq) (*ListJobsResp, error)
+	DeleteJob(context.Context, *DeleteJobReq) (*JobResp, error)
+	CreateCronJob(context.Context, *CreateCronJobReq) (*CronJobResp, error)
+	GetCronJob(context.Context, *GetCronJobReq) (*CronJobResp, error)
+	ListCronJobs(context.Context, *ListCronJobsReq) (*ListCronJobsResp, error)
+	UpdateCronJob(context.Context, *UpdateCronJobReq) (*CronJobResp, error)
+	SuspendCronJob(context.Context, *SuspendCronJobReq) (*CronJobResp, error)
+	TriggerCronJob(context.Context, *TriggerCronJobReq) (*JobResp, error)
+	DeleteCronJob(context.Context, *DeleteCronJobReq) (*CronJobResp, error)
+	CreateStatefulSet(context.Context, *CreateStatefulSetReq) (*StatefulSetResp, error)
+	GetStatefulSet(context.Context, *GetStatefulSetReq) (*StatefulSetResp, error)
+	ListStatefulSets(context.Context, *ListStatefulSetsReq) (*ListStatefulSetsResp, error)
+	UpdateStatefulSet(context.Context, *UpdateStatefulSetReq) (*StatefulSetResp, error)
+	ScaleStatefulSet(context.Context, *ScaleStatefulSetReq) (*StatefulSetResp, error)
+	ForceDeleteStatefulSetPod(context.Context, *ForceDeleteStatefulSetPodReq) (*ContainerResp, error)
+	DeleteStatefulSet(context.Context, *DeleteStatefulSetReq) (*StatefulSetResp, error)
 }
 
 // RegisterControlPlaneServiceServer 将 ControlPlaneService 实现注册到 gRPC Server。
@@ -1475,6 +1783,113 @@ func _ControlPlaneService_RemoveClusterMember_Handler(srv interface{}, ctx conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func unaryControlPlaneHandler[Req any, Resp any](
+	srv interface{},
+	ctx context.Context,
+	dec func(interface{}) error,
+	interceptor grpc.UnaryServerInterceptor,
+	fullMethod string,
+	call func(ControlPlaneServiceServer, context.Context, *Req) (*Resp, error),
+) (interface{}, error) {
+	in := new(Req)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return call(srv.(ControlPlaneServiceServer), ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{Server: srv, FullMethod: fullMethod}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return call(srv.(ControlPlaneServiceServer), ctx, req.(*Req))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_CreateHPA_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_CreateHPA_FullMethodName, ControlPlaneServiceServer.CreateHPA)
+}
+func _ControlPlaneService_GetHPA_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_GetHPA_FullMethodName, ControlPlaneServiceServer.GetHPA)
+}
+func _ControlPlaneService_ListHPAs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_ListHPAs_FullMethodName, ControlPlaneServiceServer.ListHPAs)
+}
+func _ControlPlaneService_UpdateHPA_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_UpdateHPA_FullMethodName, ControlPlaneServiceServer.UpdateHPA)
+}
+func _ControlPlaneService_DeleteHPA_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_DeleteHPA_FullMethodName, ControlPlaneServiceServer.DeleteHPA)
+}
+func _ControlPlaneService_CreateDaemonSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_CreateDaemonSet_FullMethodName, ControlPlaneServiceServer.CreateDaemonSet)
+}
+func _ControlPlaneService_GetDaemonSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_GetDaemonSet_FullMethodName, ControlPlaneServiceServer.GetDaemonSet)
+}
+func _ControlPlaneService_ListDaemonSets_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_ListDaemonSets_FullMethodName, ControlPlaneServiceServer.ListDaemonSets)
+}
+func _ControlPlaneService_UpdateDaemonSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_UpdateDaemonSet_FullMethodName, ControlPlaneServiceServer.UpdateDaemonSet)
+}
+func _ControlPlaneService_DeleteDaemonSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_DeleteDaemonSet_FullMethodName, ControlPlaneServiceServer.DeleteDaemonSet)
+}
+func _ControlPlaneService_CreateJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_CreateJob_FullMethodName, ControlPlaneServiceServer.CreateJob)
+}
+func _ControlPlaneService_GetJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_GetJob_FullMethodName, ControlPlaneServiceServer.GetJob)
+}
+func _ControlPlaneService_ListJobs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_ListJobs_FullMethodName, ControlPlaneServiceServer.ListJobs)
+}
+func _ControlPlaneService_DeleteJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_DeleteJob_FullMethodName, ControlPlaneServiceServer.DeleteJob)
+}
+func _ControlPlaneService_CreateCronJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_CreateCronJob_FullMethodName, ControlPlaneServiceServer.CreateCronJob)
+}
+func _ControlPlaneService_GetCronJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_GetCronJob_FullMethodName, ControlPlaneServiceServer.GetCronJob)
+}
+func _ControlPlaneService_ListCronJobs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_ListCronJobs_FullMethodName, ControlPlaneServiceServer.ListCronJobs)
+}
+func _ControlPlaneService_UpdateCronJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_UpdateCronJob_FullMethodName, ControlPlaneServiceServer.UpdateCronJob)
+}
+func _ControlPlaneService_SuspendCronJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_SuspendCronJob_FullMethodName, ControlPlaneServiceServer.SuspendCronJob)
+}
+func _ControlPlaneService_TriggerCronJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_TriggerCronJob_FullMethodName, ControlPlaneServiceServer.TriggerCronJob)
+}
+func _ControlPlaneService_DeleteCronJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_DeleteCronJob_FullMethodName, ControlPlaneServiceServer.DeleteCronJob)
+}
+func _ControlPlaneService_CreateStatefulSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_CreateStatefulSet_FullMethodName, ControlPlaneServiceServer.CreateStatefulSet)
+}
+func _ControlPlaneService_GetStatefulSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_GetStatefulSet_FullMethodName, ControlPlaneServiceServer.GetStatefulSet)
+}
+func _ControlPlaneService_ListStatefulSets_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_ListStatefulSets_FullMethodName, ControlPlaneServiceServer.ListStatefulSets)
+}
+func _ControlPlaneService_UpdateStatefulSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_UpdateStatefulSet_FullMethodName, ControlPlaneServiceServer.UpdateStatefulSet)
+}
+func _ControlPlaneService_ScaleStatefulSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_ScaleStatefulSet_FullMethodName, ControlPlaneServiceServer.ScaleStatefulSet)
+}
+func _ControlPlaneService_ForceDeleteStatefulSetPod_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_ForceDeleteStatefulSetPod_FullMethodName, ControlPlaneServiceServer.ForceDeleteStatefulSetPod)
+}
+func _ControlPlaneService_DeleteStatefulSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	return unaryControlPlaneHandler(srv, ctx, dec, interceptor, ControlPlaneService_DeleteStatefulSet_FullMethodName, ControlPlaneServiceServer.DeleteStatefulSet)
+}
+
 // ControlPlaneService_ServiceDesc 是 ControlPlaneService 的 gRPC 路由描述表。
 // ServiceName 与方法名同 api/proto/v1/provisioner.proto 保持一致。
 var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
@@ -1653,6 +2068,34 @@ var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "RemoveClusterMember",
 			Handler:    _ControlPlaneService_RemoveClusterMember_Handler,
 		},
+		{MethodName: "CreateHPA", Handler: _ControlPlaneService_CreateHPA_Handler},
+		{MethodName: "GetHPA", Handler: _ControlPlaneService_GetHPA_Handler},
+		{MethodName: "ListHPAs", Handler: _ControlPlaneService_ListHPAs_Handler},
+		{MethodName: "UpdateHPA", Handler: _ControlPlaneService_UpdateHPA_Handler},
+		{MethodName: "DeleteHPA", Handler: _ControlPlaneService_DeleteHPA_Handler},
+		{MethodName: "CreateDaemonSet", Handler: _ControlPlaneService_CreateDaemonSet_Handler},
+		{MethodName: "GetDaemonSet", Handler: _ControlPlaneService_GetDaemonSet_Handler},
+		{MethodName: "ListDaemonSets", Handler: _ControlPlaneService_ListDaemonSets_Handler},
+		{MethodName: "UpdateDaemonSet", Handler: _ControlPlaneService_UpdateDaemonSet_Handler},
+		{MethodName: "DeleteDaemonSet", Handler: _ControlPlaneService_DeleteDaemonSet_Handler},
+		{MethodName: "CreateJob", Handler: _ControlPlaneService_CreateJob_Handler},
+		{MethodName: "GetJob", Handler: _ControlPlaneService_GetJob_Handler},
+		{MethodName: "ListJobs", Handler: _ControlPlaneService_ListJobs_Handler},
+		{MethodName: "DeleteJob", Handler: _ControlPlaneService_DeleteJob_Handler},
+		{MethodName: "CreateCronJob", Handler: _ControlPlaneService_CreateCronJob_Handler},
+		{MethodName: "GetCronJob", Handler: _ControlPlaneService_GetCronJob_Handler},
+		{MethodName: "ListCronJobs", Handler: _ControlPlaneService_ListCronJobs_Handler},
+		{MethodName: "UpdateCronJob", Handler: _ControlPlaneService_UpdateCronJob_Handler},
+		{MethodName: "SuspendCronJob", Handler: _ControlPlaneService_SuspendCronJob_Handler},
+		{MethodName: "TriggerCronJob", Handler: _ControlPlaneService_TriggerCronJob_Handler},
+		{MethodName: "DeleteCronJob", Handler: _ControlPlaneService_DeleteCronJob_Handler},
+		{MethodName: "CreateStatefulSet", Handler: _ControlPlaneService_CreateStatefulSet_Handler},
+		{MethodName: "GetStatefulSet", Handler: _ControlPlaneService_GetStatefulSet_Handler},
+		{MethodName: "ListStatefulSets", Handler: _ControlPlaneService_ListStatefulSets_Handler},
+		{MethodName: "UpdateStatefulSet", Handler: _ControlPlaneService_UpdateStatefulSet_Handler},
+		{MethodName: "ScaleStatefulSet", Handler: _ControlPlaneService_ScaleStatefulSet_Handler},
+		{MethodName: "ForceDeleteStatefulSetPod", Handler: _ControlPlaneService_ForceDeleteStatefulSetPod_Handler},
+		{MethodName: "DeleteStatefulSet", Handler: _ControlPlaneService_DeleteStatefulSet_Handler},
 	},
 	Streams: []grpc.StreamDesc{
 		{

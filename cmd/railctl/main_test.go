@@ -613,6 +613,92 @@ func (f *fakeExecControlPlane) RemoveClusterMember(context.Context, *apiv1.Remov
 	return nil, status.Error(codes.Unimplemented, "RemoveClusterMember unimplemented")
 }
 
+// Phase 11 工作负载 RPC 编译占位桩，待 Wave 2 CLI 子命令接入后补齐专项测试。
+func (f *fakeExecControlPlane) CreateHPA(context.Context, *apiv1.CreateHPAReq) (*apiv1.HPAResp, error) {
+	return nil, status.Error(codes.Unimplemented, "CreateHPA unimplemented")
+}
+func (f *fakeExecControlPlane) GetHPA(context.Context, *apiv1.GetHPAReq) (*apiv1.HPAResp, error) {
+	return nil, status.Error(codes.Unimplemented, "GetHPA unimplemented")
+}
+func (f *fakeExecControlPlane) ListHPAs(context.Context, *apiv1.ListHPAsReq) (*apiv1.ListHPAsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ListHPAs unimplemented")
+}
+func (f *fakeExecControlPlane) UpdateHPA(context.Context, *apiv1.UpdateHPAReq) (*apiv1.HPAResp, error) {
+	return nil, status.Error(codes.Unimplemented, "UpdateHPA unimplemented")
+}
+func (f *fakeExecControlPlane) DeleteHPA(context.Context, *apiv1.DeleteHPAReq) (*apiv1.HPAResp, error) {
+	return nil, status.Error(codes.Unimplemented, "DeleteHPA unimplemented")
+}
+func (f *fakeExecControlPlane) CreateDaemonSet(context.Context, *apiv1.CreateDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "CreateDaemonSet unimplemented")
+}
+func (f *fakeExecControlPlane) GetDaemonSet(context.Context, *apiv1.GetDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "GetDaemonSet unimplemented")
+}
+func (f *fakeExecControlPlane) ListDaemonSets(context.Context, *apiv1.ListDaemonSetsReq) (*apiv1.ListDaemonSetsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ListDaemonSets unimplemented")
+}
+func (f *fakeExecControlPlane) UpdateDaemonSet(context.Context, *apiv1.UpdateDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "UpdateDaemonSet unimplemented")
+}
+func (f *fakeExecControlPlane) DeleteDaemonSet(context.Context, *apiv1.DeleteDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "DeleteDaemonSet unimplemented")
+}
+func (f *fakeExecControlPlane) CreateJob(context.Context, *apiv1.CreateJobReq) (*apiv1.JobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "CreateJob unimplemented")
+}
+func (f *fakeExecControlPlane) GetJob(context.Context, *apiv1.GetJobReq) (*apiv1.JobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "GetJob unimplemented")
+}
+func (f *fakeExecControlPlane) ListJobs(context.Context, *apiv1.ListJobsReq) (*apiv1.ListJobsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ListJobs unimplemented")
+}
+func (f *fakeExecControlPlane) DeleteJob(context.Context, *apiv1.DeleteJobReq) (*apiv1.JobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "DeleteJob unimplemented")
+}
+func (f *fakeExecControlPlane) CreateCronJob(context.Context, *apiv1.CreateCronJobReq) (*apiv1.CronJobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "CreateCronJob unimplemented")
+}
+func (f *fakeExecControlPlane) GetCronJob(context.Context, *apiv1.GetCronJobReq) (*apiv1.CronJobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "GetCronJob unimplemented")
+}
+func (f *fakeExecControlPlane) ListCronJobs(context.Context, *apiv1.ListCronJobsReq) (*apiv1.ListCronJobsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ListCronJobs unimplemented")
+}
+func (f *fakeExecControlPlane) UpdateCronJob(context.Context, *apiv1.UpdateCronJobReq) (*apiv1.CronJobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "UpdateCronJob unimplemented")
+}
+func (f *fakeExecControlPlane) SuspendCronJob(context.Context, *apiv1.SuspendCronJobReq) (*apiv1.CronJobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "SuspendCronJob unimplemented")
+}
+func (f *fakeExecControlPlane) TriggerCronJob(context.Context, *apiv1.TriggerCronJobReq) (*apiv1.JobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "TriggerCronJob unimplemented")
+}
+func (f *fakeExecControlPlane) DeleteCronJob(context.Context, *apiv1.DeleteCronJobReq) (*apiv1.CronJobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "DeleteCronJob unimplemented")
+}
+func (f *fakeExecControlPlane) CreateStatefulSet(context.Context, *apiv1.CreateStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "CreateStatefulSet unimplemented")
+}
+func (f *fakeExecControlPlane) GetStatefulSet(context.Context, *apiv1.GetStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "GetStatefulSet unimplemented")
+}
+func (f *fakeExecControlPlane) ListStatefulSets(context.Context, *apiv1.ListStatefulSetsReq) (*apiv1.ListStatefulSetsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ListStatefulSets unimplemented")
+}
+func (f *fakeExecControlPlane) UpdateStatefulSet(context.Context, *apiv1.UpdateStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "UpdateStatefulSet unimplemented")
+}
+func (f *fakeExecControlPlane) ScaleStatefulSet(context.Context, *apiv1.ScaleStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ScaleStatefulSet unimplemented")
+}
+func (f *fakeExecControlPlane) ForceDeleteStatefulSetPod(context.Context, *apiv1.ForceDeleteStatefulSetPodReq) (*apiv1.ContainerResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ForceDeleteStatefulSetPod unimplemented")
+}
+func (f *fakeExecControlPlane) DeleteStatefulSet(context.Context, *apiv1.DeleteStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "DeleteStatefulSet unimplemented")
+}
+
 func (f *fakeExecControlPlane) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
 	first, err := stream.Recv()
 	if err != nil {
@@ -1290,6 +1376,92 @@ func (n *fakeClusterNode) RemoveClusterMember(ctx context.Context, req *apiv1.Re
 		return n.removeClusterMemberFn(ctx, req)
 	}
 	return nil, status.Error(codes.Unimplemented, "RemoveClusterMember unimplemented")
+}
+
+// Phase 11 工作负载 RPC 编译占位桩。
+func (n *fakeClusterNode) CreateHPA(context.Context, *apiv1.CreateHPAReq) (*apiv1.HPAResp, error) {
+	return nil, status.Error(codes.Unimplemented, "CreateHPA unimplemented")
+}
+func (n *fakeClusterNode) GetHPA(context.Context, *apiv1.GetHPAReq) (*apiv1.HPAResp, error) {
+	return nil, status.Error(codes.Unimplemented, "GetHPA unimplemented")
+}
+func (n *fakeClusterNode) ListHPAs(context.Context, *apiv1.ListHPAsReq) (*apiv1.ListHPAsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ListHPAs unimplemented")
+}
+func (n *fakeClusterNode) UpdateHPA(context.Context, *apiv1.UpdateHPAReq) (*apiv1.HPAResp, error) {
+	return nil, status.Error(codes.Unimplemented, "UpdateHPA unimplemented")
+}
+func (n *fakeClusterNode) DeleteHPA(context.Context, *apiv1.DeleteHPAReq) (*apiv1.HPAResp, error) {
+	return nil, status.Error(codes.Unimplemented, "DeleteHPA unimplemented")
+}
+func (n *fakeClusterNode) CreateDaemonSet(context.Context, *apiv1.CreateDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "CreateDaemonSet unimplemented")
+}
+func (n *fakeClusterNode) GetDaemonSet(context.Context, *apiv1.GetDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "GetDaemonSet unimplemented")
+}
+func (n *fakeClusterNode) ListDaemonSets(context.Context, *apiv1.ListDaemonSetsReq) (*apiv1.ListDaemonSetsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ListDaemonSets unimplemented")
+}
+func (n *fakeClusterNode) UpdateDaemonSet(context.Context, *apiv1.UpdateDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "UpdateDaemonSet unimplemented")
+}
+func (n *fakeClusterNode) DeleteDaemonSet(context.Context, *apiv1.DeleteDaemonSetReq) (*apiv1.DaemonSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "DeleteDaemonSet unimplemented")
+}
+func (n *fakeClusterNode) CreateJob(context.Context, *apiv1.CreateJobReq) (*apiv1.JobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "CreateJob unimplemented")
+}
+func (n *fakeClusterNode) GetJob(context.Context, *apiv1.GetJobReq) (*apiv1.JobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "GetJob unimplemented")
+}
+func (n *fakeClusterNode) ListJobs(context.Context, *apiv1.ListJobsReq) (*apiv1.ListJobsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ListJobs unimplemented")
+}
+func (n *fakeClusterNode) DeleteJob(context.Context, *apiv1.DeleteJobReq) (*apiv1.JobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "DeleteJob unimplemented")
+}
+func (n *fakeClusterNode) CreateCronJob(context.Context, *apiv1.CreateCronJobReq) (*apiv1.CronJobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "CreateCronJob unimplemented")
+}
+func (n *fakeClusterNode) GetCronJob(context.Context, *apiv1.GetCronJobReq) (*apiv1.CronJobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "GetCronJob unimplemented")
+}
+func (n *fakeClusterNode) ListCronJobs(context.Context, *apiv1.ListCronJobsReq) (*apiv1.ListCronJobsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ListCronJobs unimplemented")
+}
+func (n *fakeClusterNode) UpdateCronJob(context.Context, *apiv1.UpdateCronJobReq) (*apiv1.CronJobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "UpdateCronJob unimplemented")
+}
+func (n *fakeClusterNode) SuspendCronJob(context.Context, *apiv1.SuspendCronJobReq) (*apiv1.CronJobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "SuspendCronJob unimplemented")
+}
+func (n *fakeClusterNode) TriggerCronJob(context.Context, *apiv1.TriggerCronJobReq) (*apiv1.JobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "TriggerCronJob unimplemented")
+}
+func (n *fakeClusterNode) DeleteCronJob(context.Context, *apiv1.DeleteCronJobReq) (*apiv1.CronJobResp, error) {
+	return nil, status.Error(codes.Unimplemented, "DeleteCronJob unimplemented")
+}
+func (n *fakeClusterNode) CreateStatefulSet(context.Context, *apiv1.CreateStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "CreateStatefulSet unimplemented")
+}
+func (n *fakeClusterNode) GetStatefulSet(context.Context, *apiv1.GetStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "GetStatefulSet unimplemented")
+}
+func (n *fakeClusterNode) ListStatefulSets(context.Context, *apiv1.ListStatefulSetsReq) (*apiv1.ListStatefulSetsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ListStatefulSets unimplemented")
+}
+func (n *fakeClusterNode) UpdateStatefulSet(context.Context, *apiv1.UpdateStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "UpdateStatefulSet unimplemented")
+}
+func (n *fakeClusterNode) ScaleStatefulSet(context.Context, *apiv1.ScaleStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ScaleStatefulSet unimplemented")
+}
+func (n *fakeClusterNode) ForceDeleteStatefulSetPod(context.Context, *apiv1.ForceDeleteStatefulSetPodReq) (*apiv1.ContainerResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ForceDeleteStatefulSetPod unimplemented")
+}
+func (n *fakeClusterNode) DeleteStatefulSet(context.Context, *apiv1.DeleteStatefulSetReq) (*apiv1.StatefulSetResp, error) {
+	return nil, status.Error(codes.Unimplemented, "DeleteStatefulSet unimplemented")
 }
 
 func startFakeClusterNode(t *testing.T, node *fakeClusterNode) string {

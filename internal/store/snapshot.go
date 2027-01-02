@@ -25,6 +25,11 @@ type StateSnapshot struct {
 	RoleBindings map[string]domain.RoleBindingRecord `json:"role_bindings,omitempty"`
 	Services     map[string]domain.ServiceRecord     `json:"services,omitempty"`
 	Endpoints    map[string]domain.EndpointsRecord   `json:"endpoints,omitempty"`
+	HPAs         map[string]domain.HPARecord         `json:"hpas,omitempty"`
+	DaemonSets   map[string]domain.DaemonSetRecord   `json:"daemon_sets,omitempty"`
+	Jobs         map[string]domain.JobRecord         `json:"jobs,omitempty"`
+	CronJobs     map[string]domain.CronJobRecord     `json:"cron_jobs,omitempty"`
+	StatefulSets map[string]domain.StatefulSetRecord `json:"stateful_sets,omitempty"`
 	Idempotency  map[string]domain.IdempotencyRecord `json:"idempotency"`
 	// Events 持久化经 MaxEvents 容量裁剪后的最近集群事件切片（按 Seq 升序）。
 	Events []domain.EventRecord `json:"events,omitempty"`
@@ -39,10 +44,15 @@ func newEmptySnapshot() StateSnapshot {
 		Namespaces:   make(map[string]domain.NamespaceRecord),
 		Roles:        make(map[string]domain.RoleRecord),
 		RoleBindings: make(map[string]domain.RoleBindingRecord),
-		// 显式初始化 Services/Endpoints 非 nil，确保空快照与 Phase 1-8 遗留快照升级后均不会触发 nil map 写入 panic。
-		Services:    make(map[string]domain.ServiceRecord),
-		Endpoints:   make(map[string]domain.EndpointsRecord),
-		Idempotency: make(map[string]domain.IdempotencyRecord),
+		// 显式初始化 Services/Endpoints 及 Phase 11 五大工作负载表非 nil，确保遗留快照升级后零 nil map panic。
+		Services:     make(map[string]domain.ServiceRecord),
+		Endpoints:    make(map[string]domain.EndpointsRecord),
+		HPAs:         make(map[string]domain.HPARecord),
+		DaemonSets:   make(map[string]domain.DaemonSetRecord),
+		Jobs:         make(map[string]domain.JobRecord),
+		CronJobs:     make(map[string]domain.CronJobRecord),
+		StatefulSets: make(map[string]domain.StatefulSetRecord),
+		Idempotency:  make(map[string]domain.IdempotencyRecord),
 	}
 }
 
@@ -79,12 +89,27 @@ func loadSnapshot(path string) (StateSnapshot, error) {
 	if snap.RoleBindings == nil {
 		snap.RoleBindings = make(map[string]domain.RoleBindingRecord)
 	}
-	// 兼容缺失 services/endpoints 字段的历史快照，反序列化后统一补齐非 nil 空 map。
+	// 兼容缺失 services/endpoints 及 Phase 11 五张工作负载表的历史快照，反序列化后统一补齐非 nil 空 map。
 	if snap.Services == nil {
 		snap.Services = make(map[string]domain.ServiceRecord)
 	}
 	if snap.Endpoints == nil {
 		snap.Endpoints = make(map[string]domain.EndpointsRecord)
+	}
+	if snap.HPAs == nil {
+		snap.HPAs = make(map[string]domain.HPARecord)
+	}
+	if snap.DaemonSets == nil {
+		snap.DaemonSets = make(map[string]domain.DaemonSetRecord)
+	}
+	if snap.Jobs == nil {
+		snap.Jobs = make(map[string]domain.JobRecord)
+	}
+	if snap.CronJobs == nil {
+		snap.CronJobs = make(map[string]domain.CronJobRecord)
+	}
+	if snap.StatefulSets == nil {
+		snap.StatefulSets = make(map[string]domain.StatefulSetRecord)
 	}
 	if snap.Idempotency == nil {
 		snap.Idempotency = make(map[string]domain.IdempotencyRecord)

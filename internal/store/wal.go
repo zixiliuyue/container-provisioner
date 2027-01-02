@@ -46,30 +46,58 @@ const (
 	walOpUpdateService       walRecordType = "update_service"
 	walOpDeleteService       walRecordType = "delete_service"
 	walOpUpsertEndpoints     walRecordType = "upsert_endpoints"
+	walOpCreateHPA           walRecordType = "create_hpa"
+	walOpUpdateHPA           walRecordType = "update_hpa"
+	walOpDeleteHPA           walRecordType = "delete_hpa"
+	walOpCreateDaemonSet     walRecordType = "create_daemonset"
+	walOpUpdateDaemonSet     walRecordType = "update_daemonset"
+	walOpDeleteDaemonSet     walRecordType = "delete_daemonset"
+	walOpCreateJob           walRecordType = "create_job"
+	walOpUpdateJob           walRecordType = "update_job"
+	walOpDeleteJob           walRecordType = "delete_job"
+	walOpCreateCronJob       walRecordType = "create_cronjob"
+	walOpUpdateCronJob       walRecordType = "update_cronjob"
+	walOpDeleteCronJob       walRecordType = "delete_cronjob"
+	walOpScheduleCronJobRun  walRecordType = "schedule_cronjob_run"
+	walOpCreateStatefulSet   walRecordType = "create_statefulset"
+	walOpUpdateStatefulSet   walRecordType = "update_statefulset"
+	walOpDeleteStatefulSet   walRecordType = "delete_statefulset"
 	walOpAppendEvent         walRecordType = "append_event"
 )
 
 // walRecord 记录单次事务提交后的完整实体快照，确保回放与快照压缩结果 100% 幂等一致。
 // Nodes 使用切片而非单指针，以支持单帧原子提交跨节点迁移时的旧节点释放与新节点预扣。
 type walRecord struct {
-	Seq                   uint64                     `json:"seq"`
-	Type                  walRecordType              `json:"type"`
-	Nodes                 []domain.NodeRecord        `json:"nodes,omitempty"`
-	Container             *domain.ContainerRecord    `json:"container,omitempty"`
-	DeleteContainerID     string                     `json:"delete_container_id,omitempty"`
-	Deployment            *domain.DeploymentRecord   `json:"deployment,omitempty"`
-	DeleteDeploymentID    string                     `json:"delete_deployment_id,omitempty"`
-	Namespace             *domain.NamespaceRecord    `json:"namespace,omitempty"`
-	DeleteNamespaceName   string                     `json:"delete_namespace_name,omitempty"`
-	Role                  *domain.RoleRecord         `json:"role,omitempty"`
-	DeleteRoleID          string                     `json:"delete_role_id,omitempty"`
-	DeleteRoleIDs         []string                   `json:"delete_role_ids,omitempty"`
-	RoleBinding           *domain.RoleBindingRecord  `json:"role_binding,omitempty"`
-	DeleteRoleBindingID   string                     `json:"delete_role_binding_id,omitempty"`
-	DeleteRoleBindingIDs  []string                   `json:"delete_role_binding_ids,omitempty"`
-	Service               *domain.ServiceRecord      `json:"service,omitempty"`
-	DeleteServiceID       string                     `json:"delete_service_id,omitempty"`
-	Endpoints             *domain.EndpointsRecord    `json:"endpoints,omitempty"`
+	Seq                  uint64                    `json:"seq"`
+	Type                 walRecordType             `json:"type"`
+	Nodes                []domain.NodeRecord       `json:"nodes,omitempty"`
+	Container            *domain.ContainerRecord   `json:"container,omitempty"`
+	DeleteContainerID    string                    `json:"delete_container_id,omitempty"`
+	Deployment           *domain.DeploymentRecord  `json:"deployment,omitempty"`
+	DeleteDeploymentID   string                    `json:"delete_deployment_id,omitempty"`
+	Namespace            *domain.NamespaceRecord   `json:"namespace,omitempty"`
+	DeleteNamespaceName  string                    `json:"delete_namespace_name,omitempty"`
+	Role                 *domain.RoleRecord        `json:"role,omitempty"`
+	DeleteRoleID         string                    `json:"delete_role_id,omitempty"`
+	DeleteRoleIDs        []string                  `json:"delete_role_ids,omitempty"`
+	RoleBinding          *domain.RoleBindingRecord `json:"role_binding,omitempty"`
+	DeleteRoleBindingID  string                    `json:"delete_role_binding_id,omitempty"`
+	DeleteRoleBindingIDs []string                  `json:"delete_role_binding_ids,omitempty"`
+	Service              *domain.ServiceRecord     `json:"service,omitempty"`
+	DeleteServiceID      string                    `json:"delete_service_id,omitempty"`
+	Endpoints            *domain.EndpointsRecord   `json:"endpoints,omitempty"`
+	HPA                  *domain.HPARecord         `json:"hpa,omitempty"`
+	DeleteHPAID          string                    `json:"delete_hpa_id,omitempty"`
+	DaemonSet            *domain.DaemonSetRecord   `json:"daemon_set,omitempty"`
+	DeleteDaemonSetID    string                    `json:"delete_daemon_set_id,omitempty"`
+	Job                  *domain.JobRecord         `json:"job,omitempty"`
+	// Jobs 仅用于 OpScheduleCronJobRun 的 Replace 策略，在同一 WAL 帧中原子更新被替换的旧活跃 Job。
+	Jobs                  []domain.JobRecord         `json:"jobs,omitempty"`
+	DeleteJobID           string                     `json:"delete_job_id,omitempty"`
+	CronJob               *domain.CronJobRecord      `json:"cron_job,omitempty"`
+	DeleteCronJobID       string                     `json:"delete_cron_job_id,omitempty"`
+	StatefulSet           *domain.StatefulSetRecord  `json:"stateful_set,omitempty"`
+	DeleteStatefulSetID   string                     `json:"delete_stateful_set_id,omitempty"`
 	Idempotencies         []domain.IdempotencyRecord `json:"idempotencies,omitempty"`
 	DeleteIdempotencyKeys []string                   `json:"delete_idempotency_keys,omitempty"`
 	// Event 记录集群事件追加帧；Event.Seq 使用独立于 WAL 事务 Seq 的事件单调序列号。

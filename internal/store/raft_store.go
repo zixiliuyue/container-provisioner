@@ -279,12 +279,27 @@ func (r *RaftStore) Restore(index, _ uint64, data []byte) error {
 		if snap.RoleBindings == nil {
 			snap.RoleBindings = make(map[string]domain.RoleBindingRecord)
 		}
-		// 兼容旧版 Raft 快照载荷（不含 services/endpoints），恢复前显式补齐非 nil 空 map。
+		// 兼容旧版 Raft 快照载荷（不含 services/endpoints 及 Phase 11 五张工作负载表），恢复前显式补齐非 nil 空 map。
 		if snap.Services == nil {
 			snap.Services = make(map[string]domain.ServiceRecord)
 		}
 		if snap.Endpoints == nil {
 			snap.Endpoints = make(map[string]domain.EndpointsRecord)
+		}
+		if snap.HPAs == nil {
+			snap.HPAs = make(map[string]domain.HPARecord)
+		}
+		if snap.DaemonSets == nil {
+			snap.DaemonSets = make(map[string]domain.DaemonSetRecord)
+		}
+		if snap.Jobs == nil {
+			snap.Jobs = make(map[string]domain.JobRecord)
+		}
+		if snap.CronJobs == nil {
+			snap.CronJobs = make(map[string]domain.CronJobRecord)
+		}
+		if snap.StatefulSets == nil {
+			snap.StatefulSets = make(map[string]domain.StatefulSetRecord)
 		}
 		if snap.Idempotency == nil {
 			snap.Idempotency = make(map[string]domain.IdempotencyRecord)
@@ -931,6 +946,382 @@ func (r *RaftStore) ListEndpoints(filter ServiceFilter) []domain.EndpointsRecord
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.engine.ListEndpoints(filter)
+}
+
+// CreateHPA 通过 Raft 提交创建 HPA 命令。
+func (r *RaftStore) CreateHPA(rec domain.HPARecord, idempotencyKey, specHash string) (domain.HPARecord, bool, error) {
+	cp := domain.CloneHPARecord(rec)
+	res, _, err := r.propose(Command{Op: OpCreateHPA, Now: time.Now().UTC(), HPA: &cp, IdempotencyKey: idempotencyKey, SpecHash: specHash})
+	if err != nil {
+		return domain.HPARecord{}, false, err
+	}
+	return res.HPA, res.Replayed, nil
+}
+
+// UpdateHPA 遵循 RaftStore 锁序：锁外 checkLeader -> 严格按 ID 读取克隆 -> 锁外 mutate -> propose。
+func (r *RaftStore) UpdateHPA(id string, expectedVersion uint64, mutate func(*domain.HPARecord) error) (domain.HPARecord, error) {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return domain.HPARecord{}, errStoreClosed
+	}
+	if err := r.checkLeader(); err != nil {
+		return domain.HPARecord{}, err
+	}
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return domain.HPARecord{}, errStoreClosed
+	}
+	rawOld, ok := r.engine.hpas[id]
+	if !ok {
+		r.mu.RUnlock()
+		return domain.HPARecord{}, ErrNotFound
+	}
+	oldH := domain.CloneHPARecord(rawOld)
+	r.mu.RUnlock()
+	if oldH.Version != expectedVersion {
+		return domain.HPARecord{}, ErrVersionConflict
+	}
+	nextH := domain.CloneHPARecord(oldH)
+	if err := mutate(&nextH); err != nil {
+		return domain.HPARecord{}, err
+	}
+	res, _, err := r.propose(Command{Op: OpUpdateHPA, Now: time.Now().UTC(), HPAID: id, ExpectedVersion: expectedVersion, HPA: &nextH})
+	if err != nil {
+		return domain.HPARecord{}, err
+	}
+	return res.HPA, nil
+}
+
+func (r *RaftStore) FinalizeDeleteHPA(id string, expectedVersion uint64) error {
+	_, _, err := r.propose(Command{Op: OpFinalizeDeleteHPA, Now: time.Now().UTC(), HPAID: id, ExpectedVersion: expectedVersion})
+	return err
+}
+
+func (r *RaftStore) GetHPA(idOrName string) (domain.HPARecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetHPA(idOrName)
+}
+
+func (r *RaftStore) GetHPAInNamespace(namespace, idOrName string) (domain.HPARecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetHPAInNamespace(namespace, idOrName)
+}
+
+func (r *RaftStore) ListHPAs(filter WorkloadFilter) []domain.HPARecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListHPAs(filter)
+}
+
+// CreateDaemonSet 通过 Raft 提交创建 DaemonSet 命令。
+func (r *RaftStore) CreateDaemonSet(rec domain.DaemonSetRecord, idempotencyKey, specHash string) (domain.DaemonSetRecord, bool, error) {
+	cp := domain.CloneDaemonSetRecord(rec)
+	res, _, err := r.propose(Command{Op: OpCreateDaemonSet, Now: time.Now().UTC(), DaemonSet: &cp, IdempotencyKey: idempotencyKey, SpecHash: specHash})
+	if err != nil {
+		return domain.DaemonSetRecord{}, false, err
+	}
+	return res.DaemonSet, res.Replayed, nil
+}
+
+// UpdateDaemonSet 遵循 RaftStore 锁序执行 CAS 更新并通过 Raft 复制。
+func (r *RaftStore) UpdateDaemonSet(id string, expectedVersion uint64, mutate func(*domain.DaemonSetRecord) error) (domain.DaemonSetRecord, error) {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return domain.DaemonSetRecord{}, errStoreClosed
+	}
+	if err := r.checkLeader(); err != nil {
+		return domain.DaemonSetRecord{}, err
+	}
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return domain.DaemonSetRecord{}, errStoreClosed
+	}
+	rawOld, ok := r.engine.daemonSets[id]
+	if !ok {
+		r.mu.RUnlock()
+		return domain.DaemonSetRecord{}, ErrNotFound
+	}
+	oldDS := domain.CloneDaemonSetRecord(rawOld)
+	r.mu.RUnlock()
+	if oldDS.Version != expectedVersion {
+		return domain.DaemonSetRecord{}, ErrVersionConflict
+	}
+	nextDS := domain.CloneDaemonSetRecord(oldDS)
+	if err := mutate(&nextDS); err != nil {
+		return domain.DaemonSetRecord{}, err
+	}
+	res, _, err := r.propose(Command{Op: OpUpdateDaemonSet, Now: time.Now().UTC(), DaemonSetID: id, ExpectedVersion: expectedVersion, DaemonSet: &nextDS})
+	if err != nil {
+		return domain.DaemonSetRecord{}, err
+	}
+	return res.DaemonSet, nil
+}
+
+func (r *RaftStore) FinalizeDeleteDaemonSet(id string, expectedVersion uint64) error {
+	_, _, err := r.propose(Command{Op: OpFinalizeDeleteDaemonSet, Now: time.Now().UTC(), DaemonSetID: id, ExpectedVersion: expectedVersion})
+	return err
+}
+
+func (r *RaftStore) GetDaemonSet(idOrName string) (domain.DaemonSetRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetDaemonSet(idOrName)
+}
+
+func (r *RaftStore) GetDaemonSetInNamespace(namespace, idOrName string) (domain.DaemonSetRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetDaemonSetInNamespace(namespace, idOrName)
+}
+
+func (r *RaftStore) ListDaemonSets(filter WorkloadFilter) []domain.DaemonSetRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListDaemonSets(filter)
+}
+
+// CreateJob 通过 Raft 提交创建 Job 命令。
+func (r *RaftStore) CreateJob(rec domain.JobRecord, idempotencyKey, specHash string) (domain.JobRecord, bool, error) {
+	cp := domain.CloneJobRecord(rec)
+	res, _, err := r.propose(Command{Op: OpCreateJob, Now: time.Now().UTC(), Job: &cp, IdempotencyKey: idempotencyKey, SpecHash: specHash})
+	if err != nil {
+		return domain.JobRecord{}, false, err
+	}
+	return res.Job, res.Replayed, nil
+}
+
+// UpdateJob 遵循 RaftStore 锁序执行 CAS 更新并通过 Raft 复制。
+func (r *RaftStore) UpdateJob(id string, expectedVersion uint64, mutate func(*domain.JobRecord) error) (domain.JobRecord, error) {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return domain.JobRecord{}, errStoreClosed
+	}
+	if err := r.checkLeader(); err != nil {
+		return domain.JobRecord{}, err
+	}
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return domain.JobRecord{}, errStoreClosed
+	}
+	rawOld, ok := r.engine.jobs[id]
+	if !ok {
+		r.mu.RUnlock()
+		return domain.JobRecord{}, ErrNotFound
+	}
+	oldJ := domain.CloneJobRecord(rawOld)
+	r.mu.RUnlock()
+	if oldJ.Version != expectedVersion {
+		return domain.JobRecord{}, ErrVersionConflict
+	}
+	nextJ := domain.CloneJobRecord(oldJ)
+	if err := mutate(&nextJ); err != nil {
+		return domain.JobRecord{}, err
+	}
+	res, _, err := r.propose(Command{Op: OpUpdateJob, Now: time.Now().UTC(), JobID: id, ExpectedVersion: expectedVersion, Job: &nextJ})
+	if err != nil {
+		return domain.JobRecord{}, err
+	}
+	return res.Job, nil
+}
+
+func (r *RaftStore) FinalizeDeleteJob(id string, expectedVersion uint64) error {
+	_, _, err := r.propose(Command{Op: OpFinalizeDeleteJob, Now: time.Now().UTC(), JobID: id, ExpectedVersion: expectedVersion})
+	return err
+}
+
+func (r *RaftStore) GetJob(idOrName string) (domain.JobRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetJob(idOrName)
+}
+
+func (r *RaftStore) GetJobInNamespace(namespace, idOrName string) (domain.JobRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetJobInNamespace(namespace, idOrName)
+}
+
+func (r *RaftStore) ListJobs(filter JobFilter) []domain.JobRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListJobs(filter)
+}
+
+// CreateCronJob 通过 Raft 提交创建 CronJob 命令。
+func (r *RaftStore) CreateCronJob(rec domain.CronJobRecord, idempotencyKey, specHash string) (domain.CronJobRecord, bool, error) {
+	cp := domain.CloneCronJobRecord(rec)
+	res, _, err := r.propose(Command{Op: OpCreateCronJob, Now: time.Now().UTC(), CronJob: &cp, IdempotencyKey: idempotencyKey, SpecHash: specHash})
+	if err != nil {
+		return domain.CronJobRecord{}, false, err
+	}
+	return res.CronJob, res.Replayed, nil
+}
+
+// UpdateCronJob 遵循 RaftStore 锁序执行 CAS 更新并通过 Raft 复制。
+func (r *RaftStore) UpdateCronJob(id string, expectedVersion uint64, mutate func(*domain.CronJobRecord) error) (domain.CronJobRecord, error) {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return domain.CronJobRecord{}, errStoreClosed
+	}
+	if err := r.checkLeader(); err != nil {
+		return domain.CronJobRecord{}, err
+	}
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return domain.CronJobRecord{}, errStoreClosed
+	}
+	rawOld, ok := r.engine.cronJobs[id]
+	if !ok {
+		r.mu.RUnlock()
+		return domain.CronJobRecord{}, ErrNotFound
+	}
+	oldCJ := domain.CloneCronJobRecord(rawOld)
+	r.mu.RUnlock()
+	if oldCJ.Version != expectedVersion {
+		return domain.CronJobRecord{}, ErrVersionConflict
+	}
+	nextCJ := domain.CloneCronJobRecord(oldCJ)
+	if err := mutate(&nextCJ); err != nil {
+		return domain.CronJobRecord{}, err
+	}
+	res, _, err := r.propose(Command{Op: OpUpdateCronJob, Now: time.Now().UTC(), CronJobID: id, ExpectedVersion: expectedVersion, CronJob: &nextCJ})
+	if err != nil {
+		return domain.CronJobRecord{}, err
+	}
+	return res.CronJob, nil
+}
+
+func (r *RaftStore) FinalizeDeleteCronJob(id string, expectedVersion uint64) error {
+	_, _, err := r.propose(Command{Op: OpFinalizeDeleteCronJob, Now: time.Now().UTC(), CronJobID: id, ExpectedVersion: expectedVersion})
+	return err
+}
+
+// ScheduleCronJobRun 通过单条 Raft 日志原子执行 CronJob 调度槽位推进、并发策略处置与子 Job 派生。
+func (r *RaftStore) ScheduleCronJobRun(cronJobID string, expectedVersion uint64, scheduledAt time.Time, jobID, jobName string) (ScheduleCronJobResult, error) {
+	res, noOp, err := r.propose(Command{
+		Op:              OpScheduleCronJobRun,
+		Now:             time.Now().UTC(),
+		CronJobID:       cronJobID,
+		ExpectedVersion: expectedVersion,
+		ScheduledAt:     scheduledAt.UTC().Truncate(time.Minute),
+		JobID:           jobID,
+		JobName:         jobName,
+	})
+	if err != nil {
+		return ScheduleCronJobResult{}, err
+	}
+	if noOp {
+		return ScheduleCronJobResult{CronJob: res.CronJob, Replayed: res.Replayed}, nil
+	}
+	return ScheduleCronJobResult{
+		Job:            res.Job,
+		CronJob:        res.CronJob,
+		SupersededJobs: res.SupersededJobs,
+		Created:        !res.Replayed,
+		Replayed:       res.Replayed,
+	}, nil
+}
+
+func (r *RaftStore) GetCronJob(idOrName string) (domain.CronJobRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetCronJob(idOrName)
+}
+
+func (r *RaftStore) GetCronJobInNamespace(namespace, idOrName string) (domain.CronJobRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetCronJobInNamespace(namespace, idOrName)
+}
+
+func (r *RaftStore) ListCronJobs(filter WorkloadFilter) []domain.CronJobRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListCronJobs(filter)
+}
+
+// CreateStatefulSet 通过 Raft 提交创建 StatefulSet 命令。
+func (r *RaftStore) CreateStatefulSet(rec domain.StatefulSetRecord, idempotencyKey, specHash string) (domain.StatefulSetRecord, bool, error) {
+	cp := domain.CloneStatefulSetRecord(rec)
+	res, _, err := r.propose(Command{Op: OpCreateStatefulSet, Now: time.Now().UTC(), StatefulSet: &cp, IdempotencyKey: idempotencyKey, SpecHash: specHash})
+	if err != nil {
+		return domain.StatefulSetRecord{}, false, err
+	}
+	return res.StatefulSet, res.Replayed, nil
+}
+
+// UpdateStatefulSet 遵循 RaftStore 锁序执行 CAS 更新并通过 Raft 复制。
+func (r *RaftStore) UpdateStatefulSet(id string, expectedVersion uint64, mutate func(*domain.StatefulSetRecord) error) (domain.StatefulSetRecord, error) {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return domain.StatefulSetRecord{}, errStoreClosed
+	}
+	if err := r.checkLeader(); err != nil {
+		return domain.StatefulSetRecord{}, err
+	}
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return domain.StatefulSetRecord{}, errStoreClosed
+	}
+	rawOld, ok := r.engine.statefulSets[id]
+	if !ok {
+		r.mu.RUnlock()
+		return domain.StatefulSetRecord{}, ErrNotFound
+	}
+	oldSTS := domain.CloneStatefulSetRecord(rawOld)
+	r.mu.RUnlock()
+	if oldSTS.Version != expectedVersion {
+		return domain.StatefulSetRecord{}, ErrVersionConflict
+	}
+	nextSTS := domain.CloneStatefulSetRecord(oldSTS)
+	if err := mutate(&nextSTS); err != nil {
+		return domain.StatefulSetRecord{}, err
+	}
+	res, _, err := r.propose(Command{Op: OpUpdateStatefulSet, Now: time.Now().UTC(), StatefulSetID: id, ExpectedVersion: expectedVersion, StatefulSet: &nextSTS})
+	if err != nil {
+		return domain.StatefulSetRecord{}, err
+	}
+	return res.StatefulSet, nil
+}
+
+func (r *RaftStore) FinalizeDeleteStatefulSet(id string, expectedVersion uint64) error {
+	_, _, err := r.propose(Command{Op: OpFinalizeDeleteStatefulSet, Now: time.Now().UTC(), StatefulSetID: id, ExpectedVersion: expectedVersion})
+	return err
+}
+
+func (r *RaftStore) GetStatefulSet(idOrName string) (domain.StatefulSetRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetStatefulSet(idOrName)
+}
+
+func (r *RaftStore) GetStatefulSetInNamespace(namespace, idOrName string) (domain.StatefulSetRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetStatefulSetInNamespace(namespace, idOrName)
+}
+
+func (r *RaftStore) ListStatefulSets(filter WorkloadFilter) []domain.StatefulSetRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListStatefulSets(filter)
 }
 
 // AppendEvent 清空调用方传入的 Event.ID 并固定时间戳后经 Raft 复制，

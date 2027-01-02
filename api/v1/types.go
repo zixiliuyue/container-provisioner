@@ -9,11 +9,12 @@ import (
 // 本文件定义与 api/proto/v1/provisioner.proto 一一对应的强类型 Go 消息结构体。
 // 直接复用 internal/domain 的核心类型可消除冗余 DTO 转换层，并保证 JSON 线上契约与持久化字段口径一致。
 
-// ContainerAssignment 表示控制面向节点下发的容器期望分配，包含用于脑裂围栏的 Epoch 及可选所属命名空间。
+// ContainerAssignment 表示控制面向节点下发的容器期望分配，包含用于脑裂围栏的 Epoch、可选命名空间与可选主机名。
 type ContainerAssignment struct {
 	ContainerID string               `json:"container_id"`
 	Epoch       uint64               `json:"epoch"`
 	Namespace   string               `json:"namespace,omitempty"`
+	Hostname    string               `json:"hostname,omitempty"`
 	Spec        domain.ContainerSpec `json:"spec"`
 }
 
@@ -660,4 +661,247 @@ type GetEndpointsReq struct {
 // EndpointsResp 返回单个 Service 对应的 EndpointsRecord 快照。
 type EndpointsResp struct {
 	Endpoints domain.EndpointsRecord `json:"endpoints"`
+}
+
+// CreateHPAReq 创建 HPA 请求；携带非空 IdempotencyKey 时允许 LeaderPool 安全切主重试。
+type CreateHPAReq struct {
+	IdempotencyKey       string `json:"idempotency_key,omitempty"`
+	Namespace            string `json:"namespace,omitempty"`
+	Name                 string `json:"name"`
+	TargetDeployment     string `json:"target_deployment"`
+	MinReplicas          int32  `json:"min_replicas"`
+	MaxReplicas          int32  `json:"max_replicas"`
+	TargetCPUPercent     int32  `json:"target_cpu_percent,omitempty"`
+	TargetMemPercent     int32  `json:"target_mem_percent,omitempty"`
+	ScaleUpCooldownSec   int32  `json:"scale_up_cooldown_sec,omitempty"`
+	ScaleDownCooldownSec int32  `json:"scale_down_cooldown_sec,omitempty"`
+}
+
+// HPAResp 返回单个 HPA 记录；Replayed 不带 omitempty 显式区分首次创建与幂等重放。
+type HPAResp struct {
+	HPA      domain.HPARecord `json:"hpa"`
+	Replayed bool             `json:"replayed"`
+}
+
+type GetHPAReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+}
+
+type ListHPAsReq struct {
+	Namespace string `json:"namespace,omitempty"`
+}
+
+type ListHPAsResp struct {
+	HPAs []domain.HPARecord `json:"hpas,omitempty"`
+}
+
+// UpdateHPAReq 更新 HPA 目标阈值与扩缩容边界；ExpectedVersion > 0 时启用 CAS 锁并允许故障转移重试。
+type UpdateHPAReq struct {
+	Namespace            string `json:"namespace,omitempty"`
+	ID                   string `json:"id"`
+	MinReplicas          int32  `json:"min_replicas"`
+	MaxReplicas          int32  `json:"max_replicas"`
+	TargetCPUPercent     int32  `json:"target_cpu_percent"`
+	TargetMemPercent     int32  `json:"target_mem_percent"`
+	ScaleUpCooldownSec   int32  `json:"scale_up_cooldown_sec"`
+	ScaleDownCooldownSec int32  `json:"scale_down_cooldown_sec"`
+	ExpectedVersion      uint64 `json:"expected_version,omitempty"`
+}
+
+type DeleteHPAReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+}
+
+// CreateDaemonSetReq 创建 DaemonSet 请求；携带非空 IdempotencyKey 时允许 LeaderPool 安全切主重试。
+type CreateDaemonSetReq struct {
+	IdempotencyKey string               `json:"idempotency_key,omitempty"`
+	Namespace      string               `json:"namespace,omitempty"`
+	Name           string               `json:"name"`
+	Template       domain.ContainerSpec `json:"template"`
+}
+
+type DaemonSetResp struct {
+	DaemonSet domain.DaemonSetRecord `json:"daemon_set"`
+	Replayed  bool                   `json:"replayed"`
+}
+
+type GetDaemonSetReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+}
+
+type ListDaemonSetsReq struct {
+	Namespace string `json:"namespace,omitempty"`
+}
+
+type ListDaemonSetsResp struct {
+	DaemonSets []domain.DaemonSetRecord `json:"daemon_sets,omitempty"`
+}
+
+// UpdateDaemonSetReq 更新 DaemonSet 模板并触发滚动替换；ExpectedVersion > 0 时允许切主重试。
+type UpdateDaemonSetReq struct {
+	Namespace       string               `json:"namespace,omitempty"`
+	ID              string               `json:"id"`
+	Template        domain.ContainerSpec `json:"template"`
+	ExpectedVersion uint64               `json:"expected_version,omitempty"`
+}
+
+type DeleteDaemonSetReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+}
+
+// CreateJobReq 创建一次性批处理 Job 请求；BackoffLimit 采用指针以区分未填（默认 6）与显式传入 0。
+type CreateJobReq struct {
+	IdempotencyKey string               `json:"idempotency_key,omitempty"`
+	Namespace      string               `json:"namespace,omitempty"`
+	Name           string               `json:"name"`
+	Completions    int32                `json:"completions,omitempty"`
+	Parallelism    int32                `json:"parallelism,omitempty"`
+	BackoffLimit   *int32               `json:"backoff_limit,omitempty"`
+	Template       domain.ContainerSpec `json:"template"`
+}
+
+type JobResp struct {
+	Job      domain.JobRecord `json:"job"`
+	Replayed bool             `json:"replayed"`
+}
+
+type GetJobReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+}
+
+type ListJobsReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	CronJobID string `json:"cron_job_id,omitempty"`
+}
+
+type ListJobsResp struct {
+	Jobs []domain.JobRecord `json:"jobs,omitempty"`
+}
+
+type DeleteJobReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+}
+
+// CreateCronJobReq 创建 CronJob 请求；携带非空 IdempotencyKey 时允许 LeaderPool 安全切主重试。
+type CreateCronJobReq struct {
+	IdempotencyKey    string                   `json:"idempotency_key,omitempty"`
+	Namespace         string                   `json:"namespace,omitempty"`
+	Name              string                   `json:"name"`
+	Schedule          string                   `json:"schedule"`
+	ConcurrencyPolicy domain.ConcurrencyPolicy `json:"concurrency_policy,omitempty"`
+	Suspend           bool                     `json:"suspend,omitempty"`
+	JobTemplate       domain.JobSpec           `json:"job_template"`
+}
+
+type CronJobResp struct {
+	CronJob  domain.CronJobRecord `json:"cron_job"`
+	Replayed bool                 `json:"replayed"`
+}
+
+type GetCronJobReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+}
+
+type ListCronJobsReq struct {
+	Namespace string `json:"namespace,omitempty"`
+}
+
+type ListCronJobsResp struct {
+	CronJobs []domain.CronJobRecord `json:"cron_jobs,omitempty"`
+}
+
+// UpdateCronJobReq 更新 CronJob 调度表达式、策略或模板；ExpectedVersion > 0 时允许故障转移重试。
+type UpdateCronJobReq struct {
+	Namespace         string                   `json:"namespace,omitempty"`
+	ID                string                   `json:"id"`
+	Schedule          string                   `json:"schedule,omitempty"`
+	ConcurrencyPolicy domain.ConcurrencyPolicy `json:"concurrency_policy,omitempty"`
+	Suspend           *bool                    `json:"suspend,omitempty"`
+	JobTemplate       *domain.JobSpec          `json:"job_template,omitempty"`
+	ExpectedVersion   uint64                   `json:"expected_version,omitempty"`
+}
+
+// SuspendCronJobReq 幂等切换 CronJob 暂停态；Suspend 不带 omitempty 以明确表达恢复 false。
+type SuspendCronJobReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+	Suspend   bool   `json:"suspend"`
+}
+
+// TriggerCronJobReq 手工立即触发一次 CronJob 子任务；仅当携带 IdempotencyKey 时允许切主重试。
+type TriggerCronJobReq struct {
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	Namespace      string `json:"namespace,omitempty"`
+	ID             string `json:"id"`
+}
+
+type DeleteCronJobReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+}
+
+// CreateStatefulSetReq 创建 StatefulSet 请求；Replicas 不带 omitempty 以支持零副本预创建。
+type CreateStatefulSetReq struct {
+	IdempotencyKey       string                       `json:"idempotency_key,omitempty"`
+	Namespace            string                       `json:"namespace,omitempty"`
+	Name                 string                       `json:"name"`
+	ServiceName          string                       `json:"service_name,omitempty"`
+	Replicas             int32                        `json:"replicas"`
+	PodManagementPolicy  domain.PodManagementPolicy   `json:"pod_management_policy,omitempty"`
+	Template             domain.ContainerSpec         `json:"template"`
+	VolumeClaimTemplates []domain.VolumeClaimTemplate `json:"volume_claim_templates,omitempty"`
+}
+
+type StatefulSetResp struct {
+	StatefulSet domain.StatefulSetRecord `json:"stateful_set"`
+	Replayed    bool                     `json:"replayed"`
+}
+
+type GetStatefulSetReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+}
+
+type ListStatefulSetsReq struct {
+	Namespace string `json:"namespace,omitempty"`
+}
+
+type ListStatefulSetsResp struct {
+	StatefulSets []domain.StatefulSetRecord `json:"stateful_sets,omitempty"`
+}
+
+// UpdateStatefulSetReq 更新 StatefulSet 副本数、策略或模板；ExpectedVersion > 0 时允许切主重试。
+type UpdateStatefulSetReq struct {
+	Namespace           string                     `json:"namespace,omitempty"`
+	ID                  string                     `json:"id"`
+	Replicas            *int32                     `json:"replicas,omitempty"`
+	PodManagementPolicy domain.PodManagementPolicy `json:"pod_management_policy,omitempty"`
+	Template            *domain.ContainerSpec      `json:"template,omitempty"`
+	ExpectedVersion     uint64                     `json:"expected_version,omitempty"`
+}
+
+// ScaleStatefulSetReq 调整 StatefulSet 期望副本数（幂等绝对目标值）；Replicas 不带 omitempty 以支持缩容到 0。
+type ScaleStatefulSetReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+	Replicas  int32  `json:"replicas"`
+}
+
+// ForceDeleteStatefulSetPodReq 显式强制删除失联节点上的有状态副本槽位；Ordinal 不带 omitempty 支持序号 0。
+type ForceDeleteStatefulSetPodReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
+	Ordinal   int32  `json:"ordinal"`
+}
+
+type DeleteStatefulSetReq struct {
+	Namespace string `json:"namespace,omitempty"`
+	ID        string `json:"id"`
 }

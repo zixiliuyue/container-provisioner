@@ -19,24 +19,31 @@ const (
 
 // RBAC 动作常量集合（支持 "*" 通配）。
 const (
-	VerbGet      = "get"
-	VerbList     = "list"
-	VerbCreate   = "create"
-	VerbUpdate   = "update"
-	VerbDelete   = "delete"
-	VerbScale    = "scale"
-	VerbRollback = "rollback"
-	VerbExec     = "exec"
-	VerbLogs     = "logs"
-	VerbTaint    = "taint"
-	VerbDrain    = "drain"
-	VerbWildcard = "*"
+	VerbGet         = "get"
+	VerbList        = "list"
+	VerbCreate      = "create"
+	VerbUpdate      = "update"
+	VerbDelete      = "delete"
+	VerbScale       = "scale"
+	VerbRollback    = "rollback"
+	VerbExec        = "exec"
+	VerbLogs        = "logs"
+	VerbTaint       = "taint"
+	VerbDrain       = "drain"
+	VerbTrigger     = "trigger"
+	VerbForceDelete = "force_delete"
+	VerbWildcard    = "*"
 )
 
 // RBAC 资源常量集合（与平台领域名词保持一致，使用 containers/exec 而非 pods/exec，并支持 "*" 通配）。
 const (
 	ResourceContainers     = "containers"
 	ResourceDeployments    = "deployments"
+	ResourceHPAs           = "hpas"
+	ResourceDaemonSets     = "daemonsets"
+	ResourceJobs           = "jobs"
+	ResourceCronJobs       = "cronjobs"
+	ResourceStatefulSets   = "statefulsets"
 	ResourceServices       = "services"
 	ResourceEndpoints      = "endpoints"
 	ResourceNamespaces     = "namespaces"
@@ -63,23 +70,30 @@ var (
 	namespaceNamePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
 	validRBACVerbs = map[string]struct{}{
-		VerbGet:      {},
-		VerbList:     {},
-		VerbCreate:   {},
-		VerbUpdate:   {},
-		VerbDelete:   {},
-		VerbScale:    {},
-		VerbRollback: {},
-		VerbExec:     {},
-		VerbLogs:     {},
-		VerbTaint:    {},
-		VerbDrain:    {},
-		VerbWildcard: {},
+		VerbGet:         {},
+		VerbList:        {},
+		VerbCreate:      {},
+		VerbUpdate:      {},
+		VerbDelete:      {},
+		VerbScale:       {},
+		VerbRollback:    {},
+		VerbExec:        {},
+		VerbLogs:        {},
+		VerbTaint:       {},
+		VerbDrain:       {},
+		VerbTrigger:     {},
+		VerbForceDelete: {},
+		VerbWildcard:    {},
 	}
 
 	validRBACResources = map[string]struct{}{
 		ResourceContainers:     {},
 		ResourceDeployments:    {},
+		ResourceHPAs:           {},
+		ResourceDaemonSets:     {},
+		ResourceJobs:           {},
+		ResourceCronJobs:       {},
+		ResourceStatefulSets:   {},
 		ResourceServices:       {},
 		ResourceEndpoints:      {},
 		ResourceNamespaces:     {},

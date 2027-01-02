@@ -299,6 +299,14 @@ message ContainerRecord {
   string namespace = 23;
   // 容器运行时分配的容器 IP，置于 ContainerRecord 而非 ContainerSpec 以避免扰动 SpecHash 指纹计算。
   string ip_address = 24;
+  // Phase 11 归属与拓扑元数据（仅置于 ContainerRecord，严禁放入 ContainerSpec 以保持 SpecHash 稳定）。
+  string owner_kind = 25;
+  string owner_id = 26;
+  uint64 owner_revision = 27;
+  string owner_spec_hash = 28;
+  optional int32 ordinal = 29;
+  string hostname = 30;
+  bool force_deleted = 31;
 }
 
 message ResourceQuotaSpec {
@@ -399,6 +407,7 @@ message ContainerAssignment {
   uint64 epoch = 2;
   ContainerSpec spec = 3;
   string namespace = 4;
+  string hostname = 5;
 }
 
 // FenceStop 指示节点立即停止并清理已过期 Epoch 的僵尸容器实例。
@@ -920,6 +929,7 @@ message EndpointAddress {
   string host_ip = 4;
   int32 host_port = 5;
   int32 target_port = 6;
+  string hostname = 7;
 }
 
 message EndpointsRecord {
@@ -983,6 +993,346 @@ message EndpointsResp {
   EndpointsRecord endpoints = 1;
 }
 
+message HPARecord {
+  string id = 1;
+  string namespace = 2;
+  string name = 3;
+  string target_deployment = 4;
+  int32 min_replicas = 5;
+  int32 max_replicas = 6;
+  int32 target_cpu_percent = 7;
+  int32 target_mem_percent = 8;
+  int32 scale_up_cooldown_sec = 9;
+  int32 scale_down_cooldown_sec = 10;
+  google.protobuf.Timestamp last_scale_at = 11;
+  int32 current_replicas = 12;
+  int32 desired_replicas = 13;
+  int32 current_cpu_percent = 14;
+  int32 current_mem_percent = 15;
+  uint64 version = 16;
+  bool deleting = 17;
+  google.protobuf.Timestamp created_at = 18;
+  google.protobuf.Timestamp updated_at = 19;
+}
+
+message DaemonSetRecord {
+  string id = 1;
+  string namespace = 2;
+  string name = 3;
+  ContainerSpec template = 4;
+  uint64 revision = 5;
+  string spec_hash = 6;
+  int32 desired_number_scheduled = 7;
+  int32 current_number_scheduled = 8;
+  int32 number_ready = 9;
+  uint64 version = 10;
+  bool deleting = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+message JobSpec {
+  int32 completions = 1;
+  int32 parallelism = 2;
+  int32 backoff_limit = 3;
+  ContainerSpec template = 4;
+}
+
+message JobRecord {
+  string id = 1;
+  string namespace = 2;
+  string name = 3;
+  string cron_job_id = 4;
+  google.protobuf.Timestamp scheduled_at = 5;
+  int32 completions = 6;
+  int32 parallelism = 7;
+  int32 backoff_limit = 8;
+  ContainerSpec template = 9;
+  string spec_hash = 10;
+  int32 succeeded = 11;
+  int32 failed = 12;
+  int32 active = 13;
+  bool completed = 14;
+  string completion_reason = 15;
+  uint64 version = 16;
+  bool deleting = 17;
+  google.protobuf.Timestamp created_at = 18;
+  google.protobuf.Timestamp updated_at = 19;
+}
+
+message CronJobRecord {
+  string id = 1;
+  string namespace = 2;
+  string name = 3;
+  string schedule = 4;
+  string concurrency_policy = 5;
+  bool suspend = 6;
+  JobSpec job_template = 7;
+  string spec_hash = 8;
+  google.protobuf.Timestamp last_schedule_time = 9;
+  repeated string active_job_ids = 10;
+  google.protobuf.Timestamp last_successful_time = 11;
+  uint64 version = 12;
+  bool deleting = 13;
+  google.protobuf.Timestamp created_at = 14;
+  google.protobuf.Timestamp updated_at = 15;
+}
+
+message VolumeClaimTemplate {
+  string name = 1;
+  int64 size_mb = 2;
+  string target = 3;
+  bool read_only = 4;
+}
+
+message StatefulSetRecord {
+  string id = 1;
+  string namespace = 2;
+  string name = 3;
+  string service_name = 4;
+  int32 replicas = 5;
+  string pod_management_policy = 6;
+  ContainerSpec template = 7;
+  repeated VolumeClaimTemplate volume_claim_templates = 8;
+  uint64 revision = 9;
+  string spec_hash = 10;
+  int32 ready_replicas = 11;
+  int32 current_replicas = 12;
+  uint64 version = 13;
+  bool deleting = 14;
+  google.protobuf.Timestamp created_at = 15;
+  google.protobuf.Timestamp updated_at = 16;
+}
+
+message CreateHPAReq {
+  string idempotency_key = 1;
+  string namespace = 2;
+  string name = 3;
+  string target_deployment = 4;
+  int32 min_replicas = 5;
+  int32 max_replicas = 6;
+  int32 target_cpu_percent = 7;
+  int32 target_mem_percent = 8;
+  int32 scale_up_cooldown_sec = 9;
+  int32 scale_down_cooldown_sec = 10;
+}
+
+message HPAResp {
+  HPARecord hpa = 1;
+  bool replayed = 2;
+}
+
+message GetHPAReq {
+  string namespace = 1;
+  string id = 2;
+}
+
+message ListHPAsReq {
+  string namespace = 1;
+}
+
+message ListHPAsResp {
+  repeated HPARecord hpas = 1;
+}
+
+message UpdateHPAReq {
+  string namespace = 1;
+  string id = 2;
+  int32 min_replicas = 3;
+  int32 max_replicas = 4;
+  int32 target_cpu_percent = 5;
+  int32 target_mem_percent = 6;
+  int32 scale_up_cooldown_sec = 7;
+  int32 scale_down_cooldown_sec = 8;
+  uint64 expected_version = 9;
+}
+
+message DeleteHPAReq {
+  string namespace = 1;
+  string id = 2;
+}
+
+message CreateDaemonSetReq {
+  string idempotency_key = 1;
+  string namespace = 2;
+  string name = 3;
+  ContainerSpec template = 4;
+}
+
+message DaemonSetResp {
+  DaemonSetRecord daemon_set = 1;
+  bool replayed = 2;
+}
+
+message GetDaemonSetReq {
+  string namespace = 1;
+  string id = 2;
+}
+
+message ListDaemonSetsReq {
+  string namespace = 1;
+}
+
+message ListDaemonSetsResp {
+  repeated DaemonSetRecord daemon_sets = 1;
+}
+
+message UpdateDaemonSetReq {
+  string namespace = 1;
+  string id = 2;
+  ContainerSpec template = 3;
+  uint64 expected_version = 4;
+}
+
+message DeleteDaemonSetReq {
+  string namespace = 1;
+  string id = 2;
+}
+
+message CreateJobReq {
+  string idempotency_key = 1;
+  string namespace = 2;
+  string name = 3;
+  int32 completions = 4;
+  int32 parallelism = 5;
+  optional int32 backoff_limit = 6;
+  ContainerSpec template = 7;
+}
+
+message JobResp {
+  JobRecord job = 1;
+  bool replayed = 2;
+}
+
+message GetJobReq {
+  string namespace = 1;
+  string id = 2;
+}
+
+message ListJobsReq {
+  string namespace = 1;
+  string cron_job_id = 2;
+}
+
+message ListJobsResp {
+  repeated JobRecord jobs = 1;
+}
+
+message DeleteJobReq {
+  string namespace = 1;
+  string id = 2;
+}
+
+message CreateCronJobReq {
+  string idempotency_key = 1;
+  string namespace = 2;
+  string name = 3;
+  string schedule = 4;
+  string concurrency_policy = 5;
+  bool suspend = 6;
+  JobSpec job_template = 7;
+}
+
+message CronJobResp {
+  CronJobRecord cron_job = 1;
+  bool replayed = 2;
+}
+
+message GetCronJobReq {
+  string namespace = 1;
+  string id = 2;
+}
+
+message ListCronJobsReq {
+  string namespace = 1;
+}
+
+message ListCronJobsResp {
+  repeated CronJobRecord cron_jobs = 1;
+}
+
+message UpdateCronJobReq {
+  string namespace = 1;
+  string id = 2;
+  string schedule = 3;
+  string concurrency_policy = 4;
+  optional bool suspend = 5;
+  JobSpec job_template = 6;
+  uint64 expected_version = 7;
+}
+
+message SuspendCronJobReq {
+  string namespace = 1;
+  string id = 2;
+  bool suspend = 3;
+}
+
+message TriggerCronJobReq {
+  string idempotency_key = 1;
+  string namespace = 2;
+  string id = 3;
+}
+
+message DeleteCronJobReq {
+  string namespace = 1;
+  string id = 2;
+}
+
+message CreateStatefulSetReq {
+  string idempotency_key = 1;
+  string namespace = 2;
+  string name = 3;
+  string service_name = 4;
+  int32 replicas = 5;
+  string pod_management_policy = 6;
+  ContainerSpec template = 7;
+  repeated VolumeClaimTemplate volume_claim_templates = 8;
+}
+
+message StatefulSetResp {
+  StatefulSetRecord stateful_set = 1;
+  bool replayed = 2;
+}
+
+message GetStatefulSetReq {
+  string namespace = 1;
+  string id = 2;
+}
+
+message ListStatefulSetsReq {
+  string namespace = 1;
+}
+
+message ListStatefulSetsResp {
+  repeated StatefulSetRecord stateful_sets = 1;
+}
+
+message UpdateStatefulSetReq {
+  string namespace = 1;
+  string id = 2;
+  optional int32 replicas = 3;
+  string pod_management_policy = 4;
+  ContainerSpec template = 5;
+  uint64 expected_version = 6;
+}
+
+message ScaleStatefulSetReq {
+  string namespace = 1;
+  string id = 2;
+  int32 replicas = 3;
+}
+
+message ForceDeleteStatefulSetPodReq {
+  string namespace = 1;
+  string id = 2;
+  int32 ordinal = 3;
+}
+
+message DeleteStatefulSetReq {
+  string namespace = 1;
+  string id = 2;
+}
+
 // ControlPlaneService 面向 CLI/外部调用方暴露容器生命周期、可观测性与节点运维接口。
 service ControlPlaneService {
   rpc CreateContainer(CreateContainerReq) returns (CreateContainerResp);
@@ -1031,6 +1381,34 @@ service ControlPlaneService {
   rpc GetEndpoints(GetEndpointsReq) returns (EndpointsResp);
   rpc AddClusterMember(AddClusterMemberReq) returns (ClusterStatusResp);
   rpc RemoveClusterMember(RemoveClusterMemberReq) returns (ClusterStatusResp);
+  rpc CreateHPA(CreateHPAReq) returns (HPAResp);
+  rpc GetHPA(GetHPAReq) returns (HPAResp);
+  rpc ListHPAs(ListHPAsReq) returns (ListHPAsResp);
+  rpc UpdateHPA(UpdateHPAReq) returns (HPAResp);
+  rpc DeleteHPA(DeleteHPAReq) returns (HPAResp);
+  rpc CreateDaemonSet(CreateDaemonSetReq) returns (DaemonSetResp);
+  rpc GetDaemonSet(GetDaemonSetReq) returns (DaemonSetResp);
+  rpc ListDaemonSets(ListDaemonSetsReq) returns (ListDaemonSetsResp);
+  rpc UpdateDaemonSet(UpdateDaemonSetReq) returns (DaemonSetResp);
+  rpc DeleteDaemonSet(DeleteDaemonSetReq) returns (DaemonSetResp);
+  rpc CreateJob(CreateJobReq) returns (JobResp);
+  rpc GetJob(GetJobReq) returns (JobResp);
+  rpc ListJobs(ListJobsReq) returns (ListJobsResp);
+  rpc DeleteJob(DeleteJobReq) returns (JobResp);
+  rpc CreateCronJob(CreateCronJobReq) returns (CronJobResp);
+  rpc GetCronJob(GetCronJobReq) returns (CronJobResp);
+  rpc ListCronJobs(ListCronJobsReq) returns (ListCronJobsResp);
+  rpc UpdateCronJob(UpdateCronJobReq) returns (CronJobResp);
+  rpc SuspendCronJob(SuspendCronJobReq) returns (CronJobResp);
+  rpc TriggerCronJob(TriggerCronJobReq) returns (JobResp);
+  rpc DeleteCronJob(DeleteCronJobReq) returns (CronJobResp);
+  rpc CreateStatefulSet(CreateStatefulSetReq) returns (StatefulSetResp);
+  rpc GetStatefulSet(GetStatefulSetReq) returns (StatefulSetResp);
+  rpc ListStatefulSets(ListStatefulSetsReq) returns (ListStatefulSetsResp);
+  rpc UpdateStatefulSet(UpdateStatefulSetReq) returns (StatefulSetResp);
+  rpc ScaleStatefulSet(ScaleStatefulSetReq) returns (StatefulSetResp);
+  rpc ForceDeleteStatefulSetPod(ForceDeleteStatefulSetPodReq) returns (ContainerResp);
+  rpc DeleteStatefulSet(DeleteStatefulSetReq) returns (StatefulSetResp);
 }
 
 // RaftService 由控制面节点间内部调用，开启 mTLS 时仅放行持有 OU=master 证书的对端。
