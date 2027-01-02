@@ -1275,23 +1275,27 @@ func (a *Agent) dispatchOrPullLocked(ctx context.Context, entry *managedContaine
 		return msg
 	}
 	image := entry.Spec.Image
+	hasExistingPin := entry.pullUnpin != nil
 	a.mu.Unlock()
+
+	// 若驱动支持 ImagePinDriver 且当前 entry 尚未持有前序异步拉取的 pullUnpin，
+	// 必须在调用 IsImageReady 之前先取得镜像 Pin（且不在 a.mu 锁内）：
+	// 消除“gcCheckOnce 先快照 protectedSet -> IsImageReady 命中缓存 -> GC 删除镜像 -> CreateAndStart 前才 Pin”的 TOCTOU 竞态。
+	var unpin func()
+	if !hasExistingPin {
+		if pinDrv, ok := a.drv.(ImagePinDriver); ok {
+			var pinErr error
+			unpin, pinErr = pinDrv.PinImage(image)
+			if pinErr != nil {
+				a.handleStartErrorLocked(entry, pinErr, time.Now())
+				return pinErr.Error()
+			}
+		}
+	}
 
 	imgDrv, hasImgDrv := a.drv.(runtime.ImageDriver)
 	if !hasImgDrv || imgDrv.IsImageReady(image) {
-		return a.launchContainerLocked(ctx, entry)
-	}
-
-	// 若驱动支持 ImagePinDriver，在发起异步拉取前（且不在 a.mu 锁内）先行 Pin 住镜像；
-	// PinImage 失败时 fail-closed，避免在无引用保护的情况下拉取镜像引发与 GC 的竞态删除。
-	var unpin func()
-	if pinDrv, ok := a.drv.(ImagePinDriver); ok {
-		var pinErr error
-		unpin, pinErr = pinDrv.PinImage(image)
-		if pinErr != nil {
-			a.handleStartErrorLocked(entry, pinErr, time.Now())
-			return pinErr.Error()
-		}
+		return a.launchContainerLocked(ctx, entry, unpin)
 	}
 
 	a.mu.Lock()
@@ -1325,13 +1329,17 @@ func (a *Agent) dispatchOrPullLocked(ctx context.Context, entry *managedContaine
 	}
 	pullCtx, pullCancel := context.WithCancel(parentCtx)
 	msg := fmt.Sprintf("pulling image %s", image)
-	// 若此前遗留了旧 pullUnpin（如镜像就绪态意外回退触发重拉），先替换再在锁外释放旧 pin，确保零空窗期。
-	oldUnpin := entry.pullUnpin
+	// 若本次新申请了 unpin 且此前遗留旧 pullUnpin，先替换再在锁外释放旧 pin，确保零空窗期；
+	// 若本次复用了前序异步拉取保留的 pullUnpin（unpin == nil），则继续保留以免丢失保护。
+	var oldUnpin func()
+	if unpin != nil {
+		oldUnpin = entry.pullUnpin
+		entry.pullUnpin = unpin
+	}
 	entry.pullGen++
 	pullGen := entry.pullGen
 	entry.pulling = true
 	entry.pullCancel = pullCancel
-	entry.pullUnpin = unpin
 	entry.NextRestartAt = time.Time{}
 	entry.LastMessage = msg
 	entry.mutationSeq = a.nextSeqLocked()
@@ -1381,10 +1389,13 @@ func (a *Agent) runAsyncPull(pullCtx context.Context, pullCancel context.CancelF
 		unpin := entry.pullUnpin
 		entry.pullUnpin = nil
 		// 与清理 pulling 同临界区裁决永久/临时错误，杜绝空窗期被心跳误判为立即重拉。
-		a.handleStartErrorUnderLock(entry, err, now)
+		extraUnpin := a.handleStartErrorUnderLock(entry, err, now)
 		a.mu.Unlock()
 		if unpin != nil {
 			unpin()
+		}
+		if extraUnpin != nil {
+			extraUnpin()
 		}
 		a.signalWake()
 		return
@@ -1431,10 +1442,10 @@ func (a *Agent) deferRestartAfterStopFailure(entry *managedContainer) {
 	a.mu.Unlock()
 }
 
-func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContainer) string {
+func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContainer, prePin func()) string {
 	a.mu.Lock()
 	// 接管异步拉取阶段保留的 pullUnpin；reconcileMu 保证本函数执行期间不会被并发 cancelPullLocked。
-	unpin := entry.pullUnpin
+	existingUnpin := entry.pullUnpin
 	entry.pullUnpin = nil
 	spec := runtime.ContainerSpec{
 		ID:        entry.ID,
@@ -1452,6 +1463,15 @@ func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContain
 	}
 	a.mu.Unlock()
 
+	var unpin func()
+	if prePin != nil {
+		if existingUnpin != nil {
+			defer existingUnpin()
+		}
+		unpin = prePin
+	} else {
+		unpin = existingUnpin
+	}
 	if unpin == nil {
 		if pinDrv, ok := a.drv.(ImagePinDriver); ok {
 			p, pinErr := pinDrv.PinImage(spec.Image)
@@ -1506,15 +1526,20 @@ func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContain
 
 func (a *Agent) handleStartErrorLocked(entry *managedContainer, startErr error, now time.Time) {
 	a.mu.Lock()
-	a.handleStartErrorUnderLock(entry, startErr, now)
+	residualUnpin := a.handleStartErrorUnderLock(entry, startErr, now)
 	a.mu.Unlock()
+	if residualUnpin != nil {
+		residualUnpin()
+	}
 	a.signalWake()
 }
 
-func (a *Agent) handleStartErrorUnderLock(entry *managedContainer, startErr error, now time.Time) {
+// handleStartErrorUnderLock 在持有 a.mu 时裁决启动错误为退避重试或 PermanentFail 终态；
+// 进入 PermanentFail 时剥离任何残余 pullUnpin 并返回给调用方在锁外释放，避免终态条目泄漏镜像 Pin。
+func (a *Agent) handleStartErrorUnderLock(entry *managedContainer, startErr error, now time.Time) func() {
 	const startFailExitCode = -1
 	if a.managed[entry.ID] != entry {
-		return
+		return nil
 	}
 	a.cancelProbeLocked(entry, true)
 	entry.Ready = false
@@ -1535,19 +1560,21 @@ func (a *Agent) handleStartErrorUnderLock(entry *managedContainer, startErr erro
 			fmt.Sprintf("start failed (%v), restart #%d in %s", startErr, entry.RestartCount, wait))
 		log.Printf("agent[%s]: start container %s failed (%v), scheduled restart #%d in %s",
 			a.cfg.NodeID, entry.ID, startErr, entry.RestartCount, wait)
-	} else {
-		entry.State = domain.ActualFailed
-		entry.PermanentFail = true
-		entry.NextRestartAt = time.Time{}
-		entry.LastExitCode = startFailExitCode
-		entry.LastMessage = startErr.Error()
-		entry.Pid = 0
-		entry.AssignedPorts = nil
-		entry.mutationSeq = a.nextSeqLocked()
-		a.recordEventLocked(domain.EventWarning, "Failed", entry.ID, entry.Epoch,
-			fmt.Sprintf("start failed permanently: %v", startErr))
-		log.Printf("agent[%s]: start container %s failed permanently (%v)", a.cfg.NodeID, entry.ID, startErr)
+		return nil
 	}
+	residualUnpin := a.cancelPullLocked(entry)
+	entry.State = domain.ActualFailed
+	entry.PermanentFail = true
+	entry.NextRestartAt = time.Time{}
+	entry.LastExitCode = startFailExitCode
+	entry.LastMessage = startErr.Error()
+	entry.Pid = 0
+	entry.AssignedPorts = nil
+	entry.mutationSeq = a.nextSeqLocked()
+	a.recordEventLocked(domain.EventWarning, "Failed", entry.ID, entry.Epoch,
+		fmt.Sprintf("start failed permanently: %v", startErr))
+	log.Printf("agent[%s]: start container %s failed permanently (%v)", a.cfg.NodeID, entry.ID, startErr)
+	return residualUnpin
 }
 
 func (a *Agent) handleExitLocked(entry *managedContainer, st runtime.RuntimeStatus, now time.Time, keepProbeMsg bool) {
@@ -1768,6 +1795,9 @@ func (a *Agent) stopAllManaged() {
 			a.cancelProbeLocked(entry, true)
 			entry.Ready = false
 			targets = append(targets, entry)
+		} else if unpin := a.cancelPullLocked(entry); unpin != nil {
+			// 防御性清理已进入 Stopped/Failed 终态但仍残留 pullUnpin 的条目，确保停机后零 Pin 泄漏。
+			unpins = append(unpins, unpin)
 		}
 	}
 	a.mu.Unlock()

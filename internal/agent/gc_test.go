@@ -148,6 +148,7 @@ type fakeGCDriver struct {
 	pinErr       map[string]error
 	ensureCalls  map[string]int
 	ensureHook   func(ctx context.Context, image string) error
+	isReadyHook  func(image string)
 	createHook   func(ctx context.Context, spec runtime.ContainerSpec)
 	pruneCalls   []map[string]bool
 	collectCalls []gcCollectCall
@@ -179,8 +180,13 @@ func (d *fakeGCDriver) setReady(image string, ready bool) {
 
 func (d *fakeGCDriver) IsImageReady(ref string) bool {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.readyImages[ref]
+	hook := d.isReadyHook
+	ready := d.readyImages[ref]
+	d.mu.Unlock()
+	if hook != nil {
+		hook(ref)
+	}
+	return ready
 }
 
 func (d *fakeGCDriver) EnsureImage(ctx context.Context, ref string) error {
@@ -989,4 +995,108 @@ func TestAgentCertReloaderHotRotationResetsLeaderPool(t *testing.T) {
 
 func insecureCredentials() credentials.TransportCredentials {
 	return insecure.NewCredentials()
+}
+
+// TestAgentCacheHitHoldsPinBeforeIsImageReadyAndAcrossStart 回归验证缓存命中路径（IsImageReady=true）的零空窗期保护：
+// 1. IsImageReady 调用时镜像 Pin 必须已持有，消除与并发 gcCheckOnce 的 TOCTOU 删除窗口；
+// 2. Pin 持续保持至 CreateAndStart 结束且仅申请/释放一次；
+// 3. PinImage 失败时 fail-closed，不调用 IsImageReady 与 CreateAndStart。
+func TestAgentCacheHitHoldsPinBeforeIsImageReadyAndAcrossStart(t *testing.T) {
+	master := newGCFakeMaster(25 * time.Millisecond)
+	masterLis, _, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterAgentControlServiceServer(gs, master)
+	})
+	t.Cleanup(stopMaster)
+
+	drv := newFakeGCDriver()
+	drv.setReady("repo/cached:v1", true)
+	drv.pinErr["repo/cached-pin-fail:v1"] = domain.MarkPermanent(errors.New("pin denied"))
+
+	var (
+		pinAtReadyCached   atomic.Int32
+		pinAtCreateCached  atomic.Int32
+		readyCallsPinFail  atomic.Int32
+		createCallsPinFail atomic.Int32
+	)
+	drv.isReadyHook = func(image string) {
+		switch image {
+		case "repo/cached:v1":
+			pinAtReadyCached.Store(int32(drv.pinCount(image)))
+		case "repo/cached-pin-fail:v1":
+			readyCallsPinFail.Add(1)
+		}
+	}
+	drv.createHook = func(_ context.Context, spec runtime.ContainerSpec) {
+		switch spec.Image {
+		case "repo/cached:v1":
+			pinAtCreateCached.Store(int32(drv.pinCount(spec.Image)))
+		case "repo/cached-pin-fail:v1":
+			createCallsPinFail.Add(1)
+		}
+	}
+
+	ag, err := agent.New(agent.Config{
+		NodeID:     "node-cache-pin",
+		MasterAddr: "bufconn",
+		Dialer: func(ctx context.Context, _ string) (*grpc.ClientConn, error) {
+			return apiv1.Dial(ctx, "passthrough:///bufconn",
+				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+					return masterLis.Dial()
+				}),
+				grpc.WithTransportCredentials(insecureCredentials()),
+			)
+		},
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+	agentSrv := grpc.NewServer()
+	ag.RegisterOnGRPC(agentSrv)
+	agLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen agent grpc: %v", err)
+	}
+	go func() { _ = agentSrv.Serve(agLis) }()
+	t.Cleanup(func() { agentSrv.Stop(); _ = agLis.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- ag.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = <-done
+	})
+
+	cc, err := apiv1.Dial(context.Background(), agLis.Addr().String(), grpc.WithTransportCredentials(insecureCredentials()))
+	if err != nil {
+		t.Fatalf("dial agent: %v", err)
+	}
+	defer func() { _ = cc.Close() }()
+	client := apiv1.NewNodeAgentServiceClient(cc)
+
+	if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+		Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-cached", Epoch: 1, Spec: baseSpec("repo/cached:v1", domain.RestartNever, 0)},
+	}); err != nil {
+		t.Fatalf("DispatchContainer(ctr-cached) failed: %v", err)
+	}
+	if got := pinAtReadyCached.Load(); got < 1 {
+		t.Fatalf("expected PinImage to be held before IsImageReady on cache hit, got pinCount=%d", got)
+	}
+	if got := pinAtCreateCached.Load(); got < 1 {
+		t.Fatalf("expected PinImage to remain held during CreateAndStart on cache hit, got pinCount=%d", got)
+	}
+	if pins, unpins := drv.pinStats("repo/cached:v1"); pins != 1 || unpins != 1 || drv.pinCount("repo/cached:v1") != 0 {
+		t.Fatalf("expected single pin/unpin lifecycle on cache hit, got pins=%d unpins=%d count=%d", pins, unpins, drv.pinCount("repo/cached:v1"))
+	}
+
+	// PinImage 失败必须在调用 IsImageReady / CreateAndStart 之前 fail-closed。
+	if _, err := client.DispatchContainer(context.Background(), &apiv1.DispatchReq{
+		Assignment: apiv1.ContainerAssignment{ContainerID: "ctr-cached-pin-fail", Epoch: 1, Spec: baseSpec("repo/cached-pin-fail:v1", domain.RestartAlways, 0)},
+	}); err != nil {
+		t.Fatalf("DispatchContainer(ctr-cached-pin-fail) unexpected rpc error: %v", err)
+	}
+	if readyCallsPinFail.Load() != 0 || createCallsPinFail.Load() != 0 {
+		t.Fatalf("IsImageReady/CreateAndStart must not run when PinImage fails, got ready=%d create=%d",
+			readyCallsPinFail.Load(), createCallsPinFail.Load())
+	}
 }
