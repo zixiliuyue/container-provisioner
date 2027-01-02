@@ -1600,3 +1600,86 @@ func TestStoreLegacyNamespaceSnapshotMigration(t *testing.T) {
 		t.Fatalf("GetRoleBinding after reopen mismatch: %+v err=%v", gotB, err)
 	}
 }
+
+func TestStoreServiceEndpointsPersistenceAndInvalidCIDR(t *testing.T) {
+	badDir := filepath.Join(t.TempDir(), "should-not-create")
+	if _, err := Open(StoreConfig{DataDir: badDir, ServiceCIDR: "10.96.0.0/30"}); err == nil {
+		t.Fatal("expected Open to fail closed on invalid ServiceCIDR")
+	}
+	if _, err := os.Stat(badDir); !os.IsNotExist(err) {
+		t.Fatalf("Open must not create DataDir when ServiceCIDR is invalid, stat err=%v", err)
+	}
+
+	dir := t.TempDir()
+	st, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 64, ServiceCIDR: "10.96.1.0/29"})
+	if err != nil {
+		t.Fatalf("Open with custom ServiceCIDR: %v", err)
+	}
+	s1, replayed, err := st.CreateService(domain.ServiceRecord{
+		ID:    "svc-1",
+		Name:  "web",
+		Ports: []domain.ServicePort{{Port: 80}},
+	}, "svc-k1", "hash-1")
+	if err != nil || replayed || s1.ClusterIP != "10.96.1.2" {
+		t.Fatalf("CreateService svc-1 mismatch: svc=%+v replayed=%v err=%v", s1, replayed, err)
+	}
+	s1Upd, err := st.UpdateService(s1.ID, s1.Version, func(s *domain.ServiceRecord) error {
+		s.Selector = map[string]string{"app": "web"}
+		return nil
+	})
+	if err != nil || s1Upd.Version != 2 {
+		t.Fatalf("UpdateService svc-1 mismatch: svc=%+v err=%v", s1Upd, err)
+	}
+	ep1, err := st.UpsertEndpoints(domain.EndpointsRecord{ServiceID: s1.ID}, 0)
+	if err != nil || ep1.Version != 1 || ep1.ReadyAddresses == nil || ep1.NotReadyAddresses == nil {
+		t.Fatalf("UpsertEndpoints svc-1 mismatch: ep=%+v err=%v", ep1, err)
+	}
+	sTmp, _, err := st.CreateService(domain.ServiceRecord{
+		ID:        "svc-tmp",
+		Name:      "tmp",
+		ClusterIP: domain.ClusterIPNone,
+		Ports:     []domain.ServicePort{{Port: 90}},
+	}, "svc-tmp-k1", "hash-tmp")
+	if err != nil {
+		t.Fatalf("CreateService svc-tmp: %v", err)
+	}
+	if err := st.FinalizeDeleteService(sTmp.ID, sTmp.Version); err != nil {
+		t.Fatalf("FinalizeDeleteService svc-tmp: %v", err)
+	}
+	if err := st.Compact(); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	st2, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 64, ServiceCIDR: "10.96.1.0/29"})
+	if err != nil {
+		t.Fatalf("reopen after compact: %v", err)
+	}
+	defer st2.Close()
+
+	if got, err := st2.GetService("web"); err != nil || got.ClusterIP != "10.96.1.2" || got.Selector["app"] != "web" {
+		t.Fatalf("GetService after reopen mismatch: %+v err=%v", got, err)
+	}
+	if gotEP, err := st2.GetEndpoints("web"); err != nil || gotEP.Version != 1 || gotEP.ReadyAddresses == nil {
+		t.Fatalf("GetEndpoints after reopen mismatch: %+v err=%v", gotEP, err)
+	}
+	if _, replayed, err := st2.CreateService(domain.ServiceRecord{
+		ID: "svc-retry", Name: "web", Ports: []domain.ServicePort{{Port: 80}},
+	}, "svc-k1", "hash-1"); err != nil || !replayed {
+		t.Fatalf("service idempotency replay after reopen failed: replayed=%v err=%v", replayed, err)
+	}
+	if _, _, err := st2.CreateService(domain.ServiceRecord{
+		ID: "svc-tmp-2", Name: "tmp", Ports: []domain.ServicePort{{Port: 90}},
+	}, "svc-tmp-k1", "hash-tmp"); !errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected ErrIdempotencyDeleted for svc-tmp after reopen, got %v", err)
+	}
+	// 下一可用 ClusterIP 应为 10.96.1.3（证明快照重建了 serviceClusterIPs）。
+	s2, _, err := st2.CreateService(domain.ServiceRecord{
+		ID: "svc-2", Name: "api", Ports: []domain.ServicePort{{Port: 8080}},
+	}, "", "")
+	if err != nil || s2.ClusterIP != "10.96.1.3" {
+		t.Fatalf("expected next cluster ip 10.96.1.3 after reopen, got %+v err=%v", s2, err)
+	}
+}

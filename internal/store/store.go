@@ -37,10 +37,14 @@ var (
 	ErrDeploymentHasContainers = errors.New("deployment still has containers")
 	// ErrQuotaExceeded 表示目标命名空间内容器/部署数量或三维资源申请超出 HardQuota 上限。
 	ErrQuotaExceeded = errors.New("namespace resource quota exceeded")
-	// ErrNamespaceNotEmpty 表示目标命名空间仍存在未终结删除的容器或 Deployment，拒绝物理删除。
+	// ErrNamespaceNotEmpty 表示目标命名空间仍存在未终结删除的容器、Deployment 或 Service，拒绝物理删除。
 	ErrNamespaceNotEmpty = errors.New("namespace still contains active resources")
 	// ErrCannotDeleteDefaultNamespace 表示禁止标记删除或物理移除系统保留的 default 命名空间。
 	ErrCannotDeleteDefaultNamespace = errors.New("cannot delete default namespace")
+	// ErrClusterIPExhausted 表示 Service ClusterIP 网段可用主机池已耗尽。
+	ErrClusterIPExhausted = errors.New("service cluster ip pool exhausted")
+	// ErrClusterIPConflict 表示显式指定的 ClusterIP 已被占用、为保留地址或超出 ServiceCIDR 范围。
+	ErrClusterIPConflict = errors.New("cluster ip conflict or out of range")
 	// ErrWALCorrupted 表示 WAL 非末尾记录或帧头校验失败，拒绝静默丢数据启动。
 	ErrWALCorrupted = errors.New("wal corrupted")
 	// ErrCompactFailed 表示业务事务已成功写入 WAL 并提交内存，仅随后的自动快照压缩失败；
@@ -64,6 +68,8 @@ type StoreConfig struct {
 	CompactThreshold int
 	// MaxEvents 限制内存、WAL 回放与快照中保留的最大事件条数；<= 0 时回落至 defaultMaxEvents(1000)。
 	MaxEvents int
+	// ServiceCIDR 定义 Service ClusterIP 分配网段；为空时回落至 domain.DefaultServiceCIDR("10.96.0.0/16")。
+	ServiceCIDR string
 }
 
 // EventFilter 定义集群事件查询过滤与游标分页条件；空字符串字段表示不限制对应维度。
@@ -93,6 +99,11 @@ type DeploymentFilter struct {
 	Namespace string
 }
 
+// ServiceFilter 定义 Service 与 Endpoints 列表查询的等值过滤条件；空字段表示不限制该维度。
+type ServiceFilter struct {
+	Namespace string
+}
+
 // Store 提供基于 StateEngine + CRC32 WAL 先写刷盘 + 原子快照压缩的单机强一致事务存储。
 // 所有写操作在 mu 写锁保护下按“StateEngine.PrepareCommand 干跑校验 -> WAL Append+Sync -> ApplyWALRecord -> 按需 Compact”提交，
 // 保证落盘失败时内存状态绝不出现脏改，读操作均由 StateEngine 返回深拷贝防止外部无锁修改引发竞态。
@@ -117,6 +128,11 @@ func Open(cfg StoreConfig) (*Store, error) {
 	if cfg.MaxEvents <= 0 {
 		cfg.MaxEvents = defaultMaxEvents
 	}
+	// 在创建目录与打开 WAL 之前校验并构造状态机，保证非法 ServiceCIDR 直接 fail-closed 退出。
+	engine, err := NewStateEngineWithConfig(cfg.MaxEvents, cfg.ServiceCIDR)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create store data dir %s: %w", cfg.DataDir, err)
 	}
@@ -139,7 +155,6 @@ func Open(cfg StoreConfig) (*Store, error) {
 		return nil, err
 	}
 
-	engine := NewStateEngine(cfg.MaxEvents)
 	engine.RestoreSnapshot(snap)
 	for _, rec := range records {
 		// 若上次 Compact 已完成 state.snap 原子重命名但在清空 WAL 前崩溃，
@@ -828,6 +843,164 @@ func (s *Store) ListRoleBindings() []domain.RoleBindingRecord {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.engine.ListRoleBindings()
+}
+
+// CreateService 创建 Service 记录，按确定性 IPAM 分配/校验 ClusterIP 并按 "svc:" 分桶登记幂等键。
+// 若返回 errors.Is(err, ErrCompactFailed)，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
+func (s *Store) CreateService(rec domain.ServiceRecord, idempotencyKey, specHash string) (domain.ServiceRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.ServiceRecord{}, false, errStoreClosed
+	}
+
+	res, walRec, noOp, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:             OpCreateService,
+		Now:            time.Now().UTC(),
+		Service:        &rec,
+		IdempotencyKey: idempotencyKey,
+		SpecHash:       specHash,
+	})
+	if err != nil {
+		return domain.ServiceRecord{}, false, err
+	}
+	if noOp {
+		return res.Service, res.Replayed, nil
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.ServiceRecord{}, false, err
+	}
+	return res.Service, false, compactErr
+}
+
+// UpdateService 在 CAS 乐观锁保护下执行 mutate 回调，再委托 StateEngine 校验不可变字段并落盘。
+// mutate 返回的自定义哨兵错误会原样透传且不会修改内存或写入 WAL。
+func (s *Store) UpdateService(id string, expectedVersion uint64, mutate func(*domain.ServiceRecord) error) (domain.ServiceRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.ServiceRecord{}, errStoreClosed
+	}
+
+	oldS, ok := s.engine.services[id]
+	if !ok {
+		return domain.ServiceRecord{}, ErrNotFound
+	}
+	if oldS.Version != expectedVersion {
+		return domain.ServiceRecord{}, ErrVersionConflict
+	}
+
+	nextS := domain.CloneServiceRecord(oldS)
+	if err := mutate(&nextS); err != nil {
+		return domain.ServiceRecord{}, err
+	}
+
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:              OpUpdateService,
+		Now:             time.Now().UTC(),
+		ServiceID:       id,
+		ExpectedVersion: expectedVersion,
+		Service:         &nextS,
+	})
+	if err != nil {
+		return domain.ServiceRecord{}, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.ServiceRecord{}, err
+	}
+	return res.Service, compactErr
+}
+
+// FinalizeDeleteService 物理移除 Service、释放 ClusterIP、级联删除关联 Endpoints 并墓碑化 "svc:" 幂等键。
+func (s *Store) FinalizeDeleteService(id string, expectedVersion uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errStoreClosed
+	}
+
+	_, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:              OpFinalizeDeleteService,
+		Now:             time.Now().UTC(),
+		ServiceID:       id,
+		ExpectedVersion: expectedVersion,
+	})
+	if err != nil {
+		return err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return err
+	}
+	return compactErr
+}
+
+// GetService 先按 ID 精确匹配，未命中时回退至 default 命名空间活跃名称索引。
+func (s *Store) GetService(idOrName string) (domain.ServiceRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetService(idOrName)
+}
+
+// GetServiceInNamespace 在指定命名空间内按 ID 或名称查询 Service，拦截跨命名空间越界访问。
+func (s *Store) GetServiceInNamespace(namespace, idOrName string) (domain.ServiceRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetServiceInNamespace(namespace, idOrName)
+}
+
+// ListServices 按过滤条件返回 Service 深拷贝切片，按 ID 字典序稳定排列。
+func (s *Store) ListServices(filter ServiceFilter) []domain.ServiceRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.ListServices(filter)
+}
+
+// UpsertEndpoints 在所属 Service 存在且 CAS（expectedVersion > 0）匹配时覆盖持久化 Endpoints。
+func (s *Store) UpsertEndpoints(ep domain.EndpointsRecord, expectedVersion uint64) (domain.EndpointsRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.EndpointsRecord{}, errStoreClosed
+	}
+
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:              OpUpsertEndpoints,
+		Now:             time.Now().UTC(),
+		ExpectedVersion: expectedVersion,
+		Endpoints:       &ep,
+	})
+	if err != nil {
+		return domain.EndpointsRecord{}, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.EndpointsRecord{}, err
+	}
+	return res.Endpoints, compactErr
+}
+
+// GetEndpoints 先按 ServiceID 精确匹配，未命中时回退至 default 命名空间 Service 名称解析。
+func (s *Store) GetEndpoints(serviceIDOrName string) (domain.EndpointsRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetEndpoints(serviceIDOrName)
+}
+
+// GetEndpointsInNamespace 在指定命名空间内按 ServiceID 或名称查询 Endpoints，拦截跨命名空间越界访问。
+func (s *Store) GetEndpointsInNamespace(namespace, serviceIDOrName string) (domain.EndpointsRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetEndpointsInNamespace(namespace, serviceIDOrName)
+}
+
+// ListEndpoints 按过滤条件返回 Endpoints 深拷贝切片，按 ServiceID 字典序稳定排列。
+func (s *Store) ListEndpoints(filter ServiceFilter) []domain.EndpointsRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.ListEndpoints(filter)
 }
 
 // AppendEvent 为事件分配单调递增的 Seq，经 WAL 同步落盘后更新有界事件账本并向订阅者非阻塞广播。

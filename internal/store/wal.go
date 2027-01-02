@@ -42,6 +42,10 @@ const (
 	walOpDeleteRole          walRecordType = "delete_role"
 	walOpApplyRoleBinding    walRecordType = "apply_role_binding"
 	walOpDeleteRoleBinding   walRecordType = "delete_role_binding"
+	walOpCreateService       walRecordType = "create_service"
+	walOpUpdateService       walRecordType = "update_service"
+	walOpDeleteService       walRecordType = "delete_service"
+	walOpUpsertEndpoints     walRecordType = "upsert_endpoints"
 	walOpAppendEvent         walRecordType = "append_event"
 )
 
@@ -63,6 +67,9 @@ type walRecord struct {
 	RoleBinding           *domain.RoleBindingRecord  `json:"role_binding,omitempty"`
 	DeleteRoleBindingID   string                     `json:"delete_role_binding_id,omitempty"`
 	DeleteRoleBindingIDs  []string                   `json:"delete_role_binding_ids,omitempty"`
+	Service               *domain.ServiceRecord      `json:"service,omitempty"`
+	DeleteServiceID       string                     `json:"delete_service_id,omitempty"`
+	Endpoints             *domain.EndpointsRecord    `json:"endpoints,omitempty"`
 	Idempotencies         []domain.IdempotencyRecord `json:"idempotencies,omitempty"`
 	DeleteIdempotencyKeys []string                   `json:"delete_idempotency_keys,omitempty"`
 	// Event 记录集群事件追加帧；Event.Seq 使用独立于 WAL 事务 Seq 的事件单调序列号。

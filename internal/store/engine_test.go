@@ -2508,3 +2508,601 @@ func TestStateEngineNamespaceIdempotencyAndRBACAtomicCAS(t *testing.T) {
 		t.Fatalf("deleted role binding must not resurrect at version 1, got %v", err)
 	}
 }
+
+func TestStateEngineServiceClusterIPDeterministicAndReuse(t *testing.T) {
+	base := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	// 1. 非法 CIDR 必须在构造阶段 fail-closed，空字符串回落至 DefaultServiceCIDR。
+	for _, bad := range []string{"10.96.0.0/30", "fd00::/64", "not-a-cidr", "   "} {
+		if _, err := NewStateEngineWithConfig(16, bad); err == nil {
+			t.Fatalf("expected error for invalid service CIDR %q, got nil", bad)
+		}
+	}
+	defaultEng, err := NewStateEngineWithConfig(16, "")
+	if err != nil {
+		t.Fatalf("NewStateEngineWithConfig default cidr failed: %v", err)
+	}
+	defRes, _, _, err := defaultEng.ApplyCommand(1, Command{
+		Op:  OpCreateService,
+		Now: base,
+		Service: &domain.ServiceRecord{
+			ID:    "svc-def",
+			Name:  "def-svc",
+			Ports: []domain.ServicePort{{Port: 80}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create service on default cidr: %v", err)
+	}
+	if defRes.Service.ClusterIP != "10.96.0.2" {
+		t.Fatalf("default cidr first cluster ip = %q, want 10.96.0.2", defRes.Service.ClusterIP)
+	}
+
+	// 2. /29 网段共 8 个地址：跳过 .0（网络）、.1（保留/网关）、.7（广播），仅 .2~.6 共 5 个可用。
+	eng, err := NewStateEngineWithConfig(16, "10.96.0.0/29")
+	if err != nil {
+		t.Fatalf("NewStateEngineWithConfig /29 failed: %v", err)
+	}
+	var seq uint64
+	nextSeq := func() uint64 { seq++; return seq }
+
+	mkSvc := func(id, name, clusterIP string) *domain.ServiceRecord {
+		return &domain.ServiceRecord{
+			ID:        id,
+			Name:      name,
+			ClusterIP: clusterIP,
+			Ports:     []domain.ServicePort{{Name: "http", Port: 80, TargetPort: 8080}},
+		}
+	}
+
+	for _, badIP := range []string{"10.96.0.0", "10.96.0.1", "10.96.0.7", "10.96.0.10"} {
+		if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op:      OpCreateService,
+			Now:     base,
+			Service: mkSvc("bad-"+badIP, "bad-svc", badIP),
+		}); !errors.Is(err, ErrClusterIPConflict) {
+			t.Fatalf("expected ErrClusterIPConflict for explicit %q, got %v", badIP, err)
+		}
+	}
+
+	// 显式占用 .4，后续自动分配必须按递增主机序跳过 .4。
+	s4, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:      OpCreateService,
+		Now:     base,
+		Service: mkSvc("svc-4", "svc-4", "10.96.0.4"),
+	})
+	if err != nil || s4.Service.ClusterIP != "10.96.0.4" {
+		t.Fatalf("create explicit .4 failed: res=%+v err=%v", s4.Service, err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:      OpCreateService,
+		Now:     base,
+		Service: mkSvc("svc-dup", "svc-dup", "10.96.0.4"),
+	}); !errors.Is(err, ErrClusterIPConflict) {
+		t.Fatalf("expected ErrClusterIPConflict for duplicate .4, got %v", err)
+	}
+
+	// 依次自动分配应精确得到 .2, .3, .5, .6。
+	wantAuto := []string{"10.96.0.2", "10.96.0.3", "10.96.0.5", "10.96.0.6"}
+	created := make(map[string]domain.ServiceRecord, len(wantAuto))
+	for i, wantIP := range wantAuto {
+		id := "svc-auto-" + string(rune('a'+i))
+		res, walRec, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op:      OpCreateService,
+			Now:     base,
+			Service: mkSvc(id, id, ""),
+		})
+		if err != nil {
+			t.Fatalf("auto create %s failed: %v", id, err)
+		}
+		if res.Service.ClusterIP != wantIP {
+			t.Fatalf("auto create %s cluster ip = %q, want %q", id, res.Service.ClusterIP, wantIP)
+		}
+		if walRec.Service == nil || walRec.Service.ClusterIP != wantIP {
+			t.Fatalf("wal record did not persist allocated cluster ip %q: %+v", wantIP, walRec.Service)
+		}
+		created[id] = res.Service
+	}
+
+	// Headless Service 不占用 IP 池。
+	hl, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:      OpCreateService,
+		Now:     base,
+		Service: mkSvc("svc-hl", "headless", domain.ClusterIPNone),
+	})
+	if err != nil || hl.Service.ClusterIP != domain.ClusterIPNone {
+		t.Fatalf("create headless failed: res=%+v err=%v", hl.Service, err)
+	}
+
+	// IP 池已满时返回 ErrClusterIPExhausted。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:      OpCreateService,
+		Now:     base,
+		Service: mkSvc("svc-full", "svc-full", ""),
+	}); !errors.Is(err, ErrClusterIPExhausted) {
+		t.Fatalf("expected ErrClusterIPExhausted, got %v", err)
+	}
+
+	// 3. UpdateService 必须拒绝修改 Name/Namespace/ClusterIP，并校验 CAS；Deleting=true 期间仍保留 ClusterIP。
+	s3 := created["svc-auto-b"] // 10.96.0.3
+	immutableCases := []struct {
+		name   string
+		mutate func(*domain.ServiceRecord)
+	}{
+		{name: "rename", mutate: func(s *domain.ServiceRecord) { s.Name = "renamed" }},
+		{name: "change namespace", mutate: func(s *domain.ServiceRecord) { s.Namespace = "other" }},
+		{name: "change cluster ip", mutate: func(s *domain.ServiceRecord) { s.ClusterIP = "10.96.0.2" }},
+		{name: "clear cluster ip", mutate: func(s *domain.ServiceRecord) { s.ClusterIP = "" }},
+		{name: "switch headless", mutate: func(s *domain.ServiceRecord) { s.ClusterIP = domain.ClusterIPNone }},
+	}
+	for _, tc := range immutableCases {
+		bad := domain.CloneServiceRecord(s3)
+		tc.mutate(&bad)
+		if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op:              OpUpdateService,
+			Now:             base,
+			ServiceID:       s3.ID,
+			ExpectedVersion: s3.Version,
+			Service:         &bad,
+		}); err == nil {
+			t.Fatalf("expected immutability error for %s, got nil", tc.name)
+		}
+	}
+
+	delMark := domain.CloneServiceRecord(s3)
+	delMark.Deleting = true
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpUpdateService,
+		Now:             base,
+		ServiceID:       s3.ID,
+		ExpectedVersion: s3.Version + 9,
+		Service:         &delMark,
+	}); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("expected ErrVersionConflict on stale update, got %v", err)
+	}
+	s3Marked, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpUpdateService,
+		Now:             base,
+		ServiceID:       s3.ID,
+		ExpectedVersion: s3.Version,
+		Service:         &delMark,
+	})
+	if err != nil {
+		t.Fatalf("mark svc-auto-b deleting: %v", err)
+	}
+	// Deleting 期间 ClusterIP 仍不可抢占，也不可被自动分配回收。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:      OpCreateService,
+		Now:     base,
+		Service: mkSvc("svc-steal", "svc-steal", "10.96.0.3"),
+	}); !errors.Is(err, ErrClusterIPConflict) {
+		t.Fatalf("expected ErrClusterIPConflict while deleting=true, got %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:      OpCreateService,
+		Now:     base,
+		Service: mkSvc("svc-exhaust2", "svc-exhaust2", ""),
+	}); !errors.Is(err, ErrClusterIPExhausted) {
+		t.Fatalf("expected ErrClusterIPExhausted while deleting=true, got %v", err)
+	}
+
+	// 4. FinalizeDeleteService 释放 ClusterIP 并级联删除 Endpoints；随后自动分配应确定性复用 .3。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpUpsertEndpoints,
+		Now: base,
+		Endpoints: &domain.EndpointsRecord{
+			ServiceID:      s3.ID,
+			ReadyAddresses: []domain.EndpointAddress{{ContainerID: "c1", NodeID: "n1", PodIP: "10.244.1.2"}},
+		},
+	}); err != nil {
+		t.Fatalf("upsert endpoints for s3: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpFinalizeDeleteService,
+		Now:             base,
+		ServiceID:       s3.ID,
+		ExpectedVersion: s3Marked.Service.Version,
+	}); err != nil {
+		t.Fatalf("finalize delete s3: %v", err)
+	}
+	if _, err := eng.GetEndpoints(s3.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected endpoints cascade-deleted, got %v", err)
+	}
+	reused, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:      OpCreateService,
+		Now:     base,
+		Service: mkSvc("svc-reuse", "svc-reuse", ""),
+	})
+	if err != nil {
+		t.Fatalf("create svc-reuse: %v", err)
+	}
+	if reused.Service.ClusterIP != "10.96.0.3" {
+		t.Fatalf("reused cluster ip = %q, want 10.96.0.3", reused.Service.ClusterIP)
+	}
+
+	// 5. 快照导出/恢复与 Phase 1-8 遗留快照兼容性验证。
+	snap := eng.ExportSnapshot()
+	// 修改导出快照不能影响原状态机。
+	sReused := snap.Services["svc-reuse"]
+	sReused.Ports[0].Port = 9999
+	snap.Services["svc-reuse"] = sReused
+	if got, _ := eng.GetService("svc-reuse"); got.Ports[0].Port != 80 {
+		t.Fatalf("ExportSnapshot mutated engine state: got port %d", got.Ports[0].Port)
+	}
+
+	restored, err := NewStateEngineWithConfig(16, "10.96.0.0/29")
+	if err != nil {
+		t.Fatalf("create restored engine: %v", err)
+	}
+	restored.RestoreSnapshot(eng.ExportSnapshot())
+	if _, _, _, err := restored.ApplyCommand(nextSeq(), Command{
+		Op:      OpCreateService,
+		Now:     base,
+		Service: mkSvc("svc-after-restore", "svc-after-restore", ""),
+	}); !errors.Is(err, ErrClusterIPExhausted) {
+		t.Fatalf("expected ErrClusterIPExhausted after restore, got %v", err)
+	}
+
+	var legacySnap StateSnapshot
+	if err := json.Unmarshal([]byte(`{"last_seq":3,"nodes":{},"containers":{},"idempotency":{}}`), &legacySnap); err != nil {
+		t.Fatalf("unmarshal legacy snap: %v", err)
+	}
+	restored.RestoreSnapshot(legacySnap)
+	if len(restored.ListServices(ServiceFilter{})) != 0 || len(restored.ListEndpoints(ServiceFilter{})) != 0 {
+		t.Fatalf("legacy snapshot should yield empty services/endpoints")
+	}
+	afterLegacy, _, _, err := restored.ApplyCommand(4, Command{
+		Op:      OpCreateService,
+		Now:     base,
+		Service: mkSvc("svc-legacy", "svc-legacy", ""),
+	})
+	if err != nil || afterLegacy.Service.ClusterIP != "10.96.0.2" {
+		t.Fatalf("create service after legacy restore failed: res=%+v err=%v", afterLegacy.Service, err)
+	}
+}
+
+func TestStateEngineServiceNamespaceIsolationAndIdempotency(t *testing.T) {
+	base := time.Date(2027, 1, 2, 13, 0, 0, 0, time.UTC)
+	eng := NewStateEngine(16)
+	var seq uint64
+	nextSeq := func() uint64 { seq++; return seq }
+
+	for _, ns := range []string{"team-a", "team-a-2"} {
+		if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op:        OpUpsertNamespace,
+			Now:       base,
+			Namespace: &domain.NamespaceRecord{Name: ns},
+		}); err != nil {
+			t.Fatalf("create namespace %s: %v", ns, err)
+		}
+	}
+
+	// 1. 拒绝调用方伪造保留前缀（svc: / dep: / ns:）。
+	for _, badKey := range []string{"svc:x", "dep:x", "ns:x"} {
+		if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op:             OpCreateService,
+			Now:            base,
+			IdempotencyKey: badKey,
+			Service: &domain.ServiceRecord{
+				ID:    "svc-bad-key",
+				Name:  "bad-key",
+				Ports: []domain.ServicePort{{Port: 80}},
+			},
+		}); err == nil {
+			t.Fatalf("expected reserved prefix rejection for service key %q", badKey)
+		}
+		c := makeTestContainer("c-bad-key", 100, 128, 128)
+		if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op:             OpCreateContainer,
+			Now:            base,
+			IdempotencyKey: badKey,
+			Container:      &c,
+		}); err == nil {
+			t.Fatalf("expected reserved prefix rejection for container key %q", badKey)
+		}
+	}
+
+	// 2. 同名原始幂等键 "same-k" 在 default / team-a / team-a-2 的容器、部署、服务间必须完全隔离。
+	const rawKey = "same-k"
+	defCtr := makeTestContainer("c-def", 100, 128, 128)
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &defCtr, IdempotencyKey: rawKey, SpecHash: "hc-def",
+	}); err != nil {
+		t.Fatalf("create c-def: %v", err)
+	}
+	teamACtr := makeTestContainer("c-ta", 100, 128, 128)
+	teamACtr.Namespace = "team-a"
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &teamACtr, IdempotencyKey: rawKey, SpecHash: "hc-ta",
+	}); err != nil {
+		t.Fatalf("create c-ta: %v", err)
+	}
+	defDep := domain.DeploymentRecord{
+		ID:       "d-def",
+		Name:     "api",
+		Replicas: 1,
+		Template: domain.ContainerSpec{Image: "nginx:1", Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 128, DiskMB: 128}},
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateDeployment, Now: base, Deployment: &defDep, IdempotencyKey: rawKey, SpecHash: "hd-def",
+	}); err != nil {
+		t.Fatalf("create d-def: %v", err)
+	}
+
+	svcDef, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateService, Now: base, IdempotencyKey: rawKey, SpecHash: "hs-def",
+		Service: &domain.ServiceRecord{ID: "s-def", Name: "api", Ports: []domain.ServicePort{{Port: 80}}},
+	})
+	if err != nil {
+		t.Fatalf("create s-def: %v", err)
+	}
+	svcTA, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateService, Now: base, IdempotencyKey: rawKey, SpecHash: "hs-ta",
+		Service: &domain.ServiceRecord{ID: "s-ta", Namespace: "team-a", Name: "api", Ports: []domain.ServicePort{{Port: 80}}},
+	})
+	if err != nil {
+		t.Fatalf("create s-ta: %v", err)
+	}
+	svcTA2, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateService, Now: base, IdempotencyKey: rawKey, SpecHash: "hs-ta2",
+		Service: &domain.ServiceRecord{ID: "s-ta2", Namespace: "team-a-2", Name: "api", Ports: []domain.ServicePort{{Port: 80}}},
+	})
+	if err != nil {
+		t.Fatalf("create s-ta2: %v", err)
+	}
+
+	// 同命名空间同名冲突。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateService, Now: base,
+		Service: &domain.ServiceRecord{ID: "s-dup", Namespace: "team-a", Name: "api", Ports: []domain.ServicePort{{Port: 80}}},
+	}); !errors.Is(err, ErrDuplicateName) {
+		t.Fatalf("expected ErrDuplicateName for duplicate team-a/api, got %v", err)
+	}
+
+	// 幂等重放不消耗新 ClusterIP；不同 SpecHash 冲突。
+	replayed, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateService, Now: base, IdempotencyKey: rawKey, SpecHash: "hs-def",
+		Service: &domain.ServiceRecord{ID: "s-def-retry", Name: "api", Ports: []domain.ServicePort{{Port: 80}}},
+	})
+	if err != nil || !noOp || !replayed.Replayed || replayed.Service.ID != svcDef.Service.ID || replayed.Service.ClusterIP != svcDef.Service.ClusterIP {
+		t.Fatalf("expected idempotent replay for s-def, got res=%+v noOp=%v err=%v", replayed, noOp, err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateService, Now: base, IdempotencyKey: rawKey, SpecHash: "hs-wrong",
+		Service: &domain.ServiceRecord{ID: "s-def-bad", Name: "api", Ports: []domain.ServicePort{{Port: 80}}},
+	}); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
+	}
+
+	// 查询与 Endpoints 命名空间隔离。
+	if got, err := eng.GetService("api"); err != nil || got.ID != "s-def" {
+		t.Fatalf("GetService(api) got %+v err=%v", got, err)
+	}
+	if got, err := eng.GetServiceInNamespace("team-a", "api"); err != nil || got.ID != "s-ta" {
+		t.Fatalf("GetServiceInNamespace(team-a, api) got %+v err=%v", got, err)
+	}
+	if _, err := eng.GetServiceInNamespace("team-a", "s-def"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-namespace GetServiceInNamespace must return ErrNotFound, got %v", err)
+	}
+	if list := eng.ListServices(ServiceFilter{Namespace: "team-a"}); len(list) != 1 || list[0].ID != "s-ta" {
+		t.Fatalf("ListServices(team-a) got %+v", list)
+	}
+
+	// UpsertEndpoints：不存在 Service 返回 ErrNotFound；空切片转为非 nil []；Namespace/Name 对齐所属 Service。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:        OpUpsertEndpoints,
+		Now:       base,
+		Endpoints: &domain.EndpointsRecord{ServiceID: "missing-svc"},
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing service endpoints, got %v", err)
+	}
+	ep1, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpUpsertEndpoints,
+		Now: base,
+		Endpoints: &domain.EndpointsRecord{
+			ServiceID: "s-ta",
+			Namespace: "wrong-ns",
+			Name:      "wrong-name",
+		},
+	})
+	if err != nil {
+		t.Fatalf("upsert endpoints s-ta v1: %v", err)
+	}
+	if ep1.Endpoints.Namespace != "team-a" || ep1.Endpoints.Name != "api" || ep1.Endpoints.Version != 1 {
+		t.Fatalf("endpoints metadata mismatch: %+v", ep1.Endpoints)
+	}
+	if ep1.Endpoints.ReadyAddresses == nil || ep1.Endpoints.NotReadyAddresses == nil {
+		t.Fatalf("empty endpoint slices must be non-nil: %+v", ep1.Endpoints)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpUpsertEndpoints,
+		Now:             base,
+		ExpectedVersion: 99,
+		Endpoints:       &domain.EndpointsRecord{ServiceID: "s-ta"},
+	}); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("expected ErrVersionConflict on stale endpoints upsert, got %v", err)
+	}
+	if _, err := eng.GetEndpointsInNamespace("team-a-2", "s-ta"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-namespace GetEndpointsInNamespace must return ErrNotFound, got %v", err)
+	}
+	if got, err := eng.GetEndpointsInNamespace("team-a", "api"); err != nil || got.ServiceID != "s-ta" {
+		t.Fatalf("GetEndpointsInNamespace(team-a, api) got %+v err=%v", got, err)
+	}
+	if eps := eng.ListEndpoints(ServiceFilter{Namespace: "team-a"}); len(eps) != 1 || eps[0].ServiceID != "s-ta" {
+		t.Fatalf("ListEndpoints(team-a) got %+v", eps)
+	}
+
+	// 删除 default Service 仅墓碑化 "svc:same-k"，绝不误伤容器与 Deployment，也不影响其他命名空间 Service。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpFinalizeDeleteService, Now: base, ServiceID: svcDef.Service.ID, ExpectedVersion: svcDef.Service.Version,
+	}); err != nil {
+		t.Fatalf("delete s-def: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateService, Now: base, IdempotencyKey: rawKey, SpecHash: "hs-def",
+		Service: &domain.ServiceRecord{ID: "s-def-2", Name: "api", Ports: []domain.ServicePort{{Port: 80}}},
+	}); !errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected ErrIdempotencyDeleted for s-def retry, got %v", err)
+	}
+	if res, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateContainer, Now: base, Container: &defCtr, IdempotencyKey: rawKey, SpecHash: "hc-def",
+	}); err != nil || !noOp || !res.Replayed {
+		t.Fatalf("default container key must survive service tombstone: res=%+v noOp=%v err=%v", res, noOp, err)
+	}
+	if res, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateDeployment, Now: base, Deployment: &defDep, IdempotencyKey: rawKey, SpecHash: "hd-def",
+	}); err != nil || !noOp || !res.Replayed {
+		t.Fatalf("default deployment key must survive service tombstone: res=%+v noOp=%v err=%v", res, noOp, err)
+	}
+	if res, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateService, Now: base, IdempotencyKey: rawKey, SpecHash: "hs-ta",
+		Service: &domain.ServiceRecord{ID: "s-ta-retry", Namespace: "team-a", Name: "api", Ports: []domain.ServicePort{{Port: 80}}},
+	}); err != nil || !noOp || !res.Replayed || res.Service.ID != svcTA.Service.ID {
+		t.Fatalf("team-a service key must survive default service tombstone: res=%+v noOp=%v err=%v", res, noOp, err)
+	}
+
+	// 删除 default 与 team-a 容器时，绝不能误墓碑化 svc: 与 ns:team-a:svc: 键。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpFinalizeDeleteContainer, Now: base, ContainerID: "c-def", ExpectedVersion: 1,
+	}); err != nil {
+		t.Fatalf("delete c-def: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpFinalizeDeleteContainer, Now: base, ContainerID: "c-ta", ExpectedVersion: 1,
+	}); err != nil {
+		t.Fatalf("delete c-ta: %v", err)
+	}
+	// 同时构造 ID 与容器相同的边界记录，验证 idempotencyKeyInScope 对前缀的硬隔离（而非靠 ContainerID 碰巧不同）。
+	eng.idempotency["ns:team-a:svc:collide"] = domain.IdempotencyRecord{Key: "ns:team-a:svc:collide", ContainerID: "c-ta-col", SpecHash: "h1"}
+	eng.idempotency["ns::collide"] = domain.IdempotencyRecord{Key: "ns::collide", ContainerID: "c-ta-col", SpecHash: "h1"}
+	eng.idempotency["svc:collide"] = domain.IdempotencyRecord{Key: "svc:collide", ContainerID: "c-def-col", SpecHash: "h1"}
+	if idempotencyKeyInScope("svc:collide", domain.DefaultNamespace, false) {
+		t.Fatal("default container scope must not match svc: prefix")
+	}
+	if idempotencyKeyInScope("ns:team-a:svc:collide", "team-a", false) {
+		t.Fatal("team-a container scope must not match ns:team-a:svc: prefix")
+	}
+	if idempotencyKeyInScope("ns::collide", "team-a", false) {
+		t.Fatal("team-a container scope must not match ns:: prefix")
+	}
+	if res, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpCreateService, Now: base, IdempotencyKey: rawKey, SpecHash: "hs-ta2",
+		Service: &domain.ServiceRecord{ID: "s-ta2-retry", Namespace: "team-a-2", Name: "api", Ports: []domain.ServicePort{{Port: 80}}},
+	}); err != nil || !noOp || !res.Replayed || res.Service.ID != svcTA2.Service.ID {
+		t.Fatalf("team-a-2 service key must survive deletions: res=%+v noOp=%v err=%v", res, noOp, err)
+	}
+}
+
+func TestStateEngineContainerIPClearedOnNonRunning(t *testing.T) {
+	base := time.Date(2027, 1, 2, 14, 0, 0, 0, time.UTC)
+	eng := NewStateEngine(16)
+	var seq uint64
+	nextSeq := func() uint64 { seq++; return seq }
+
+	n1 := makeTestNode("n1", 2000, 2048, 2048)
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpUpsertNode, Now: base, Node: &n1}); err != nil {
+		t.Fatalf("upsert node: %v", err)
+	}
+	c1 := makeTestContainer("c1", 200, 256, 256)
+	created, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &c1})
+	if err != nil {
+		t.Fatalf("create c1: %v", err)
+	}
+	cur := created.Container
+
+	for _, tc := range []struct {
+		target domain.ActualState
+		ip     string
+		wantNo string
+	}{
+		{target: domain.ActualStopped, ip: "10.244.1.10", wantNo: "n1"},
+		{target: domain.ActualFailed, ip: "10.244.1.11", wantNo: "n1"},
+		{target: domain.ActualPending, ip: "10.244.1.12", wantNo: ""},
+	} {
+		assigned, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op: OpAssignContainer, Now: base, ContainerID: cur.ID, NodeID: "n1", ExpectedVersion: cur.Version,
+		})
+		if err != nil {
+			t.Fatalf("assign before %s: %v", tc.target, err)
+		}
+		running := cloneContainer(assigned.Container)
+		running.ActualState = domain.ActualRunning
+		running.IPAddress = tc.ip
+		runRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op: OpUpdateContainer, Now: base, ContainerID: cur.ID, ExpectedVersion: assigned.Container.Version, NextContainer: &running,
+		})
+		if err != nil || runRes.Container.IPAddress != tc.ip {
+			t.Fatalf("transition to Running(%s) failed: ip=%q err=%v", tc.ip, runRes.Container.IPAddress, err)
+		}
+		next := cloneContainer(runRes.Container)
+		next.ActualState = tc.target
+		// 模拟旧状态仍残留旧 IPAddress，确认状态机强制清空。
+		next.IPAddress = tc.ip
+		res, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+			Op: OpUpdateContainer, Now: base, ContainerID: cur.ID, ExpectedVersion: runRes.Container.Version, NextContainer: &next,
+		})
+		if err != nil {
+			t.Fatalf("transition to %s failed: %v", tc.target, err)
+		}
+		if res.Container.IPAddress != "" {
+			t.Fatalf("expected IPAddress cleared on %s, got %q", tc.target, res.Container.IPAddress)
+		}
+		if res.Container.NodeID != tc.wantNo {
+			t.Fatalf("expected NodeID=%q on %s, got %q", tc.wantNo, tc.target, res.Container.NodeID)
+		}
+		cur = res.Container
+	}
+}
+
+func TestStateEnginePrepareDeleteNamespaceBlockedByService(t *testing.T) {
+	base := time.Date(2027, 1, 2, 15, 0, 0, 0, time.UTC)
+	eng := NewStateEngine(16)
+	var seq uint64
+	nextSeq := func() uint64 { seq++; return seq }
+
+	nsRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:        OpUpsertNamespace,
+		Now:       base,
+		Namespace: &domain.NamespaceRecord{Name: "team-svc"},
+	})
+	if err != nil {
+		t.Fatalf("create team-svc: %v", err)
+	}
+	svcRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:  OpCreateService,
+		Now: base,
+		Service: &domain.ServiceRecord{
+			ID:        "svc-blocker",
+			Namespace: "team-svc",
+			Name:      "blocker",
+			Ports:     []domain.ServicePort{{Port: 80}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create svc-blocker: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:                  OpFinalizeDeleteNamespace,
+		Now:                 base,
+		DeleteNamespaceName: "team-svc",
+		ExpectedVersion:     nsRes.Namespace.Version,
+	}); !errors.Is(err, ErrNamespaceNotEmpty) || !strings.Contains(err.Error(), "svc-blocker") {
+		t.Fatalf("expected ErrNamespaceNotEmpty mentioning svc-blocker, got %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpFinalizeDeleteService,
+		Now:             base,
+		ServiceID:       svcRes.Service.ID,
+		ExpectedVersion: svcRes.Service.Version,
+	}); err != nil {
+		t.Fatalf("delete svc-blocker: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:                  OpFinalizeDeleteNamespace,
+		Now:                 base,
+		DeleteNamespaceName: "team-svc",
+		ExpectedVersion:     nsRes.Namespace.Version,
+	}); err != nil {
+		t.Fatalf("delete empty team-svc failed: %v", err)
+	}
+}

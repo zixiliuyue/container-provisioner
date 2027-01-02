@@ -24,10 +24,12 @@ const (
 
 // RaftStoreConfig 定义多副本 Raft 状态机存储的成员拓扑、落盘目录、选举/心跳周期与快照阈值。
 type RaftStoreConfig struct {
-	NodeID             string
-	Peers              []raft.Peer
-	DataDir            string
-	MaxEvents          int
+	NodeID    string
+	Peers     []raft.Peer
+	DataDir   string
+	MaxEvents int
+	// ServiceCIDR 定义 Service ClusterIP 分配网段；为空时回落至 domain.DefaultServiceCIDR("10.96.0.0/16")。
+	ServiceCIDR        string
 	ElectionTimeout    time.Duration
 	HeartbeatInterval  time.Duration
 	SnapshotThreshold  int
@@ -77,6 +79,11 @@ func OpenRaft(cfg RaftStoreConfig) (*RaftStore, error) {
 	if err := checkLegacyStandaloneUpgrade(cfg.DataDir); err != nil {
 		return nil, err
 	}
+	// 在创建目录或初始化 Raft 节点之前校验 ServiceCIDR，确保非法配置立即 fail-closed 退出。
+	engine, err := NewStateEngineWithConfig(cfg.MaxEvents, cfg.ServiceCIDR)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("store: create raft data dir %s: %w", cfg.DataDir, err)
 	}
@@ -88,7 +95,7 @@ func OpenRaft(cfg RaftStoreConfig) (*RaftStore, error) {
 	proposeCtx, proposeStop := context.WithCancel(context.Background())
 
 	rs := &RaftStore{
-		engine:         NewStateEngine(cfg.MaxEvents),
+		engine:         engine,
 		proposeTimeout: proposeTimeout,
 		proposeCtx:     proposeCtx,
 		proposeStop:    proposeStop,
@@ -223,6 +230,13 @@ func (r *RaftStore) Restore(index, _ uint64, data []byte) error {
 		}
 		if snap.RoleBindings == nil {
 			snap.RoleBindings = make(map[string]domain.RoleBindingRecord)
+		}
+		// 兼容旧版 Raft 快照载荷（不含 services/endpoints），恢复前显式补齐非 nil 空 map。
+		if snap.Services == nil {
+			snap.Services = make(map[string]domain.ServiceRecord)
+		}
+		if snap.Endpoints == nil {
+			snap.Endpoints = make(map[string]domain.EndpointsRecord)
 		}
 		if snap.Idempotency == nil {
 			snap.Idempotency = make(map[string]domain.IdempotencyRecord)
@@ -738,6 +752,137 @@ func (r *RaftStore) ListRoleBindings() []domain.RoleBindingRecord {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.engine.ListRoleBindings()
+}
+
+// CreateService 通过 Raft 提交创建 Service 命令，由状态机按确定性 IPAM 分配/校验 ClusterIP。
+func (r *RaftStore) CreateService(rec domain.ServiceRecord, idempotencyKey, specHash string) (domain.ServiceRecord, bool, error) {
+	svcCopy := domain.CloneServiceRecord(rec)
+	res, _, err := r.propose(Command{
+		Op:             OpCreateService,
+		Now:            time.Now().UTC(),
+		Service:        &svcCopy,
+		IdempotencyKey: idempotencyKey,
+		SpecHash:       specHash,
+	})
+	if err != nil {
+		return domain.ServiceRecord{}, false, err
+	}
+	return res.Service, res.Replayed, nil
+}
+
+// UpdateService 遵循 RaftStore 锁序：先在 r.mu 锁外调用 checkLeader() 防止 Follower 基于陈旧状态短路返回 errNoOp，
+// 再直接查 services map（避免传入 Service 名称误命中其他 ID）并克隆后无锁执行 mutate，最后经 Raft 复制提交。
+func (r *RaftStore) UpdateService(id string, expectedVersion uint64, mutate func(*domain.ServiceRecord) error) (domain.ServiceRecord, error) {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return domain.ServiceRecord{}, errStoreClosed
+	}
+	if err := r.checkLeader(); err != nil {
+		return domain.ServiceRecord{}, err
+	}
+
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return domain.ServiceRecord{}, errStoreClosed
+	}
+	rawOld, ok := r.engine.services[id]
+	if !ok {
+		r.mu.RUnlock()
+		return domain.ServiceRecord{}, ErrNotFound
+	}
+	oldS := domain.CloneServiceRecord(rawOld)
+	r.mu.RUnlock()
+	if oldS.Version != expectedVersion {
+		return domain.ServiceRecord{}, ErrVersionConflict
+	}
+
+	nextS := domain.CloneServiceRecord(oldS)
+	if err := mutate(&nextS); err != nil {
+		return domain.ServiceRecord{}, err
+	}
+
+	res, _, err := r.propose(Command{
+		Op:              OpUpdateService,
+		Now:             time.Now().UTC(),
+		ServiceID:       id,
+		ExpectedVersion: expectedVersion,
+		Service:         &nextS,
+	})
+	if err != nil {
+		return domain.ServiceRecord{}, err
+	}
+	return res.Service, nil
+}
+
+// FinalizeDeleteService 通过 Raft 原子移除 Service、释放 ClusterIP、清除 Endpoints 并写入 "svc:" 幂等墓碑。
+func (r *RaftStore) FinalizeDeleteService(id string, expectedVersion uint64) error {
+	_, _, err := r.propose(Command{
+		Op:              OpFinalizeDeleteService,
+		Now:             time.Now().UTC(),
+		ServiceID:       id,
+		ExpectedVersion: expectedVersion,
+	})
+	return err
+}
+
+// GetService 返回本地状态机中的指定 Service 深拷贝（ID 精确匹配优先，回退 default 活跃名称索引）。
+func (r *RaftStore) GetService(idOrName string) (domain.ServiceRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetService(idOrName)
+}
+
+// GetServiceInNamespace 在指定命名空间内按 ID 或名称查询本地状态机 Service，拦截跨命名空间访问。
+func (r *RaftStore) GetServiceInNamespace(namespace, idOrName string) (domain.ServiceRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetServiceInNamespace(namespace, idOrName)
+}
+
+// ListServices 按过滤条件返回本地状态机中的 Service 深拷贝切片（按 ID 字典序排列）。
+func (r *RaftStore) ListServices(filter ServiceFilter) []domain.ServiceRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListServices(filter)
+}
+
+// UpsertEndpoints 通过 Raft 原子覆盖更新指定 Service 的 Endpoints 记录（expectedVersion > 0 时校验版本）。
+func (r *RaftStore) UpsertEndpoints(ep domain.EndpointsRecord, expectedVersion uint64) (domain.EndpointsRecord, error) {
+	epCopy := domain.CloneEndpointsRecord(ep)
+	res, _, err := r.propose(Command{
+		Op:              OpUpsertEndpoints,
+		Now:             time.Now().UTC(),
+		ExpectedVersion: expectedVersion,
+		Endpoints:       &epCopy,
+	})
+	if err != nil {
+		return domain.EndpointsRecord{}, err
+	}
+	return res.Endpoints, nil
+}
+
+// GetEndpoints 返回本地状态机中指定 Service 的 Endpoints 深拷贝（ID 优先，回退 default 名称解析）。
+func (r *RaftStore) GetEndpoints(serviceIDOrName string) (domain.EndpointsRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetEndpoints(serviceIDOrName)
+}
+
+// GetEndpointsInNamespace 在指定命名空间内按 ServiceID 或名称查询本地状态机 Endpoints。
+func (r *RaftStore) GetEndpointsInNamespace(namespace, serviceIDOrName string) (domain.EndpointsRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetEndpointsInNamespace(namespace, serviceIDOrName)
+}
+
+// ListEndpoints 按过滤条件返回本地状态机中的 Endpoints 深拷贝切片（按 ServiceID 字典序排列）。
+func (r *RaftStore) ListEndpoints(filter ServiceFilter) []domain.EndpointsRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListEndpoints(filter)
 }
 
 // AppendEvent 清空调用方传入的 Event.ID 并固定时间戳后经 Raft 复制，
