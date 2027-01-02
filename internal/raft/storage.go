@@ -126,8 +126,10 @@ func openRaftStorageWithOpener(dataDir string, opener walOpener) (*raftStorage, 
 	s.file = f
 
 	if err := s.replayLocked(); err != nil {
-		_ = f.Close()
-		s.file = nil
+		if s.file != nil {
+			_ = s.file.Close()
+			s.file = nil
+		}
 		return nil, err
 	}
 	return s, nil
@@ -250,7 +252,20 @@ func (s *raftStorage) replayLocked() error {
 			}
 		}
 	}
-	if !snapConflict {
+	if snapConflict {
+		// 必须立即原子重写 raft.wal 清除残留的旧任期冲突帧；否则后续追加的新任期日志会被拼在旧帧之后，
+		// 二次重启回放时再次命中旧快照点任期冲突，导致已确认的新日志被静默全部丢弃。
+		newOffset, newFile, err := s.rewriteWALAtomic(hs, nil)
+		if err != nil {
+			return fmt.Errorf("rewrite conflicting raft wal after snapshot %d: %w", s.baseIndex, err)
+		}
+		oldFile := s.file
+		s.file = newFile
+		s.offset = newOffset
+		if oldFile != nil {
+			_ = oldFile.Close()
+		}
+	} else {
 		for _, e := range replayed {
 			if e.Index > s.baseIndex {
 				if len(suffix) == 0 && e.Index != s.baseIndex+1 {

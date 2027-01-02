@@ -573,6 +573,8 @@ func (n *Node) RequestVote(_ context.Context, req *apiv1.RequestVoteReq) (*apiv1
 		}
 		n.mu.Lock()
 		n.votedFor = req.CandidateID
+		// 本任期已向他人投出正式选票，必须退回 Follower，防止进行中的 PreVote 随后升任期覆盖本次投票承诺。
+		n.role = RoleFollower
 		now := time.Now()
 		n.lastVoteGrantedAt = now
 		n.lastElectionReset = now
@@ -1165,7 +1167,11 @@ func (n *Node) runElectionRound() {
 	n.role = RoleCandidate
 	n.leaderID = ""
 	n.leaderAddr = ""
-	n.lastElectionReset = time.Now()
+	now := time.Now()
+	// 自投同样开启 ElectionTimeout 的 PreVote 宽限期，防止本节点刚当选正在 fsync NoOp 时
+	// 被并发节点提前抢到 PreVote 抬高 Term（宽限期会自动过期，不会阻塞分裂投票后的下轮选举）。
+	n.lastVoteGrantedAt = now
+	n.lastElectionReset = now
 	n.mu.Unlock()
 	n.persistMu.Unlock()
 
@@ -1208,7 +1214,7 @@ func (n *Node) runElectionRound() {
 		return
 	}
 
-	now := time.Now()
+	now = time.Now()
 	n.mu.Lock()
 	n.role = RoleLeader
 	n.leaderActive = false

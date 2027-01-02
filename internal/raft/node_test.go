@@ -318,9 +318,11 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 }
 
 func TestRaft3NodeElectionFailoverAndLogReplication(t *testing.T) {
+	// 宿主机单次 fsync 实测约 25-34ms，若选举超时仅 120ms 会被一轮选举+NoOp 的多次刷盘直接击穿；
+	// 统一使用 250ms/40ms 兼顾用例执行速度与 Raft 活性裕量。
 	c := newTestCluster(t, []string{"n1", "n2", "n3"}, clusterOpts{
-		electionTimeout:   120 * time.Millisecond,
-		heartbeatInterval: 25 * time.Millisecond,
+		electionTimeout:   250 * time.Millisecond,
+		heartbeatInterval: 40 * time.Millisecond,
 	})
 	for _, id := range []string{"n1", "n2", "n3"} {
 		c.startNode(id)
@@ -380,8 +382,8 @@ func TestRaft3NodeElectionFailoverAndLogReplication(t *testing.T) {
 
 func TestRaftPreVotePreventsTermDisruption(t *testing.T) {
 	c := newTestCluster(t, []string{"n1", "n2", "n3"}, clusterOpts{
-		electionTimeout:   120 * time.Millisecond,
-		heartbeatInterval: 25 * time.Millisecond,
+		electionTimeout:   250 * time.Millisecond,
+		heartbeatInterval: 40 * time.Millisecond,
 	})
 	for _, id := range []string{"n1", "n2", "n3"} {
 		c.startNode(id)
@@ -410,7 +412,8 @@ func TestRaftPreVotePreventsTermDisruption(t *testing.T) {
 		return partitioned.Load() && (from == isolatedID || to == isolatedID)
 	})
 
-	time.Sleep(700 * time.Millisecond)
+	// 等待超过 4 个 ElectionTimeout，确保隔离节点已触发多次 PreVote 选举超时。
+	time.Sleep(1100 * time.Millisecond)
 
 	// 隔离节点因 PreVote 未过半，Term 不得膨胀；原 Leader 仍持续服务。
 	if got := c.nodes[isolatedID].node.Status().Term; got != stableTerm {
@@ -444,8 +447,8 @@ func TestRaftPreVotePreventsTermDisruption(t *testing.T) {
 
 func TestRaftCheckQuorumAndReadIndexMinorityRejection(t *testing.T) {
 	c := newTestCluster(t, []string{"n1", "n2", "n3"}, clusterOpts{
-		electionTimeout:   120 * time.Millisecond,
-		heartbeatInterval: 25 * time.Millisecond,
+		electionTimeout:   250 * time.Millisecond,
+		heartbeatInterval: 40 * time.Millisecond,
 	})
 	for _, id := range []string{"n1", "n2", "n3"} {
 		c.startNode(id)
@@ -469,14 +472,14 @@ func TestRaftCheckQuorumAndReadIndexMinorityRejection(t *testing.T) {
 	})
 
 	// 少数派 Leader 的 ReadIndex 必须被拒绝。
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 	defer cancel()
 	if err := leader.node.ReadIndex(ctx); err == nil {
 		t.Fatal("expected isolated leader ReadIndex to fail")
 	}
 
 	// 少数派 Leader 的 Propose 必须被拒绝。
-	pctx, pcancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	pctx, pcancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 	defer pcancel()
 	if _, err := leader.node.Propose(pctx, []byte("put:split=brain")); err == nil {
 		t.Fatal("expected isolated leader Propose to fail")

@@ -311,19 +311,56 @@ func TestRaftStorageReplayDropsConflictingSuffixAfterSnapshotCrash(t *testing.T)
 	if err != nil {
 		t.Fatalf("reopen conflictDir: %v", err)
 	}
-	defer reopened.Close()
 	if reopened.BaseIndex() != 5 || reopened.BaseTerm() != 3 {
+		_ = reopened.Close()
 		t.Fatalf("unexpected base after conflict crash: (%d, %d)", reopened.BaseIndex(), reopened.BaseTerm())
 	}
 	if reopened.LastIndex() != 5 {
+		_ = reopened.Close()
 		t.Fatalf("expected conflicting suffix 6..8 dropped, got lastIndex=%d", reopened.LastIndex())
 	}
 	if reopened.HardState() != hs {
+		_ = reopened.Close()
 		t.Fatalf("hardState lost across crash recovery: got %+v want %+v", reopened.HardState(), hs)
 	}
 	idx, term, snapData, err := reopened.LoadSnapshot()
 	if err != nil || idx != 5 || term != 3 || string(snapData) != "snap-5-term-3" {
+		_ = reopened.Close()
 		t.Fatalf("unexpected snapshot after conflict crash: idx=%d term=%d data=%q err=%v", idx, term, snapData, err)
+	}
+
+	// 首次重启后追加新任期（term=3）的已确认日志 6, 7，再执行二次重启：
+	// 若首次重启未原子重写 raft.wal 清除旧冲突帧，二次重启将再次触发 snapConflict 导致 6, 7 永久丢失。
+	if err := reopened.AppendEntries([]apiv1.RaftLogEntry{
+		{Index: 6, Term: 3, Type: EntryCommand, Data: []byte("new-6")},
+		{Index: 7, Term: 3, Type: EntryCommand, Data: []byte("new-7")},
+	}); err != nil {
+		_ = reopened.Close()
+		t.Fatalf("AppendEntries new term 3 entries: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close after appending term 3 entries: %v", err)
+	}
+
+	secondReopened, err := openRaftStorage(conflictDir)
+	if err != nil {
+		t.Fatalf("second reopen conflictDir: %v", err)
+	}
+	defer secondReopened.Close()
+	if secondReopened.BaseIndex() != 5 || secondReopened.BaseTerm() != 3 || secondReopened.LastIndex() != 7 {
+		t.Fatalf("term 3 entries lost on second restart: base=(%d,%d) last=%d (want last=7)",
+			secondReopened.BaseIndex(), secondReopened.BaseTerm(), secondReopened.LastIndex())
+	}
+	if secondReopened.HardState() != hs {
+		t.Fatalf("hardState lost on second restart: got %+v want %+v", secondReopened.HardState(), hs)
+	}
+	e6, err := secondReopened.Entry(6)
+	if err != nil || e6.Term != 3 || string(e6.Data) != "new-6" {
+		t.Fatalf("entry 6 mismatch on second restart: entry=%+v err=%v", e6, err)
+	}
+	e7, err := secondReopened.Entry(7)
+	if err != nil || e7.Term != 3 || string(e7.Data) != "new-7" {
+		t.Fatalf("entry 7 mismatch on second restart: entry=%+v err=%v", e7, err)
 	}
 
 	// 场景 B：相同崩溃窗口下，若 raft.snap(5, term=2) 与 WAL 中索引 5 的任期一致，
