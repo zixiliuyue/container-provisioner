@@ -2837,3 +2837,163 @@ func TestControlPlaneStandaloneClusterStatus(t *testing.T) {
 		t.Fatalf("unexpected standalone cluster status: %+v", st)
 	}
 }
+
+// TestVolumeContainerNodePinningAcrossFailoverDrainAndStart 验证带卷容器在 Drain 驱逐、节点租约超时失联、
+// 及 Stopped 状态调用 StartContainer 停泊回 Pending 时始终保留 PinnedNodeID，绝不漂移到健康备节点 node-b，
+// 并在原节点 node-a 恢复后以递增的 PlacementEpoch 回到 node-a。
+func TestVolumeContainerNodePinningAcrossFailoverDrainAndStart(t *testing.T) {
+	env := newTestEnv(t, controlplane.Config{
+		Strategy:          domain.StrategyBinPack,
+		HeartbeatInterval: 40 * time.Millisecond,
+		LeaseTTL:          220 * time.Millisecond,
+		ReconcileInterval: 40 * time.Millisecond,
+	})
+	ctx := context.Background()
+
+	// node-a 与 node-b 资源相同，BinPack 同分按字典序优先落点 node-a。
+	registerNode(t, env, "node-a", "127.0.0.1:29991", 4000, 4096, 4096, nil)
+	registerNode(t, env, "node-b", "127.0.0.1:29992", 4000, 4096, 4096, nil)
+
+	created, err := env.cpClient.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		IdempotencyKey: "k-pin-vol",
+		Name:           "stateful",
+		Spec: domain.ContainerSpec{
+			Image:     "busybox:latest",
+			Resources: domain.ResourceSpec{CPUMillis: 500, MemoryMB: 256, DiskMB: 256},
+			Volumes: []domain.VolumeMount{
+				{Type: domain.VolumeTypeVolume, Name: "app-data", Target: "/var/lib/app"},
+			},
+			RestartPolicy: domain.RestartOnFailure,
+			MaxRestarts:   3,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+	ctr := created.Container
+	if ctr.NodeID != "node-a" || ctr.PinnedNodeID != "node-a" {
+		t.Fatalf("expected initial placement and pin on node-a, got node=%q pinned=%q", ctr.NodeID, ctr.PinnedNodeID)
+	}
+	epoch1 := ctr.PlacementEpoch
+	// 上报 Running 并保持双节点心跳存活。
+	heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+		ContainerID: ctr.ID, Epoch: epoch1, ActualState: domain.ActualRunning, Pid: 101,
+	})
+
+	// 场景 1：DrainNode(evict=true) 释放回 Pending，不得迁移至健康 node-b。
+	if _, err := env.cpClient.DrainNode(ctx, &apiv1.DrainNodeReq{NodeID: "node-a", Evict: true}); err != nil {
+		t.Fatalf("DrainNode(node-a) failed: %v", err)
+	}
+	getCtr := func() domain.ContainerRecord {
+		t.Helper()
+		resp, err := env.cpClient.GetContainer(ctx, &apiv1.GetContainerReq{ID: ctr.ID})
+		if err != nil {
+			t.Fatalf("GetContainer failed: %v", err)
+		}
+		return resp.Container
+	}
+	afterDrain := getCtr()
+	if afterDrain.ActualState != domain.ActualPending || afterDrain.NodeID != "" || afterDrain.PinnedNodeID != "node-a" {
+		t.Fatalf("expected Pending with empty NodeID and PinnedNodeID=node-a after drain, got %+v", afterDrain)
+	}
+	if afterDrain.StatusMessage != "pinned node node-a unavailable" {
+		t.Fatalf("expected pinned unavailable message after drain, got %q", afterDrain.StatusMessage)
+	}
+	// 等待多轮对账周期，同时维持双节点心跳，确认 node-a 处于 Ready+Draining 时容器绝不漂移至 node-b。
+	for i := 0; i < 4; i++ {
+		heartbeat(t, env, "node-a")
+		heartbeat(t, env, "node-b")
+		time.Sleep(50 * time.Millisecond)
+	}
+	stillPending := getCtr()
+	if stillPending.ActualState != domain.ActualPending || stillPending.NodeID != "" || stillPending.PinnedNodeID != "node-a" {
+		t.Fatalf("container migrated while node-a draining: %+v", stillPending)
+	}
+
+	// UncordonNode(node-a) 应重新调度回 node-a 并递增 PlacementEpoch。
+	heartbeat(t, env, "node-a")
+	if _, err := env.cpClient.UncordonNode(ctx, &apiv1.UncordonNodeReq{NodeID: "node-a"}); err != nil {
+		t.Fatalf("UncordonNode(node-a) failed: %v", err)
+	}
+	afterUncordon := getCtr()
+	if afterUncordon.NodeID != "node-a" || afterUncordon.PinnedNodeID != "node-a" || afterUncordon.PlacementEpoch <= epoch1 {
+		t.Fatalf("expected reschedule back to node-a with epoch > %d, got %+v", epoch1, afterUncordon)
+	}
+	epoch2 := afterUncordon.PlacementEpoch
+	heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+		ContainerID: ctr.ID, Epoch: epoch2, ActualState: domain.ActualRunning, Pid: 102,
+	})
+
+	// 场景 2：node-a 租约过期进入 NodeUnreachable，容器释放回 Pending 且不得漂移到健康 node-b。
+	keepB := make(chan struct{})
+	bDone := make(chan struct{})
+	go func() {
+		defer close(bDone)
+		ticker := time.NewTicker(40 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-keepB:
+				return
+			case <-ticker.C:
+				_, _ = env.agentClient.Heartbeat(context.Background(), &apiv1.HeartbeatReq{NodeID: "node-b"})
+			}
+		}
+	}()
+	defer func() {
+		close(keepB)
+		<-bDone
+	}()
+
+	waitFor(t, 2*time.Second, "node-a marked unreachable and container released to Pending", func() bool {
+		n := findNode(t, env, "node-a")
+		c := getCtr()
+		return n.Connectivity == domain.NodeUnreachable && c.ActualState == domain.ActualPending
+	})
+	// 再观察数轮对账，确认仍未飘移到 node-b。
+	time.Sleep(180 * time.Millisecond)
+	afterExpiry := getCtr()
+	if afterExpiry.ActualState != domain.ActualPending || afterExpiry.NodeID != "" || afterExpiry.PinnedNodeID != "node-a" {
+		t.Fatalf("container migrated to %q while node-a unreachable: %+v", afterExpiry.NodeID, afterExpiry)
+	}
+	if afterExpiry.StatusMessage != "pinned node node-a unavailable" {
+		t.Fatalf("expected pinned unavailable message after lease expiry, got %q", afterExpiry.StatusMessage)
+	}
+
+	// node-a 恢复心跳后，对账器应将其重新调度回 node-a 并递增 PlacementEpoch。
+	heartbeat(t, env, "node-a")
+	waitFor(t, 2*time.Second, "container rescheduled back to node-a after heartbeat recovery", func() bool {
+		c := getCtr()
+		return c.ActualState == domain.ActualScheduled && c.NodeID == "node-a" && c.PlacementEpoch > epoch2
+	})
+	epoch3 := getCtr().PlacementEpoch
+
+	// 场景 3：容器处于 Stopped 时排空 node-a，再调用 StartContainer 停泊回 Pending 仍须保留 PinnedNodeID 与 unavailable 原因。
+	if _, err := env.cpClient.StopContainer(ctx, &apiv1.StopContainerReq{ID: ctr.ID}); err != nil {
+		t.Fatalf("StopContainer failed: %v", err)
+	}
+	heartbeat(t, env, "node-a", apiv1.ContainerStatusReport{
+		ContainerID: ctr.ID, Epoch: epoch3, ActualState: domain.ActualStopped, ExitCode: 0,
+	})
+	if _, err := env.cpClient.DrainNode(ctx, &apiv1.DrainNodeReq{NodeID: "node-a", Evict: false}); err != nil {
+		t.Fatalf("DrainNode(node-a, evict=false) failed: %v", err)
+	}
+	startResp, err := env.cpClient.StartContainer(ctx, &apiv1.StartContainerReq{ID: ctr.ID})
+	if err != nil {
+		t.Fatalf("StartContainer failed: %v", err)
+	}
+	if startResp.Container.ActualState != domain.ActualPending ||
+		startResp.Container.NodeID != "" ||
+		startResp.Container.PinnedNodeID != "node-a" ||
+		startResp.Container.StatusMessage != "pinned node node-a unavailable" {
+		t.Fatalf("unexpected parked container on StartContainer with unavailable pinned node: %+v", startResp.Container)
+	}
+	heartbeat(t, env, "node-a")
+	if _, err := env.cpClient.UncordonNode(ctx, &apiv1.UncordonNodeReq{NodeID: "node-a"}); err != nil {
+		t.Fatalf("UncordonNode(node-a) final failed: %v", err)
+	}
+	afterFinal := getCtr()
+	if afterFinal.NodeID != "node-a" || afterFinal.PinnedNodeID != "node-a" || afterFinal.PlacementEpoch <= epoch3 {
+		t.Fatalf("expected final reschedule back to node-a with epoch > %d, got %+v", epoch3, afterFinal)
+	}
+}

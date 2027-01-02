@@ -771,3 +771,90 @@ func TestSchedulerWakeupPrefersHomeNodeOnTie(t *testing.T) {
 		})
 	}
 }
+
+// TestSchedulerRespectsPinnedNodeID 验证固定节点容器不会被调度至其他健康节点，
+// 且固定节点缺失、失联或排空时明确记录 "pinned node <id> unavailable"（容量不足时保留 "insufficient capacity"）。
+func TestSchedulerRespectsPinnedNodeID(t *testing.T) {
+	cap3D := domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4000}
+	req := domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 1000}
+
+	st := newTestStore(t)
+	nodeB := makeReadyNode("node-b", cap3D, domain.ResourceSpec{})
+	mustUpsertNode(t, st, nodeB)
+
+	pinned := makePendingContainer("c-pinned", req, time.Now().UTC())
+	pinned.PinnedNodeID = "node-a"
+	pinned.Spec.Volumes = []domain.VolumeMount{{Type: domain.VolumeTypeVolume, Name: "data", Target: "/data"}}
+	pinned = mustCreateContainer(t, st, pinned)
+
+	sched := New(st, domain.StrategyBinPack)
+
+	// 1. node-a 缺失时不得调度至 node-b，且状态信息明确提示 pinned node unavailable。
+	got, ok, err := sched.ScheduleOne(pinned.ID)
+	if err != nil || ok {
+		t.Fatalf("expected pinned container not scheduled when node-a missing: ok=%v err=%v", ok, err)
+	}
+	if got.StatusMessage != "pinned node node-a unavailable" {
+		t.Fatalf("expected 'pinned node node-a unavailable', got %q", got.StatusMessage)
+	}
+	// 幂等性校验：重复调度不应递增 Version。
+	got2, ok, err := sched.ScheduleOne(pinned.ID)
+	if err != nil || ok {
+		t.Fatalf("second ScheduleOne failed: ok=%v err=%v", ok, err)
+	}
+	if got2.Version != got.Version {
+		t.Fatalf("expected idempotent status message without version bump: %d -> %d", got.Version, got2.Version)
+	}
+
+	// 2. node-a Unreachable 时仍不得调度至 node-b。
+	nodeA := makeReadyNode("node-a", cap3D, domain.ResourceSpec{})
+	nodeA.Connectivity = domain.NodeUnreachable
+	mustUpsertNode(t, st, nodeA)
+	if cands := sched.FilterNodes(got2, st.ListNodes()); len(cands) != 0 {
+		t.Fatalf("expected 0 candidates when pinned node-a unreachable, got %+v", cands)
+	}
+	got, ok, err = sched.ScheduleOne(pinned.ID)
+	if err != nil || ok || got.StatusMessage != "pinned node node-a unavailable" {
+		t.Fatalf("unreachable node-a: ok=%v err=%v msg=%q", ok, err, got.StatusMessage)
+	}
+
+	// 3. node-a Draining 时仍不得调度至 node-b。
+	nodeA.Connectivity = domain.NodeReady
+	nodeA.Draining = true
+	mustUpsertNode(t, st, nodeA)
+	got, ok, err = sched.ScheduleOne(pinned.ID)
+	if err != nil || ok || got.StatusMessage != "pinned node node-a unavailable" {
+		t.Fatalf("draining node-a: ok=%v err=%v msg=%q", ok, err, got.StatusMessage)
+	}
+
+	// 4. node-a Ready 但容量已满时应记录 "insufficient capacity"，而不是 unavailable。
+	nodeA.Draining = false
+	nodeA.Allocated = cap3D
+	mustUpsertNode(t, st, nodeA)
+	got, ok, err = sched.ScheduleOne(pinned.ID)
+	if err != nil || ok || got.StatusMessage != "insufficient capacity" {
+		t.Fatalf("full ready node-a: ok=%v err=%v msg=%q", ok, err, got.StatusMessage)
+	}
+
+	// 5. node-a 恢复容量后应重新调度回 node-a。
+	nodeA.Allocated = domain.ResourceSpec{}
+	mustUpsertNode(t, st, nodeA)
+	got, ok, err = sched.ScheduleOne(pinned.ID)
+	if err != nil || !ok {
+		t.Fatalf("expected pinned container scheduled back to node-a: ok=%v err=%v", ok, err)
+	}
+	if got.NodeID != "node-a" || got.ActualState != domain.ActualScheduled {
+		t.Fatalf("expected container on node-a Scheduled, got node=%q state=%s", got.NodeID, got.ActualState)
+	}
+
+	// 6. 非固定容器在所有节点不可用时仍记录 "insufficient capacity"。
+	nodeA.Draining = true
+	mustUpsertNode(t, st, nodeA)
+	nodeB.Draining = true
+	mustUpsertNode(t, st, nodeB)
+	plain := mustCreateContainer(t, st, makePendingContainer("c-non-pinned", req, time.Now().UTC()))
+	plainGot, ok, err := sched.ScheduleOne(plain.ID)
+	if err != nil || ok || plainGot.StatusMessage != "insufficient capacity" {
+		t.Fatalf("non-pinned container: ok=%v err=%v msg=%q", ok, err, plainGot.StatusMessage)
+	}
+}

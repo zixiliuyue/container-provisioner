@@ -56,6 +56,28 @@ enum EventType {
   EVENT_TYPE_WARNING = 2;
 }
 
+enum VolumeType {
+  VOLUME_TYPE_UNSPECIFIED = 0;
+  VOLUME_TYPE_VOLUME = 1;
+  VOLUME_TYPE_BIND = 2;
+}
+
+message VolumeMount {
+  VolumeType type = 1;
+  string name = 2;
+  string source = 3;
+  string target = 4;
+  bool read_only = 5;
+}
+
+message SecuritySpec {
+  string user = 1;
+  optional bool no_new_privs = 2;
+  repeated string cap_drop = 3;
+  repeated string cap_add = 4;
+  string seccomp_profile = 5;
+}
+
 message ProbeSpec {
   ProbeType type = 1;
   string path = 2;
@@ -92,6 +114,8 @@ message ContainerSpec {
   int32 max_restarts = 9;
   ProbeSpec liveness_probe = 10;
   ProbeSpec readiness_probe = 11;
+  repeated VolumeMount volumes = 12;
+  SecuritySpec security = 13;
 }
 
 message NodeRecord {
@@ -129,6 +153,7 @@ message ContainerRecord {
   google.protobuf.Timestamp updated_at = 15;
   bool ready = 16;
   string probe_message = 17;
+  string pinned_node_id = 18;
 }
 
 message EventRecord {

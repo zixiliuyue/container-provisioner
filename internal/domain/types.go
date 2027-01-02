@@ -239,10 +239,12 @@ type ContainerSpec struct {
 	MaxRestarts    int               `json:"max_restarts"`
 	LivenessProbe  *ProbeSpec        `json:"liveness_probe,omitempty"`
 	ReadinessProbe *ProbeSpec        `json:"readiness_probe,omitempty"`
+	Volumes        []VolumeMount     `json:"volumes,omitempty"`
+	Security       *SecuritySpec     `json:"security,omitempty"`
 }
 
-// Normalized 返回端口协议与健康探针均已补全默认值的 ContainerSpec 副本。
-// 同时克隆 Ports 切片与探针指针/Command 切片，避免后续修改污染原始规格。
+// Normalized 返回端口协议、健康探针、卷挂载与安全配置均已补全/规整的 ContainerSpec 副本。
+// 同时克隆 Ports、Volumes 切片及探针/安全指针与内部切片，避免后续修改污染原始规格。
 func (s ContainerSpec) Normalized() ContainerSpec {
 	out := s
 	if len(s.Ports) > 0 {
@@ -258,6 +260,16 @@ func (s ContainerSpec) Normalized() ContainerSpec {
 	if s.ReadinessProbe != nil {
 		p := s.ReadinessProbe.Normalized()
 		out.ReadinessProbe = &p
+	}
+	if len(s.Volumes) > 0 {
+		out.Volumes = make([]VolumeMount, len(s.Volumes))
+		for i, v := range s.Volumes {
+			out.Volumes[i] = v.Normalized()
+		}
+	}
+	if s.Security != nil {
+		sec := s.Security.Normalized()
+		out.Security = &sec
 	}
 	return out
 }
@@ -283,10 +295,12 @@ type NodeRecord struct {
 // ContainerRecord 表示控制面持久化的容器完整状态与调度围栏信息。
 // PlacementEpoch 在每次新调度或迁移至新节点时单调递增，用于拦截失联旧节点重连后的僵尸心跳。
 type ContainerRecord struct {
-	ID             string        `json:"id"`
-	Name           string        `json:"name,omitempty"`
-	Spec           ContainerSpec `json:"spec"`
-	NodeID         string        `json:"node_id,omitempty"`
+	ID     string        `json:"id"`
+	Name   string        `json:"name,omitempty"`
+	Spec   ContainerSpec `json:"spec"`
+	NodeID string        `json:"node_id,omitempty"`
+	// PinnedNodeID 在带卷容器首次调度时固定为落点节点，防止节点排空/失联后跨节点漂移导致卷数据丢失。
+	PinnedNodeID   string        `json:"pinned_node_id,omitempty"`
 	DesiredState   DesiredState  `json:"desired_state"`
 	ActualState    ActualState   `json:"actual_state"`
 	AssignedPorts  []PortMapping `json:"assigned_ports,omitempty"`

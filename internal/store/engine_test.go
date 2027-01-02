@@ -470,3 +470,150 @@ func TestStateEnginePrepareCommandDoesNotMutateBeforeApplyWAL(t *testing.T) {
 func TestStoreSatisfiesBackendInterface(t *testing.T) {
 	var _ Backend = (*Store)(nil)
 }
+
+func TestCloneAndReplayContainerWithVolumesSecurityAndPinning(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := Open(StoreConfig{DataDir: dataDir, CompactThreshold: 64})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = st.Close()
+		}
+	}()
+
+	if _, err := st.UpsertNode(makeTestNode("node-a", 4000, 4096, 2048)); err != nil {
+		t.Fatalf("upsert node-a: %v", err)
+	}
+	if _, err := st.UpsertNode(makeTestNode("node-b", 4000, 4096, 2048)); err != nil {
+		t.Fatalf("upsert node-b: %v", err)
+	}
+
+	nnp := false
+	origVols := []domain.VolumeMount{
+		{Type: domain.VolumeTypeVolume, Name: "pgdata", Target: "/var/lib/postgresql/data"},
+		{Type: domain.VolumeTypeBind, Source: "/host/cfg", Target: "/etc/app", ReadOnly: true},
+	}
+	origDrop := []string{"ALL"}
+	origAdd := []string{"NET_BIND_SERVICE"}
+	in := makeTestContainer("c-vol", 500, 512, 256)
+	in.Spec.Volumes = origVols
+	in.Spec.Security = &domain.SecuritySpec{
+		User:           "1000:1000",
+		NoNewPrivs:     &nnp,
+		CapDrop:        origDrop,
+		CapAdd:         origAdd,
+		SeccompProfile: domain.SeccompUnconfined,
+	}
+
+	created, replayed, err := st.CreateContainer(in, "k-vol", "h-vol")
+	if err != nil || replayed {
+		t.Fatalf("CreateContainer failed: replayed=%v err=%v", replayed, err)
+	}
+
+	// 修改调用方入参与 CreateContainer 返回值，不得污染存储内部记录。
+	origVols[0].Name = "mutated-in"
+	origDrop[0] = "MUTATED"
+	origAdd[0] = "MUTATED"
+	nnp = true
+	created.Spec.Volumes[1].Target = "/mutated-out"
+	*created.Spec.Security.NoNewPrivs = true
+	created.Spec.Security.CapAdd[0] = "MUTATED"
+
+	gotAfterCreate, err := st.GetContainer("c-vol")
+	if err != nil {
+		t.Fatalf("GetContainer after create: %v", err)
+	}
+	if gotAfterCreate.Spec.Volumes[0].Name != "pgdata" || gotAfterCreate.Spec.Volumes[1].Target != "/etc/app" {
+		t.Fatalf("Volumes leaked mutation across CreateContainer: %+v", gotAfterCreate.Spec.Volumes)
+	}
+	if gotAfterCreate.Spec.Security == nil ||
+		gotAfterCreate.Spec.Security.NoNewPrivs == nil ||
+		*gotAfterCreate.Spec.Security.NoNewPrivs != false ||
+		gotAfterCreate.Spec.Security.CapDrop[0] != "ALL" ||
+		gotAfterCreate.Spec.Security.CapAdd[0] != "NET_BIND_SERVICE" {
+		t.Fatalf("Security leaked mutation across CreateContainer: %+v", gotAfterCreate.Spec.Security)
+	}
+
+	// 首次 AssignContainer 到 node-a 应自动固定 PinnedNodeID="node-a"，且返回副本修改不污染内部状态。
+	assigned, err := st.AssignContainer("c-vol", "node-a", gotAfterCreate.Version)
+	if err != nil {
+		t.Fatalf("AssignContainer node-a failed: %v", err)
+	}
+	if assigned.PinnedNodeID != "node-a" {
+		t.Fatalf("expected PinnedNodeID=node-a, got %q", assigned.PinnedNodeID)
+	}
+	assigned.Spec.Volumes[0].Name = "mutated-assign"
+	*assigned.Spec.Security.NoNewPrivs = true
+	assigned.Spec.Security.CapDrop[0] = "MUTATED"
+
+	// 无卷容器不应设置 PinnedNodeID。
+	plain, _, err := st.CreateContainer(makeTestContainer("c-plain", 100, 128, 64), "", "")
+	if err != nil {
+		t.Fatalf("create plain container: %v", err)
+	}
+	plainAssigned, err := st.AssignContainer(plain.ID, "node-a", plain.Version)
+	if err != nil {
+		t.Fatalf("assign plain container: %v", err)
+	}
+	if plainAssigned.PinnedNodeID != "" {
+		t.Fatalf("expected empty PinnedNodeID for volume-less container, got %q", plainAssigned.PinnedNodeID)
+	}
+
+	// 释放回 Pending 后，尝试将带卷容器跨节点分配到 node-b 必须返回 ErrNodeNotSchedulable。
+	pendingRec, err := st.UpdateContainerState("c-vol", assigned.Version, func(rec *domain.ContainerRecord) error {
+		rec.ActualState = domain.ActualPending
+		rec.NodeID = ""
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("release c-vol to Pending: %v", err)
+	}
+	if pendingRec.PinnedNodeID != "node-a" {
+		t.Fatalf("expected PinnedNodeID preserved on Pending release, got %q", pendingRec.PinnedNodeID)
+	}
+	if _, err := st.AssignContainer("c-vol", "node-b", pendingRec.Version); !errors.Is(err, ErrNodeNotSchedulable) {
+		t.Fatalf("expected ErrNodeNotSchedulable assigning pinned container to node-b, got %v", err)
+	}
+
+	// 触发快照压缩后再重启 Store，验证 WAL/Snapshot 回放完整保留 Volumes、Security 与 PinnedNodeID。
+	if err := st.Compact(); err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close before reopen failed: %v", err)
+	}
+	closed = true
+
+	reopened, err := Open(StoreConfig{DataDir: dataDir, CompactThreshold: 64})
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer reopened.Close()
+
+	replayedC, err := reopened.GetContainer("c-vol")
+	if err != nil {
+		t.Fatalf("GetContainer after reopen: %v", err)
+	}
+	if replayedC.PinnedNodeID != "node-a" {
+		t.Fatalf("expected PinnedNodeID=node-a after replay, got %q", replayedC.PinnedNodeID)
+	}
+	if len(replayedC.Spec.Volumes) != 2 || replayedC.Spec.Volumes[0].Name != "pgdata" || !replayedC.Spec.Volumes[1].ReadOnly {
+		t.Fatalf("unexpected Volumes after replay: %+v", replayedC.Spec.Volumes)
+	}
+	if replayedC.Spec.Security == nil ||
+		replayedC.Spec.Security.NoNewPrivs == nil ||
+		*replayedC.Spec.Security.NoNewPrivs != false ||
+		replayedC.Spec.Security.CapDrop[0] != "ALL" ||
+		replayedC.Spec.Security.CapAdd[0] != "NET_BIND_SERVICE" ||
+		replayedC.Spec.Security.SeccompProfile != domain.SeccompUnconfined {
+		t.Fatalf("unexpected Security after replay: %+v", replayedC.Spec.Security)
+	}
+
+	// 仍可重新分配回原固定节点 node-a。
+	if _, err := reopened.AssignContainer("c-vol", "node-a", replayedC.Version); err != nil {
+		t.Fatalf("reassigning pinned container back to node-a failed: %v", err)
+	}
+}

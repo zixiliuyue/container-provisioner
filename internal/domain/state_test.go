@@ -1,7 +1,10 @@
 package domain
 
 import (
+	"encoding/json"
+	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 )
@@ -446,5 +449,299 @@ func TestValidateAndNormalizeProbes(t *testing.T) {
 				t.Fatalf("expected validation error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestValidateContainerSpecVolumes(t *testing.T) {
+	baseSpec := func() ContainerSpec {
+		return ContainerSpec{
+			Image:   "alpine:3.19",
+			Command: nil, // 允许空 Command（OCI 镜像 Entrypoint/Cmd 校验下移至运行时）
+			Resources: ResourceSpec{
+				CPUMillis: 500,
+				MemoryMB:  256,
+				DiskMB:    512,
+			},
+			RestartPolicy: RestartOnFailure,
+			MaxRestarts:   3,
+		}
+	}
+
+	// 空 Image 仍应被拒绝，空 Command 在有合法 Image 时允许通过。
+	emptyImg := baseSpec()
+	emptyImg.Image = ""
+	if err := ValidateContainerSpec(emptyImg); err == nil {
+		t.Fatal("expected empty image to be rejected")
+	}
+	if err := ValidateContainerSpec(baseSpec()); err != nil {
+		t.Fatalf("expected empty Command with valid Image to pass, got error: %v", err)
+	}
+
+	// 合法命名卷、只读绑定挂载与 /tmp 子目录均应通过并完成规范化。
+	valid := baseSpec()
+	valid.Volumes = []VolumeMount{
+		{Type: VolumeType(" VOLUME "), Name: " data ", Target: "/var/lib/app/"},
+		{Type: VolumeType("BIND"), Source: " /host//data/ ", Target: "/mnt/ro/", ReadOnly: true},
+		{Type: VolumeTypeVolume, Name: "scratch-1.0_a", Target: "/tmp/data"},
+	}
+	if err := ValidateContainerSpec(valid); err != nil {
+		t.Fatalf("expected valid volumes to pass, got error: %v", err)
+	}
+	norm := valid.Normalized()
+	if norm.Volumes[0].Type != VolumeTypeVolume || norm.Volumes[0].Name != "data" || norm.Volumes[0].Target != "/var/lib/app" {
+		t.Fatalf("unexpected normalized volume[0]: %+v", norm.Volumes[0])
+	}
+	if norm.Volumes[1].Type != VolumeTypeBind || norm.Volumes[1].Source != "/host/data" || norm.Volumes[1].Target != "/mnt/ro" || !norm.Volumes[1].ReadOnly {
+		t.Fatalf("unexpected normalized volume[1]: %+v", norm.Volumes[1])
+	}
+	// 原始切片不得被 Normalized 就地修改。
+	if valid.Volumes[0].Target != "/var/lib/app/" {
+		t.Fatalf("expected Normalized to clone Volumes slice, original mutated to %q", valid.Volumes[0].Target)
+	}
+
+	invalidCases := []struct {
+		name string
+		vols []VolumeMount
+	}{
+		{name: "unknown type", vols: []VolumeMount{{Type: VolumeType("tmpfs"), Target: "/mnt/a"}}},
+		{name: "volume empty name", vols: []VolumeMount{{Type: VolumeTypeVolume, Target: "/data"}}},
+		{name: "volume dotdot name", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "../bad", Target: "/data"}}},
+		{name: "volume slash name", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "/slash", Target: "/data"}}},
+		{name: "volume with source", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "data", Source: "/host/data", Target: "/data"}}},
+		{name: "bind with name", vols: []VolumeMount{{Type: VolumeTypeBind, Name: "data", Source: "/host/data", Target: "/data"}}},
+		{name: "bind empty source", vols: []VolumeMount{{Type: VolumeTypeBind, Target: "/data"}}},
+		{name: "bind relative source", vols: []VolumeMount{{Type: VolumeTypeBind, Source: "host/data", Target: "/data"}}},
+		{name: "bind dotdot source", vols: []VolumeMount{{Type: VolumeTypeBind, Source: "/host/../etc", Target: "/data"}}},
+		{name: "bind root source", vols: []VolumeMount{{Type: VolumeTypeBind, Source: "/", Target: "/data"}}},
+		{name: "target relative", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "data", Target: "var/data"}}},
+		{name: "target dotdot", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "data", Target: "/var/../data"}}},
+		{name: "target root", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "data", Target: "/"}}},
+		{name: "target proc", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "data", Target: "/proc"}}},
+		{name: "target proc sys", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "data", Target: "/proc/sys"}}},
+		{name: "target sys", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "data", Target: "/sys"}}},
+		{name: "target sys fs", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "data", Target: "/sys/fs"}}},
+		{name: "target dev", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "data", Target: "/dev"}}},
+		{name: "target dev shm", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "data", Target: "/dev/shm"}}},
+		{name: "target exact tmp", vols: []VolumeMount{{Type: VolumeTypeVolume, Name: "data", Target: "/tmp"}}},
+		{
+			name: "duplicate clean targets",
+			vols: []VolumeMount{
+				{Type: VolumeTypeVolume, Name: "v1", Target: "/data"},
+				{Type: VolumeTypeVolume, Name: "v2", Target: "/data/"},
+			},
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := baseSpec()
+			s.Volumes = tc.vols
+			if err := ValidateContainerSpec(s); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestSecuritySpecAndCapabilities(t *testing.T) {
+	// ParseNumericUser 边界用例校验（单 UID 必须将 GID 设为 UID 而非 root 0）。
+	userValid := []struct {
+		input   string
+		wantUID int
+		wantGID int
+		wantHas bool
+	}{
+		{"", 0, 0, false},
+		{"   ", 0, 0, false},
+		{"0", 0, 0, true},
+		{"1000", 1000, 1000, true},
+		{"1000:2000", 1000, 2000, true},
+		{"65534:65534", 65534, 65534, true},
+	}
+	for _, tc := range userValid {
+		uid, gid, has, err := ParseNumericUser(tc.input)
+		if err != nil {
+			t.Fatalf("ParseNumericUser(%q) unexpected error: %v", tc.input, err)
+		}
+		if uid != tc.wantUID || gid != tc.wantGID || has != tc.wantHas {
+			t.Fatalf("ParseNumericUser(%q) = (%d, %d, %v), want (%d, %d, %v)",
+				tc.input, uid, gid, has, tc.wantUID, tc.wantGID, tc.wantHas)
+		}
+	}
+	for _, bad := range []string{"root", "-1:100", "70000", "65535", "1000:", ":1000", "1:2:3", "1000:abc"} {
+		if _, _, _, err := ParseNumericUser(bad); err == nil {
+			t.Fatalf("ParseNumericUser(%q) expected error, got nil", bad)
+		}
+	}
+
+	// EffectiveSecurity 默认基线与 HasOverrides 语义校验。
+	effDefault := EffectiveSecurity(nil)
+	if effDefault.NoNewPrivs == nil || !*effDefault.NoNewPrivs || effDefault.SeccompProfile != SeccompDefault {
+		t.Fatalf("unexpected default EffectiveSecurity: %+v", effDefault)
+	}
+	if effDefault.HasOverrides() {
+		t.Fatal("default EffectiveSecurity should report HasOverrides()==false")
+	}
+	if !(SecuritySpec{User: "1000"}).HasOverrides() {
+		t.Fatal("non-empty User should report HasOverrides()==true")
+	}
+	if !(SecuritySpec{SeccompProfile: SeccompUnconfined}).HasOverrides() {
+		t.Fatal("unconfined seccomp should report HasOverrides()==true")
+	}
+
+	// EffectiveCapabilities 校验：root 默认 10 项安全能力、non-root 默认 0、CapDrop ALL、CapAdd 回加与高危/未知拒绝。
+	wantDefaultMask := uint64(1<<0 | 1<<1 | 1<<3 | 1<<4 | 1<<5 | 1<<6 | 1<<7 | 1<<8 | 1<<10 | 1<<18)
+	gotNil, err := EffectiveCapabilities(nil)
+	if err != nil || gotNil != wantDefaultMask {
+		t.Fatalf("EffectiveCapabilities(nil) = (%#x, %v), want (%#x, nil)", gotNil, err, wantDefaultMask)
+	}
+	gotDropAll, err := EffectiveCapabilities(&SecuritySpec{CapDrop: []string{"ALL"}})
+	if err != nil || gotDropAll != 0 {
+		t.Fatalf("EffectiveCapabilities(drop ALL) = (%#x, %v), want (0, nil)", gotDropAll, err)
+	}
+	gotBindOnly, err := EffectiveCapabilities(&SecuritySpec{
+		CapDrop: []string{"ALL"},
+		CapAdd:  []string{"CAP_NET_BIND_SERVICE"},
+	})
+	if err != nil || gotBindOnly != (uint64(1)<<10) {
+		t.Fatalf("EffectiveCapabilities(drop ALL + NET_BIND_SERVICE) = (%#x, %v), want (%#x, nil)",
+			gotBindOnly, err, uint64(1)<<10)
+	}
+	gotNonRoot, err := EffectiveCapabilities(&SecuritySpec{User: "1000"})
+	if err != nil || gotNonRoot != 0 {
+		t.Fatalf("EffectiveCapabilities(user=1000) = (%#x, %v), want (0, nil)", gotNonRoot, err)
+	}
+	gotNonRootAdd, err := EffectiveCapabilities(&SecuritySpec{
+		User:   "1000",
+		CapAdd: []string{"CAP_NET_BIND_SERVICE"},
+	})
+	if err != nil || gotNonRootAdd != (uint64(1)<<10) {
+		t.Fatalf("EffectiveCapabilities(user=1000 + NET_BIND_SERVICE) = (%#x, %v), want (%#x, nil)",
+			gotNonRootAdd, err, uint64(1)<<10)
+	}
+	gotNonRootDropAdd, err := EffectiveCapabilities(&SecuritySpec{
+		User:    "1000",
+		CapDrop: []string{"CHOWN"},
+		CapAdd:  []string{"CHOWN", "CAP_NET_BIND_SERVICE"},
+	})
+	if err != nil || gotNonRootDropAdd != (uint64(1)<<10) {
+		t.Fatalf("EffectiveCapabilities(user=1000 drop CHOWN + add CHOWN,NET_BIND_SERVICE) = (%#x, %v), want (%#x, nil)",
+			gotNonRootDropAdd, err, uint64(1)<<10)
+	}
+	gotNonRootDropAllAdd, err := EffectiveCapabilities(&SecuritySpec{
+		User:    "1000",
+		CapDrop: []string{"ALL"},
+		CapAdd:  []string{"CAP_NET_BIND_SERVICE"},
+	})
+	if err != nil || gotNonRootDropAllAdd != (uint64(1)<<10) {
+		t.Fatalf("EffectiveCapabilities(user=1000 drop ALL + add NET_BIND_SERVICE) = (%#x, %v), want (%#x, nil)",
+			gotNonRootDropAllAdd, err, uint64(1)<<10)
+	}
+
+	// ValidateContainerSpec 拒绝非法 seccomp、default+no_new_privs=false、高危 CapAdd 与未知能力名。
+	falseVal := false
+	baseSpec := func() ContainerSpec {
+		return ContainerSpec{
+			Image:         "alpine:3.19",
+			Resources:     ResourceSpec{CPUMillis: 500, MemoryMB: 256},
+			RestartPolicy: RestartOnFailure,
+		}
+	}
+	invalidSec := []struct {
+		name string
+		sec  *SecuritySpec
+	}{
+		{name: "unknown seccomp", sec: &SecuritySpec{SeccompProfile: "custom"}},
+		{name: "default seccomp with no_new_privs false", sec: &SecuritySpec{SeccompProfile: SeccompDefault, NoNewPrivs: &falseVal}},
+		{name: "implicit default seccomp with no_new_privs false", sec: &SecuritySpec{NoNewPrivs: &falseVal}},
+		{name: "cap_add SYS_ADMIN", sec: &SecuritySpec{CapAdd: []string{"SYS_ADMIN"}}},
+		{name: "cap_add SYS_MODULE", sec: &SecuritySpec{CapAdd: []string{"SYS_MODULE"}}},
+		{name: "cap_add SYS_PTRACE", sec: &SecuritySpec{CapAdd: []string{"SYS_PTRACE"}}},
+		{name: "cap_add SYS_RAWIO", sec: &SecuritySpec{CapAdd: []string{"SYS_RAWIO"}}},
+		{name: "cap_add SYS_BOOT", sec: &SecuritySpec{CapAdd: []string{"SYS_BOOT"}}},
+		{name: "cap_add NET_ADMIN", sec: &SecuritySpec{CapAdd: []string{"NET_ADMIN"}}},
+		{name: "cap_add BPF", sec: &SecuritySpec{CapAdd: []string{"BPF"}}},
+		{name: "cap_add PERFMON", sec: &SecuritySpec{CapAdd: []string{"PERFMON"}}},
+		{name: "cap_add MKNOD", sec: &SecuritySpec{CapAdd: []string{"MKNOD"}}},
+		{name: "cap_add unknown", sec: &SecuritySpec{CapAdd: []string{"CAP_DOES_NOT_EXIST"}}},
+		{name: "cap_drop unknown", sec: &SecuritySpec{CapDrop: []string{"CAP_DOES_NOT_EXIST"}}},
+		{name: "invalid user", sec: &SecuritySpec{User: "root"}},
+	}
+	for _, tc := range invalidSec {
+		t.Run(tc.name, func(t *testing.T) {
+			s := baseSpec()
+			s.Security = tc.sec
+			if err := ValidateContainerSpec(s); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	// unconfined 允许显式关闭 NoNewPrivs；Normalized 深拷贝指针与切片。
+	unconf := baseSpec()
+	nnp := false
+	unconf.Security = &SecuritySpec{
+		User:           " 1000:2000 ",
+		NoNewPrivs:     &nnp,
+		CapDrop:        []string{" all "},
+		CapAdd:         []string{" cap_net_bind_service "},
+		SeccompProfile: " UNCONFINED ",
+	}
+	if err := ValidateContainerSpec(unconf); err != nil {
+		t.Fatalf("expected unconfined with no_new_privs=false to pass, got %v", err)
+	}
+	norm := unconf.Normalized()
+	*norm.Security.NoNewPrivs = true
+	norm.Security.CapAdd[0] = "MUTATED"
+	if *unconf.Security.NoNewPrivs != false || unconf.Security.CapAdd[0] != " cap_net_bind_service " {
+		t.Fatalf("expected Normalized to deep-copy SecuritySpec pointer/slices, original=%+v", unconf.Security)
+	}
+}
+
+func TestErrPermanentAndBackwardCompatJSON(t *testing.T) {
+	if MarkPermanent(nil) != nil {
+		t.Fatal("MarkPermanent(nil) must return nil")
+	}
+	if IsPermanent(nil) {
+		t.Fatal("IsPermanent(nil) must be false")
+	}
+	plain := errors.New("transient")
+	if IsPermanent(plain) {
+		t.Fatal("plain error must not be permanent")
+	}
+	wrapped := MarkPermanent(errors.New("x"))
+	if !IsPermanent(wrapped) {
+		t.Fatal("MarkPermanent error must satisfy IsPermanent")
+	}
+	if !errors.Is(wrapped, ErrPermanent) {
+		t.Fatal("MarkPermanent error must match ErrPermanent via errors.Is")
+	}
+
+	// 旧版 ContainerSpec（Volumes == nil && Security == nil）序列化不得包含 volumes/security 键，
+	// ContainerRecord（PinnedNodeID == ""）也不得包含 pinned_node_id 键，以保持 SpecHash 严格向后兼容。
+	legacySpec := ContainerSpec{
+		Image:         "alpine:3.19",
+		Resources:     ResourceSpec{CPUMillis: 100, MemoryMB: 64},
+		RestartPolicy: RestartOnFailure,
+	}
+	rawSpec, err := json.Marshal(legacySpec)
+	if err != nil {
+		t.Fatalf("marshal legacy spec: %v", err)
+	}
+	if strings.Contains(string(rawSpec), `"volumes"`) || strings.Contains(string(rawSpec), `"security"`) {
+		t.Fatalf("legacy ContainerSpec JSON must omit volumes/security, got: %s", rawSpec)
+	}
+	legacyRec := ContainerRecord{
+		ID:           "c-legacy",
+		Spec:         legacySpec,
+		DesiredState: DesiredRunning,
+		ActualState:  ActualPending,
+	}
+	rawRec, err := json.Marshal(legacyRec)
+	if err != nil {
+		t.Fatalf("marshal legacy record: %v", err)
+	}
+	if strings.Contains(string(rawRec), `"pinned_node_id"`) {
+		t.Fatalf("legacy ContainerRecord JSON must omit pinned_node_id, got: %s", rawRec)
 	}
 }

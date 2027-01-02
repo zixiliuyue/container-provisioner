@@ -1067,6 +1067,10 @@ func (s *Server) StartContainer(ctx context.Context, req *apiv1.StartContainerRe
 			(c.ActualState != domain.ActualStopped && c.ActualState != domain.ActualFailed) {
 			return errNoOp
 		}
+		// 防御性保留带卷容器的固定节点，避免停泊回 Pending 清空 NodeID 后失去卷归属约束。
+		if len(c.Spec.Volumes) > 0 && c.PinnedNodeID == "" && c.NodeID != "" {
+			c.PinnedNodeID = c.NodeID
+		}
 		c.ActualState = domain.ActualPending
 		c.NodeID = ""
 		c.AssignedPorts = nil
@@ -1074,7 +1078,12 @@ func (s *Server) StartContainer(ctx context.Context, req *apiv1.StartContainerRe
 		c.ExitCode = 0
 		c.Ready = false
 		c.ProbeMessage = ""
-		c.StatusMessage = "insufficient capacity"
+		// 透传调度器给出的固定节点不可用原因，避免将其覆盖为笼统的 "insufficient capacity"。
+		if scheduledRec.StatusMessage != "" {
+			c.StatusMessage = scheduledRec.StatusMessage
+		} else {
+			c.StatusMessage = "insufficient capacity"
+		}
 		return nil
 	})
 	if parkErr != nil {

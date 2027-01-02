@@ -101,6 +101,12 @@ func ValidateContainerSpec(spec ContainerSpec) error {
 	if err := validateProbeSpec("readiness_probe", spec.ReadinessProbe); err != nil {
 		return err
 	}
+	if err := validateVolumes(spec.Volumes); err != nil {
+		return err
+	}
+	if err := validateSecuritySpec(spec.Security); err != nil {
+		return err
+	}
 	return nil
 }
 

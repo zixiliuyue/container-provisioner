@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
@@ -51,6 +52,10 @@ func New(st store.Backend, strategy domain.ScheduleStrategy) *Scheduler {
 func (s *Scheduler) FilterNodes(c domain.ContainerRecord, nodes []domain.NodeRecord) []domain.NodeRecord {
 	candidates := make([]domain.NodeRecord, 0, len(nodes))
 	for _, n := range nodes {
+		// 固定节点的持久化卷容器仅允许落点至 PinnedNodeID，防止节点故障或排空时漂移到其他节点。
+		if c.PinnedNodeID != "" && n.ID != c.PinnedNodeID {
+			continue
+		}
 		// 仅 Ready 且未被运维排空的节点允许接收新调度或原地唤醒。
 		if n.Connectivity != domain.NodeReady || n.Draining {
 			continue
@@ -193,20 +198,23 @@ func (s *Scheduler) rankCandidates(c domain.ContainerRecord, nodes []domain.Node
 }
 
 // markInsufficientCapacity 在无可用节点时幂等记录失败原因，避免重复无变化写入消耗 WAL 与版本号。
+// 对于固定节点容器，若原节点缺失、失联或正在排空，则明确记录 "pinned node <id> unavailable" 而非笼统归因为容量不足；
 // 若在提交前容器被并发修改或删除（ErrVersionConflict/ErrNotFound），必须与 AssignContainer 分支保持一致原样透传错误，
 // 防止向上层返回过期的旧 Pending 快照。
 func (s *Scheduler) markInsufficientCapacity(c domain.ContainerRecord) (domain.ContainerRecord, bool, error) {
-	if c.StatusMessage == insufficientCapacityMessage {
+	// 在进入 UpdateContainerState 回调前计算原因，避免持有存储锁期间重入 ListNodes。
+	reason := s.unavailableReason(c)
+	if c.StatusMessage == reason {
 		return c, false, nil
 	}
 	updated, err := s.store.UpdateContainerState(c.ID, c.Version, func(rec *domain.ContainerRecord) error {
 		if rec.DesiredState != domain.DesiredRunning || !isSchedulableActualState(rec.ActualState) {
 			return errSkipStatusUpdate
 		}
-		if rec.StatusMessage == insufficientCapacityMessage {
+		if rec.StatusMessage == reason {
 			return errSkipStatusUpdate
 		}
-		rec.StatusMessage = insufficientCapacityMessage
+		rec.StatusMessage = reason
 		return nil
 	})
 	if err != nil {
@@ -221,6 +229,21 @@ func (s *Scheduler) markInsufficientCapacity(c domain.ContainerRecord) (domain.C
 		return c, false, err
 	}
 	return updated, false, nil
+}
+
+func (s *Scheduler) unavailableReason(c domain.ContainerRecord) string {
+	if c.PinnedNodeID != "" {
+		for _, n := range s.store.ListNodes() {
+			if n.ID == c.PinnedNodeID {
+				if n.Connectivity != domain.NodeReady || n.Draining {
+					return fmt.Sprintf("pinned node %s unavailable", c.PinnedNodeID)
+				}
+				return insufficientCapacityMessage
+			}
+		}
+		return fmt.Sprintf("pinned node %s unavailable", c.PinnedNodeID)
+	}
+	return insufficientCapacityMessage
 }
 
 // effectiveAllocated 计算与 Store.AssignContainer 一致的节点基准已分配资源：

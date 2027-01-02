@@ -178,6 +178,10 @@ func (s *Server) releaseNodeContainers(nodeID, reason string, finalizeDeleted bo
 			if cur.NodeID != nodeID || cur.DesiredState != domain.DesiredRunning || !isReleasableActualState(cur.ActualState) {
 				return errNoOp
 			}
+			// 防御性保留带卷容器的节点固定归属，确保即使历史记录缺少 PinnedNodeID 也不会在排空/失联后跨节点漂移。
+			if len(cur.Spec.Volumes) > 0 && cur.PinnedNodeID == "" {
+				cur.PinnedNodeID = nodeID
+			}
 			cur.ActualState = domain.ActualPending
 			cur.NodeID = ""
 			cur.AssignedPorts = nil

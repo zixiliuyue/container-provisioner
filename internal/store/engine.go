@@ -398,6 +398,11 @@ func (e *StateEngine) prepareAssignContainer(seq uint64, cmd Command) (ApplyResu
 	if oldC.DesiredState == domain.DesiredDeleted {
 		return ApplyResult{}, walRecord{}, false, fmt.Errorf("cannot assign deleted container %s", cmd.ContainerID)
 	}
+	// 带卷容器在首次落点后绑定 PinnedNodeID，状态机入口硬拦截跨节点重新分配以防止本地卷数据丢失。
+	if len(oldC.Spec.Volumes) > 0 && oldC.PinnedNodeID != "" && cmd.NodeID != oldC.PinnedNodeID {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: container=%s pinned_node=%s requested_node=%s",
+			ErrNodeNotSchedulable, cmd.ContainerID, oldC.PinnedNodeID, cmd.NodeID)
+	}
 
 	targetNode, ok := e.nodes[cmd.NodeID]
 	if !ok {
@@ -438,6 +443,10 @@ func (e *StateEngine) prepareAssignContainer(seq uint64, cmd Command) (ApplyResu
 	modifiedNodes = append(modifiedNodes, nextTarget)
 
 	nextC := cloneContainer(oldC)
+	if len(oldC.Spec.Volumes) > 0 && nextC.PinnedNodeID == "" {
+		// 带卷容器首次调度成功时记录固定节点，后续排空或失联释放仅清空 NodeID 而保留 PinnedNodeID。
+		nextC.PinnedNodeID = cmd.NodeID
+	}
 	nextC.NodeID = cmd.NodeID
 	nextC.ActualState = domain.ActualScheduled
 	// 每次重新绑定调度均单调递增 PlacementEpoch，用于围栏拦截旧节点滞后的僵尸心跳。
@@ -960,8 +969,34 @@ func cloneContainer(c domain.ContainerRecord) domain.ContainerRecord {
 			out.Spec.NodeSelector[k] = v
 		}
 	}
+	if c.Spec.Volumes != nil {
+		out.Spec.Volumes = append([]domain.VolumeMount(nil), c.Spec.Volumes...)
+	}
+	if c.Spec.Security != nil {
+		out.Spec.Security = cloneSecuritySpec(c.Spec.Security)
+	}
 	if c.AssignedPorts != nil {
 		out.AssignedPorts = append([]domain.PortMapping(nil), c.AssignedPorts...)
 	}
 	return out
+}
+
+// cloneSecuritySpec 执行无损深拷贝（不调用 Normalized 改写原始大小写/空白），
+// 确保 CreateContainer/AssignContainer/快照导入导出之间的指针与切片完全隔离。
+func cloneSecuritySpec(in *domain.SecuritySpec) *domain.SecuritySpec {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if in.NoNewPrivs != nil {
+		v := *in.NoNewPrivs
+		out.NoNewPrivs = &v
+	}
+	if in.CapDrop != nil {
+		out.CapDrop = append([]string(nil), in.CapDrop...)
+	}
+	if in.CapAdd != nil {
+		out.CapAdd = append([]string(nil), in.CapAdd...)
+	}
+	return &out
 }
