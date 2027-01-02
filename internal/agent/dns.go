@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -79,9 +80,9 @@ func NewDNSServer(cfg DNSConfig) (*DNSServer, error) {
 		return nil, fmt.Errorf("invalid dns listen_addr %q: %w", cfg.ListenAddr, err)
 	}
 
-	clusterDomain := normalizeDomainLabel(cfg.ClusterDomain)
-	if clusterDomain == "" {
-		clusterDomain = domain.ClusterDomain
+	clusterDomain, err := validateAndNormalizeClusterDomain(cfg.ClusterDomain)
+	if err != nil {
+		return nil, err
 	}
 
 	upstreams := make([]string, 0, len(cfg.UpstreamServers))
@@ -90,11 +91,22 @@ func NewDNSServer(cfg DNSConfig) (*DNSServer, error) {
 		if u == "" {
 			continue
 		}
-		if _, _, err := net.SplitHostPort(u); err != nil {
+		host, portStr, err := net.SplitHostPort(u)
+		if err != nil {
 			if net.ParseIP(u) == nil {
 				return nil, fmt.Errorf("invalid dns upstream server %q", raw)
 			}
 			u = net.JoinHostPort(u, "53")
+		} else {
+			// 严格校验上游主机与十进制端口 [1, 65535]，拦截 :0、:99999、:abc、:+53、空 host 或含空白/控制字符地址。
+			if !isValidDNSUpstreamHost(host) {
+				return nil, fmt.Errorf("invalid dns upstream host in %q", raw)
+			}
+			port, convErr := strconv.Atoi(portStr)
+			if convErr != nil || !isDecimalDigits(portStr) || port < 1 || port > 65535 {
+				return nil, fmt.Errorf("invalid dns upstream port in %q (must be decimal [1, 65535])", raw)
+			}
+			u = net.JoinHostPort(host, portStr)
 		}
 		upstreams = append(upstreams, u)
 	}
@@ -343,6 +355,10 @@ func (s *DNSServer) handleQuery(raw []byte, isTCP bool) []byte {
 	if err := req.Unpack(raw); err != nil {
 		return nil
 	}
+	// 丢弃 QR=1 的响应报文，避免伪造响应包被反射放大。
+	if req.Header.Response {
+		return nil
+	}
 	if len(req.Questions) == 0 {
 		return buildEmptyResponse(req.Header, dnsmessage.Question{}, false, false, dnsmessage.RCodeFormatError, false)
 	}
@@ -374,7 +390,7 @@ func (s *DNSServer) handleQuery(raw []byte, isTCP bool) []byte {
 	if len(s.cfg.UpstreamServers) == 0 {
 		return buildEmptyResponse(req.Header, q, true, false, dnsmessage.RCodeNameError, false)
 	}
-	if resp, err := s.forwardUpstream(raw, isTCP); err == nil {
+	if resp, err := s.forwardUpstream(req.Header.ID, raw, isTCP); err == nil {
 		return resp
 	}
 	return buildEmptyResponse(req.Header, q, true, false, dnsmessage.RCodeServerFailure, true)
@@ -597,7 +613,7 @@ func buildEmptyWithHeader(hdr dnsmessage.Header, q dnsmessage.Question) []byte {
 	return wire
 }
 
-func (s *DNSServer) forwardUpstream(raw []byte, isTCP bool) ([]byte, error) {
+func (s *DNSServer) forwardUpstream(reqID uint16, raw []byte, isTCP bool) ([]byte, error) {
 	s.mu.Lock()
 	baseCtx := s.fwdCtx
 	s.mu.Unlock()
@@ -630,9 +646,9 @@ func (s *DNSServer) forwardUpstream(raw []byte, isTCP bool) ([]byte, error) {
 		_ = conn.SetDeadline(time.Now().Add(defaultDNSFwdTimeout))
 		var resp []byte
 		if isTCP {
-			resp, err = exchangeTCP(conn, raw)
+			resp, err = exchangeTCP(conn, raw, reqID)
 		} else {
-			resp, err = exchangeUDP(conn, raw)
+			resp, err = exchangeUDP(conn, raw, reqID)
 		}
 		stopClose()
 		_ = conn.Close()
@@ -655,7 +671,7 @@ func (s *DNSServer) forwardUpstream(raw []byte, isTCP bool) ([]byte, error) {
 	return nil, lastErr
 }
 
-func exchangeUDP(conn net.Conn, raw []byte) ([]byte, error) {
+func exchangeUDP(conn net.Conn, raw []byte, reqID uint16) ([]byte, error) {
 	if _, err := conn.Write(raw); err != nil {
 		return nil, err
 	}
@@ -664,10 +680,14 @@ func exchangeUDP(conn net.Conn, raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append([]byte(nil), buf[:n]...), nil
+	resp := append([]byte(nil), buf[:n]...)
+	if err := validateUpstreamReply(resp, reqID); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
-func exchangeTCP(conn net.Conn, raw []byte) ([]byte, error) {
+func exchangeTCP(conn net.Conn, raw []byte, reqID uint16) ([]byte, error) {
 	if len(raw) > 65535 {
 		return nil, errors.New("dns tcp query exceeds 65535 bytes")
 	}
@@ -690,7 +710,77 @@ func exchangeTCP(conn net.Conn, raw []byte) ([]byte, error) {
 	if _, err := io.ReadFull(conn, resp); err != nil {
 		return nil, err
 	}
+	if err := validateUpstreamReply(resp, reqID); err != nil {
+		return nil, err
+	}
 	return resp, nil
+}
+
+// validateUpstreamReply 校验上游响应头部合法性、QR=1 响应位与事务 ID 匹配，
+// 防止畸形或伪造/串包响应被转发回客户端。
+func validateUpstreamReply(reply []byte, reqID uint16) error {
+	var p dnsmessage.Parser
+	respHdr, err := p.Start(reply)
+	if err != nil {
+		return fmt.Errorf("malformed upstream dns reply: %w", err)
+	}
+	if !respHdr.Response {
+		return errors.New("upstream dns reply missing QR response bit")
+	}
+	if respHdr.ID != reqID {
+		return fmt.Errorf("upstream dns reply id mismatch: got %d want %d", respHdr.ID, reqID)
+	}
+	return nil
+}
+
+// validateAndNormalizeClusterDomain 校验集群根域名各标签均为合法小写 DNS-1123 标签（允许单个可选尾点），
+// 拒绝空标签（如 "bad..domain"）、空白、控制字符、下划线与大写字母。
+func validateAndNormalizeClusterDomain(raw string) (string, error) {
+	if raw == "" {
+		return domain.ClusterDomain, nil
+	}
+	trimmed := strings.TrimSuffix(raw, ".")
+	if trimmed == "" {
+		return "", fmt.Errorf("invalid cluster_domain %q: must not be empty", raw)
+	}
+	for _, label := range strings.Split(trimmed, ".") {
+		if err := domain.ValidateNamespaceName(label); err != nil {
+			return "", fmt.Errorf("invalid cluster_domain %q: %w", raw, err)
+		}
+	}
+	return trimmed, nil
+}
+
+func isValidDNSUpstreamHost(host string) bool {
+	if host == "" || host != strings.TrimSpace(host) {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	trimmed := strings.TrimSuffix(host, ".")
+	if trimmed == "" {
+		return false
+	}
+	for _, label := range strings.Split(trimmed, ".") {
+		// 主机名允许大小写 ASCII 字母，先拒绝空白/控制字符后再按 DNS-1123 标签校验。
+		if err := domain.ValidateNamespaceName(strings.ToLower(label)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func isDecimalDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeDomainLabel(s string) string {

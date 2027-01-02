@@ -284,7 +284,7 @@ curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_namespace'
 Key flags & semantics:
 - `rail-master`: `-rbac-enabled` (default `false`; requires `-tls-ca`, `-tls-cert`, `-tls-key` fail-closed) and `-rbac-admins` (comma-separated bootstrap cluster-admin certificate `CN` list; empty entries rejected).
 - `railctl`: `-n`/`-namespace` scoping, plus `ns` (`create`, `get`, `list`, `update-quota`, `delete`), `role` (`apply`, `get`, `list`, `delete`, `-cluster`, `-include-cluster`), and `rolebinding` (`apply`, `get`, `list`, `delete`, `-n`, `-cluster`, `-role`, `-role-cluster`, `-subject`, `-include-cluster`).
-- Enforcement: `Principal` is extracted strictly from `VerifiedChains[0][0]` (`CN` -> user, `O` -> groups, `OU` -> roles); all 38 `ControlPlaneService` RPCs fail closed when RBAC is enabled; `DeleteNamespace` rejects `default` and non-empty namespaces (`FailedPrecondition`); denied requests emit throttled cluster-scoped `RBACDenied` events (`Namespace=""`). See [`docs/architecture.md`](docs/architecture.md) §12.
+- Enforcement: `Principal` is extracted strictly from `VerifiedChains[0][0]` (`CN` -> user, `O` -> groups, `OU` -> roles); all 44 `ControlPlaneService` RPCs (41 Unary + 3 Streaming, including Phase 9's 6 Service/Endpoints RPCs) fail closed when RBAC is enabled; `DeleteNamespace` rejects `default` and non-empty namespaces (`FailedPrecondition`); denied requests emit throttled cluster-scoped `RBACDenied` events (`Namespace=""`). See [`docs/architecture.md`](docs/architecture.md) §12.
 
 ### Service Discovery, Cluster DNS & L4 Proxy (`Phase 9`)
 
@@ -314,7 +314,7 @@ curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_service'
 
 Key flags & metrics:
 - `rail-master`: `-service-cidr` (default `10.96.0.0/16`, IPv4 prefix length `[8, 29]`, fail-closed validation on startup).
-- `rail-agent`: `-dns-enabled` (default `false`), `-dns-listen` (defaults to `10.88.0.1:53` when `-dns-enabled` is true), `-dns-upstreams` (comma-separated external DNS forwarders), `-dns-cluster-domain` (default `cluster.local`), `-service-proxy-enabled` (default `false`), `-service-proxy-listen-host` (optional IP override). When `-driver=linux`, the unicast host of `-dns-listen` populates `/etc/resolv.conf` (`0.0.0.0`/`::`/empty falls back to the bridge gateway IP) alongside `search <ns>.svc.cluster.local svc.cluster.local cluster.local`.
+- `rail-agent`: `-dns-enabled` (default `false`), `-dns-listen` (defaults to `10.88.0.1:53` when `-dns-enabled` is true), `-dns-upstreams` (comma-separated external DNS forwarders), `-dns-cluster-domain` (default `cluster.local`), `-service-proxy-enabled` (default `false`), `-service-proxy-listen-host` (optional IP override). With `-driver=linux` and `-service-proxy-listen-host` omitted, `rail-agent` automatically wires `linux.NewNetlinkVIPManager("lo")` to mount/remove `<ClusterIP>/32` on loopback; outside `-driver=linux` (e.g. `sim`/`proc`) or unprivileged hosts, set `-service-proxy-listen-host` or manage host VIPs externally (a startup warning is logged otherwise). When `-driver=linux`, the unicast host of `-dns-listen` populates `/etc/resolv.conf` (`0.0.0.0`/`::`/empty falls back to the bridge gateway IP) alongside `search <ns>.svc.<clusterDomain> svc.<clusterDomain> <clusterDomain>`.
 - Prometheus metrics on `/metrics`: `rail_services_total` and `rail_service_endpoints_ready{service_id,namespace,name}` (emits `0` for Headless or newly created Services with no Endpoints yet). See [`docs/architecture.md`](docs/architecture.md) §13.
 
 ---

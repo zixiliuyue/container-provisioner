@@ -2939,7 +2939,7 @@ func TestWebUIIndexHTMLContainsReadOnlyServicesSection(t *testing.T) {
 	html := string(raw)
 
 	for _, want := range []string{
-		"grid-template-columns: repeat(8, minmax(0, 1fr));",
+		"grid-template-columns: repeat(4, minmax(0, 1fr));",
 		`id="kpi-services"`,
 		`id="kpi-services-sub"`,
 		`id="services-panel"`,
@@ -2957,6 +2957,15 @@ func TestWebUIIndexHTMLContainsReadOnlyServicesSection(t *testing.T) {
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("dashboard HTML missing services marker %q", want)
+		}
+	}
+
+	for _, forbidden := range []string{
+		"grid-template-columns: repeat(8, minmax(0, 1fr));",
+		"@media (max-width: 1120px)",
+	} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("dashboard HTML still contains obsolete KPI layout rule %q", forbidden)
 		}
 	}
 

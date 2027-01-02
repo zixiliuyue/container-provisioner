@@ -636,8 +636,38 @@ func (l *proxyListener) forwardUDPDatagram(clientAddr *net.UDPAddr, payload []by
 		if _, err := existingConn.Write(payload); err == nil {
 			return
 		}
-		// 既有会话写入失败（如旧后端已关闭返回 ICMP 端口不可达），仅当仍是同一底层 socket 时摘除并重新选路。
-		l.evictUDPSession(sessKey, existing, existingConn)
+		// 若并发 failoverUDPSession 已将该会话切换到新后端 socket，先在新 socket 上重试写入，
+		// 避免误落入新建会话路径并关闭刚完成故障转移的活跃连接。
+		l.mu.Lock()
+		cur := l.udpSess[sessKey]
+		var swappedConn net.Conn
+		var swappedAllowed bool
+		if !l.closed && cur == existing && cur.backendConn != nil && cur.backendConn != existingConn {
+			swappedConn = cur.backendConn
+			if curEp := l.endpoints.Load(); curEp != nil && containsString(curEp.targets, cur.backendAddr) {
+				swappedAllowed = true
+			}
+		}
+		l.mu.Unlock()
+		if swappedConn != nil {
+			if swappedAllowed {
+				existing.lastActive.Store(time.Now().UnixNano())
+				if _, err := swappedConn.Write(payload); err == nil {
+					return
+				}
+			}
+			// 新 socket 已被快照摘除或同样写入失败，按新连接执行摘除并继续重选后端。
+			l.evictUDPSession(sessKey, existing, swappedConn)
+		} else {
+			// 既有会话写入失败（如旧后端已关闭返回 ICMP 端口不可达），仅当仍是同一底层 socket 时摘除并重新选路。
+			l.evictUDPSession(sessKey, existing, existingConn)
+		}
+	}
+
+	// 重选前刷新快照，避免并发 UpdateSnapshot 期间继续向已下线后端拨号。
+	set = l.endpoints.Load()
+	if set == nil || len(set.targets) == 0 {
+		return
 	}
 
 	candidates := orderedCandidates(clientAddr.IP.String(), set, &l.rr)
@@ -733,6 +763,11 @@ func (l *proxyListener) failoverUDPSession(sessKey string, sess *udpSession, old
 	for len(sess.fallbackTargets) > 0 {
 		target := sess.fallbackTargets[0]
 		sess.fallbackTargets = sess.fallbackTargets[1:]
+		// 跳过已被新快照摘除的陈旧候选后端，避免故障转移重新拨号到已下线实例。
+		cur := l.endpoints.Load()
+		if cur == nil || !containsString(cur.targets, target) {
+			continue
+		}
 		nextConn, err := dialer.DialContext(l.ctx, "udp", target)
 		if err != nil {
 			if l.ctx.Err() != nil {

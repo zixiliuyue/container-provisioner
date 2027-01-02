@@ -1260,3 +1260,82 @@ func TestControlPlaneServiceRBACAndZeroOracle(t *testing.T) {
 		t.Fatalf("alice DeleteService team-a failed: %v", err)
 	}
 }
+
+func TestEndpointsExcludeContainersOnUnreachableNode(t *testing.T) {
+	ctx := context.Background()
+	srv := newServiceTestServer(t)
+	registerServiceTestNode(t, srv, "n1", "10.0.0.21:9001")
+
+	svcResp, err := srv.CreateService(ctx, &apiv1.CreateServiceReq{
+		Name:     "node-ready-svc",
+		Ports:    []domain.ServicePort{{Name: "http", Port: 80, TargetPort: 8080}},
+		Selector: map[string]string{"app": "web"},
+	})
+	if err != nil {
+		t.Fatalf("CreateService failed: %v", err)
+	}
+	cResp, err := srv.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "web-n1",
+		Spec: domain.ContainerSpec{
+			Image:     "web:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 64, DiskMB: 32},
+			Labels:    map[string]string{"app": "web"},
+			Ports:     []domain.PortMapping{{ContainerPort: 8080, HostPort: 30080, Protocol: "tcp"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+	c := cResp.Container
+	if _, err := srv.Heartbeat(ctx, &apiv1.HeartbeatReq{
+		NodeID: "n1",
+		Containers: []apiv1.ContainerStatusReport{{
+			ContainerID:   c.ID,
+			Epoch:         c.PlacementEpoch,
+			ActualState:   domain.ActualRunning,
+			IPAddress:     "10.244.3.5",
+			Ready:         true,
+			AssignedPorts: []domain.PortMapping{{ContainerPort: 8080, HostPort: 30080, Protocol: "tcp"}},
+		}},
+	}); err != nil {
+		t.Fatalf("Heartbeat ready failed: %v", err)
+	}
+
+	srv.reconcileServicesLocked(ctx)
+	epReady, err := srv.GetEndpoints(ctx, &apiv1.GetEndpointsReq{ServiceID: svcResp.Service.ID})
+	if err != nil {
+		t.Fatalf("GetEndpoints ready failed: %v", err)
+	}
+	if len(epReady.Endpoints.ReadyAddresses) != 1 || len(epReady.Endpoints.NotReadyAddresses) != 0 {
+		t.Fatalf("expected 1 ready address on NodeReady, got %+v", epReady.Endpoints)
+	}
+
+	// 节点转为 NodeUnreachable 后，即使容器记录尚未被释放，reconcileServicesLocked 也必须立即将其摘流。
+	node, err := srv.store.GetNode("n1")
+	if err != nil {
+		t.Fatalf("GetNode failed: %v", err)
+	}
+	if _, transitioned, err := srv.store.MarkNodeUnreachable("n1", node.LeaseVersion, node.LeaseExpiresAt.Add(time.Second)); err != nil || !transitioned {
+		t.Fatalf("MarkNodeUnreachable failed: transitioned=%v err=%v", transitioned, err)
+	}
+
+	srv.reconcileServicesLocked(ctx)
+	epUnreach, err := srv.GetEndpoints(ctx, &apiv1.GetEndpointsReq{ServiceID: svcResp.Service.ID})
+	if err != nil {
+		t.Fatalf("GetEndpoints unreachable failed: %v", err)
+	}
+	if len(epUnreach.Endpoints.ReadyAddresses) != 0 || len(epUnreach.Endpoints.NotReadyAddresses) != 1 {
+		t.Fatalf("container on Unreachable node must move out of ReadyAddresses immediately, got %+v", epUnreach.Endpoints)
+	}
+
+	// 节点恢复 NodeReady 后，下一次对账恢复进入 ReadyAddresses。
+	registerServiceTestNode(t, srv, "n1", "10.0.0.21:9001")
+	srv.reconcileServicesLocked(ctx)
+	epRecovered, err := srv.GetEndpoints(ctx, &apiv1.GetEndpointsReq{ServiceID: svcResp.Service.ID})
+	if err != nil {
+		t.Fatalf("GetEndpoints recovered failed: %v", err)
+	}
+	if len(epRecovered.Endpoints.ReadyAddresses) != 1 || len(epRecovered.Endpoints.NotReadyAddresses) != 0 {
+		t.Fatalf("expected container restored to ReadyAddresses after NodeReady, got %+v", epRecovered.Endpoints)
+	}
+}

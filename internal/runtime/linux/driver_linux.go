@@ -61,6 +61,8 @@ type Config struct {
 	DNSServerIP string
 	// DNSUpstream 指定可选的备用上游 DNS IP 列表（支持 ip 或 ip:port，写入时剥离端口并去重）。
 	DNSUpstream []string
+	// DNSClusterDomain 指定容器 /etc/resolv.conf search 域使用的集群根域名后缀（为空时默认 domain.ClusterDomain）。
+	DNSClusterDomain string
 }
 
 type linuxContainer struct {
@@ -98,6 +100,7 @@ type Driver struct {
 	network               *NetworkManager
 	dnsServerIP           string
 	dnsUpstream           []string
+	dnsClusterDomain      string
 	pidsMax               int64
 	initExe               string
 	logCap                int
@@ -180,6 +183,10 @@ func NewDriver(cfg Config) (*Driver, error) {
 	if dnsServerIP != "" && net.ParseIP(dnsServerIP) == nil {
 		return nil, domain.MarkPermanent(fmt.Errorf("invalid DNSServerIP %q", cfg.DNSServerIP))
 	}
+	dnsClusterDomain, err := validateAndNormalizeClusterDomain(cfg.DNSClusterDomain)
+	if err != nil {
+		return nil, domain.MarkPermanent(err)
+	}
 	var dnsUpstream []string
 	if len(cfg.DNSUpstream) > 0 {
 		dnsUpstream = make([]string, len(cfg.DNSUpstream))
@@ -203,6 +210,7 @@ func NewDriver(cfg Config) (*Driver, error) {
 		network:               netMgr,
 		dnsServerIP:           dnsServerIP,
 		dnsUpstream:           dnsUpstream,
+		dnsClusterDomain:      dnsClusterDomain,
 		pidsMax:               pidsMax,
 		initExe:               initExe,
 		logCap:                logCap,
@@ -925,20 +933,24 @@ func (d *Driver) buildResolvConfForSpec(spec runtime.ContainerSpec) (string, err
 	if dnsIP == "" && d.network != nil {
 		dnsIP = d.network.GatewayIP()
 	}
-	return buildContainerResolvConf(spec.Namespace, dnsIP, d.dnsUpstream)
+	return buildContainerResolvConf(spec.Namespace, dnsIP, d.dnsUpstream, d.dnsClusterDomain)
 }
 
 // buildContainerResolvConf 构造容器 /etc/resolv.conf 内容。
-// 对非空 Namespace 直接执行 domain.ValidateNamespaceName 校验（不做 TrimSpace 以防首尾换行绕过），
+// 对非空 Namespace 与自定义 clusterDomain 直接执行 DNS-1123 标签校验（不做 TrimSpace 以防首尾换行绕过），
 // 仅接收合法 IP（过滤换行/非法字符串以防配置注入），并对可选上游地址剥离端口及去重，
-// search 域按 <ns>.svc.cluster.local svc.cluster.local cluster.local 顺序排列以支持短名服务发现。
-func buildContainerResolvConf(namespace, dnsIP string, upstreams []string) (string, error) {
+// search 域按 <ns>.svc.<clusterDomain> svc.<clusterDomain> <clusterDomain> 顺序排列以支持短名服务发现。
+func buildContainerResolvConf(namespace, dnsIP string, upstreams []string, clusterDomain string) (string, error) {
 	ns := domain.DefaultNamespace
 	if namespace != "" {
 		if err := domain.ValidateNamespaceName(namespace); err != nil {
 			return "", domain.MarkPermanent(fmt.Errorf("invalid container namespace: %w", err))
 		}
 		ns = namespace
+	}
+	cd, err := validateAndNormalizeClusterDomain(clusterDomain)
+	if err != nil {
+		return "", domain.MarkPermanent(err)
 	}
 	primary := strings.TrimSpace(dnsIP)
 	if primary == "" || net.ParseIP(primary) == nil {
@@ -971,13 +983,31 @@ func buildContainerResolvConf(namespace, dnsIP string, upstreams []string) (stri
 	b.WriteString("search ")
 	b.WriteString(ns)
 	b.WriteString(".svc.")
-	b.WriteString(domain.ClusterDomain)
+	b.WriteString(cd)
 	b.WriteString(" svc.")
-	b.WriteString(domain.ClusterDomain)
+	b.WriteString(cd)
 	b.WriteByte(' ')
-	b.WriteString(domain.ClusterDomain)
+	b.WriteString(cd)
 	b.WriteString("\noptions ndots:5\n")
 	return b.String(), nil
+}
+
+// validateAndNormalizeClusterDomain 校验集群根域名各标签均为合法小写 DNS-1123 标签（允许单个可选尾点），
+// 空串默认回退至 domain.ClusterDomain；拒绝空标签、空白、控制字符、下划线与大写字母。
+func validateAndNormalizeClusterDomain(raw string) (string, error) {
+	if raw == "" {
+		return domain.ClusterDomain, nil
+	}
+	trimmed := strings.TrimSuffix(raw, ".")
+	if trimmed == "" {
+		return "", fmt.Errorf("invalid DNSClusterDomain %q: must not be empty", raw)
+	}
+	for _, label := range strings.Split(trimmed, ".") {
+		if err := domain.ValidateNamespaceName(label); err != nil {
+			return "", fmt.Errorf("invalid DNSClusterDomain %q: %w", raw, err)
+		}
+	}
+	return trimmed, nil
 }
 
 func (d *Driver) hasContainerPrivileges() bool {

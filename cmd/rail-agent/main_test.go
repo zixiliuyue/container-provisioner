@@ -354,8 +354,34 @@ func TestParseAgentFlagsDNSAndServiceProxy(t *testing.T) {
 		t.Fatalf("unexpected agent.Config.ServiceProxy: %+v", agCfg.ServiceProxy)
 	}
 	linuxCfg := buildLinuxConfig(fullCfg, t.TempDir(), runtime.NewPortAllocator(20000, 20010, false))
-	if linuxCfg.DNSServerIP != "10.88.0.53" || !reflect.DeepEqual(linuxCfg.DNSUpstream, wantUpstreams) {
-		t.Fatalf("unexpected linuxCfg DNS fields: ip=%q upstreams=%v", linuxCfg.DNSServerIP, linuxCfg.DNSUpstream)
+	if linuxCfg.DNSServerIP != "10.88.0.53" || !reflect.DeepEqual(linuxCfg.DNSUpstream, wantUpstreams) || linuxCfg.DNSClusterDomain != "mesh.local" {
+		t.Fatalf("unexpected linuxCfg DNS fields: ip=%q upstreams=%v domain=%q", linuxCfg.DNSServerIP, linuxCfg.DNSUpstream, linuxCfg.DNSClusterDomain)
+	}
+
+	// 未启用 -dns-enabled 但显式传了 -dns-upstreams 时，linux.Config.DNSUpstream 必须保持为空。
+	disabledUpCfg, err := parseAgentFlags([]string{"-node-id", "node-off", "-dns-upstreams", "8.8.8.8"})
+	if err != nil {
+		t.Fatalf("parseAgentFlags(disabled dns with upstreams) failed: %v", err)
+	}
+	disabledUpLinux := buildLinuxConfig(disabledUpCfg, t.TempDir(), runtime.NewPortAllocator(20000, 20010, false))
+	if len(disabledUpLinux.DNSUpstream) != 0 {
+		t.Fatalf("expected empty linux DNSUpstream when DNSEnabled=false, got %v", disabledUpLinux.DNSUpstream)
+	}
+
+	// ServiceProxy VIPManager 接线：仅在 -driver=linux 且未覆盖 -service-proxy-listen-host 时自动挂载 NetlinkVIPManager("lo")。
+	linuxProxyCfg := agentFlags{NodeID: "n-vip", DriverName: "linux", ServiceProxyEnabled: true}
+	if got := buildAgentConfig(linuxProxyCfg); got.ServiceProxy == nil || got.ServiceProxy.VIPManager == nil {
+		t.Fatalf("expected NetlinkVIPManager attached for linux driver without listen host, got %+v", got.ServiceProxy)
+	}
+	linuxOverrideCfg := agentFlags{NodeID: "n-vip", DriverName: "linux", ServiceProxyEnabled: true, ServiceProxyListenHost: "10.88.0.1"}
+	if got := buildAgentConfig(linuxOverrideCfg); got.ServiceProxy == nil || got.ServiceProxy.VIPManager != nil {
+		t.Fatalf("expected nil VIPManager when ServiceProxyListenHost is explicitly set, got %+v", got.ServiceProxy)
+	}
+	for _, nonLinux := range []string{"proc", "sim"} {
+		cfg := agentFlags{NodeID: "n-nonlinux", DriverName: nonLinux, ServiceProxyEnabled: true}
+		if got := buildAgentConfig(cfg); got.ServiceProxy == nil || got.ServiceProxy.VIPManager != nil {
+			t.Fatalf("expected nil VIPManager for driver=%s, got %+v", nonLinux, got.ServiceProxy)
+		}
 	}
 
 	// 监听 0.0.0.0:53 或 :53 时 linux.Config.DNSServerIP 必须留空以回退网桥网关 IP。
@@ -370,7 +396,7 @@ func TestParseAgentFlagsDNSAndServiceProxy(t *testing.T) {
 		}
 	}
 
-	// Fail-Closed：无论是否显式开启 -dns-enabled，非空非法监听地址、端口、上游 DNS 或代理监听 IP 都必须拒绝。
+	// Fail-Closed：无论是否显式开启 -dns-enabled，非空非法监听地址、端口、上游 DNS、根域或代理监听 IP 都必须拒绝。
 	invalidCases := []struct {
 		name string
 		args []string
@@ -380,6 +406,9 @@ func TestParseAgentFlagsDNSAndServiceProxy(t *testing.T) {
 		{"invalid_dns_listen_non_numeric_port", []string{"-node-id", "n1", "-dns-listen", "10.88.0.1:dns"}},
 		{"invalid_dns_upstream_enabled", []string{"-node-id", "n1", "-dns-enabled", "-dns-upstreams", "not-an-ip"}},
 		{"invalid_dns_upstream_disabled_explicit", []string{"-node-id", "n1", "-dns-upstreams", "8.8.8.8,bad-upstream"}},
+		{"invalid_dns_upstream_port_zero", []string{"-node-id", "n1", "-dns-upstreams", "8.8.8.8:0"}},
+		{"invalid_dns_cluster_domain_disabled", []string{"-node-id", "n1", "-dns-cluster-domain", "bad..domain"}},
+		{"invalid_dns_cluster_domain_enabled", []string{"-node-id", "n1", "-dns-enabled", "-dns-cluster-domain", "Bad.Local"}},
 		{"invalid_service_proxy_listen_host", []string{"-node-id", "n1", "-service-proxy-listen-host", "not-an-ip"}},
 		{"invalid_service_proxy_listen_host_enabled", []string{"-node-id", "n1", "-service-proxy-enabled", "-service-proxy-listen-host", "10.88.0.1:80"}},
 	}

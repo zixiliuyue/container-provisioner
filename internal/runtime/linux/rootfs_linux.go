@@ -351,8 +351,9 @@ func writeContainerResolvConf(absRoot, content string) error {
 		return fmt.Errorf("lstat %s: %w", resolvPath, err)
 	}
 
-	// 附加 O_NONBLOCK 防止 Lstat 与 OpenFile 之间的极短 TOCTOU 窗口被替换为 FIFO 后阻塞 init。
-	f, err := os.OpenFile(resolvPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
+	// 不在 OpenFile 传入 os.O_TRUNC，避免 TOCTOU 窗口内文件被替换为多硬链接时在 f.Stat() 校验前截断共享 inode；
+	// 附加 O_NONBLOCK 防止 Lstat 与 OpenFile 之间被替换为 FIFO 后阻塞 init。
+	f, err := os.OpenFile(resolvPath, os.O_WRONLY|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", resolvPath, err)
 	}
@@ -365,6 +366,11 @@ func writeContainerResolvConf(absRoot, content string) error {
 	} else if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
 		_ = f.Close()
 		return fmt.Errorf("refusing to write hardlinked %s (nlink=%d)", resolvPath, st.Nlink)
+	}
+	// 确认已打开 FD 为单链接普通文件后再截断至 0 字节，防止短内容覆盖长内容时残留旧尾字节。
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("truncate %s: %w", resolvPath, err)
 	}
 	if _, err := io.WriteString(f, content); err != nil {
 		_ = f.Close()

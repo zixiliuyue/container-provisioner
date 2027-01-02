@@ -627,3 +627,271 @@ func TestDNSServerStopInterruptsBlockedUpstream(t *testing.T) {
 		}
 	})
 }
+
+func TestDNSServerConfigValidationFailClosed(t *testing.T) {
+	invalidUpstreams := []string{
+		"127.0.0.1:0",
+		"127.0.0.1:99999",
+		"127.0.0.1:abc",
+		"127.0.0.1:+53",
+		":53",
+		" :53",
+		"bad host:53",
+		"127.0.0.1\n:53",
+	}
+	for _, up := range invalidUpstreams {
+		t.Run("upstream_"+up, func(t *testing.T) {
+			if _, err := agent.NewDNSServer(agent.DNSConfig{
+				Enabled:         true,
+				ListenAddr:      "127.0.0.1:0",
+				UpstreamServers: []string{up},
+			}); err == nil {
+				t.Fatalf("expected NewDNSServer to reject invalid upstream %q", up)
+			}
+		})
+	}
+
+	invalidDomains := []string{
+		"bad..domain",
+		".cluster.local",
+		"cluster.local..",
+		"bad domain",
+		"cluster.local\n",
+		"   ",
+		"mesh_local",
+		"Cluster.Local",
+	}
+	for _, dom := range invalidDomains {
+		t.Run("domain_"+dom, func(t *testing.T) {
+			if _, err := agent.NewDNSServer(agent.DNSConfig{
+				Enabled:       true,
+				ListenAddr:    "127.0.0.1:0",
+				ClusterDomain: dom,
+			}); err == nil {
+				t.Fatalf("expected NewDNSServer to reject invalid cluster_domain %q", dom)
+			}
+		})
+	}
+
+	// 允许带单个可选尾点的合法小写域名。
+	if _, err := agent.NewDNSServer(agent.DNSConfig{
+		Enabled:       true,
+		ListenAddr:    "127.0.0.1:0",
+		ClusterDomain: "mesh.local.",
+	}); err != nil {
+		t.Fatalf("expected valid trailing-dot cluster_domain accepted, got: %v", err)
+	}
+}
+
+func TestDNSServerDropsResponseReflectionAndValidatesUpstreamReply(t *testing.T) {
+	// 1. 收到 QR=1 的响应报文必须静默丢弃，不得反射回复。
+	t.Run("drops incoming QR=1 response packet", func(t *testing.T) {
+		srv, err := agent.NewDNSServer(agent.DNSConfig{
+			Enabled:    true,
+			ListenAddr: "127.0.0.1:0",
+		})
+		if err != nil {
+			t.Fatalf("NewDNSServer failed: %v", err)
+		}
+		if err := srv.Start(context.Background()); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		defer srv.Stop()
+
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+			ID:       0x7777,
+			Response: true,
+		})
+		_ = b.StartQuestions()
+		_ = b.Question(dnsmessage.Question{
+			Name:  dnsmessage.MustNewName("web.default.svc.cluster.local."),
+			Type:  dnsmessage.TypeA,
+			Class: dnsmessage.ClassINET,
+		})
+		wire, err := b.Finish()
+		if err != nil {
+			t.Fatalf("build QR=1 packet: %v", err)
+		}
+
+		conn, err := net.DialTimeout("udp", srv.Addr(), time.Second)
+		if err != nil {
+			t.Fatalf("dial udp: %v", err)
+		}
+		defer conn.Close()
+		if _, err := conn.Write(wire); err != nil {
+			t.Fatalf("write QR=1 packet: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+		buf := make([]byte, 1024)
+		if n, err := conn.Read(buf); err == nil {
+			t.Fatalf("expected QR=1 packet dropped silently, got %d bytes reply", n)
+		}
+	})
+
+	// 2. UDP 上游返回错误 ID / QR=0 / 畸形报文时必须跳过并重试下一健康上游。
+	t.Run("udp upstream skips spoofed and malformed replies", func(t *testing.T) {
+		badPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen bad udp upstream: %v", err)
+		}
+		defer badPC.Close()
+		var badMode atomic.Int32
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, addr, readErr := badPC.ReadFrom(buf)
+				if readErr != nil {
+					return
+				}
+				var req dnsmessage.Message
+				_ = req.Unpack(buf[:n])
+				switch badMode.Load() {
+				case 0:
+					// 错误事务 ID
+					b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: req.Header.ID ^ 0x00ff, Response: true})
+					if w, wErr := b.Finish(); wErr == nil {
+						_, _ = badPC.WriteTo(w, addr)
+					}
+				case 1:
+					// 缺少 QR=1 标志位
+					b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: req.Header.ID, Response: false})
+					if w, wErr := b.Finish(); wErr == nil {
+						_, _ = badPC.WriteTo(w, addr)
+					}
+				default:
+					// 畸形字节
+					_, _ = badPC.WriteTo([]byte{0x01, 0x02}, addr)
+				}
+			}
+		}()
+
+		goodAddr, goodHits, stopGood := startMockUpstreamDNS(t, map[string][4]byte{
+			"verified.example.": {203, 0, 113, 10},
+		})
+		defer stopGood()
+
+		srv, err := agent.NewDNSServer(agent.DNSConfig{
+			Enabled:         true,
+			ListenAddr:      "127.0.0.1:0",
+			UpstreamServers: []string{badPC.LocalAddr().String(), goodAddr},
+		})
+		if err != nil {
+			t.Fatalf("NewDNSServer failed: %v", err)
+		}
+		if err := srv.Start(context.Background()); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		defer srv.Stop()
+
+		for _, mode := range []int32{0, 1, 2} {
+			badMode.Store(mode)
+			resp := queryDNSUDP(t, srv.Addr(), "verified.example.", dnsmessage.TypeA)
+			if resp.Header.RCode != dnsmessage.RCodeSuccess {
+				t.Fatalf("mode %d: expected fallback to good upstream, got rcode=%v", mode, resp.Header.RCode)
+			}
+			if got := extractARecords(resp); !reflect.DeepEqual(got, []string{"203.0.113.10"}) {
+				t.Fatalf("mode %d: got A=%v, want [203.0.113.10]", mode, got)
+			}
+		}
+		if goodHits.Load() != 3 {
+			t.Fatalf("expected good upstream hit 3 times, got %d", goodHits.Load())
+		}
+	})
+
+	// 3. TCP 上游返回错误 ID 时也必须跳过并重试下一健康上游。
+	t.Run("tcp upstream skips mismatched reply ID", func(t *testing.T) {
+		badLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen bad tcp upstream: %v", err)
+		}
+		defer badLis.Close()
+		go func() {
+			for {
+				conn, acceptErr := badLis.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					var lenBuf [2]byte
+					if _, rErr := io.ReadFull(c, lenBuf[:]); rErr != nil {
+						return
+					}
+					payload := make([]byte, binary.BigEndian.Uint16(lenBuf[:]))
+					if _, rErr := io.ReadFull(c, payload); rErr != nil {
+						return
+					}
+					var req dnsmessage.Message
+					_ = req.Unpack(payload)
+					b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: req.Header.ID ^ 0x0f0f, Response: true})
+					if w, wErr := b.Finish(); wErr == nil {
+						binary.BigEndian.PutUint16(lenBuf[:], uint16(len(w)))
+						_, _ = c.Write(lenBuf[:])
+						_, _ = c.Write(w)
+					}
+				}(conn)
+			}
+		}()
+
+		goodLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen good tcp upstream: %v", err)
+		}
+		defer goodLis.Close()
+		go func() {
+			for {
+				conn, acceptErr := goodLis.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					var lenBuf [2]byte
+					if _, rErr := io.ReadFull(c, lenBuf[:]); rErr != nil {
+						return
+					}
+					payload := make([]byte, binary.BigEndian.Uint16(lenBuf[:]))
+					if _, rErr := io.ReadFull(c, payload); rErr != nil {
+						return
+					}
+					var req dnsmessage.Message
+					if uErr := req.Unpack(payload); uErr != nil || len(req.Questions) == 0 {
+						return
+					}
+					q := req.Questions[0]
+					b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: req.Header.ID, Response: true, RecursionAvailable: true})
+					_ = b.StartQuestions()
+					_ = b.Question(q)
+					_ = b.StartAnswers()
+					_ = b.AResource(dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: [4]byte{203, 0, 113, 20}})
+					if w, wErr := b.Finish(); wErr == nil {
+						binary.BigEndian.PutUint16(lenBuf[:], uint16(len(w)))
+						_, _ = c.Write(lenBuf[:])
+						_, _ = c.Write(w)
+					}
+				}(conn)
+			}
+		}()
+
+		srv, err := agent.NewDNSServer(agent.DNSConfig{
+			Enabled:         true,
+			ListenAddr:      "127.0.0.1:0",
+			UpstreamServers: []string{badLis.Addr().String(), goodLis.Addr().String()},
+		})
+		if err != nil {
+			t.Fatalf("NewDNSServer failed: %v", err)
+		}
+		if err := srv.Start(context.Background()); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		defer srv.Stop()
+
+		resp := queryDNSTCP(t, srv.Addr(), "verified-tcp.example.", dnsmessage.TypeA)
+		if resp.Header.RCode != dnsmessage.RCodeSuccess {
+			t.Fatalf("expected tcp fallback to good upstream, got rcode=%v", resp.Header.RCode)
+		}
+		if got := extractARecords(resp); !reflect.DeepEqual(got, []string{"203.0.113.20"}) {
+			t.Fatalf("got tcp A=%v, want [203.0.113.20]", got)
+		}
+	})
+}

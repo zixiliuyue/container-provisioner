@@ -327,8 +327,10 @@ func (s *Server) reconcileServicesLocked(ctx context.Context) {
 	containers := s.store.ListContainers(store.ContainerFilter{})
 	nodes := s.store.ListNodes()
 	nodeHostIP := make(map[string]string, len(nodes))
+	nodeReady := make(map[string]bool, len(nodes))
 	for _, n := range nodes {
 		nodeHostIP[n.ID] = extractHostIP(n.Address)
+		nodeReady[n.ID] = n.Connectivity == domain.NodeReady
 	}
 
 	for _, svc := range services {
@@ -398,10 +400,11 @@ func (s *Server) reconcileServicesLocked(ctx context.Context) {
 			podIP := strings.TrimSpace(c.IPAddress)
 			hostIP := nodeHostIP[c.NodeID]
 
-			// Review Focus #3：仅当容器同时满足期望运行、实际 Running 且 Ready==true 时才可进入 ReadyAddresses；
-			// 一旦被标记 DesiredDeleted、进入 Stopping/非 Running 或 Ready==false，必须立即降入 NotReadyAddresses 摘流，
-			// 绝不等待 ActualStopped 或最终删除，避免滚动更新与删除过渡期向退出中的旧实例转发流量。
-			isReady := c.DesiredState == domain.DesiredRunning &&
+			// 仅当容器同时满足节点 NodeReady、期望运行、实际 Running 且 Ready==true 时才可进入 ReadyAddresses；
+			// 一旦节点失联/离线、容器被标记 DesiredDeleted、进入 Stopping/非 Running 或 Ready==false，必须立即降入 NotReadyAddresses 摘流，
+			// 绝不等待 ActualStopped 或最终删除，避免故障与滚动更新过渡期向不可达或退出中的实例转发流量。
+			isReady := nodeReady[c.NodeID] &&
+				c.DesiredState == domain.DesiredRunning &&
 				c.ActualState == domain.ActualRunning &&
 				c.Ready
 

@@ -91,6 +91,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if cfg.ServiceProxyEnabled && cfg.ServiceProxyListenHost == "" && !strings.EqualFold(strings.TrimSpace(cfg.DriverName), "linux") {
+		log.Printf("rail-agent[%s]: WARNING -service-proxy-enabled with -driver=%s does not auto-mount ClusterIP VIPs on lo; configure -service-proxy-listen-host or provision host VIPs manually", cfg.NodeID, cfg.DriverName)
+	}
+
 	log.Printf("rail-agent[%s]: starting (masters=%v, listen=%s, driver=%s, storage=%s, state_dir=%s, cpu=%d, mem=%d, disk=%d, ports=%d-%d, tls=%v, dns_enabled=%v, dns_listen=%s, svc_proxy_enabled=%v)",
 		cfg.NodeID, cfg.MasterAddrs, cfg.ListenAddr, drv.Name(), cfg.StorageDriver, resolvedStateDir,
 		cfg.Capacity.CPUMillis, cfg.Capacity.MemoryMB, cfg.Capacity.DiskMB, cfg.PortStart, cfg.PortEnd, cfg.ServerTLS != nil,
@@ -222,7 +226,8 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 		dnsListen = defaultAgentDNSListen
 	}
 	dnsUpstreams := parseCSVList(*dnsUpstreamsFlag)
-	dnsClusterDomain := strings.TrimSpace(*dnsClusterDomainFlag)
+	rawClusterDomain := strings.TrimSpace(*dnsClusterDomainFlag)
+	dnsClusterDomain := rawClusterDomain
 	if dnsClusterDomain == "" {
 		dnsClusterDomain = domain.ClusterDomain
 	}
@@ -231,9 +236,9 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 			return agentFlags{}, fmt.Errorf("invalid -dns-listen: %w", err)
 		}
 	}
-	// 无论 -dns-enabled 是否开启，只要显式传入监听地址或上游列表即复用 agent.NewDNSServer 执行 dry 校验（不绑定端口），
+	// 无论 -dns-enabled 是否开启，只要显式传入监听地址、上游列表或自定义根域即复用 agent.NewDNSServer 执行 dry 校验（不绑定端口），
 	// 避免错误配置潜伏至后续开启时才暴露。
-	if *dnsEnabledFlag || dnsListen != "" || len(dnsUpstreams) > 0 {
+	if *dnsEnabledFlag || dnsListen != "" || len(dnsUpstreams) > 0 || rawClusterDomain != domain.ClusterDomain {
 		dryListen := dnsListen
 		if dryListen == "" {
 			dryListen = defaultAgentDNSListen
@@ -309,11 +314,16 @@ func buildAgentConfig(cfg agentFlags) agent.Config {
 		}
 	}
 	if cfg.ServiceProxyEnabled {
-		agCfg.ServiceProxy = &agent.ServiceProxyConfig{
+		proxyCfg := &agent.ServiceProxyConfig{
 			Enabled:    true,
 			NodeID:     cfg.NodeID,
 			ListenHost: cfg.ServiceProxyListenHost,
 		}
+		// linux 驱动未覆盖 -service-proxy-listen-host 时自动挂载 <ClusterIP>/32 至 lo，确保开箱可访问 ClusterIP。
+		if cfg.ServiceProxyListenHost == "" && strings.EqualFold(strings.TrimSpace(cfg.DriverName), "linux") {
+			proxyCfg.VIPManager = linux.NewNetlinkVIPManager("lo")
+		}
+		agCfg.ServiceProxy = proxyCfg
 	}
 	return agCfg
 }
@@ -351,7 +361,8 @@ func resolveLinuxDNSServerIP(cfg agentFlags) string {
 // buildLinuxConfig 将已解析校验的 Agent 启动参数完整映射为 linux.Config。
 func buildLinuxConfig(cfg agentFlags, resolvedDir string, alloc *runtime.PortAllocator) linux.Config {
 	var dnsUpstream []string
-	if len(cfg.DNSUpstreams) > 0 {
+	// 仅在启用本地 Cluster DNS 时向容器注入备用上游，避免关闭 DNS 开关仍泄漏备用 DNS 配置。
+	if cfg.DNSEnabled && len(cfg.DNSUpstreams) > 0 {
 		dnsUpstream = append([]string(nil), cfg.DNSUpstreams...)
 	}
 	return linux.Config{
@@ -364,6 +375,7 @@ func buildLinuxConfig(cfg agentFlags, resolvedDir string, alloc *runtime.PortAll
 		OCIAuthFile:           cfg.OCIAuthFile,
 		DNSServerIP:           resolveLinuxDNSServerIP(cfg),
 		DNSUpstream:           dnsUpstream,
+		DNSClusterDomain:      cfg.DNSClusterDomain,
 	}
 }
 

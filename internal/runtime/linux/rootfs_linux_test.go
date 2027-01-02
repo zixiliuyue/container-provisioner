@@ -666,6 +666,37 @@ func TestWriteContainerResolvConf(t *testing.T) {
 		}
 	})
 
+	t.Run("overwrites longer existing content with shorter content without trailing bytes", func(t *testing.T) {
+		root := t.TempDir()
+		etcDir := filepath.Join(root, "etc")
+		if err := os.MkdirAll(etcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(etcDir, "resolv.conf")
+		longOrig := "nameserver 9.9.9.9\nsearch very-long-previous-namespace.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5 timeout:2 attempts:3\n"
+		if err := os.WriteFile(p, []byte(longOrig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		want := "nameserver 10.88.0.1\n"
+		if err := writeContainerResolvConf(root, want); err != nil {
+			t.Fatalf("writeContainerResolvConf shorter overwrite failed: %v", err)
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatalf("lstat resolv.conf: %v", err)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("expected mode 0644, got %o", info.Mode().Perm())
+		}
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Fatalf("content mismatch after shorter overwrite: got %q want %q", string(got), want)
+		}
+	})
+
 	t.Run("rejects multi-hardlink resolv.conf without truncating shared inode", func(t *testing.T) {
 		root := t.TempDir()
 		etcDir := filepath.Join(root, "etc")

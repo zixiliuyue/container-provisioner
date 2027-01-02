@@ -381,9 +381,9 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 - **跨租户同名隔离查询**：`GetDeploymentInNamespace(namespace, idOrName)`、`ListDeploymentsFiltered(DeploymentFilter)` 与 `ContainerFilter.Namespace` 保障不同命名空间内同名 Deployment/容器完全隔离共存，避免按名称查询误撞 `default` 或他租户对象。
 - **命名空间删除守卫、局部 RBAC 级联清理与原子 CAS**：`OpFinalizeDeleteNamespace` / `FinalizeDeleteNamespace(name, expectedVersion)` 严禁删除 `default`（返回 `ErrCannotDeleteDefaultNamespace`）；若目标命名空间仍存在未终结删除的容器或 Deployment，拒绝删除并返回 `ErrNamespaceNotEmpty`（控制面映射为 `codes.FailedPrecondition`）；清空后物理移除该命名空间并级联清理其局部 `Role`/`RoleBinding`，同时保留集群级 `ClusterRole`/`ClusterRoleBinding`。`ApplyRole`/`ApplyRoleBinding` 在 `StateEngine` 层执行原子的 `ExpectedVersion` CAS 校验（消除并发删除后静默按 `Version=1` 复活及 Raft 切主竞态）。
 
-### 12.3 mTLS Principal 提取、38-RPC Fail-Closed RBAC 与审计节流 (`internal/tlsx`, `internal/controlplane`)
+### 12.3 mTLS Principal 提取、44-RPC Fail-Closed RBAC 与审计节流 (`internal/tlsx`, `internal/controlplane`)
 - **`tlsx.ExtractPrincipal(ctx)`**：严格复用 `PeerCert(ctx)`，仅读取经 CA 链校验的 `VerifiedChains[0][0]`（绝不回退未验签 `PeerCertificates`），提取并裁剪去重 `CN` -> `Principal.Name`、`O` -> `Principal.Groups`、`OU` -> `Principal.OUs`；三者皆空返回 `false`。
-- **`ControlPlaneService` 38-RPC 默认拒绝鉴权**：`ControlPlaneService` 共 38 个 RPC（35 个 Unary + 3 个流式：`StreamContainerLogs`、`StreamEvents`、`ExecContainer`）。启用 `-rbac-enabled` 后，`authorizeRequest` 按 fail-closed 语义校验：
+- **`ControlPlaneService` 44-RPC 默认拒绝鉴权**：`ControlPlaneService` 共 44 个 RPC（41 个 Unary + 3 个流式：`StreamContainerLogs`、`StreamEvents`、`ExecContainer`，含 Phase 9 新增的 6 个服务发现 RPC）。启用 `-rbac-enabled` 后，`authorizeRequest` 按 fail-closed 语义校验：
   - 缺失已验证 Principal 返回 `codes.Unauthenticated`；
   - `OU=master` 内部证书与 `-rbac-admins` 指定的 `BootstrapClusterAdmins`（CN 白名单）直接放行；
   - 其余主体经 `domain.Authorize` 校验命名空间/集群级 `Role`/`RoleBinding`，未授权返回 `codes.PermissionDenied`，并保证 `ExecContainer`/`StreamContainerLogs` 拒绝请求绝不穿透到目标 Agent。
@@ -432,7 +432,7 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 ### 13.4 控制面服务对账与确定性目录版本号 (`internal/controlplane/services.go`, `server.go`)
 - **`controlplane.Config.ServiceCIDR`**：`controlplane.New` 将 `ServiceCIDR` 透传给 `store.OpenRaft` / `store.Open`。
 - **就绪摘流规则**：仅当匹配容器同时满足 `DesiredRunning && ActualRunning && Ready` 且具备可达端点（`PodIP != ""` 或 `HostIP != "" && HostPort > 0`）时才进入 `ReadyAddresses`；容器一旦被标记 `DesiredDeleted`、退出 `Running` 或 `Ready == false`，立即移入 `NotReadyAddresses` 摘流。
-- **删除收敛**：`svc.Deleting == true` 时先清空既有 `EndpointsRecord`，再执行 `FinalizeDeleteService` 回收 ClusterIP 并记录 `ServiceDeleted`（配套事件 `ServiceCreated`、`ServiceUpdated`、`ServiceDeleted`）。
+- **删除收敛**：`svc.Deleting == true` 时先清空既有 `EndpointsRecord`，再执行 `FinalizeDeleteService` 回收 ClusterIP 并记录 `ServiceDeleted`（配套事件 `ServiceCreated`、`ServiceUpdated`、`ServiceDeleting`、`ServiceDeleted`）。
 - **无状态确定性 `ServicesRevision`**：`buildClusterServicesSnapshot` 基于全部已复制 Service/Endpoints 的 `(ID, Version, Deleting, ClusterIP, ep.Version, len(ReadyAddresses))` 计算 FNV-64a 摘要（保留 `0` 作为 Agent 初始哨兵，空集群收敛为 `1`），避免 Raft 切主后内存计数器归零与节点旧版本碰撞导致漏推。
 - **RBAC Zero Oracle**：跨命名空间访问返回 `PermissionDenied`；在调用方已授权命名空间内探测他租户 Service/Endpoints ID 统一返回 `NotFound`。
 
@@ -443,7 +443,7 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
   - 集群根域内未知服务权威返回 `NXDOMAIN`（绝不泄漏至上游 DNS）；非集群域名转发至 `UpstreamServers`，并通过 `context.AfterFunc` 在 `Stop()` 时即时打断在途上游连接。
 - **`ServiceProxy` (`internal/agent/service_proxy.go`)**：
   - 为非 Headless 且未标记 `Deleting` 的 Service 端口维护常驻 TCP/UDP 监听器，快照变更时就地原子替换 `atomic.Pointer[endpointSet]`（不重建监听器，滚动升级零断流）。
-  - 可选 `VIPIfaceManager` 通过 `vipMu` 对 `ClusterIP` 做引用计数幂等 `EnsureVIP`/`RemoveVIP`。
+  - 可选 `VIPIfaceManager` 通过 `vipMu` 对 `ClusterIP` 做引用计数幂等 `EnsureVIP`/`RemoveVIP`；`internal/runtime/linux/vip_linux.go` 提供 `NetlinkVIPManager`，在 `-driver=linux` 且未覆盖 `-service-proxy-listen-host` 时自动于 `lo` 挂载 `<ClusterIP>/32`（忽略 `EEXIST`/`EADDRNOTAVAIL`/`ENOENT`）。
   - 后端拨号优先级：`NodeID == selfNodeID` 且非 `127.0.0.1` 的 `PodIP:TargetPort` -> `HostIP:HostPort` -> 本节点 loopback `PodIP:TargetPort`。
   - `None` 按原子轮询、`ClientIP` 按源 IP FNV-1a 选择候选序列；TCP `handleTCPConn` 在拨号遇拒时顺序故障转移至其余候选后端。
 - **Agent 心跳与优雅退出 (`internal/agent/agent.go`)**：`applyServicesSnapshot` 在 `reconcileMu` 与 `a.mu` 锁外独立同步 DNS/ServiceProxy 并更新 `knownServicesRev`；退出顺序为先停容器，再停 `ServiceProxy` 与 `DNSServer`。
@@ -453,7 +453,7 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 
 ### 13.6 生产启动旗标、`railctl svc` 与只读 WebUI / Prometheus 指标
 - **`rail-master` (`cmd/rail-master`)**：新增 `-service-cidr`（默认 `10.96.0.0/16`，启动期 `domain.ValidateServiceCIDR` fail-closed 校验）。
-- **`rail-agent` (`cmd/rail-agent`)**：新增 `-dns-enabled`（默认 `false`）、`-dns-listen`（启用且留空时默认 `10.88.0.1:53`）、`-dns-upstreams`（逗号分隔）、`-dns-cluster-domain`（默认 `cluster.local`）、`-service-proxy-enabled`（默认 `false`）、`-service-proxy-listen-host`（可选 IP 校验）。`parseAgentFlags` 对显式非空的 DNS/代理地址执行启动期 fail-closed 校验；`buildLinuxConfig` 提取 `-dns-listen` 的单播 host 映射至 `linux.Config.DNSServerIP`（`0.0.0.0`/`::`/空 host 回退为空以使用网桥网关）并透传 `DNSUpstream`。
+- **`rail-agent` (`cmd/rail-agent`)**：新增 `-dns-enabled`（默认 `false`）、`-dns-listen`（启用且留空时默认 `10.88.0.1:53`）、`-dns-upstreams`（逗号分隔）、`-dns-cluster-domain`（默认 `cluster.local`）、`-service-proxy-enabled`（默认 `false`）、`-service-proxy-listen-host`（可选 IP 校验）。`parseAgentFlags` 对显式非空的 DNS/代理地址及自定义根域执行启动期 fail-closed 校验；`-driver=linux` 且启用 `-service-proxy-enabled`、未设置 `-service-proxy-listen-host` 时自动挂载 `linux.NewNetlinkVIPManager("lo")` 管理 `<ClusterIP>/32` VIP（非 `linux` 驱动或无特权环境需显式配置 `-service-proxy-listen-host` 或手工预置宿主机 VIP，否则启动日志输出告警）；`buildLinuxConfig` 提取 `-dns-listen` 的单播 host 映射至 `linux.Config.DNSServerIP`（`0.0.0.0`/`::`/空 host 回退为空以使用网桥网关），仅在 `-dns-enabled=true` 时透传 `DNSUpstream`，并透传 `DNSClusterDomain`。
 - **`railctl svc`（别名 `service`，`cmd/railctl/service.go`）**：支持 `create`、`get`、`list`、`update`、`delete`、`endpoints`；全部非法参数拨号前 fail-closed 拦截；`create` 默认生成 UUIDv4 幂等键并拦截 `dep:`/`ns:`/`svc:` 保留前缀；`update -selector ""` 可经 gRPC JSON `{}` 清空选择器。
 - **只读 WebUI 与 `/metrics` (`internal/webui`)**：新增可选接口 `ServiceInspector`（由 `ControlPlaneAdapter` 委托 `SnapshotServices`/`SnapshotEndpoints`）；`/api/v1/overview` 新增 `services`、`endpoints`、`summary.services_total` 与 `summary.endpoints_ready_total` 并支持 `?namespace=` 过滤；KPI 网格扩为 8 列并新增只读 Services 面板；`/metrics` 新增 `rail_services_total` 与 `rail_service_endpoints_ready{service_id,namespace,name}`（无 Endpoints 的服务亦输出 `0`）。
 
