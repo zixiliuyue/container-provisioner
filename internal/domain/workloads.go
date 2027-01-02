@@ -799,7 +799,7 @@ func parseCronField(field string, minVal, maxVal int, bits []bool, foldSevenToZe
 				return false, fmt.Errorf("invalid step expression %q", part)
 			}
 			rangeExpr = stepParts[0]
-			parsedStep, convErr := strconv.Atoi(stepParts[1])
+			parsedStep, convErr := parseStrictNonNegInt(stepParts[1])
 			if convErr != nil || parsedStep <= 0 {
 				return false, fmt.Errorf("step must be a positive integer in %q", part)
 			}
@@ -816,11 +816,11 @@ func parseCronField(field string, minVal, maxVal int, bits []bool, foldSevenToZe
 				return false, fmt.Errorf("invalid range expression %q", rangeExpr)
 			}
 			var convErr error
-			start, convErr = strconv.Atoi(bounds[0])
+			start, convErr = parseStrictNonNegInt(bounds[0])
 			if convErr != nil {
 				return false, fmt.Errorf("invalid range start in %q", rangeExpr)
 			}
-			end, convErr = strconv.Atoi(bounds[1])
+			end, convErr = parseStrictNonNegInt(bounds[1])
 			if convErr != nil {
 				return false, fmt.Errorf("invalid range end in %q", rangeExpr)
 			}
@@ -828,7 +828,7 @@ func parseCronField(field string, minVal, maxVal int, bits []bool, foldSevenToZe
 				return false, fmt.Errorf("range start %d > end %d in %q", start, end, rangeExpr)
 			}
 		default:
-			val, convErr := strconv.Atoi(rangeExpr)
+			val, convErr := parseStrictNonNegInt(rangeExpr)
 			if convErr != nil {
 				return false, fmt.Errorf("invalid value %q", rangeExpr)
 			}
@@ -853,6 +853,19 @@ func parseCronField(field string, minVal, maxVal int, bits []bool, foldSevenToZe
 		}
 	}
 	return false, nil
+}
+
+// parseStrictNonNegInt 仅接受纯 ASCII 十进制数字，显式拒绝 strconv.Atoi 会放行的前导 '+'/'-' 或空白。
+func parseStrictNonNegInt(s string) (int, error) {
+	if s == "" {
+		return 0, errors.New("empty integer")
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("invalid unsigned integer %q", s)
+		}
+	}
+	return strconv.Atoi(s)
 }
 
 // cronCalendarSatisfiable 在解析期拦截永远无法命中的月份与日期组合（如 2 月 30/31 日、4 月 31 日）。

@@ -338,6 +338,9 @@ func TestCronScheduleParserAndDueSlot(t *testing.T) {
 		"0 0 31 2 *",
 		"0 0 30 2 *",
 		"0 0 31 4 *",
+		"+5 * * * *",
+		"*/+2 * * * *",
+		"1-+5 * * * *",
 		"@unknown",
 	} {
 		if _, err := ParseCronSchedule(bad); err == nil {

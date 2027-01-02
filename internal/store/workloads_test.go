@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -274,9 +276,9 @@ func TestAtomicScheduleCronJobRunPoliciesAndTombstoneReplay(t *testing.T) {
 		t.Fatalf("expected ActiveJobIDs=[%s], got %v", res2.Job.ID, res2.CronJob.ActiveJobIDs)
 	}
 
-	// 3. 模拟槽位 slot3 的幂等墓碑已存在（例如已 GC），且 CronJob.LastScheduleTime 仍落后于 slot3：
+	// 3. 模拟槽位 slot3 的幂等墓碑已存在（使用独立 cjslot: 前缀，例如历史 Job 已 GC），
 	//    仍应幂等推进 LastScheduleTime 而不报错也不重建重复 Job。
-	slot3Key := workloadIdempotencyKey(domain.DefaultNamespace, jobIdempotencyPrefix, "cj-1:"+itoa64(slot3.Unix()))
+	slot3Key := workloadIdempotencyKey(domain.DefaultNamespace, cronJobSlotIdempotencyPrefix, "cj-1:"+itoa64(slot3.Unix()))
 	eng.idempotency[slot3Key] = domain.IdempotencyRecord{Key: slot3Key, ContainerID: "job-gc-gone", SpecHash: "cj-hash-1", Deleted: true}
 	jobsBefore := len(eng.jobs)
 	res3, _, noOp3, err := eng.ApplyCommand(7, Command{
@@ -308,21 +310,7 @@ func TestAtomicScheduleCronJobRunPoliciesAndTombstoneReplay(t *testing.T) {
 }
 
 func itoa64(v int64) string {
-	return time.Unix(v, 0).UTC().Format("") + int64Decimal(v)
-}
-
-func int64Decimal(v int64) string {
-	if v == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
-	}
-	return string(buf[i:])
+	return strconv.FormatInt(v, 10)
 }
 
 func TestWorkloadsReferenceAndNamespaceDeleteGuards(t *testing.T) {
@@ -468,5 +456,192 @@ func TestWorkloadsLegacySnapshotCompatAndStoreRestart(t *testing.T) {
 	gotDup, err := engDet.GetHPA("dup")
 	if err != nil || gotDup.ID != "hpa-b" {
 		t.Fatalf("expected deterministic hpa-b winning sorted index rebuild, got %+v err=%v", gotDup, err)
+	}
+}
+
+func TestFixRound1CronJobSlotIsolationImmutabilityAndGuards(t *testing.T) {
+	base := time.Date(2027, 1, 2, 11, 0, 0, 0, time.UTC)
+	slot1 := time.Date(2027, 1, 2, 11, 5, 0, 0, time.UTC)
+	slot2 := time.Date(2027, 1, 2, 11, 10, 0, 0, time.UTC)
+	eng := NewStateEngine(100)
+
+	// 1. cjslot: 前缀必须被拒绝且排除出 default 与非 default 容器/部署作用域。
+	if err := validateIdempotencyKey("cjslot:foo"); err == nil {
+		t.Fatalf("expected reserved prefix cjslot: rejected")
+	}
+	ns := domain.NamespaceRecord{Name: "team-s"}
+	if _, _, _, err := eng.ApplyCommand(1, Command{Op: OpUpsertNamespace, Now: base, Namespace: &ns}); err != nil {
+		t.Fatalf("create team-s: %v", err)
+	}
+	if idempotencyKeyInScope("cjslot:x", domain.DefaultNamespace, false) ||
+		idempotencyKeyInScope("cjslot:x", domain.DefaultNamespace, true) ||
+		idempotencyKeyInScope("ns:team-s:cjslot:x", "team-s", false) ||
+		idempotencyKeyInScope("ns:team-s:cjslot:x", "team-s", true) {
+		t.Fatalf("idempotencyKeyInScope must exclude cjslot: keys in both default and non-default namespaces")
+	}
+
+	// 2. 用户 CreateJob 占用 <cjID>:<slotUnix> 幂等键时，绝不得导致 CronJob 静默跳过调度槽位。
+	cj := domain.CronJobRecord{
+		ID:                "cj-iso",
+		Namespace:         "team-s",
+		Name:              "backup",
+		Schedule:          "*/5 * * * *",
+		ConcurrencyPolicy: domain.ConcurrencyAllow,
+		JobTemplate:       domain.JobSpec{Template: workloadTestSpec(domain.RestartNever)},
+		SpecHash:          "cj-iso-h",
+	}
+	resCJ, _, _, err := eng.ApplyCommand(2, Command{Op: OpCreateCronJob, Now: base, CronJob: &cj})
+	if err != nil {
+		t.Fatalf("create cronjob: %v", err)
+	}
+	collidingUserKey := "cj-iso:" + itoa64(slot1.Unix())
+	userJob := domain.JobRecord{ID: "job-user-col", Namespace: "team-s", Name: "user-job", Template: workloadTestSpec(domain.RestartNever)}
+	if _, _, _, err := eng.ApplyCommand(3, Command{
+		Op: OpCreateJob, Now: base, Job: &userJob, IdempotencyKey: collidingUserKey, SpecHash: "user-h",
+	}); err != nil {
+		t.Fatalf("create colliding user job: %v", err)
+	}
+	resS1, walS1, noOp1, err := eng.ApplyCommand(4, Command{
+		Op: OpScheduleCronJobRun, Now: slot1, CronJobID: "cj-iso", ExpectedVersion: resCJ.CronJob.Version, ScheduledAt: slot1,
+	})
+	if err != nil || noOp1 || walS1.Job == nil || resS1.Replayed || resS1.Job.ID == "job-user-col" {
+		t.Fatalf("user CreateJob key must not hijack CronJob slot: res=%+v noOp=%v wal=%+v err=%v", resS1, noOp1, walS1, err)
+	}
+	if len(walS1.Idempotencies) != 1 || !strings.HasPrefix(walS1.Idempotencies[0].Key, "ns:team-s:cjslot:") {
+		t.Fatalf("expected cjslot: scoped idempotency key, got %+v", walS1.Idempotencies)
+	}
+
+	// 3. ConcurrencyAllow：slot2 应保留两个活跃子 Job。
+	resS2, _, noOp2, err := eng.ApplyCommand(5, Command{
+		Op: OpScheduleCronJobRun, Now: slot2, CronJobID: "cj-iso", ExpectedVersion: resS1.CronJob.Version, ScheduledAt: slot2,
+	})
+	if err != nil || noOp2 || len(resS2.CronJob.ActiveJobIDs) != 2 {
+		t.Fatalf("expected ConcurrencyAllow to retain 2 active jobs, got res=%+v noOp=%v err=%v", resS2, noOp2, err)
+	}
+
+	// 4. FinalizeDeleteJob 必须同步墓碑化 cjslot: 键。
+	if _, _, _, err := eng.ApplyCommand(6, Command{Op: OpFinalizeDeleteJob, Now: slot2, JobID: resS1.Job.ID, ExpectedVersion: 1}); err != nil {
+		t.Fatalf("delete scheduled job: %v", err)
+	}
+	if !eng.idempotency[walS1.Idempotencies[0].Key].Deleted {
+		t.Fatalf("expected cjslot: key tombstoned on FinalizeDeleteJob")
+	}
+
+	// 5. 纵深防御：若异常非墓碑 cjslot: 指向其他 CronJob 的 Job，ScheduleCronJobRun 必须显式报错。
+	slot3 := slot2.Add(5 * time.Minute)
+	corruptKey := workloadIdempotencyKey("team-s", cronJobSlotIdempotencyPrefix, "cj-iso:"+itoa64(slot3.Unix()))
+	eng.idempotency[corruptKey] = domain.IdempotencyRecord{Key: corruptKey, ContainerID: "job-user-col", SpecHash: "cj-iso-h", Deleted: false}
+	if _, _, _, err := eng.ApplyCommand(7, Command{
+		Op: OpScheduleCronJobRun, Now: slot3, CronJobID: "cj-iso", ExpectedVersion: resS2.CronJob.Version, ScheduledAt: slot3,
+	}); err == nil {
+		t.Fatalf("expected cross-owner cjslot collision rejected")
+	}
+
+	// 6. ScheduleCronJobRun 在 CronJob.Deleting=true 时返回 ErrWorkloadDeleting。
+	cjDel := domain.CloneCronJobRecord(resS2.CronJob)
+	cjDel.Deleting = true
+	resDelCJ, _, _, err := eng.ApplyCommand(8, Command{Op: OpUpdateCronJob, Now: slot3, CronJobID: "cj-iso", ExpectedVersion: resS2.CronJob.Version, CronJob: &cjDel})
+	if err != nil {
+		t.Fatalf("mark cronjob deleting: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(9, Command{
+		Op: OpScheduleCronJobRun, Now: slot3, CronJobID: "cj-iso", ExpectedVersion: resDelCJ.CronJob.Version, ScheduledAt: slot3,
+	}); !errors.Is(err, ErrWorkloadDeleting) {
+		t.Fatalf("expected ErrWorkloadDeleting on deleting cronjob, got %v", err)
+	}
+
+	// 7. UpdateJob 锁定不可变执行参数（Completions/Parallelism/BackoffLimit/Template）。
+	for name, mut := range map[string]func(*domain.JobRecord){
+		"completions":  func(j *domain.JobRecord) { j.Completions = 2 },
+		"parallelism":  func(j *domain.JobRecord) { j.Parallelism = 2 },
+		"backoff":      func(j *domain.JobRecord) { j.BackoffLimit = 9 },
+		"template_img": func(j *domain.JobRecord) { j.Template.Image = "alpine:3.19" },
+	} {
+		t.Run("immutable_job_"+name, func(t *testing.T) {
+			nextJ := domain.CloneJobRecord(userJob)
+			mut(&nextJ)
+			if _, _, _, err := eng.ApplyCommand(10, Command{Op: OpUpdateJob, Now: slot3, JobID: "job-user-col", ExpectedVersion: 1, Job: &nextJ}); err == nil {
+				t.Fatalf("expected UpdateJob mutation of %s rejected", name)
+			}
+		})
+	}
+
+	// 8. UpdateStatefulSet 锁定 VolumeClaimTemplates 不可变。
+	sts := domain.StatefulSetRecord{
+		ID: "sts-imm", Namespace: "team-s", Name: "pg", ServiceName: "pg-hl", Replicas: 1,
+		Template: workloadTestSpec(domain.RestartAlways),
+		VolumeClaimTemplates: []domain.VolumeClaimTemplate{
+			{Name: "data", SizeMB: 512, Target: "/data", ReadOnly: false},
+		},
+	}
+	resSTS, _, _, err := eng.ApplyCommand(11, Command{Op: OpCreateStatefulSet, Now: base, StatefulSet: &sts})
+	if err != nil {
+		t.Fatalf("create sts: %v", err)
+	}
+	for name, mut := range map[string]func(*domain.StatefulSetRecord){
+		"len":      func(s *domain.StatefulSetRecord) { s.VolumeClaimTemplates = nil },
+		"name":     func(s *domain.StatefulSetRecord) { s.VolumeClaimTemplates[0].Name = "wal" },
+		"size":     func(s *domain.StatefulSetRecord) { s.VolumeClaimTemplates[0].SizeMB = 1024 },
+		"target":   func(s *domain.StatefulSetRecord) { s.VolumeClaimTemplates[0].Target = "/var/data" },
+		"readonly": func(s *domain.StatefulSetRecord) { s.VolumeClaimTemplates[0].ReadOnly = true },
+	} {
+		t.Run("immutable_sts_vct_"+name, func(t *testing.T) {
+			nextS := domain.CloneStatefulSetRecord(resSTS.StatefulSet)
+			mut(&nextS)
+			if _, _, _, err := eng.ApplyCommand(12, Command{Op: OpUpdateStatefulSet, Now: slot3, StatefulSetID: "sts-imm", ExpectedVersion: 1, StatefulSet: &nextS}); err == nil || !strings.Contains(err.Error(), "volume_claim_templates are immutable") {
+				t.Fatalf("expected immutable volume_claim_templates error for %s, got %v", name, err)
+			}
+		})
+	}
+
+	// 9. OwnerKind == "" 但 Ordinal != nil && *Ordinal < 0 必须拒绝。
+	negOrd := int32(-1)
+	badOrdC := domain.ContainerRecord{ID: "c-neg-ord", Namespace: "team-s", Spec: workloadTestSpec(domain.RestartAlways), Ordinal: &negOrd}
+	if _, _, _, err := eng.ApplyCommand(13, Command{Op: OpCreateContainer, Now: base, Container: &badOrdC}); err == nil {
+		t.Fatalf("expected negative Ordinal rejected even when OwnerKind is empty")
+	}
+
+	// 10. FinalizeDeleteJob / FinalizeDeleteStatefulSet 残余容器守卫 + 其余 4 张表 ErrNamespaceNotEmpty 断言。
+	cJob := domain.ContainerRecord{ID: "c-job-hold", Namespace: "team-s", Spec: workloadTestSpec(domain.RestartNever), OwnerKind: domain.OwnerKindJob, OwnerID: "job-user-col"}
+	cSTS := domain.ContainerRecord{ID: "c-sts-hold", Namespace: "team-s", Spec: workloadTestSpec(domain.RestartAlways), OwnerKind: domain.OwnerKindStatefulSet, OwnerID: "sts-imm"}
+	_, _, _, _ = eng.ApplyCommand(14, Command{Op: OpCreateContainer, Now: base, Container: &cJob})
+	_, _, _, _ = eng.ApplyCommand(15, Command{Op: OpCreateContainer, Now: base, Container: &cSTS})
+	if _, _, _, err := eng.ApplyCommand(16, Command{Op: OpFinalizeDeleteJob, Now: base, JobID: "job-user-col", ExpectedVersion: 1}); !errors.Is(err, ErrWorkloadHasContainers) {
+		t.Fatalf("expected ErrWorkloadHasContainers for job, got %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(17, Command{Op: OpFinalizeDeleteStatefulSet, Now: base, StatefulSetID: "sts-imm", ExpectedVersion: 1}); !errors.Is(err, ErrWorkloadHasContainers) {
+		t.Fatalf("expected ErrWorkloadHasContainers for sts, got %v", err)
+	}
+	// 逐表验证 Namespace 非空守卫（DaemonSet / Job / CronJob / StatefulSet）。
+	for _, tc := range []struct {
+		name string
+		fn   func(*StateEngine)
+	}{
+		{"only_daemonset", func(e *StateEngine) {
+			ds := domain.DaemonSetRecord{ID: "ds-1", Namespace: "ns-t", Name: "d", Template: workloadTestSpec(domain.RestartAlways)}
+			_, _, _, _ = e.ApplyCommand(2, Command{Op: OpCreateDaemonSet, Now: base, DaemonSet: &ds})
+		}},
+		{"only_job", func(e *StateEngine) {
+			j := domain.JobRecord{ID: "j-1", Namespace: "ns-t", Name: "j", Template: workloadTestSpec(domain.RestartNever)}
+			_, _, _, _ = e.ApplyCommand(2, Command{Op: OpCreateJob, Now: base, Job: &j})
+		}},
+		{"only_cronjob", func(e *StateEngine) {
+			c := domain.CronJobRecord{ID: "c-1", Namespace: "ns-t", Name: "c", Schedule: "0 * * * *", JobTemplate: domain.JobSpec{Template: workloadTestSpec(domain.RestartNever)}}
+			_, _, _, _ = e.ApplyCommand(2, Command{Op: OpCreateCronJob, Now: base, CronJob: &c})
+		}},
+		{"only_statefulset", func(e *StateEngine) {
+			s := domain.StatefulSetRecord{ID: "s-1", Namespace: "ns-t", Name: "s", Replicas: 1, Template: workloadTestSpec(domain.RestartAlways)}
+			_, _, _, _ = e.ApplyCommand(2, Command{Op: OpCreateStatefulSet, Now: base, StatefulSet: &s})
+		}},
+	} {
+		t.Run("ns_not_empty_"+tc.name, func(t *testing.T) {
+			e := NewStateEngine(10)
+			n := domain.NamespaceRecord{Name: "ns-t"}
+			_, _, _, _ = e.ApplyCommand(1, Command{Op: OpUpsertNamespace, Now: base, Namespace: &n})
+			tc.fn(e)
+			if _, _, _, err := e.ApplyCommand(3, Command{Op: OpFinalizeDeleteNamespace, Now: base, DeleteNamespaceName: "ns-t", ExpectedVersion: 1}); !errors.Is(err, ErrNamespaceNotEmpty) {
+				t.Fatalf("expected ErrNamespaceNotEmpty for %s, got %v", tc.name, err)
+			}
+		})
 	}
 }

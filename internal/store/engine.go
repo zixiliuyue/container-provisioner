@@ -23,10 +23,13 @@ const (
 	// serviceIdempotencyPrefix 将 default 命名空间内的 Service 幂等键与容器、Deployment 隔离在同一 idempotency 表内。
 	serviceIdempotencyPrefix = "svc:"
 	// 以下 5 个前缀将 Phase 11 各类工作负载幂等键隔离在独立分桶内，防止与容器/部署/服务碰撞或被误墓碑化。
-	hpaIdempotencyPrefix         = "hpa:"
-	daemonSetIdempotencyPrefix   = "ds:"
-	jobIdempotencyPrefix         = "job:"
-	cronJobIdempotencyPrefix     = "cj:"
+	hpaIdempotencyPrefix       = "hpa:"
+	daemonSetIdempotencyPrefix = "ds:"
+	jobIdempotencyPrefix       = "job:"
+	cronJobIdempotencyPrefix   = "cj:"
+	// cronJobSlotIdempotencyPrefix 专用于 CronJob 自动调度槽位（cjslot:<cjID>:<slotUnix>），
+	// 与用户 CreateJob 使用的 job:<key> 分桶物理隔离，防止用户键撞名导致 CronJob 静默跳过调度。
+	cronJobSlotIdempotencyPrefix = "cjslot:"
 	statefulSetIdempotencyPrefix = "sts:"
 	// namespaceIdempotencyPrefix 隔离非 default 命名空间的幂等键（容器: "ns:<ns>:<key>"，部署: "ns:<ns>:dep:<key>"，服务: "ns:<ns>:svc:<key>" 等），
 	// 保持存量 default 命名空间键布局 100% 向后兼容。
@@ -2825,6 +2828,7 @@ func validateIdempotencyKey(key string) error {
 		daemonSetIdempotencyPrefix,
 		jobIdempotencyPrefix,
 		cronJobIdempotencyPrefix,
+		cronJobSlotIdempotencyPrefix,
 		statefulSetIdempotencyPrefix,
 	} {
 		if strings.HasPrefix(key, prefix) {
@@ -2884,6 +2888,7 @@ func idempotencyKeyInScope(key, ns string, isDeployment bool) bool {
 			!strings.HasPrefix(key, daemonSetIdempotencyPrefix) &&
 			!strings.HasPrefix(key, jobIdempotencyPrefix) &&
 			!strings.HasPrefix(key, cronJobIdempotencyPrefix) &&
+			!strings.HasPrefix(key, cronJobSlotIdempotencyPrefix) &&
 			!strings.HasPrefix(key, statefulSetIdempotencyPrefix) &&
 			!strings.HasPrefix(key, namespaceIdempotencyPrefix)
 	}
@@ -2899,6 +2904,7 @@ func idempotencyKeyInScope(key, ns string, isDeployment bool) bool {
 		!strings.HasPrefix(key, ctrPrefix+daemonSetIdempotencyPrefix) &&
 		!strings.HasPrefix(key, ctrPrefix+jobIdempotencyPrefix) &&
 		!strings.HasPrefix(key, ctrPrefix+cronJobIdempotencyPrefix) &&
+		!strings.HasPrefix(key, ctrPrefix+cronJobSlotIdempotencyPrefix) &&
 		!strings.HasPrefix(key, ctrPrefix+statefulSetIdempotencyPrefix) &&
 		!strings.HasPrefix(key, namespaceMetaIdempotencyPrefix)
 }
@@ -2961,8 +2967,24 @@ func timePtrEqual(a, b *time.Time) bool {
 	return a.Equal(*b)
 }
 
+func volumeClaimTemplatesEqual(a, b []domain.VolumeClaimTemplate) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // validateContainerOwnerRef 校验容器声明的工作负载归属外键是否合法、位于同一命名空间且未进入删除态。
 func (e *StateEngine) validateContainerOwnerRef(rec domain.ContainerRecord) error {
+	// 无论是否设置 OwnerKind，负 Ordinal 均非法，必须在提前返回前拦截。
+	if rec.Ordinal != nil && *rec.Ordinal < 0 {
+		return fmt.Errorf("container %s ordinal must be >= 0, got %d", rec.ID, *rec.Ordinal)
+	}
 	if rec.OwnerKind == "" {
 		if rec.OwnerID != "" {
 			return fmt.Errorf("container %s sets owner_id %q without owner_kind", rec.ID, rec.OwnerID)
@@ -2974,9 +2996,6 @@ func (e *StateEngine) validateContainerOwnerRef(rec domain.ContainerRecord) erro
 	}
 	if strings.TrimSpace(rec.OwnerID) == "" {
 		return fmt.Errorf("container %s sets owner_kind %q without owner_id", rec.ID, rec.OwnerKind)
-	}
-	if rec.Ordinal != nil && *rec.Ordinal < 0 {
-		return fmt.Errorf("container %s ordinal must be >= 0, got %d", rec.ID, *rec.Ordinal)
 	}
 	ns := domain.NormalizeNamespace(rec.Namespace)
 	switch rec.OwnerKind {
@@ -3491,6 +3510,19 @@ func (e *StateEngine) prepareUpdateJob(seq uint64, cmd Command) (ApplyResult, wa
 		return ApplyResult{}, walRecord{}, false, err
 	}
 	next := domain.NormalizeJobRecord(*cmd.Job)
+	// 批处理 Job 创建后执行参数不可原地篡改，仅允许更新统计计数、完成状态与 Deleting 标记。
+	oldTmplRaw, err := json.Marshal(oldJ.Template.Normalized())
+	if err != nil {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("marshal old job template: %w", err)
+	}
+	nextTmplRaw, err := json.Marshal(next.Template)
+	if err != nil {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("marshal next job template: %w", err)
+	}
+	if next.Completions != oldJ.Completions || next.Parallelism != oldJ.Parallelism ||
+		next.BackoffLimit != oldJ.BackoffLimit || string(nextTmplRaw) != string(oldTmplRaw) {
+		return ApplyResult{}, walRecord{}, false, errors.New("job completions, parallelism, backoff_limit and template are immutable")
+	}
 	next.Namespace = domain.NormalizeNamespace(oldJ.Namespace)
 	next.Version = oldJ.Version + 1
 	if next.UpdatedAt.IsZero() || next.UpdatedAt.Equal(oldJ.UpdatedAt) {
@@ -3511,11 +3543,17 @@ func (e *StateEngine) prepareFinalizeDeleteJob(seq uint64, cmd Command) (ApplyRe
 	if remaining := e.ownedContainerIDs(domain.OwnerKindJob, cmd.JobID); len(remaining) > 0 {
 		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: job=%s containers=%v", ErrWorkloadHasContainers, cmd.JobID, remaining)
 	}
+	// 同步墓碑化用户 CreateJob("job:") 与 CronJob 槽位派生("cjslot:") 两类归属同一 JobID 的幂等键。
+	tombstones := e.collectWorkloadTombstones(oldJ.Namespace, jobIdempotencyPrefix, cmd.JobID)
+	tombstones = append(tombstones, e.collectWorkloadTombstones(oldJ.Namespace, cronJobSlotIdempotencyPrefix, cmd.JobID)...)
+	sort.Slice(tombstones, func(i, j int) bool {
+		return tombstones[i].Key < tombstones[j].Key
+	})
 	walRec := walRecord{
 		Seq:           seq,
 		Type:          walOpDeleteJob,
 		DeleteJobID:   cmd.JobID,
-		Idempotencies: e.collectWorkloadTombstones(oldJ.Namespace, jobIdempotencyPrefix, cmd.JobID),
+		Idempotencies: tombstones,
 	}
 	return ApplyResult{Job: domain.CloneJobRecord(oldJ)}, walRec, false, nil
 }
@@ -3667,17 +3705,28 @@ func (e *StateEngine) prepareScheduleCronJobRun(seq uint64, cmd Command) (ApplyR
 	}
 
 	now := cmd.Now.UTC()
-	slotKey := workloadIdempotencyKey(targetNS, jobIdempotencyPrefix, fmt.Sprintf("%s:%d", oldCJ.ID, scheduledAt.Unix()))
+	// 使用独立保留前缀 "cjslot:" 与用户 CreateJob("job:") 分桶隔离，彻底杜绝撞键跳过调度。
+	slotKey := workloadIdempotencyKey(targetNS, cronJobSlotIdempotencyPrefix, fmt.Sprintf("%s:%d", oldCJ.ID, scheduledAt.Unix()))
 	if idem, exists := e.idempotency[slotKey]; exists {
+		var matchedJob *domain.JobRecord
+		if !idem.Deleted {
+			if existingJob, jobExists := e.jobs[idem.ContainerID]; jobExists {
+				// 纵深防御：非墓碑槽位记录必须确属当前 CronJob，防止异常索引错位静默吞掉调度槽位。
+				if existingJob.CronJobID != oldCJ.ID {
+					return ApplyResult{}, walRecord{}, false, fmt.Errorf("cronjob slot key %q resolves to job %s owned by %q, not %q",
+						slotKey, existingJob.ID, existingJob.CronJobID, oldCJ.ID)
+				}
+				cp := domain.CloneJobRecord(existingJob)
+				matchedJob = &cp
+			}
+		}
 		nextCJ := domain.CloneCronJobRecord(oldCJ)
 		nextCJ.LastScheduleTime = &scheduledAt
 		nextCJ.Version = oldCJ.Version + 1
 		nextCJ.UpdatedAt = now
 		res := ApplyResult{CronJob: domain.CloneCronJobRecord(nextCJ), Replayed: true}
-		if !idem.Deleted {
-			if existingJob, jobExists := e.jobs[idem.ContainerID]; jobExists {
-				res.Job = domain.CloneJobRecord(existingJob)
-			}
+		if matchedJob != nil {
+			res.Job = *matchedJob
 		}
 		cpCJ := domain.CloneCronJobRecord(nextCJ)
 		return res, walRecord{Seq: seq, Type: walOpScheduleCronJobRun, CronJob: &cpCJ}, false, nil
@@ -3873,6 +3922,10 @@ func (e *StateEngine) prepareUpdateStatefulSet(seq uint64, cmd Command) (ApplyRe
 		return ApplyResult{}, walRecord{}, false, err
 	}
 	next := domain.NormalizeStatefulSetRecord(*cmd.StatefulSet)
+	// VolumeClaimTemplates 决定各序号副本独占持久化卷拓扑与挂载点，创建后禁止原地修改。
+	if !volumeClaimTemplatesEqual(next.VolumeClaimTemplates, oldSTS.VolumeClaimTemplates) {
+		return ApplyResult{}, walRecord{}, false, errors.New("statefulset volume_claim_templates are immutable")
+	}
 	next.Namespace = domain.NormalizeNamespace(oldSTS.Namespace)
 	next.Version = oldSTS.Version + 1
 	if next.UpdatedAt.IsZero() || next.UpdatedAt.Equal(oldSTS.UpdatedAt) {
