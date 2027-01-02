@@ -571,15 +571,15 @@ func bindingMatchesPrincipal(b RoleBindingRecord, p Principal) bool {
 }
 
 // bindingMatchesRole 解析绑定所指向的角色并强制校验作用域边界：
-//   - ClusterBinding 或 RoleIsCluster==true 时仅允许解析到 ClusterRole；
-//   - 非 ClusterRole 即使通过 ID 引用也不得跨命名空间解析；
-//   - 通过 Name 引用时必须同时匹配 RoleIsCluster 与 IsClusterRole，避免同名角色混淆。
+//   - 前置校验 RoleIsCluster 与角色类型严格一致（且 ClusterBinding 仅允许绑定 ClusterRole），
+//     确保 ID 与 Name 解析严格对称，防止 RoleIsCluster=false 的绑定经由 ClusterRole.ID 提权；
+//   - 非 ClusterRole 即使通过 ID 引用也不得跨命名空间解析。
 func bindingMatchesRole(b RoleBindingRecord, r RoleRecord) bool {
 	ref := strings.TrimSpace(b.RoleRef)
 	if ref == "" {
 		return false
 	}
-	if (b.IsClusterBinding || b.RoleIsCluster) && !r.IsClusterRole {
+	if b.RoleIsCluster != r.IsClusterRole || (b.IsClusterBinding && !r.IsClusterRole) {
 		return false
 	}
 	if !r.IsClusterRole && NormalizeNamespace(r.Namespace) != NormalizeNamespace(b.Namespace) {
@@ -588,10 +588,7 @@ func bindingMatchesRole(b RoleBindingRecord, r RoleRecord) bool {
 	if r.ID != "" && r.ID == ref {
 		return true
 	}
-	if r.IsClusterRole {
-		return b.RoleIsCluster && r.Name == ref
-	}
-	return !b.RoleIsCluster && r.Name == ref
+	return r.Name == ref
 }
 
 func ruleMatches(rule PolicyRule, verb, resource, resourceName string) bool {

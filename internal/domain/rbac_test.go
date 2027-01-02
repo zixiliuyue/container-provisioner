@@ -387,6 +387,15 @@ func TestAuthorizeRBACMatrix(t *testing.T) {
 			RoleIsCluster: false,
 			Subjects:      []SubjectRef{{Kind: SubjectUser, Name: "frank"}},
 		},
+		// 防御性测试：命名空间级 RoleBinding 未设置 RoleIsCluster=true 时按 ClusterRole ID 引用也不得提权，确保 ID 与 Name 解析对称。
+		{
+			ID:            "b-unflagged-cluster-id",
+			Namespace:     "team-a",
+			Name:          "unflagged-cluster-id",
+			RoleRef:       "cluster-ns-admin",
+			RoleIsCluster: false,
+			Subjects:      []SubjectRef{{Kind: SubjectUser, Name: "grace"}},
+		},
 		// 防御性测试：空主体记录绝不能匹配空 Principal。
 		{
 			ID:        "b-empty-subject",
@@ -427,6 +436,7 @@ func TestAuthorizeRBACMatrix(t *testing.T) {
 		{"cross-namespace role ID blocked", Principal{Name: "eve"}, VerbDelete, ResourceContainers, "team-a", "c1", false},
 		{"cluster binding referencing namespaced role ID blocked", Principal{Name: "eve"}, VerbGet, ResourceContainers, "*", "c1", false},
 		{"unflagged RoleIsCluster does not match ClusterRole by name", Principal{Name: "frank"}, VerbDelete, ResourceContainers, "team-a", "c1", false},
+		{"unflagged RoleIsCluster does not match ClusterRole by ID", Principal{Name: "grace"}, VerbDelete, ResourceContainers, "team-a", "c1", false},
 		{"empty principal fail closed", Principal{}, VerbGet, ResourceContainers, "team-a", "c1", false},
 		{"empty verb fail closed", Principal{Name: "ops-bot", OUs: []string{"sre"}}, "", ResourceNodes, "*", "node-1", false},
 		{"empty resource fail closed", Principal{Name: "ops-bot", OUs: []string{"sre"}}, VerbGet, "  ", "*", "node-1", false},
