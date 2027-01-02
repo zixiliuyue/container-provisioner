@@ -1007,10 +1007,12 @@ func TestControlPlaneCreateContainerRejectsNegativeProbeFields(t *testing.T) {
 // 并发触发 CreateContainer(FailFast: true)，验证竞态冲突下不会误返回成功、不会残留未调度容器，
 // 且所有失败请求的幂等键在容量恢复后均可正常重试。
 func TestControlPlaneCreateContainerFailFastConflictWithReconciler(t *testing.T) {
+	// 本用例并发触发 24 次 FailFast 创建及 24 次串行重试（涉及上百次 WAL Sync），
+	// 不验证租约超时，因此放宽 LeaseTTL 至 30s 避免并行 -race 重磁盘 I/O 下节点在中途误判失联。
 	env := newTestEnv(t, controlplane.Config{
 		Strategy:          domain.StrategyBinPack,
 		HeartbeatInterval: 50 * time.Millisecond,
-		LeaseTTL:          5 * time.Second,
+		LeaseTTL:          30 * time.Second,
 		ReconcileInterval: time.Millisecond,
 	})
 	registerNode(t, env, "node-a", "127.0.0.1:19991", 500, 512, 500, nil)

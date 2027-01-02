@@ -1228,16 +1228,16 @@ func processAlive(pid int) bool {
 }
 
 // TestAgentHeartbeatDecoupledDuringStubbornStop 回归验证当 ProcDriver 正在等待忽略 SIGTERM 的容器
-// 走完默认 2s 宽限期并升级 SIGKILL 时（LeaseTTL=1.2s < 2s），心跳仍准时送达控制面：
+// 走完停机宽限期并升级 SIGKILL 时（LeaseTTL=2.5s < GracePeriodSec=4s），心跳仍准时送达控制面：
 // 节点始终保持 NodeReady 未误失联，顽固容器最终被强杀，同节点健康容器未被误迁。
 func TestAgentHeartbeatDecoupledDuringStubbornStop(t *testing.T) {
-	// 采用 80ms 心跳周期配合 1.2s LeaseTTL（< 2s 默认宽限期）：保持租约仍短于 2s SIGKILL 退避，
-	// 同时提供 15 倍心跳裕度，消除全仓并行 -race 下 WAL fsync 与 /proc 扫描引起的偶发假失联抖动。
+	// 采用 200ms 心跳周期配合 2.5s LeaseTTL（仍严格短于 4s 停机宽限期）：既验证停机阻塞不饿死心跳，
+	// 又降低实时 WAL fsync 写入密度并容忍全仓 17 包并行 -race 下的短时磁盘刷盘抖动。
 	cpSrv, err := controlplane.New(controlplane.Config{
 		DataDir:           t.TempDir(),
-		HeartbeatInterval: 80 * time.Millisecond,
-		LeaseTTL:          1200 * time.Millisecond,
-		ReconcileInterval: 80 * time.Millisecond,
+		HeartbeatInterval: 200 * time.Millisecond,
+		LeaseTTL:          2500 * time.Millisecond,
+		ReconcileInterval: 100 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("controlplane.New failed: %v", err)
@@ -1351,12 +1351,12 @@ func TestAgentHeartbeatDecoupledDuringStubbornStop(t *testing.T) {
 		}
 	})
 
-	// 使用默认 GracePeriodSec=0（默认 2s > LeaseTTL 1.2s）停止顽固容器。
-	if _, err := cpClient.StopContainer(cpCtx, &apiv1.StopContainerReq{ID: stubbornID}); err != nil {
+	// 使用 GracePeriodSec=4（4s > LeaseTTL 2.5s）停止顽固容器，确保宽限期横跨租约窗口。
+	if _, err := cpClient.StopContainer(cpCtx, &apiv1.StopContainerReq{ID: stubbornID, GracePeriodSec: 4}); err != nil {
 		t.Fatalf("StopContainer stubborn failed: %v", err)
 	}
 
-	deadline := time.Now().Add(6 * time.Second)
+	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		nodesResp, listErr := cpClient.ListNodes(cpCtx, &apiv1.ListNodesReq{})
 		if listErr != nil {
