@@ -48,18 +48,19 @@ const (
 // initConfig 通过独立匿名管道（fd 4）以 JSON 形式从父进程传递至容器自举子进程，
 // 避免大容量 Env 或路径参数污染宿主机/子进程 os.Environ() 或触发 ARG_MAX 限制。
 type initConfig struct {
-	Hostname       string                 `json:"hostname"`
-	RootfsDir      string                 `json:"rootfs_dir"`
-	DiskMB         int64                  `json:"disk_mb"`
-	Command        []string               `json:"command"`
-	Args           []string               `json:"args"`
-	Env            map[string]string      `json:"env"`
-	WorkDir        string                 `json:"work_dir"`
-	Mounts         []PreparedMount        `json:"mounts,omitempty"`
-	OverlayOpts    *OverlayMountConfig    `json:"overlay_opts,omitempty"`
-	MergedDir      string                 `json:"merged_dir,omitempty"`
-	ReadOnlyRootfs bool                   `json:"read_only_rootfs,omitempty"`
-	Security       *ProcessSecurityConfig `json:"security,omitempty"`
+	Hostname          string                 `json:"hostname"`
+	RootfsDir         string                 `json:"rootfs_dir"`
+	DiskMB            int64                  `json:"disk_mb"`
+	Command           []string               `json:"command"`
+	Args              []string               `json:"args"`
+	Env               map[string]string      `json:"env"`
+	WorkDir           string                 `json:"work_dir"`
+	Mounts            []PreparedMount        `json:"mounts,omitempty"`
+	OverlayOpts       *OverlayMountConfig    `json:"overlay_opts,omitempty"`
+	MergedDir         string                 `json:"merged_dir,omitempty"`
+	ReadOnlyRootfs    bool                   `json:"read_only_rootfs,omitempty"`
+	ResolvConfContent string                 `json:"resolv_conf_content,omitempty"`
+	Security          *ProcessSecurityConfig `json:"security,omitempty"`
 }
 
 // execConfig 通过独立匿名管道（fd 4）传递进入命名空间后的 Exec 参数，避免环境变量长度或 ARG_MAX 限制。
@@ -228,7 +229,7 @@ func RunContainerInit() {
 	}
 
 	readOnlyRootfs := cfg.ReadOnlyRootfs || (cfg.Security != nil && cfg.Security.ReadOnlyRootfs)
-	if err := PivotRootAndMount(cfg.RootfsDir, cfg.DiskMB, cfg.Mounts, cfg.OverlayOpts, readOnlyRootfs); err != nil {
+	if err := PivotRootAndMount(cfg.RootfsDir, cfg.DiskMB, cfg.Mounts, cfg.OverlayOpts, readOnlyRootfs, cfg.ResolvConfContent); err != nil {
 		failInit(readyFile, fmt.Sprintf("pivot_root and mount: %v", err))
 	}
 

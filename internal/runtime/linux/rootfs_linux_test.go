@@ -503,7 +503,7 @@ func TestPivotRootAndMountPrivileged(t *testing.T) {
 	// 特权环境下通过独立 mount namespace 子进程验证，避免 pivot_root 切换测试进程自身根目录。
 	if os.Getenv("TEST_PIVOT_CHILD") == "1" {
 		rootfsDir := os.Getenv("TEST_PIVOT_ROOTFS")
-		if err := PivotRootAndMount(rootfsDir, 8, nil, nil, false); err != nil {
+		if err := PivotRootAndMount(rootfsDir, 8, nil, nil, false, ""); err != nil {
 			t.Fatalf("PivotRootAndMount failed: %v", err)
 		}
 		entries, err := os.ReadDir("/")
@@ -543,4 +543,101 @@ func TestPivotRootAndMountPrivileged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pivot_root child failed: %v, output=%s", err, string(out))
 	}
+}
+
+func TestWriteContainerResolvConf(t *testing.T) {
+	t.Run("empty content is no-op", func(t *testing.T) {
+		root := t.TempDir()
+		if err := writeContainerResolvConf(root, "   \n\t "); err != nil {
+			t.Fatalf("expected nil for blank content, got: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "etc", "resolv.conf")); !os.IsNotExist(err) {
+			t.Fatalf("expected no /etc/resolv.conf created, got err=%v", err)
+		}
+	})
+
+	t.Run("creates etc and writes 0644 regular file", func(t *testing.T) {
+		root := t.TempDir()
+		want := "nameserver 10.88.0.1\nsearch default.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n"
+		if err := writeContainerResolvConf(root, want); err != nil {
+			t.Fatalf("writeContainerResolvConf failed: %v", err)
+		}
+		p := filepath.Join(root, "etc", "resolv.conf")
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatalf("lstat resolv.conf: %v", err)
+		}
+		if !info.Mode().IsRegular() {
+			t.Fatalf("expected regular file, got mode %v", info.Mode())
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("expected mode 0644, got %o", info.Mode().Perm())
+		}
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read resolv.conf: %v", err)
+		}
+		if string(got) != want {
+			t.Fatalf("content mismatch: got %q want %q", string(got), want)
+		}
+	})
+
+	t.Run("removes dangling systemd-resolved symlink without writing outside root", func(t *testing.T) {
+		root := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "outside-resolv.conf")
+		etcDir := filepath.Join(root, "etc")
+		if err := os.MkdirAll(etcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(etcDir, "resolv.conf")
+		if err := os.Symlink(outside, p); err != nil {
+			t.Fatal(err)
+		}
+
+		want := "nameserver 10.88.0.1\nsearch team-a.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n"
+		if err := writeContainerResolvConf(root, want); err != nil {
+			t.Fatalf("writeContainerResolvConf over symlink failed: %v", err)
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatalf("lstat resolv.conf: %v", err)
+		}
+		if !info.Mode().IsRegular() {
+			t.Fatalf("expected symlink replaced by regular file, got %v", info.Mode())
+		}
+		if _, err := os.Stat(outside); !os.IsNotExist(err) {
+			t.Fatalf("must not follow dangling symlink outside rootfs, got err=%v", err)
+		}
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Fatalf("content mismatch: got %q want %q", string(got), want)
+		}
+	})
+
+	t.Run("rejects etc symlink escaping rootfs", func(t *testing.T) {
+		root := t.TempDir()
+		outsideEtc := t.TempDir()
+		if err := os.Symlink(outsideEtc, filepath.Join(root, "etc")); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeContainerResolvConf(root, "nameserver 10.88.0.1\n"); err == nil {
+			t.Fatal("expected error when /etc is a symlink")
+		}
+		if _, err := os.Lstat(filepath.Join(outsideEtc, "resolv.conf")); !os.IsNotExist(err) {
+			t.Fatalf("must not write into symlinked /etc target, got err=%v", err)
+		}
+	})
+
+	t.Run("rejects directory at resolv.conf path", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "etc", "resolv.conf"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeContainerResolvConf(root, "nameserver 10.88.0.1\n"); err == nil {
+			t.Fatal("expected error when /etc/resolv.conf is a directory")
+		}
+	})
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,6 +57,10 @@ type Config struct {
 	OCIInsecureRegistries []string
 	OCITLSCAFile          string
 	OCIAuthFile           string
+	// DNSServerIP 指定容器 /etc/resolv.conf 的首选 Cluster DNS IP；为空时回退至网桥网关 IP。
+	DNSServerIP string
+	// DNSUpstream 指定可选的备用上游 DNS IP 列表（支持 ip 或 ip:port，写入时剥离端口并去重）。
+	DNSUpstream []string
 }
 
 type linuxContainer struct {
@@ -91,6 +96,8 @@ type Driver struct {
 	ociStore              *oci.Store
 	cgroup                CgroupManager
 	network               *NetworkManager
+	dnsServerIP           string
+	dnsUpstream           []string
 	pidsMax               int64
 	initExe               string
 	logCap                int
@@ -169,6 +176,16 @@ func NewDriver(cfg Config) (*Driver, error) {
 		return nil, fmt.Errorf("init network manager: %w", err)
 	}
 
+	dnsServerIP := strings.TrimSpace(cfg.DNSServerIP)
+	if dnsServerIP != "" && net.ParseIP(dnsServerIP) == nil {
+		return nil, domain.MarkPermanent(fmt.Errorf("invalid DNSServerIP %q", cfg.DNSServerIP))
+	}
+	var dnsUpstream []string
+	if len(cfg.DNSUpstream) > 0 {
+		dnsUpstream = make([]string, len(cfg.DNSUpstream))
+		copy(dnsUpstream, cfg.DNSUpstream)
+	}
+
 	var allowedPrefixes []string
 	if len(cfg.VolumeAllowedPrefixes) > 0 {
 		allowedPrefixes = make([]string, len(cfg.VolumeAllowedPrefixes))
@@ -184,6 +201,8 @@ func NewDriver(cfg Config) (*Driver, error) {
 		ociStore:              ociStore,
 		cgroup:                cgMgr,
 		network:               netMgr,
+		dnsServerIP:           dnsServerIP,
+		dnsUpstream:           dnsUpstream,
 		pidsMax:               pidsMax,
 		initExe:               initExe,
 		logCap:                logCap,
@@ -362,18 +381,19 @@ func (d *Driver) CreateAndStart(ctx context.Context, spec runtime.ContainerSpec)
 	}
 
 	cfgBytes, err := json.Marshal(initConfig{
-		Hostname:       spec.ID,
-		RootfsDir:      rootfsDir,
-		DiskMB:         spec.Resources.DiskMB,
-		Command:        launch.Command,
-		Args:           launch.Args,
-		Env:            launch.Env,
-		WorkDir:        launch.WorkDir,
-		Mounts:         preparedMounts,
-		OverlayOpts:    overlayOpts,
-		MergedDir:      mergedDir,
-		ReadOnlyRootfs: secCfg.ReadOnlyRootfs,
-		Security:       cloneProcessSecurity(&secCfg),
+		Hostname:          spec.ID,
+		RootfsDir:         rootfsDir,
+		DiskMB:            spec.Resources.DiskMB,
+		Command:           launch.Command,
+		Args:              launch.Args,
+		Env:               launch.Env,
+		WorkDir:           launch.WorkDir,
+		Mounts:            preparedMounts,
+		OverlayOpts:       overlayOpts,
+		MergedDir:         mergedDir,
+		ReadOnlyRootfs:    secCfg.ReadOnlyRootfs,
+		ResolvConfContent: d.buildResolvConfForSpec(spec),
+		Security:          cloneProcessSecurity(&secCfg),
 	})
 	if err != nil {
 		_ = CleanupRootfs(containerDir)
@@ -892,6 +912,61 @@ func isReservedStateDirName(id string) bool {
 	default:
 		return false
 	}
+}
+
+// buildResolvConfForSpec 解析当前驱动的 Cluster DNS 地址（显式 DNSServerIP 优先，否则回退网桥网关），
+// 生成容器专属 /etc/resolv.conf 文本。
+func (d *Driver) buildResolvConfForSpec(spec runtime.ContainerSpec) string {
+	dnsIP := d.dnsServerIP
+	if dnsIP == "" && d.network != nil {
+		dnsIP = d.network.GatewayIP()
+	}
+	return buildContainerResolvConf(spec.Namespace, dnsIP, d.dnsUpstream)
+}
+
+// buildContainerResolvConf 构造容器 /etc/resolv.conf 内容。
+// 仅接收合法 IP（过滤换行/非法字符串以防配置注入），并对可选上游地址剥离端口及去重，
+// search 域按 <ns>.svc.cluster.local svc.cluster.local cluster.local 顺序排列以支持短名服务发现。
+func buildContainerResolvConf(namespace, dnsIP string, upstreams []string) string {
+	primary := strings.TrimSpace(dnsIP)
+	if primary == "" || net.ParseIP(primary) == nil {
+		return ""
+	}
+	ns := domain.NormalizeNamespace(namespace)
+	seen := map[string]struct{}{primary: {}}
+	var b strings.Builder
+	b.WriteString("nameserver ")
+	b.WriteString(primary)
+	b.WriteByte('\n')
+	for _, raw := range upstreams {
+		candidate := strings.TrimSpace(raw)
+		if candidate == "" {
+			continue
+		}
+		if host, _, err := net.SplitHostPort(candidate); err == nil {
+			candidate = host
+		}
+		if net.ParseIP(candidate) == nil {
+			continue
+		}
+		if _, dup := seen[candidate]; dup {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		b.WriteString("nameserver ")
+		b.WriteString(candidate)
+		b.WriteByte('\n')
+	}
+	b.WriteString("search ")
+	b.WriteString(ns)
+	b.WriteString(".svc.")
+	b.WriteString(domain.ClusterDomain)
+	b.WriteString(" svc.")
+	b.WriteString(domain.ClusterDomain)
+	b.WriteByte(' ')
+	b.WriteString(domain.ClusterDomain)
+	b.WriteString("\noptions ndots:5\n")
+	return b.String()
 }
 
 func (d *Driver) hasContainerPrivileges() bool {

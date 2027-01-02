@@ -50,7 +50,10 @@ const (
 // ContainerSpec 是控制面 Agent 传递给 RuntimeDriver 的最小启动规格，
 // 仅包含单机执行所需的字段，避免将调度器策略或控制面元数据泄漏到运行时层。
 type ContainerSpec struct {
-	ID        string
+	ID string
+	// Namespace 仅作为单机运行时本地元数据（如生成容器 /etc/resolv.conf 的 DNS search 域），
+	// 不参与控制面 domain.SpecHash 计算，避免影响既有镜像规格哈希稳定性。
+	Namespace string
 	Epoch     uint64
 	Image     string
 	Command   []string

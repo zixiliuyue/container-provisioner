@@ -2360,3 +2360,62 @@ func assertPhase5ProbeReport(t *testing.T, rep testProbeReport, wantPersist stri
 			rep.SeccompMode, rep.SeccompError, rep.UnshareEPERM, rep.UnshareErrno, rep.UnshareError)
 	}
 }
+
+func TestBuildContainerResolvConfAndGatewayIP(t *testing.T) {
+	nm, err := NewNetworkManager("railtest0", "10.88.0.0/16", nil)
+	if err != nil {
+		t.Fatalf("NewNetworkManager failed: %v", err)
+	}
+	if got := nm.GatewayIP(); got != "10.88.0.1" {
+		t.Fatalf("GatewayIP() = %q, want 10.88.0.1", got)
+	}
+	var nilNM *NetworkManager
+	if got := nilNM.GatewayIP(); got != "" {
+		t.Fatalf("nil NetworkManager GatewayIP() = %q, want empty", got)
+	}
+
+	gotDefault := buildContainerResolvConf("", "10.88.0.1", nil)
+	wantDefault := "nameserver 10.88.0.1\nsearch default.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n"
+	if gotDefault != wantDefault {
+		t.Fatalf("default resolv.conf mismatch:\ngot:\n%s\nwant:\n%s", gotDefault, wantDefault)
+	}
+
+	gotNS := buildContainerResolvConf("team-a", "10.96.0.10", []string{"8.8.8.8", "1.1.1.1:53", "10.96.0.10", "bad\nentry", "8.8.8.8"})
+	wantNS := "nameserver 10.96.0.10\nnameserver 8.8.8.8\nnameserver 1.1.1.1\nsearch team-a.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n"
+	if gotNS != wantNS {
+		t.Fatalf("namespaced resolv.conf mismatch:\ngot:\n%s\nwant:\n%s", gotNS, wantNS)
+	}
+
+	if got := buildContainerResolvConf("team-a", "", nil); got != "" {
+		t.Fatalf("expected empty resolv.conf when dnsIP is empty, got %q", got)
+	}
+
+	if _, err := NewDriver(Config{StateDir: t.TempDir(), DNSServerIP: "not-an-ip"}); err == nil {
+		t.Fatal("expected NewDriver to reject invalid DNSServerIP")
+	}
+
+	// 验证默认回退网桥网关 IP，以及显式 DNSServerIP 覆盖行为。
+	dDefault, err := NewDriver(Config{StateDir: t.TempDir(), BridgeCIDR: "10.89.0.0/16"})
+	if err != nil {
+		t.Fatalf("NewDriver default failed: %v", err)
+	}
+	if got := dDefault.buildResolvConfForSpec(runtime.ContainerSpec{Namespace: "prod"}); !strings.Contains(got, "nameserver 10.89.0.1\n") ||
+		!strings.Contains(got, "search prod.svc.cluster.local svc.cluster.local cluster.local\n") {
+		t.Fatalf("unexpected default driver resolv.conf: %q", got)
+	}
+
+	dOverride, err := NewDriver(Config{
+		StateDir:    t.TempDir(),
+		BridgeCIDR:  "10.89.0.0/16",
+		DNSServerIP: "10.96.0.53",
+		DNSUpstream: []string{"9.9.9.9"},
+	})
+	if err != nil {
+		t.Fatalf("NewDriver override failed: %v", err)
+	}
+	gotOverride := dOverride.buildResolvConfForSpec(runtime.ContainerSpec{Namespace: "staging"})
+	if !strings.Contains(gotOverride, "nameserver 10.96.0.53\nnameserver 9.9.9.9\n") ||
+		!strings.Contains(gotOverride, "search staging.svc.cluster.local svc.cluster.local cluster.local\n") {
+		t.Fatalf("unexpected override driver resolv.conf: %q", gotOverride)
+	}
+}
