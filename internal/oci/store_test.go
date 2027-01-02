@@ -252,12 +252,19 @@ func TestStoreSingleFlightPullAndCachedOfflineRead(t *testing.T) {
 		t.Fatalf("Config = %+v, want %+v", first.Config, cfg)
 	}
 
-	// 验证磁盘 CAS 布局与侧车隔离：layers/<hex>/ 内绝不能出现 .meta.json。
+	// 验证磁盘 CAS 布局、根目录遍历权限与侧车隔离：layers/<hex>/ 须为 0755 且绝不能出现 .meta.json。
 	for _, layerDir := range first.LayerDirs {
 		hexName := filepath.Base(layerDir)
 		wantLayerDir := filepath.Join(rootDir, "images", "layers", hexName)
 		if layerDir != wantLayerDir {
 			t.Fatalf("layerDir = %q, want %q", layerDir, wantLayerDir)
+		}
+		dirInfo, err := os.Lstat(layerDir)
+		if err != nil {
+			t.Fatalf("stat layerDir %s: %v", layerDir, err)
+		}
+		if dirInfo.Mode().Perm() != 0o755 {
+			t.Fatalf("layerDir %s mode = %04o, want 0755", layerDir, dirInfo.Mode().Perm())
 		}
 		metaPath := layerDir + ".meta.json"
 		if _, err := os.Stat(metaPath); err != nil {
@@ -673,6 +680,55 @@ func TestMergeVFSLayersRejectsSymlinkEscape(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(dst4, "dir", "real.txt")); err != nil || string(data) != "keep-real" {
 		t.Fatalf("target dir/real.txt altered: data=%q err=%v", string(data), err)
+	}
+}
+
+func TestMergeVFSLayersDirModesSkipsSymlinkAncestors(t *testing.T) {
+	// lower 层创建只读目录 aaa/x(0555) 与真实目录 zzz/x(0755)（zzz/x 字典序大于 aaa/x，确保逆序时先恢复 zzz/x 再处理 aaa/x）；
+	// upper 层将 aaa 替换为指向 zzz 的根内符号链接，恢复目录权限时绝不能穿过 aaa 篡改 zzz/x 权限。
+	layer0 := t.TempDir()
+	aaaX := filepath.Join(layer0, "aaa", "x")
+	zzzX := filepath.Join(layer0, "zzz", "x")
+	if err := os.MkdirAll(aaaX, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(aaaX, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(zzzX, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(zzzX, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(aaaX, 0o755)
+	})
+
+	layer1 := t.TempDir()
+	if err := os.Symlink("zzz", filepath.Join(layer1, "aaa")); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := t.TempDir()
+	if err := MergeVFSLayers([]string{layer0, layer1}, nil, dst); err != nil {
+		t.Fatalf("MergeVFSLayers failed: %v", err)
+	}
+
+	aaaInfo, err := os.Lstat(filepath.Join(dst, "aaa"))
+	if err != nil {
+		t.Fatalf("lstat dst/aaa: %v", err)
+	}
+	if aaaInfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected dst/aaa to be a symlink, got mode %v", aaaInfo.Mode())
+	}
+
+	zzzXInfo, err := os.Lstat(filepath.Join(dst, "zzz", "x"))
+	if err != nil {
+		t.Fatalf("lstat dst/zzz/x: %v", err)
+	}
+	if zzzXInfo.Mode().Perm() != 0o755 {
+		t.Fatalf("dst/zzz/x mode = %04o, want 0755 (must not be mutated via replaced symlink aaa)", zzzXInfo.Mode().Perm())
 	}
 }
 

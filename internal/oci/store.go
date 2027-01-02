@@ -24,8 +24,9 @@ const (
 )
 
 var (
-	gzipMagic = []byte{0x1f, 0x8b}
-	zstdMagic = []byte{0x28, 0xb5, 0x2f, 0xfd}
+	gzipMagic           = []byte{0x1f, 0x8b}
+	zstdMagic           = []byte{0x28, 0xb5, 0x2f, 0xfd}
+	errSymlinkComponent = errors.New("symlink component encountered")
 )
 
 // LayerWhiteouts 记录单个 OCI 镜像层解包时提取出的 whiteout 元数据。
@@ -283,6 +284,10 @@ func (s *Store) pullAndCache(ctx context.Context, ref Reference) (CachedImage, e
 	if err != nil {
 		return CachedImage{}, fmt.Errorf("marshal ref index for %s: %w", ref.String(), err)
 	}
+	// 若全部 waiter 在最后一层解包期间已取消，不再提交 refIndex（已完整落盘的层仍可供后续复用）。
+	if err := ctx.Err(); err != nil {
+		return CachedImage{}, err
+	}
 	if err := writeFileAtomic(s.refIndexPath(ref), idxBytes, 0o644); err != nil {
 		return CachedImage{}, fmt.Errorf("write ref index for %s: %w", ref.String(), err)
 	}
@@ -348,6 +353,11 @@ func (s *Store) ensureLayer(ctx context.Context, ref Reference, desc Descriptor)
 	meta, err := s.extractLayerBlob(blobPath, desc, tmpDir)
 	if err != nil {
 		return "", LayerWhiteouts{}, err
+	}
+	// os.MkdirTemp 默认权限为 0700，且 ExtractTarSafe 会跳过 "."/"./" 条目；
+	// 提交前恢复为 0755，避免非 root 容器或只读 OverlayFS 遍历层根目录时触发 EACCES。
+	if err := os.Chmod(tmpDir, 0o755); err != nil {
+		return "", LayerWhiteouts{}, fmt.Errorf("chmod layer root dir %s: %w", layerDir, err)
 	}
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
@@ -793,7 +803,7 @@ func resolveNoSymlinkPath(dstDir, cleanRel string) (fullPath string, exists bool
 			return "", false, false, fmt.Errorf("lstat %s: %w", cur, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return "", false, false, domain.MarkPermanent(fmt.Errorf("refusing to follow symlink during whiteout: %s", cleanRel))
+			return "", false, false, domain.MarkPermanent(fmt.Errorf("refusing to follow symlink (%w): %s", errSymlinkComponent, cleanRel))
 		}
 		if !info.IsDir() {
 			return cur, true, false, nil
@@ -905,18 +915,18 @@ func applyMergedDirModes(dstDir string, dirModes map[string]os.FileMode) error {
 		return rels[i] > rels[j]
 	})
 	for _, rel := range rels {
-		p := filepath.Join(dstDir, rel)
-		info, err := os.Lstat(p)
-		if errors.Is(err, os.ErrNotExist) {
+		// 逐段校验祖先与叶节点不含符号链接，防止上层将祖先目录替换为符号链接后穿过其篡改目标目录权限。
+		targetPath, exists, isDir, err := resolveNoSymlinkPath(dstDir, rel)
+		if errors.Is(err, errSymlinkComponent) {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("lstat merged dir %s: %w", rel, err)
+			return fmt.Errorf("resolve merged dir %s: %w", rel, err)
 		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		if !exists || !isDir {
 			continue
 		}
-		if err := os.Chmod(p, dirModes[rel]); err != nil {
+		if err := os.Chmod(targetPath, dirModes[rel]); err != nil {
 			return fmt.Errorf("chmod merged dir %s: %w", rel, err)
 		}
 	}
