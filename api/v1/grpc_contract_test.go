@@ -61,6 +61,12 @@ type stubControlPlaneServer struct {
 	getRoleBindingFn       func(context.Context, *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error)
 	listRoleBindingsFn     func(context.Context, *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error)
 	deleteRoleBindingFn    func(context.Context, *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error)
+	createServiceFn        func(context.Context, *apiv1.CreateServiceReq) (*apiv1.ServiceResp, error)
+	getServiceFn           func(context.Context, *apiv1.GetServiceReq) (*apiv1.ServiceResp, error)
+	listServicesFn         func(context.Context, *apiv1.ListServicesReq) (*apiv1.ListServicesResp, error)
+	updateServiceFn        func(context.Context, *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error)
+	deleteServiceFn        func(context.Context, *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error)
+	getEndpointsFn         func(context.Context, *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error)
 }
 
 func (s *stubControlPlaneServer) CreateContainer(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
@@ -360,6 +366,48 @@ func (s *stubControlPlaneServer) DeleteRoleBinding(ctx context.Context, req *api
 		return s.deleteRoleBindingFn(ctx, req)
 	}
 	return &apiv1.AckResp{Accepted: true, Message: req.ID}, nil
+}
+
+func (s *stubControlPlaneServer) CreateService(ctx context.Context, req *apiv1.CreateServiceReq) (*apiv1.ServiceResp, error) {
+	if s.createServiceFn != nil {
+		return s.createServiceFn(ctx, req)
+	}
+	return &apiv1.ServiceResp{Service: domain.ServiceRecord{ID: "svc-1", Namespace: req.Namespace, Name: req.Name, ClusterIP: req.ClusterIP, Ports: req.Ports, Selector: req.Selector, SessionAffinity: req.SessionAffinity}}, nil
+}
+
+func (s *stubControlPlaneServer) GetService(ctx context.Context, req *apiv1.GetServiceReq) (*apiv1.ServiceResp, error) {
+	if s.getServiceFn != nil {
+		return s.getServiceFn(ctx, req)
+	}
+	return &apiv1.ServiceResp{Service: domain.ServiceRecord{ID: req.ID, Namespace: req.Namespace}}, nil
+}
+
+func (s *stubControlPlaneServer) ListServices(ctx context.Context, req *apiv1.ListServicesReq) (*apiv1.ListServicesResp, error) {
+	if s.listServicesFn != nil {
+		return s.listServicesFn(ctx, req)
+	}
+	return &apiv1.ListServicesResp{Services: []domain.ServiceRecord{{ID: "svc-1", Namespace: req.Namespace}}}, nil
+}
+
+func (s *stubControlPlaneServer) UpdateService(ctx context.Context, req *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error) {
+	if s.updateServiceFn != nil {
+		return s.updateServiceFn(ctx, req)
+	}
+	return &apiv1.ServiceResp{Service: domain.ServiceRecord{ID: req.ID, Namespace: req.Namespace, Ports: req.Ports, Selector: req.Selector, SessionAffinity: req.SessionAffinity, Version: req.ExpectedVersion + 1}}, nil
+}
+
+func (s *stubControlPlaneServer) DeleteService(ctx context.Context, req *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error) {
+	if s.deleteServiceFn != nil {
+		return s.deleteServiceFn(ctx, req)
+	}
+	return &apiv1.ServiceResp{Service: domain.ServiceRecord{ID: req.ID, Namespace: req.Namespace, Deleting: true}}, nil
+}
+
+func (s *stubControlPlaneServer) GetEndpoints(ctx context.Context, req *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error) {
+	if s.getEndpointsFn != nil {
+		return s.getEndpointsFn(ctx, req)
+	}
+	return &apiv1.EndpointsResp{Endpoints: domain.EndpointsRecord{ServiceID: req.ServiceID, Namespace: req.Namespace}}, nil
 }
 
 type stubRaftServer struct {
@@ -3335,6 +3383,598 @@ func TestLeaderPoolPhase8RetryMatrix(t *testing.T) {
 				resp, err := p.DeleteRoleBinding(context.Background(), &apiv1.DeleteRoleBindingReq{ID: "rb-1"})
 				if err == nil && (!resp.Accepted || resp.Message != "rb-n2") {
 					return errors.New("unexpected delete role binding ack")
+				}
+				return err
+			},
+		},
+	}
+
+	for _, mode := range []struct {
+		name     string
+		redirect bool
+	}{
+		{name: "retry_on_unavailable", redirect: false},
+		{name: "redirect_on_leader_hint", redirect: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			cases := retryCases
+			if mode.redirect {
+				cases = append(append([]struct {
+					name string
+					call func(*apiv1.LeaderPool) error
+				}{}, retryCases...), redirectOnlyCases...)
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					var n1Hits, n2Hits atomic.Int32
+					s1, s2 := makeStubs(&n1Hits, &n2Hits, mode.redirect)
+					pool := newPairPool(t, s1, s2)
+					if err := tc.call(pool); err != nil {
+						t.Fatalf("%s (%s) failed: %v", tc.name, mode.name, err)
+					}
+					if n1Hits.Load() != 1 || n2Hits.Load() != 1 || pool.PreferredLeader() != "n2" {
+						t.Fatalf("%s (%s) unexpected stats: n1=%d n2=%d preferred=%q",
+							tc.name, mode.name, n1Hits.Load(), n2Hits.Load(), pool.PreferredLeader())
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestServiceAndEndpointsContracts 验证 Phase 9.2a 新增的 Service/Endpoints 6 个 RPC、Heartbeat 服务快照同步字段、
+// ServiceResp.Replayed 显式 false 序列化、Streams[0..2] 索引不变性以及 mTLS 角色权限边界。
+func TestServiceAndEndpointsContracts(t *testing.T) {
+	now := time.Date(2027, 1, 2, 16, 0, 0, 0, time.UTC)
+	var seenMethods []string
+	var mu sync.Mutex
+	methodRecorder := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+		mu.Lock()
+		seenMethods = append(seenMethods, info.FullMethod)
+		mu.Unlock()
+		return handler(ctx, req)
+	}
+
+	stub := &stubControlPlaneServer{
+		createServiceFn: func(_ context.Context, req *apiv1.CreateServiceReq) (*apiv1.ServiceResp, error) {
+			return &apiv1.ServiceResp{
+				Service: domain.ServiceRecord{
+					ID:              "svc-web",
+					Namespace:       req.Namespace,
+					Name:            req.Name,
+					ClusterIP:       req.ClusterIP,
+					Ports:           req.Ports,
+					Selector:        req.Selector,
+					SessionAffinity: req.SessionAffinity,
+					Version:         1,
+					CreatedAt:       now,
+					UpdatedAt:       now,
+				},
+				Replayed: req.IdempotencyKey == "replay",
+			}, nil
+		},
+		getServiceFn: func(_ context.Context, req *apiv1.GetServiceReq) (*apiv1.ServiceResp, error) {
+			return &apiv1.ServiceResp{
+				Service: domain.ServiceRecord{ID: req.ID, Namespace: req.Namespace, Name: "web", Version: 2},
+			}, nil
+		},
+		listServicesFn: func(_ context.Context, req *apiv1.ListServicesReq) (*apiv1.ListServicesResp, error) {
+			return &apiv1.ListServicesResp{
+				Services: []domain.ServiceRecord{{ID: "svc-web", Namespace: req.Namespace, Name: "web"}},
+			}, nil
+		},
+		updateServiceFn: func(_ context.Context, req *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error) {
+			return &apiv1.ServiceResp{
+				Service: domain.ServiceRecord{
+					ID:              req.ID,
+					Namespace:       req.Namespace,
+					Ports:           req.Ports,
+					Selector:        req.Selector,
+					SessionAffinity: req.SessionAffinity,
+					Version:         req.ExpectedVersion + 1,
+				},
+			}, nil
+		},
+		deleteServiceFn: func(_ context.Context, req *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error) {
+			return &apiv1.ServiceResp{
+				Service: domain.ServiceRecord{ID: req.ID, Namespace: req.Namespace, Deleting: true, Version: 4},
+			}, nil
+		},
+		getEndpointsFn: func(_ context.Context, req *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error) {
+			return &apiv1.EndpointsResp{
+				Endpoints: domain.EndpointsRecord{
+					ServiceID: req.ServiceID,
+					Namespace: req.Namespace,
+					Name:      "web",
+					ReadyAddresses: []domain.EndpointAddress{
+						{ContainerID: "ctr-1", NodeID: "node-1", PodIP: "10.244.1.2", HostIP: "192.168.1.10", HostPort: 30080, TargetPort: 8080},
+					},
+					NotReadyAddresses: []domain.EndpointAddress{
+						{ContainerID: "ctr-2", NodeID: "node-2", PodIP: "10.244.2.3", TargetPort: 8080},
+					},
+					Version:   5,
+					UpdatedAt: now,
+				},
+			}, nil
+		},
+	}
+
+	var gotHBReq *apiv1.HeartbeatReq
+	lis := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, stub)
+		apiv1.RegisterAgentControlServiceServer(srv, &serviceAwareAgentStub{
+			onHeartbeat: func(req *apiv1.HeartbeatReq) (*apiv1.HeartbeatResp, error) {
+				gotHBReq = req
+				return &apiv1.HeartbeatResp{
+					LeaseExpiresAt:   now.Add(10 * time.Second),
+					ServicesRevision: 42,
+					ClusterServices: []apiv1.ServiceEndpointsSnapshot{
+						{
+							Service: domain.ServiceRecord{
+								ID:              "svc-web",
+								Namespace:       "team-a",
+								Name:            "web",
+								ClusterIP:       "10.96.0.10",
+								Ports:           []domain.ServicePort{{Name: "http", Protocol: "tcp", Port: 80, TargetPort: 8080}},
+								Selector:        map[string]string{"app": "web"},
+								SessionAffinity: domain.SessionAffinityClientIP,
+								Version:         2,
+							},
+							ReadyAddresses: []domain.EndpointAddress{
+								{ContainerID: "ctr-1", NodeID: "node-1", PodIP: "10.244.1.2", HostIP: "192.168.1.10", HostPort: 30080, TargetPort: 8080},
+							},
+							EndpointsVersion: 9,
+						},
+					},
+				}, nil
+			},
+		})
+	}, grpc.UnaryInterceptor(methodRecorder))
+	conn := dialBufconn(t, lis, true)
+	cp := apiv1.NewControlPlaneServiceClient(conn)
+	ac := apiv1.NewAgentControlServiceClient(conn)
+
+	// 1. 验证 6 个 Service/Endpoints RPC 完整往返。
+	createResp, err := cp.CreateService(context.Background(), &apiv1.CreateServiceReq{
+		IdempotencyKey:  "svc-k1",
+		Namespace:       "team-a",
+		Name:            "web",
+		ClusterIP:       "10.96.0.10",
+		Ports:           []domain.ServicePort{{Name: "http", Protocol: "tcp", Port: 80, TargetPort: 8080}},
+		Selector:        map[string]string{"app": "web"},
+		SessionAffinity: domain.SessionAffinityClientIP,
+	})
+	if err != nil {
+		t.Fatalf("CreateService failed: %v", err)
+	}
+	if createResp.Replayed || createResp.Service.ID != "svc-web" || createResp.Service.ClusterIP != "10.96.0.10" ||
+		len(createResp.Service.Ports) != 1 || createResp.Service.Ports[0].TargetPort != 8080 ||
+		createResp.Service.SessionAffinity != domain.SessionAffinityClientIP {
+		t.Fatalf("CreateService mismatch: %+v", createResp)
+	}
+	if resp, err := cp.GetService(context.Background(), &apiv1.GetServiceReq{Namespace: "team-a", ID: "svc-web"}); err != nil || resp.Service.Version != 2 || resp.Service.Namespace != "team-a" {
+		t.Fatalf("GetService mismatch: resp=%+v err=%v", resp, err)
+	}
+	if resp, err := cp.ListServices(context.Background(), &apiv1.ListServicesReq{Namespace: "team-a"}); err != nil || len(resp.Services) != 1 || resp.Services[0].Name != "web" {
+		t.Fatalf("ListServices mismatch: resp=%+v err=%v", resp, err)
+	}
+	if resp, err := cp.UpdateService(context.Background(), &apiv1.UpdateServiceReq{
+		Namespace:       "team-a",
+		ID:              "svc-web",
+		Ports:           []domain.ServicePort{{Name: "http", Protocol: "tcp", Port: 80, TargetPort: 9090}},
+		Selector:        map[string]string{"app": "web", "tier": "backend"},
+		SessionAffinity: domain.SessionAffinityNone,
+		ExpectedVersion: 2,
+	}); err != nil || resp.Service.Version != 3 || resp.Service.Ports[0].TargetPort != 9090 {
+		t.Fatalf("UpdateService mismatch: resp=%+v err=%v", resp, err)
+	}
+	if resp, err := cp.DeleteService(context.Background(), &apiv1.DeleteServiceReq{Namespace: "team-a", ID: "svc-web"}); err != nil || !resp.Service.Deleting || resp.Service.Version != 4 {
+		t.Fatalf("DeleteService mismatch: resp=%+v err=%v", resp, err)
+	}
+	if resp, err := cp.GetEndpoints(context.Background(), &apiv1.GetEndpointsReq{Namespace: "team-a", ServiceID: "svc-web"}); err != nil ||
+		resp.Endpoints.Version != 5 || len(resp.Endpoints.ReadyAddresses) != 1 || resp.Endpoints.ReadyAddresses[0].PodIP != "10.244.1.2" ||
+		len(resp.Endpoints.NotReadyAddresses) != 1 {
+		t.Fatalf("GetEndpoints mismatch: resp=%+v err=%v", resp, err)
+	}
+
+	// 2. 验证方法名常量、拦截器观测路径以及 Streams[0..2] 保持不变。
+	wantMethods := []string{
+		apiv1.ControlPlaneService_CreateService_FullMethodName,
+		apiv1.ControlPlaneService_GetService_FullMethodName,
+		apiv1.ControlPlaneService_ListServices_FullMethodName,
+		apiv1.ControlPlaneService_UpdateService_FullMethodName,
+		apiv1.ControlPlaneService_DeleteService_FullMethodName,
+		apiv1.ControlPlaneService_GetEndpoints_FullMethodName,
+	}
+	wantProtoPaths := []string{
+		"/provisioner.v1.ControlPlaneService/CreateService",
+		"/provisioner.v1.ControlPlaneService/GetService",
+		"/provisioner.v1.ControlPlaneService/ListServices",
+		"/provisioner.v1.ControlPlaneService/UpdateService",
+		"/provisioner.v1.ControlPlaneService/DeleteService",
+		"/provisioner.v1.ControlPlaneService/GetEndpoints",
+	}
+	if !reflect.DeepEqual(wantMethods, wantProtoPaths) {
+		t.Fatalf("method constants mismatch: got %v want %v", wantMethods, wantProtoPaths)
+	}
+	if !reflect.DeepEqual(seenMethods, wantProtoPaths) {
+		t.Fatalf("interceptor observed methods %v, want %v", seenMethods, wantProtoPaths)
+	}
+
+	wantStreams := []string{"StreamContainerLogs", "StreamEvents", "ExecContainer"}
+	if len(apiv1.ControlPlaneService_ServiceDesc.Streams) != len(wantStreams) {
+		t.Fatalf("unexpected Streams count: %d", len(apiv1.ControlPlaneService_ServiceDesc.Streams))
+	}
+	for i, name := range wantStreams {
+		if apiv1.ControlPlaneService_ServiceDesc.Streams[i].StreamName != name {
+			t.Fatalf("Streams[%d] = %q, want %q", i, apiv1.ControlPlaneService_ServiceDesc.Streams[i].StreamName, name)
+		}
+	}
+
+	// 3. 验证 HeartbeatReq.KnownServicesRevision / HeartbeatResp.ServicesRevision / ClusterServices 线协议往返。
+	hbResp, err := ac.Heartbeat(context.Background(), &apiv1.HeartbeatReq{
+		NodeID:                "node-1",
+		KnownServicesRevision: 41,
+	})
+	if err != nil {
+		t.Fatalf("Heartbeat failed: %v", err)
+	}
+	if gotHBReq == nil || gotHBReq.KnownServicesRevision != 41 {
+		t.Fatalf("HeartbeatReq.KnownServicesRevision mismatch: %+v", gotHBReq)
+	}
+	if hbResp.ServicesRevision != 42 || len(hbResp.ClusterServices) != 1 ||
+		hbResp.ClusterServices[0].Service.ClusterIP != "10.96.0.10" ||
+		hbResp.ClusterServices[0].EndpointsVersion != 9 ||
+		len(hbResp.ClusterServices[0].ReadyAddresses) != 1 ||
+		hbResp.ClusterServices[0].ReadyAddresses[0].HostPort != 30080 {
+		t.Fatalf("HeartbeatResp service snapshot mismatch: %+v", hbResp)
+	}
+
+	// 4. 验证 JSON 契约细节：ServiceResp.Replayed=false 显式输出，omitempty 字段零值省略。
+	codec := encoding.GetCodec(apiv1.CodecName)
+	rawSvcResp, err := codec.Marshal(&apiv1.ServiceResp{Service: domain.ServiceRecord{ID: "svc-1", Name: "web"}, Replayed: false})
+	if err != nil {
+		t.Fatalf("marshal ServiceResp failed: %v", err)
+	}
+	if !bytes.Contains(rawSvcResp, []byte(`"replayed":false`)) {
+		t.Fatalf("expected explicit replayed:false in ServiceResp JSON, got %s", string(rawSvcResp))
+	}
+	rawHBReqZero, err := codec.Marshal(&apiv1.HeartbeatReq{NodeID: "node-1"})
+	if err != nil {
+		t.Fatalf("marshal zero HeartbeatReq failed: %v", err)
+	}
+	if bytes.Contains(rawHBReqZero, []byte(`"known_services_revision"`)) {
+		t.Fatalf("expected known_services_revision omitempty when zero, got %s", string(rawHBReqZero))
+	}
+	rawHBRespZero, err := codec.Marshal(&apiv1.HeartbeatResp{LeaseExpiresAt: now})
+	if err != nil {
+		t.Fatalf("marshal zero HeartbeatResp failed: %v", err)
+	}
+	if bytes.Contains(rawHBRespZero, []byte(`"services_revision"`)) || bytes.Contains(rawHBRespZero, []byte(`"cluster_services"`)) {
+		t.Fatalf("expected services_revision/cluster_services omitempty when empty, got %s", string(rawHBRespZero))
+	}
+
+	// 5. 验证 mTLS ACL：OU=agent 被拒绝（PermissionDenied），OU=cli 与 OU=master 放行。
+	caPath, masterKP, cliKP, agentKP := generatePhase6RolePKI(t)
+	srvOpt, err := tlsx.NewGRPCServerOption(tlsx.Config{
+		CAFile:            caPath,
+		CertFile:          masterKP.CertPath,
+		KeyFile:           masterKP.KeyPath,
+		RequireClientCert: true,
+		AllowedClientOUs:  []string{tlsx.RoleMaster, tlsx.RoleCLI, tlsx.RoleAgent},
+	})
+	if err != nil {
+		t.Fatalf("NewGRPCServerOption: %v", err)
+	}
+	unaryAuth, streamAuth := tlsx.NewAuthInterceptors([]tlsx.MethodAuthRule{
+		{Prefix: "/provisioner.v1.ControlPlaneService/", AllowedOUs: []string{tlsx.RoleCLI, tlsx.RoleMaster}},
+		{Prefix: "/", AllowedOUs: []string{tlsx.RoleMaster}},
+	})
+	tlsLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mTLS: %v", err)
+	}
+	tlsSrv := apiv1.NewServer(srvOpt, grpc.ChainUnaryInterceptor(unaryAuth), grpc.ChainStreamInterceptor(streamAuth))
+	apiv1.RegisterControlPlaneServiceServer(tlsSrv, stub)
+	go func() { _ = tlsSrv.Serve(tlsLis) }()
+	t.Cleanup(func() {
+		tlsSrv.Stop()
+		_ = tlsLis.Close()
+	})
+
+	dialAsRole := func(kp tlsx.CertKeyPair) apiv1.ControlPlaneServiceClient {
+		t.Helper()
+		opt, err := tlsx.NewGRPCDialOption(tlsx.Config{
+			CAFile:   caPath,
+			CertFile: kp.CertPath,
+			KeyFile:  kp.KeyPath,
+		}, tlsLis.Addr().String())
+		if err != nil {
+			t.Fatalf("NewGRPCDialOption: %v", err)
+		}
+		cc, err := apiv1.Dial(context.Background(), tlsLis.Addr().String(), opt)
+		if err != nil {
+			t.Fatalf("dial mTLS: %v", err)
+		}
+		t.Cleanup(func() { _ = cc.Close() })
+		return apiv1.NewControlPlaneServiceClient(cc)
+	}
+
+	agentCP := dialAsRole(agentKP)
+	if _, err := agentCP.CreateService(context.Background(), &apiv1.CreateServiceReq{Name: "web"}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected OU=agent CreateService PermissionDenied, got %v", err)
+	}
+	if _, err := agentCP.GetService(context.Background(), &apiv1.GetServiceReq{ID: "svc-1"}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected OU=agent GetService PermissionDenied, got %v", err)
+	}
+	if _, err := agentCP.ListServices(context.Background(), &apiv1.ListServicesReq{}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected OU=agent ListServices PermissionDenied, got %v", err)
+	}
+	if _, err := agentCP.UpdateService(context.Background(), &apiv1.UpdateServiceReq{ID: "svc-1"}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected OU=agent UpdateService PermissionDenied, got %v", err)
+	}
+	if _, err := agentCP.DeleteService(context.Background(), &apiv1.DeleteServiceReq{ID: "svc-1"}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected OU=agent DeleteService PermissionDenied, got %v", err)
+	}
+	if _, err := agentCP.GetEndpoints(context.Background(), &apiv1.GetEndpointsReq{ServiceID: "svc-1"}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected OU=agent GetEndpoints PermissionDenied, got %v", err)
+	}
+
+	for role, roleCP := range map[string]apiv1.ControlPlaneServiceClient{
+		"cli":    dialAsRole(cliKP),
+		"master": dialAsRole(masterKP),
+	} {
+		if _, err := roleCP.CreateService(context.Background(), &apiv1.CreateServiceReq{Name: "web"}); err != nil {
+			t.Fatalf("expected OU=%s CreateService allowed, got %v", role, err)
+		}
+		if _, err := roleCP.GetService(context.Background(), &apiv1.GetServiceReq{ID: "svc-1"}); err != nil {
+			t.Fatalf("expected OU=%s GetService allowed, got %v", role, err)
+		}
+		if _, err := roleCP.ListServices(context.Background(), &apiv1.ListServicesReq{}); err != nil {
+			t.Fatalf("expected OU=%s ListServices allowed, got %v", role, err)
+		}
+		if _, err := roleCP.UpdateService(context.Background(), &apiv1.UpdateServiceReq{ID: "svc-1"}); err != nil {
+			t.Fatalf("expected OU=%s UpdateService allowed, got %v", role, err)
+		}
+		if _, err := roleCP.DeleteService(context.Background(), &apiv1.DeleteServiceReq{ID: "svc-1"}); err != nil {
+			t.Fatalf("expected OU=%s DeleteService allowed, got %v", role, err)
+		}
+		if _, err := roleCP.GetEndpoints(context.Background(), &apiv1.GetEndpointsReq{ServiceID: "svc-1"}); err != nil {
+			t.Fatalf("expected OU=%s GetEndpoints allowed, got %v", role, err)
+		}
+	}
+}
+
+type serviceAwareAgentStub struct {
+	stubAgentControlServer
+	onHeartbeat func(*apiv1.HeartbeatReq) (*apiv1.HeartbeatResp, error)
+}
+
+func (s *serviceAwareAgentStub) Heartbeat(_ context.Context, req *apiv1.HeartbeatReq) (*apiv1.HeartbeatResp, error) {
+	return s.onHeartbeat(req)
+}
+
+// TestServiceLeaderPoolRetryMatrix 验证 Service/Endpoints 6 个 LeaderPool 辅助方法的重试与重定向安全矩阵：
+//   - 未带幂等键的 CreateService 与 ExpectedVersion==0 的 UpdateService 遇 Unavailable 绝不重试；
+//   - 带幂等键 CreateService、ExpectedVersion>0 UpdateService、GetService、ListServices、DeleteService、GetEndpoints
+//     在 Unavailable 下故障转移并支持 LeaderHint 定向跳转；
+//   - 全部 6 个方法在非 Leader 返回 FailedPrecondition+LeaderHint 时均可安全定向跳转。
+func TestServiceLeaderPoolRetryMatrix(t *testing.T) {
+	newPairPool := func(t *testing.T, node1Stub, node2Stub *stubControlPlaneServer) *apiv1.LeaderPool {
+		t.Helper()
+		lis1 := startBufconnServer(t, false, func(srv *grpc.Server) {
+			apiv1.RegisterControlPlaneServiceServer(srv, node1Stub)
+		})
+		lis2 := startBufconnServer(t, false, func(srv *grpc.Server) {
+			apiv1.RegisterControlPlaneServiceServer(srv, node2Stub)
+		})
+		listeners := map[string]*bufconn.Listener{"n1": lis1, "n2": lis2}
+		pool, err := apiv1.NewLeaderPool([]string{"n1", "n2"}, nil, nil, func(ctx context.Context, addr string) (*grpc.ClientConn, error) {
+			lis := listeners[addr]
+			return apiv1.Dial(ctx, addr,
+				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			)
+		})
+		if err != nil {
+			t.Fatalf("NewLeaderPool failed: %v", err)
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+		return pool
+	}
+
+	makeStubs := func(n1Hits, n2Hits *atomic.Int32, redirect bool) (*stubControlPlaneServer, *stubControlPlaneServer) {
+		n1Err := func(ctx context.Context) error {
+			n1Hits.Add(1)
+			if redirect {
+				apiv1.AttachLeaderHint(ctx, "m2", "n2")
+				return apiv1.NewNotLeaderError("m2", "n2")
+			}
+			return status.Error(codes.Unavailable, "n1 unavailable")
+		}
+		svcOK := func() (*apiv1.ServiceResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.ServiceResp{Service: domain.ServiceRecord{ID: "svc-n2", Name: "web"}}, nil
+		}
+		s1 := &stubControlPlaneServer{
+			createServiceFn: func(ctx context.Context, _ *apiv1.CreateServiceReq) (*apiv1.ServiceResp, error) {
+				return nil, n1Err(ctx)
+			},
+			getServiceFn: func(ctx context.Context, _ *apiv1.GetServiceReq) (*apiv1.ServiceResp, error) {
+				return nil, n1Err(ctx)
+			},
+			listServicesFn: func(ctx context.Context, _ *apiv1.ListServicesReq) (*apiv1.ListServicesResp, error) {
+				return nil, n1Err(ctx)
+			},
+			updateServiceFn: func(ctx context.Context, _ *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error) {
+				return nil, n1Err(ctx)
+			},
+			deleteServiceFn: func(ctx context.Context, _ *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error) {
+				return nil, n1Err(ctx)
+			},
+			getEndpointsFn: func(ctx context.Context, _ *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error) {
+				return nil, n1Err(ctx)
+			},
+		}
+		s2 := &stubControlPlaneServer{
+			createServiceFn: func(context.Context, *apiv1.CreateServiceReq) (*apiv1.ServiceResp, error) { return svcOK() },
+			getServiceFn:    func(context.Context, *apiv1.GetServiceReq) (*apiv1.ServiceResp, error) { return svcOK() },
+			listServicesFn: func(context.Context, *apiv1.ListServicesReq) (*apiv1.ListServicesResp, error) {
+				n2Hits.Add(1)
+				return &apiv1.ListServicesResp{Services: []domain.ServiceRecord{{ID: "svc-n2"}}}, nil
+			},
+			updateServiceFn: func(context.Context, *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error) { return svcOK() },
+			deleteServiceFn: func(context.Context, *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error) { return svcOK() },
+			getEndpointsFn: func(context.Context, *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error) {
+				n2Hits.Add(1)
+				return &apiv1.EndpointsResp{Endpoints: domain.EndpointsRecord{ServiceID: "svc-n2"}}, nil
+			},
+		}
+		return s1, s2
+	}
+
+	nonRetryableCases := []struct {
+		name string
+		call func(*apiv1.LeaderPool) error
+	}{
+		{
+			name: "CreateService_unkeyed",
+			call: func(p *apiv1.LeaderPool) error {
+				_, err := p.CreateService(context.Background(), &apiv1.CreateServiceReq{Name: "web"})
+				return err
+			},
+		},
+		{
+			name: "CreateService_whitespace_key",
+			call: func(p *apiv1.LeaderPool) error {
+				_, err := p.CreateService(context.Background(), &apiv1.CreateServiceReq{IdempotencyKey: " \t ", Name: "web"})
+				return err
+			},
+		},
+		{
+			name: "CreateService_nil_req",
+			call: func(p *apiv1.LeaderPool) error {
+				_, err := p.CreateService(context.Background(), nil)
+				return err
+			},
+		},
+		{
+			name: "UpdateService_zero_expected_version",
+			call: func(p *apiv1.LeaderPool) error {
+				_, err := p.UpdateService(context.Background(), &apiv1.UpdateServiceReq{ID: "svc-1", ExpectedVersion: 0})
+				return err
+			},
+		},
+		{
+			name: "UpdateService_nil_req",
+			call: func(p *apiv1.LeaderPool) error {
+				_, err := p.UpdateService(context.Background(), nil)
+				return err
+			},
+		},
+	}
+
+	t.Run("non_retryable_on_unavailable", func(t *testing.T) {
+		for _, tc := range nonRetryableCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var n1Hits, n2Hits atomic.Int32
+				s1, s2 := makeStubs(&n1Hits, &n2Hits, false)
+				pool := newPairPool(t, s1, s2)
+				err := tc.call(pool)
+				if status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+					t.Fatalf("%s must invoke n1 once and never retry n2: err=%v n1=%d n2=%d",
+						tc.name, err, n1Hits.Load(), n2Hits.Load())
+				}
+			})
+		}
+	})
+
+	retryCases := []struct {
+		name string
+		call func(*apiv1.LeaderPool) error
+	}{
+		{
+			name: "CreateService_keyed",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.CreateService(context.Background(), &apiv1.CreateServiceReq{IdempotencyKey: "svc-k", Name: "web"})
+				if err == nil && resp.Service.ID != "svc-n2" {
+					return errors.New("unexpected service id")
+				}
+				return err
+			},
+		},
+		{
+			name: "GetService",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.GetService(context.Background(), &apiv1.GetServiceReq{ID: "svc-1"})
+				if err == nil && resp.Service.ID != "svc-n2" {
+					return errors.New("unexpected service id")
+				}
+				return err
+			},
+		},
+		{
+			name: "ListServices",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.ListServices(context.Background(), &apiv1.ListServicesReq{Namespace: "team-a"})
+				if err == nil && (len(resp.Services) != 1 || resp.Services[0].ID != "svc-n2") {
+					return errors.New("unexpected services list")
+				}
+				return err
+			},
+		},
+		{
+			name: "UpdateService_cas",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.UpdateService(context.Background(), &apiv1.UpdateServiceReq{ID: "svc-1", ExpectedVersion: 2})
+				if err == nil && resp.Service.ID != "svc-n2" {
+					return errors.New("unexpected service id")
+				}
+				return err
+			},
+		},
+		{
+			name: "DeleteService",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.DeleteService(context.Background(), &apiv1.DeleteServiceReq{ID: "svc-1"})
+				if err == nil && resp.Service.ID != "svc-n2" {
+					return errors.New("unexpected service id")
+				}
+				return err
+			},
+		},
+		{
+			name: "GetEndpoints",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.GetEndpoints(context.Background(), &apiv1.GetEndpointsReq{ServiceID: "svc-1"})
+				if err == nil && resp.Endpoints.ServiceID != "svc-n2" {
+					return errors.New("unexpected endpoints service id")
+				}
+				return err
+			},
+		},
+	}
+
+	redirectOnlyCases := []struct {
+		name string
+		call func(*apiv1.LeaderPool) error
+	}{
+		{
+			name: "CreateService_unkeyed_redirect",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.CreateService(context.Background(), &apiv1.CreateServiceReq{Name: "web"})
+				if err == nil && resp.Service.ID != "svc-n2" {
+					return errors.New("unexpected service id")
+				}
+				return err
+			},
+		},
+		{
+			name: "UpdateService_unversioned_redirect",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.UpdateService(context.Background(), &apiv1.UpdateServiceReq{ID: "svc-1"})
+				if err == nil && resp.Service.ID != "svc-n2" {
+					return errors.New("unexpected service id")
 				}
 				return err
 			},

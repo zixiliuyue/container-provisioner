@@ -585,6 +585,26 @@ func (f *fakeExecControlPlane) DeleteRoleBinding(context.Context, *apiv1.DeleteR
 	return nil, errors.New("unused")
 }
 
+// Phase 9.2a Service/Endpoints 编译占位桩，待后续 railctl service 子命令接入后补齐专项测试。
+func (f *fakeExecControlPlane) CreateService(context.Context, *apiv1.CreateServiceReq) (*apiv1.ServiceResp, error) {
+	return nil, status.Error(codes.Unimplemented, "CreateService unimplemented")
+}
+func (f *fakeExecControlPlane) GetService(context.Context, *apiv1.GetServiceReq) (*apiv1.ServiceResp, error) {
+	return nil, status.Error(codes.Unimplemented, "GetService unimplemented")
+}
+func (f *fakeExecControlPlane) ListServices(context.Context, *apiv1.ListServicesReq) (*apiv1.ListServicesResp, error) {
+	return nil, status.Error(codes.Unimplemented, "ListServices unimplemented")
+}
+func (f *fakeExecControlPlane) UpdateService(context.Context, *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error) {
+	return nil, status.Error(codes.Unimplemented, "UpdateService unimplemented")
+}
+func (f *fakeExecControlPlane) DeleteService(context.Context, *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error) {
+	return nil, status.Error(codes.Unimplemented, "DeleteService unimplemented")
+}
+func (f *fakeExecControlPlane) GetEndpoints(context.Context, *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error) {
+	return nil, status.Error(codes.Unimplemented, "GetEndpoints unimplemented")
+}
+
 func (f *fakeExecControlPlane) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
 	first, err := stream.Recv()
 	if err != nil {
@@ -953,6 +973,12 @@ type fakeClusterNode struct {
 	getRoleBindingFn    func(ctx context.Context, req *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error)
 	listRoleBindingsFn  func(ctx context.Context, req *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error)
 	deleteRoleBindingFn func(ctx context.Context, req *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error)
+	createServiceFn     func(ctx context.Context, req *apiv1.CreateServiceReq) (*apiv1.ServiceResp, error)
+	getServiceFn        func(ctx context.Context, req *apiv1.GetServiceReq) (*apiv1.ServiceResp, error)
+	listServicesFn      func(ctx context.Context, req *apiv1.ListServicesReq) (*apiv1.ListServicesResp, error)
+	updateServiceFn     func(ctx context.Context, req *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error)
+	deleteServiceFn     func(ctx context.Context, req *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error)
+	getEndpointsFn      func(ctx context.Context, req *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error)
 }
 
 func (n *fakeClusterNode) GetContainer(ctx context.Context, req *apiv1.GetContainerReq) (*apiv1.ContainerResp, error) {
@@ -1198,6 +1224,48 @@ func (n *fakeClusterNode) DeleteRoleBinding(ctx context.Context, req *apiv1.Dele
 		return n.deleteRoleBindingFn(ctx, req)
 	}
 	return nil, status.Error(codes.Unimplemented, "DeleteRoleBinding unimplemented")
+}
+
+func (n *fakeClusterNode) CreateService(ctx context.Context, req *apiv1.CreateServiceReq) (*apiv1.ServiceResp, error) {
+	if n.createServiceFn != nil {
+		return n.createServiceFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "CreateService unimplemented")
+}
+
+func (n *fakeClusterNode) GetService(ctx context.Context, req *apiv1.GetServiceReq) (*apiv1.ServiceResp, error) {
+	if n.getServiceFn != nil {
+		return n.getServiceFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "GetService unimplemented")
+}
+
+func (n *fakeClusterNode) ListServices(ctx context.Context, req *apiv1.ListServicesReq) (*apiv1.ListServicesResp, error) {
+	if n.listServicesFn != nil {
+		return n.listServicesFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "ListServices unimplemented")
+}
+
+func (n *fakeClusterNode) UpdateService(ctx context.Context, req *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error) {
+	if n.updateServiceFn != nil {
+		return n.updateServiceFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "UpdateService unimplemented")
+}
+
+func (n *fakeClusterNode) DeleteService(ctx context.Context, req *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error) {
+	if n.deleteServiceFn != nil {
+		return n.deleteServiceFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "DeleteService unimplemented")
+}
+
+func (n *fakeClusterNode) GetEndpoints(ctx context.Context, req *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error) {
+	if n.getEndpointsFn != nil {
+		return n.getEndpointsFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "GetEndpoints unimplemented")
 }
 
 func startFakeClusterNode(t *testing.T, node *fakeClusterNode) string {

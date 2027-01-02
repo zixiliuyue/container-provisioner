@@ -297,6 +297,8 @@ message ContainerRecord {
   string deployment_spec_hash = 21;
   google.protobuf.Timestamp taint_evict_after = 22;
   string namespace = 23;
+  // 容器运行时分配的容器 IP，置于 ContainerRecord 而非 ContainerSpec 以避免扰动 SpecHash 指纹计算。
+  string ip_address = 24;
 }
 
 message ResourceQuotaSpec {
@@ -693,12 +695,24 @@ message HeartbeatReq {
   string node_id = 1;
   repeated ContainerStatusReport containers = 2;
   repeated AgentEvent events = 3;
+  // 节点当前已生效的集群服务快照版本号；控制面据此判定是否需下发全量快照，避免每次心跳重复传输未变更的服务表。
+  uint64 known_services_revision = 4;
+}
+
+// ServiceEndpointsSnapshot 将单个 Service 声明与其就绪后端快照及 EndpointsVersion 原子打包下发给节点数据面与 DNS。
+message ServiceEndpointsSnapshot {
+  ServiceRecord service = 1;
+  repeated EndpointAddress ready_addresses = 2;
+  uint64 endpoints_version = 3;
 }
 
 message HeartbeatResp {
   repeated ContainerAssignment desired_assignments = 1;
   repeated FenceStop fence_stops = 2;
   google.protobuf.Timestamp lease_expires_at = 3;
+  // 当控制面服务目录版本号高于心跳携带的 known_services_revision 时返回最新版本号及全量快照。
+  uint64 services_revision = 4;
+  repeated ServiceEndpointsSnapshot cluster_services = 5;
 }
 
 message DeregisterNodeReq {
@@ -862,6 +876,97 @@ message ClusterStatusResp {
   repeated RaftPeerStatus peers = 10;
 }
 
+message ServicePort {
+  string name = 1;
+  string protocol = 2;
+  int32 port = 3;
+  int32 target_port = 4;
+}
+
+message ServiceRecord {
+  string id = 1;
+  string namespace = 2;
+  string name = 3;
+  string cluster_ip = 4;
+  repeated ServicePort ports = 5;
+  map<string, string> selector = 6;
+  string session_affinity = 7;
+  bool deleting = 8;
+  uint64 version = 9;
+  google.protobuf.Timestamp created_at = 10;
+  google.protobuf.Timestamp updated_at = 11;
+}
+
+message EndpointAddress {
+  string container_id = 1;
+  string node_id = 2;
+  string pod_ip = 3;
+  string host_ip = 4;
+  int32 host_port = 5;
+  int32 target_port = 6;
+}
+
+message EndpointsRecord {
+  string service_id = 1;
+  string namespace = 2;
+  string name = 3;
+  repeated EndpointAddress ready_addresses = 4;
+  repeated EndpointAddress not_ready_addresses = 5;
+  uint64 version = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+message CreateServiceReq {
+  string idempotency_key = 1;
+  string namespace = 2;
+  string name = 3;
+  string cluster_ip = 4;
+  repeated ServicePort ports = 5;
+  map<string, string> selector = 6;
+  string session_affinity = 7;
+}
+
+message ServiceResp {
+  ServiceRecord service = 1;
+  bool replayed = 2;
+}
+
+message GetServiceReq {
+  string namespace = 1;
+  string id = 2;
+}
+
+message ListServicesReq {
+  string namespace = 1;
+}
+
+message ListServicesResp {
+  repeated ServiceRecord services = 1;
+}
+
+message UpdateServiceReq {
+  string namespace = 1;
+  string id = 2;
+  repeated ServicePort ports = 3;
+  map<string, string> selector = 4;
+  string session_affinity = 5;
+  uint64 expected_version = 6;
+}
+
+message DeleteServiceReq {
+  string namespace = 1;
+  string id = 2;
+}
+
+message GetEndpointsReq {
+  string namespace = 1;
+  string service_id = 2;
+}
+
+message EndpointsResp {
+  EndpointsRecord endpoints = 1;
+}
+
 // ControlPlaneService 面向 CLI/外部调用方暴露容器生命周期、可观测性与节点运维接口。
 service ControlPlaneService {
   rpc CreateContainer(CreateContainerReq) returns (CreateContainerResp);
@@ -902,6 +1007,12 @@ service ControlPlaneService {
   rpc GetRoleBinding(GetRoleBindingReq) returns (RoleBindingResp);
   rpc ListRoleBindings(ListRoleBindingsReq) returns (ListRoleBindingsResp);
   rpc DeleteRoleBinding(DeleteRoleBindingReq) returns (AckResp);
+  rpc CreateService(CreateServiceReq) returns (ServiceResp);
+  rpc GetService(GetServiceReq) returns (ServiceResp);
+  rpc ListServices(ListServicesReq) returns (ListServicesResp);
+  rpc UpdateService(UpdateServiceReq) returns (ServiceResp);
+  rpc DeleteService(DeleteServiceReq) returns (ServiceResp);
+  rpc GetEndpoints(GetEndpointsReq) returns (EndpointsResp);
 }
 
 // RaftService 由控制面节点间内部调用，开启 mTLS 时仅放行持有 OU=master 证书的对端。

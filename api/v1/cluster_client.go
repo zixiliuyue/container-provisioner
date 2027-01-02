@@ -723,6 +723,78 @@ func (p *LeaderPool) DeleteRoleBinding(ctx context.Context, req *DeleteRoleBindi
 	return resp, err
 }
 
+// CreateService 创建 Service；仅当携带非空白 IdempotencyKey 时才允许在 Unavailable 下故障转移重试，
+// 防止未带幂等键的请求在旧 Leader 已提交后因超时重试触发重复 ClusterIP 分配或冲突；
+// 遇 FailedPrecondition+LeaderHint 时无论是否带幂等键均安全定向跳转（非 Leader 保证零提交）。
+func (p *LeaderPool) CreateService(ctx context.Context, req *CreateServiceReq) (*ServiceResp, error) {
+	retry := req != nil && strings.TrimSpace(req.IdempotencyKey) != ""
+	var resp *ServiceResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.CreateService(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// GetService 查询单个 Service 详情；纯只读操作始终允许在 Unavailable 下切主重试与定向跳转。
+func (p *LeaderPool) GetService(ctx context.Context, req *GetServiceReq) (*ServiceResp, error) {
+	var resp *ServiceResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.GetService(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// ListServices 查询 Service 列表；纯只读操作始终允许在 Unavailable 下切主重试与定向跳转。
+func (p *LeaderPool) ListServices(ctx context.Context, req *ListServicesReq) (*ListServicesResp, error) {
+	var resp *ListServicesResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ListServices(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// UpdateService 更新 Service 端口/选择器/亲和性；仅当 ExpectedVersion > 0（CAS 版本锁）时才允许在
+// Unavailable 下重试，防止无版本锁请求在超时后盲目覆盖并发修改；非 Leader 重定向始终安全放行。
+func (p *LeaderPool) UpdateService(ctx context.Context, req *UpdateServiceReq) (*ServiceResp, error) {
+	retry := req != nil && req.ExpectedVersion > 0
+	var resp *ServiceResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.UpdateService(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// DeleteService 标记 Service 进入删除流程（幂等置位 Deleting=true，对齐 DeleteDeployment/DeleteNamespace），
+// 因此在 Unavailable 下允许安全重试与切主跳转。
+func (p *LeaderPool) DeleteService(ctx context.Context, req *DeleteServiceReq) (*ServiceResp, error) {
+	var resp *ServiceResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.DeleteService(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// GetEndpoints 查询指定 Service 的当前端点快照；纯只读操作始终允许在 Unavailable 下切主重试与定向跳转。
+func (p *LeaderPool) GetEndpoints(ctx context.Context, req *GetEndpointsReq) (*EndpointsResp, error) {
+	var resp *EndpointsResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.GetEndpoints(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
 // waitLeaderBackoff 执行受 ctx 取消控制的指数抖动退避（严格收敛在 [30ms, 300ms]），避免切主瞬间全量 Agent 同步惊群。
 func waitLeaderBackoff(ctx context.Context, attempt int) error {
 	limit := leaderRetryBaseBackoff

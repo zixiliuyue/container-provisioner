@@ -47,6 +47,12 @@ const (
 	ControlPlaneService_GetRoleBinding_FullMethodName       = "/provisioner.v1.ControlPlaneService/GetRoleBinding"
 	ControlPlaneService_ListRoleBindings_FullMethodName     = "/provisioner.v1.ControlPlaneService/ListRoleBindings"
 	ControlPlaneService_DeleteRoleBinding_FullMethodName    = "/provisioner.v1.ControlPlaneService/DeleteRoleBinding"
+	ControlPlaneService_CreateService_FullMethodName        = "/provisioner.v1.ControlPlaneService/CreateService"
+	ControlPlaneService_GetService_FullMethodName           = "/provisioner.v1.ControlPlaneService/GetService"
+	ControlPlaneService_ListServices_FullMethodName         = "/provisioner.v1.ControlPlaneService/ListServices"
+	ControlPlaneService_UpdateService_FullMethodName        = "/provisioner.v1.ControlPlaneService/UpdateService"
+	ControlPlaneService_DeleteService_FullMethodName        = "/provisioner.v1.ControlPlaneService/DeleteService"
+	ControlPlaneService_GetEndpoints_FullMethodName         = "/provisioner.v1.ControlPlaneService/GetEndpoints"
 
 	RaftService_RequestVote_FullMethodName     = "/provisioner.v1.RaftService/RequestVote"
 	RaftService_AppendEntries_FullMethodName   = "/provisioner.v1.RaftService/AppendEntries"
@@ -103,6 +109,12 @@ type ControlPlaneServiceClient interface {
 	GetRoleBinding(ctx context.Context, in *GetRoleBindingReq, opts ...grpc.CallOption) (*RoleBindingResp, error)
 	ListRoleBindings(ctx context.Context, in *ListRoleBindingsReq, opts ...grpc.CallOption) (*ListRoleBindingsResp, error)
 	DeleteRoleBinding(ctx context.Context, in *DeleteRoleBindingReq, opts ...grpc.CallOption) (*AckResp, error)
+	CreateService(ctx context.Context, in *CreateServiceReq, opts ...grpc.CallOption) (*ServiceResp, error)
+	GetService(ctx context.Context, in *GetServiceReq, opts ...grpc.CallOption) (*ServiceResp, error)
+	ListServices(ctx context.Context, in *ListServicesReq, opts ...grpc.CallOption) (*ListServicesResp, error)
+	UpdateService(ctx context.Context, in *UpdateServiceReq, opts ...grpc.CallOption) (*ServiceResp, error)
+	DeleteService(ctx context.Context, in *DeleteServiceReq, opts ...grpc.CallOption) (*ServiceResp, error)
+	GetEndpoints(ctx context.Context, in *GetEndpointsReq, opts ...grpc.CallOption) (*EndpointsResp, error)
 }
 
 type controlPlaneServiceClient struct {
@@ -471,6 +483,54 @@ func (c *controlPlaneServiceClient) DeleteRoleBinding(ctx context.Context, in *D
 	return out, nil
 }
 
+func (c *controlPlaneServiceClient) CreateService(ctx context.Context, in *CreateServiceReq, opts ...grpc.CallOption) (*ServiceResp, error) {
+	out := new(ServiceResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_CreateService_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) GetService(ctx context.Context, in *GetServiceReq, opts ...grpc.CallOption) (*ServiceResp, error) {
+	out := new(ServiceResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetService_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) ListServices(ctx context.Context, in *ListServicesReq, opts ...grpc.CallOption) (*ListServicesResp, error) {
+	out := new(ListServicesResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_ListServices_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) UpdateService(ctx context.Context, in *UpdateServiceReq, opts ...grpc.CallOption) (*ServiceResp, error) {
+	out := new(ServiceResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_UpdateService_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) DeleteService(ctx context.Context, in *DeleteServiceReq, opts ...grpc.CallOption) (*ServiceResp, error) {
+	out := new(ServiceResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_DeleteService_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) GetEndpoints(ctx context.Context, in *GetEndpointsReq, opts ...grpc.CallOption) (*EndpointsResp, error) {
+	out := new(EndpointsResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_GetEndpoints_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ControlPlaneService_ExecContainerClient 封装控制面双向流式 Exec 客户端读写通道。
 type ControlPlaneService_ExecContainerClient interface {
 	Send(*ExecFrame) error
@@ -534,6 +594,12 @@ type ControlPlaneServiceServer interface {
 	GetRoleBinding(context.Context, *GetRoleBindingReq) (*RoleBindingResp, error)
 	ListRoleBindings(context.Context, *ListRoleBindingsReq) (*ListRoleBindingsResp, error)
 	DeleteRoleBinding(context.Context, *DeleteRoleBindingReq) (*AckResp, error)
+	CreateService(context.Context, *CreateServiceReq) (*ServiceResp, error)
+	GetService(context.Context, *GetServiceReq) (*ServiceResp, error)
+	ListServices(context.Context, *ListServicesReq) (*ListServicesResp, error)
+	UpdateService(context.Context, *UpdateServiceReq) (*ServiceResp, error)
+	DeleteService(context.Context, *DeleteServiceReq) (*ServiceResp, error)
+	GetEndpoints(context.Context, *GetEndpointsReq) (*EndpointsResp, error)
 }
 
 // RegisterControlPlaneServiceServer 将 ControlPlaneService 实现注册到 gRPC Server。
@@ -1243,6 +1309,114 @@ func _ControlPlaneService_DeleteRoleBinding_Handler(srv interface{}, ctx context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ControlPlaneService_CreateService_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateServiceReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).CreateService(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_CreateService_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).CreateService(ctx, req.(*CreateServiceReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_GetService_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetServiceReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).GetService(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_GetService_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).GetService(ctx, req.(*GetServiceReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_ListServices_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListServicesReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).ListServices(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_ListServices_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).ListServices(ctx, req.(*ListServicesReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_UpdateService_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateServiceReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).UpdateService(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_UpdateService_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).UpdateService(ctx, req.(*UpdateServiceReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_DeleteService_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteServiceReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).DeleteService(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_DeleteService_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).DeleteService(ctx, req.(*DeleteServiceReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_GetEndpoints_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetEndpointsReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).GetEndpoints(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_GetEndpoints_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).GetEndpoints(ctx, req.(*GetEndpointsReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ControlPlaneService_ServiceDesc 是 ControlPlaneService 的 gRPC 路由描述表。
 // ServiceName 与方法名同 api/proto/v1/provisioner.proto 保持一致。
 var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
@@ -1388,6 +1562,30 @@ var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteRoleBinding",
 			Handler:    _ControlPlaneService_DeleteRoleBinding_Handler,
+		},
+		{
+			MethodName: "CreateService",
+			Handler:    _ControlPlaneService_CreateService_Handler,
+		},
+		{
+			MethodName: "GetService",
+			Handler:    _ControlPlaneService_GetService_Handler,
+		},
+		{
+			MethodName: "ListServices",
+			Handler:    _ControlPlaneService_ListServices_Handler,
+		},
+		{
+			MethodName: "UpdateService",
+			Handler:    _ControlPlaneService_UpdateService_Handler,
+		},
+		{
+			MethodName: "DeleteService",
+			Handler:    _ControlPlaneService_DeleteService_Handler,
+		},
+		{
+			MethodName: "GetEndpoints",
+			Handler:    _ControlPlaneService_GetEndpoints_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
