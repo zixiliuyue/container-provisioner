@@ -423,8 +423,15 @@ func TestApplyProcessSecuritySequenceNonRootWithAmbient(t *testing.T) {
 			case unix.PR_SET_NO_NEW_PRIVS:
 				events = append(events, "no_new_privs")
 			case unix.PR_SET_SECCOMP:
-				events = append(events, "seccomp")
+				t.Fatalf("PR_SET_SECCOMP must go through installSeccomp, not prctl")
 			}
+			return nil
+		},
+		installSeccomp: func(prog *unix.SockFprog) error {
+			if prog == nil || prog.Len == 0 || prog.Filter == nil {
+				t.Fatalf("expected non-empty seccomp SockFprog, got %+v", prog)
+			}
+			events = append(events, "seccomp")
 			return nil
 		},
 		capset: func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error {
@@ -532,6 +539,10 @@ func TestApplyProcessSecurityMissingPrivilegeIsPermanent(t *testing.T) {
 			t.Fatalf("setuid should not be called when capability pre-check fails")
 			return nil
 		},
+		installSeccomp: func(prog *unix.SockFprog) error {
+			t.Fatalf("installSeccomp should not be called when capability pre-check fails")
+			return nil
+		},
 	}
 
 	err := applyProcessSecurity(ProcessSecurityConfig{
@@ -553,16 +564,14 @@ func TestApplyProcessSecurityWrapsStepErrorAsPermanent(t *testing.T) {
 			return nil
 		},
 		capLastCap: func() int { return 0 },
-		prctl: func(option int, arg2, arg3, arg4, arg5 uintptr) error {
-			if option == unix.PR_SET_SECCOMP {
-				return errors.New("seccomp rejected")
-			}
-			return nil
+		prctl:      func(option int, arg2, arg3, arg4, arg5 uintptr) error { return nil },
+		capset:     func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error { return nil },
+		setgroups:  func(gids []int) error { return nil },
+		setgid:     func(gid int) error { return nil },
+		setuid:     func(uid int) error { return nil },
+		installSeccomp: func(prog *unix.SockFprog) error {
+			return errors.New("seccomp rejected")
 		},
-		capset:    func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error { return nil },
-		setgroups: func(gids []int) error { return nil },
-		setgid:    func(gid int) error { return nil },
-		setuid:    func(uid int) error { return nil },
 	}
 	err := applyProcessSecurity(ProcessSecurityConfig{
 		SeccompProfile: domain.SeccompDefault,
@@ -571,6 +580,305 @@ func TestApplyProcessSecurityWrapsStepErrorAsPermanent(t *testing.T) {
 	}, ops)
 	if !domain.IsPermanent(err) {
 		t.Fatalf("expected ErrPermanent on seccomp install failure, got: %v", err)
+	}
+}
+
+func TestApplyProcessSecurityDefaultRoot(t *testing.T) {
+	var events []string
+	var dropped []int
+	var finalCapset [2]unix.CapUserData
+	capsMask := uint64(1<<0 | 1<<2)
+
+	ops := securitySyscalls{
+		capget: func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error {
+			events = append(events, "capget")
+			*data = [2]unix.CapUserData{{Effective: ^uint32(0), Permitted: ^uint32(0)}}
+			return nil
+		},
+		capLastCap: func() int { return 3 },
+		prctl: func(option int, arg2, arg3, arg4, arg5 uintptr) error {
+			switch option {
+			case unix.PR_CAPBSET_DROP:
+				dropped = append(dropped, int(arg2))
+				events = append(events, "drop_bnd")
+			case unix.PR_SET_KEEPCAPS, unix.PR_CAP_AMBIENT:
+				t.Fatalf("default root must not touch KEEPCAPS or AMBIENT caps")
+			case unix.PR_SET_NO_NEW_PRIVS:
+				events = append(events, "no_new_privs")
+			case unix.PR_SET_SECCOMP:
+				t.Fatalf("PR_SET_SECCOMP must go through installSeccomp")
+			}
+			return nil
+		},
+		capset: func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error {
+			finalCapset = *data
+			events = append(events, "final_capset")
+			return nil
+		},
+		setgroups: func(gids []int) error {
+			t.Fatalf("default root with HasUser=false must skip setgroups")
+			return nil
+		},
+		setgid: func(gid int) error {
+			t.Fatalf("default root with HasUser=false must skip setgid")
+			return nil
+		},
+		setuid: func(uid int) error {
+			t.Fatalf("default root with HasUser=false must skip setuid")
+			return nil
+		},
+		installSeccomp: func(prog *unix.SockFprog) error {
+			if prog == nil || prog.Len == 0 || prog.Filter == nil {
+				t.Fatalf("expected valid seccomp program")
+			}
+			events = append(events, "seccomp")
+			return nil
+		},
+	}
+
+	err := applyProcessSecurity(ProcessSecurityConfig{
+		SeccompProfile: domain.SeccompDefault,
+		NoNewPrivs:     true,
+		UID:            0,
+		GID:            0,
+		HasUser:        false,
+		CapsMask:       capsMask,
+	}, ops)
+	if err != nil {
+		t.Fatalf("applyProcessSecurity failed: %v", err)
+	}
+
+	wantOrder := []string{"capget", "drop_bnd", "drop_bnd", "final_capset", "no_new_privs", "seccomp"}
+	if strings.Join(events, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("unexpected sequence: got %v, want %v", events, wantOrder)
+	}
+	if len(dropped) != 2 || dropped[0] != 1 || dropped[1] != 3 {
+		t.Fatalf("expected dropped bounding bits [1 3], got %v", dropped)
+	}
+	if finalCapset[0].Effective != uint32(capsMask) ||
+		finalCapset[0].Permitted != uint32(capsMask) ||
+		finalCapset[0].Inheritable != 0 ||
+		finalCapset[1].Inheritable != 0 {
+		t.Fatalf("unexpected final capset for default root: %+v", finalCapset)
+	}
+}
+
+func TestApplyProcessSecurityExplicitRootWithCustomGID(t *testing.T) {
+	var events []string
+	var finalCapset [2]unix.CapUserData
+
+	ops := securitySyscalls{
+		capget: func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error {
+			events = append(events, "capget")
+			*data = [2]unix.CapUserData{{Effective: ^uint32(0), Permitted: ^uint32(0)}}
+			return nil
+		},
+		capLastCap: func() int { return 0 },
+		prctl: func(option int, arg2, arg3, arg4, arg5 uintptr) error {
+			switch option {
+			case unix.PR_SET_KEEPCAPS, unix.PR_CAP_AMBIENT:
+				t.Fatalf("uid=0 must not touch KEEPCAPS or AMBIENT caps")
+			case unix.PR_SET_NO_NEW_PRIVS:
+				events = append(events, "no_new_privs")
+			case unix.PR_SET_SECCOMP:
+				t.Fatalf("PR_SET_SECCOMP must go through installSeccomp")
+			}
+			return nil
+		},
+		capset: func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error {
+			finalCapset = *data
+			events = append(events, "final_capset")
+			return nil
+		},
+		setgroups: func(gids []int) error {
+			if len(gids) != 0 {
+				t.Fatalf("expected empty supplementary groups, got %v", gids)
+			}
+			events = append(events, "setgroups")
+			return nil
+		},
+		setgid: func(gid int) error {
+			if gid != 1000 {
+				t.Fatalf("expected gid=1000, got %d", gid)
+			}
+			events = append(events, "setgid")
+			return nil
+		},
+		setuid: func(uid int) error {
+			if uid != 0 {
+				t.Fatalf("expected uid=0, got %d", uid)
+			}
+			events = append(events, "setuid")
+			return nil
+		},
+		installSeccomp: func(prog *unix.SockFprog) error {
+			if prog == nil || prog.Len == 0 || prog.Filter == nil {
+				t.Fatalf("expected valid seccomp program")
+			}
+			events = append(events, "seccomp")
+			return nil
+		},
+	}
+
+	err := applyProcessSecurity(ProcessSecurityConfig{
+		SeccompProfile: domain.SeccompDefault,
+		NoNewPrivs:     true,
+		UID:            0,
+		GID:            1000,
+		HasUser:        true,
+		CapsMask:       1,
+	}, ops)
+	if err != nil {
+		t.Fatalf("applyProcessSecurity failed: %v", err)
+	}
+
+	wantOrder := []string{"capget", "setgroups", "setgid", "setuid", "final_capset", "no_new_privs", "seccomp"}
+	if strings.Join(events, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("unexpected sequence: got %v, want %v", events, wantOrder)
+	}
+	if finalCapset[0].Effective != 1 || finalCapset[0].Permitted != 1 || finalCapset[0].Inheritable != 0 {
+		t.Fatalf("unexpected final capset for explicit 0:1000: %+v", finalCapset[0])
+	}
+}
+
+func TestApplyProcessSecurityNonRootWithoutAmbient(t *testing.T) {
+	var events []string
+	var dropped []int
+	var finalCapset [2]unix.CapUserData
+	capsetCalls := 0
+
+	ops := securitySyscalls{
+		capget: func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error {
+			events = append(events, "capget")
+			*data = [2]unix.CapUserData{{Effective: ^uint32(0), Permitted: ^uint32(0)}}
+			return nil
+		},
+		capLastCap: func() int { return 3 },
+		prctl: func(option int, arg2, arg3, arg4, arg5 uintptr) error {
+			switch option {
+			case unix.PR_CAPBSET_DROP:
+				dropped = append(dropped, int(arg2))
+				events = append(events, "drop_bnd")
+			case unix.PR_SET_KEEPCAPS, unix.PR_CAP_AMBIENT:
+				t.Fatalf("non-root without ambient caps must skip KEEPCAPS and AMBIENT")
+			case unix.PR_SET_NO_NEW_PRIVS:
+				events = append(events, "no_new_privs")
+			case unix.PR_SET_SECCOMP:
+				t.Fatalf("PR_SET_SECCOMP must go through installSeccomp")
+			}
+			return nil
+		},
+		capset: func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error {
+			capsetCalls++
+			finalCapset = *data
+			events = append(events, "final_capset")
+			return nil
+		},
+		setgroups: func(gids []int) error {
+			if len(gids) != 0 {
+				t.Fatalf("expected empty supplementary groups, got %v", gids)
+			}
+			events = append(events, "setgroups")
+			return nil
+		},
+		setgid: func(gid int) error {
+			if gid != 1000 {
+				t.Fatalf("expected gid=1000, got %d", gid)
+			}
+			events = append(events, "setgid")
+			return nil
+		},
+		setuid: func(uid int) error {
+			if uid != 1000 {
+				t.Fatalf("expected uid=1000, got %d", uid)
+			}
+			events = append(events, "setuid")
+			return nil
+		},
+		installSeccomp: func(prog *unix.SockFprog) error {
+			if prog == nil || prog.Len == 0 || prog.Filter == nil {
+				t.Fatalf("expected valid seccomp program")
+			}
+			events = append(events, "seccomp")
+			return nil
+		},
+	}
+
+	// 故意传入非零 CapsMask 与 AmbientCapsMask=0，验证非 root 下 bounding set 与 finalData 仍严格清零。
+	err := applyProcessSecurity(ProcessSecurityConfig{
+		SeccompProfile:  domain.SeccompDefault,
+		NoNewPrivs:      true,
+		UID:             1000,
+		GID:             1000,
+		HasUser:         true,
+		CapsMask:        1 << 2,
+		AmbientCapsMask: 0,
+	}, ops)
+	if err != nil {
+		t.Fatalf("applyProcessSecurity failed: %v", err)
+	}
+
+	wantOrder := []string{
+		"capget",
+		"drop_bnd", "drop_bnd", "drop_bnd", "drop_bnd",
+		"setgroups", "setgid", "setuid",
+		"final_capset",
+		"no_new_privs",
+		"seccomp",
+	}
+	if strings.Join(events, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("unexpected sequence: got %v, want %v", events, wantOrder)
+	}
+	if capsetCalls != 1 {
+		t.Fatalf("expected only final capset (no pre_capset), got %d calls", capsetCalls)
+	}
+	if len(dropped) != 4 || dropped[0] != 0 || dropped[3] != 3 {
+		t.Fatalf("expected all bounding bits [0 1 2 3] dropped, got %v", dropped)
+	}
+	if finalCapset != ([2]unix.CapUserData{}) {
+		t.Fatalf("expected zero final capset for non-root without ambient caps, got %+v", finalCapset)
+	}
+}
+
+func TestApplyProcessSecurityRejectsEmptySeccompProfile(t *testing.T) {
+	ops := securitySyscalls{
+		capget: func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error {
+			t.Fatalf("capget should not be called for empty SeccompProfile")
+			return nil
+		},
+		capLastCap: func() int {
+			t.Fatalf("capLastCap should not be called for empty SeccompProfile")
+			return 0
+		},
+		prctl: func(option int, arg2, arg3, arg4, arg5 uintptr) error {
+			t.Fatalf("prctl should not be called for empty SeccompProfile")
+			return nil
+		},
+		capset: func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error {
+			t.Fatalf("capset should not be called for empty SeccompProfile")
+			return nil
+		},
+		setgroups: func(gids []int) error {
+			t.Fatalf("setgroups should not be called for empty SeccompProfile")
+			return nil
+		},
+		setgid: func(gid int) error {
+			t.Fatalf("setgid should not be called for empty SeccompProfile")
+			return nil
+		},
+		setuid: func(uid int) error {
+			t.Fatalf("setuid should not be called for empty SeccompProfile")
+			return nil
+		},
+		installSeccomp: func(prog *unix.SockFprog) error {
+			t.Fatalf("installSeccomp should not be called for empty SeccompProfile")
+			return nil
+		},
+	}
+
+	err := applyProcessSecurity(ProcessSecurityConfig{}, ops)
+	if !domain.IsPermanent(err) {
+		t.Fatalf("expected ErrPermanent for zero-valued SeccompProfile, got: %v", err)
 	}
 }
 

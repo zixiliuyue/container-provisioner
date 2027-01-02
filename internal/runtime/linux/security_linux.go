@@ -110,13 +110,14 @@ func verifyEffectiveBits(data [2]unix.CapUserData, requiredBits ...uint) error {
 
 // securitySyscalls 聚合降权链依赖的系统调用入口，便于单测在不修改宿主进程权限的情况下验证严格执行顺序。
 type securitySyscalls struct {
-	capget     func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error
-	capLastCap func() int
-	prctl      func(option int, arg2, arg3, arg4, arg5 uintptr) error
-	capset     func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error
-	setgroups  func(gids []int) error
-	setgid     func(gid int) error
-	setuid     func(uid int) error
+	capget         func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error
+	capLastCap     func() int
+	prctl          func(option int, arg2, arg3, arg4, arg5 uintptr) error
+	capset         func(hdr *unix.CapUserHeader, data *[2]unix.CapUserData) error
+	setgroups      func(gids []int) error
+	setgid         func(gid int) error
+	setuid         func(uid int) error
+	installSeccomp func(prog *unix.SockFprog) error
 }
 
 func realSecuritySyscalls() securitySyscalls {
@@ -134,6 +135,23 @@ func realSecuritySyscalls() securitySyscalls {
 		setgroups: syscall.Setgroups,
 		setgid:    syscall.Setgid,
 		setuid:    syscall.Setuid,
+		installSeccomp: func(prog *unix.SockFprog) error {
+			// 直接在 syscall.Syscall6 参数表达式内转换 uintptr(unsafe.Pointer(prog))，
+			// 满足 Go unsafe.Pointer 规则 (4)，防止经间接闭包传递栈地址时发生栈移动导致内核读取悬空指针。
+			_, _, errno := syscall.Syscall6(
+				unix.SYS_PRCTL,
+				unix.PR_SET_SECCOMP,
+				unix.SECCOMP_MODE_FILTER,
+				uintptr(unsafe.Pointer(prog)),
+				0,
+				0,
+				0,
+			)
+			if errno != 0 {
+				return errno
+			}
+			return nil
+		},
 	}
 }
 
@@ -151,17 +169,22 @@ func ApplyProcessSecurity(cfg ProcessSecurityConfig) error {
 }
 
 func applyProcessSecurity(cfg ProcessSecurityConfig, ops securitySyscalls) error {
-	if cfg.SeccompProfile != "" && cfg.SeccompProfile != domain.SeccompDefault && cfg.SeccompProfile != domain.SeccompUnconfined {
+	// Fail-closed：零值空字符串或未知策略一律拒绝，防止误传零值结构体时静默跳过 seccomp。
+	switch cfg.SeccompProfile {
+	case domain.SeccompDefault:
+		if !cfg.NoNewPrivs {
+			return domain.MarkPermanent(fmt.Errorf("seccomp profile %q requires no_new_privs=true", domain.SeccompDefault))
+		}
+	case domain.SeccompUnconfined:
+	default:
 		return domain.MarkPermanent(fmt.Errorf("unsupported seccomp profile %q", cfg.SeccompProfile))
-	}
-	if cfg.SeccompProfile == domain.SeccompDefault && !cfg.NoNewPrivs {
-		return domain.MarkPermanent(fmt.Errorf("seccomp profile %q requires no_new_privs=true", domain.SeccompDefault))
 	}
 
 	lastCap := ops.capLastCap()
 	keepBnd := cfg.CapsMask
 	if cfg.UID > 0 {
-		keepBnd |= cfg.AmbientCapsMask
+		// 非 root 进程最终仅通过 AmbientCapsMask 保留权限，bounding set 与其严格对齐。
+		keepBnd = cfg.AmbientCapsMask
 	}
 	needDropBnd := false
 	for bit := 0; bit <= lastCap; bit++ {
@@ -192,8 +215,8 @@ func applyProcessSecurity(cfg ProcessSecurityConfig, ops securitySyscalls) error
 		}
 	}
 
-	// 第 1 步：在 euid==0 且 Effective 仍持 CAP_SETPCAP 时裁剪 bounding set；
-	// 注意 PR_CAPBSET_DROP 检查的是 Effective 而非 bounding，因此循环内自删 CAP_SETPCAP 仍可继续后续位裁剪。
+	// 第 1 步：在调用方 Effective 仍持 CAP_SETPCAP 时裁剪 bounding set（须在 Setuid/最终 capset 之前执行）；
+	// 注意 PR_CAPBSET_DROP 检查的是 Effective 而非 bounding，因此循环内从 bounding 移除 CAP_SETPCAP 后仍可继续裁剪后续位。
 	if needDropBnd {
 		for bit := 0; bit <= lastCap; bit++ {
 			if bit < 64 && (keepBnd&(uint64(1)<<uint(bit))) != 0 {
@@ -275,8 +298,8 @@ func applyProcessSecurity(cfg ProcessSecurityConfig, ops securitySyscalls) error
 			Len:    uint16(len(insns)),
 			Filter: &insns[0],
 		}
-		err = ops.prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&prog)), 0, 0)
-		// 显式保活 BPF 指令数组与 prog 头，防止 Go GC 在 prctl 返回前提前回收或移动。
+		err = ops.installSeccomp(&prog)
+		// 显式保活 BPF 指令数组与 prog 头，确保 Syscall6 返回前底层数组不会被 GC 回收。
 		runtime.KeepAlive(insns)
 		runtime.KeepAlive(&prog)
 		if err != nil {
