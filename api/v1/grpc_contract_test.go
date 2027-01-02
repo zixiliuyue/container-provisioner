@@ -3,9 +3,19 @@ package apiv1_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net"
+	"os"
+	"path/filepath"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1283,6 +1293,216 @@ func TestLeaderPoolRedirectionAndNonIdempotentGuard(t *testing.T) {
 	}
 }
 
+func TestLeaderPoolRedirectSkipsJustFailedNode(t *testing.T) {
+	// 场景 A：3 节点 ["m1", "m2", "m3"]，m1 重定向到 m2 后 m2 返回 Unavailable（无 hint），
+	// 期望直接切换至 m3 而非再次命中刚失败的 m2。
+	var seqMu sync.Mutex
+	var callSeq []string
+	record := func(node string) {
+		seqMu.Lock()
+		callSeq = append(callSeq, node)
+		seqMu.Unlock()
+	}
+
+	m1Lis := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+			createFn: func(ctx context.Context, _ *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+				record("m1")
+				apiv1.AttachLeaderHint(ctx, "m2", "m2")
+				return nil, apiv1.NewNotLeaderError("m2", "m2")
+			},
+		})
+	})
+	m2Lis := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+			createFn: func(_ context.Context, _ *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+				record("m2")
+				return nil, status.Error(codes.Unavailable, "m2 unavailable")
+			},
+		})
+	})
+	m3Lis := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+			createFn: func(_ context.Context, _ *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+				record("m3")
+				return &apiv1.CreateContainerResp{Container: domain.ContainerRecord{ID: "from-m3"}}, nil
+			},
+		})
+	})
+
+	listeners := map[string]*bufconn.Listener{"m1": m1Lis, "m2": m2Lis, "m3": m3Lis}
+	dialBuf := func(ctx context.Context, addr string) (*grpc.ClientConn, error) {
+		lis := listeners[addr]
+		return apiv1.Dial(ctx, addr,
+			grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+	}
+
+	pool3, err := apiv1.NewLeaderPool([]string{"m1", "m2", "m3"}, nil, nil, dialBuf)
+	if err != nil {
+		t.Fatalf("NewLeaderPool(3) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = pool3.Close() })
+
+	var gotID string
+	err = pool3.CallControlPlane(context.Background(), true, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		resp, err := client.CreateContainer(ctx, &apiv1.CreateContainerReq{IdempotencyKey: "k-3"}, opts...)
+		if err != nil {
+			return err
+		}
+		gotID = resp.Container.ID
+		return nil
+	})
+	if err != nil || gotID != "from-m3" {
+		t.Fatalf("3-node failover failed: id=%q err=%v seq=%v", gotID, err, callSeq)
+	}
+	wantSeq3 := []string{"m1", "m2", "m3"}
+	if !reflect.DeepEqual(callSeq, wantSeq3) {
+		t.Fatalf("expected call sequence %v without repeating failed m2, got %v", wantSeq3, callSeq)
+	}
+
+	// 场景 B：2 节点 ["m1", "m2"]，m1 重定向到 m2 后 m2 拨号失败，
+	// 期望跳过刚失败的 m2 回到 m1，绝不出现 m1 -> m2 -> m2 -> m1。
+	callSeq = nil
+	dialFailM2 := func(ctx context.Context, addr string) (*grpc.ClientConn, error) {
+		if addr == "m2" {
+			record("dial-fail-m2")
+			return nil, status.Error(codes.Unavailable, "m2 dial refused")
+		}
+		lis := listeners[addr]
+		return apiv1.Dial(ctx, addr,
+			grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+	}
+	pool2, err := apiv1.NewLeaderPool([]string{"m1", "m2"}, nil, nil, dialFailM2)
+	if err != nil {
+		t.Fatalf("NewLeaderPool(2) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = pool2.Close() })
+
+	_ = pool2.CallControlPlane(context.Background(), true, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, err := client.CreateContainer(ctx, &apiv1.CreateContainerReq{IdempotencyKey: "k-2"}, opts...)
+		return err
+	})
+	wantSeq2 := []string{"m1", "dial-fail-m2", "m1", "dial-fail-m2"}
+	if !reflect.DeepEqual(callSeq, wantSeq2) {
+		t.Fatalf("expected 2-node alternating sequence %v, got %v", wantSeq2, callSeq)
+	}
+
+	// 场景 C：m1 返回 Unavailable + hint=m2 后 m2 拨号失败，同样不得连续重试 m2。
+	callSeq = nil
+	m1UnavailLis := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, &stubControlPlaneServer{
+			createFn: func(ctx context.Context, _ *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+				record("m1")
+				apiv1.AttachLeaderHint(ctx, "m2", "m2")
+				return nil, status.Error(codes.Unavailable, "m1 draining toward m2")
+			},
+		})
+	})
+	listeners["m1"] = m1UnavailLis
+	poolUnavailHint, err := apiv1.NewLeaderPool([]string{"m1", "m2", "m3"}, nil, nil, dialFailM2)
+	if err != nil {
+		t.Fatalf("NewLeaderPool(unavailHint) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = poolUnavailHint.Close() })
+
+	err = poolUnavailHint.CallControlPlane(context.Background(), true, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		resp, err := client.CreateContainer(ctx, &apiv1.CreateContainerReq{IdempotencyKey: "k-uh"}, opts...)
+		if err != nil {
+			return err
+		}
+		gotID = resp.Container.ID
+		return nil
+	})
+	if err != nil || gotID != "from-m3" {
+		t.Fatalf("unavailable-hint failover failed: id=%q err=%v seq=%v", gotID, err, callSeq)
+	}
+	wantSeqC := []string{"m1", "dial-fail-m2", "m3"}
+	if !reflect.DeepEqual(callSeq, wantSeqC) {
+		t.Fatalf("expected sequence %v after unavailable+hint then dial failure, got %v", wantSeqC, callSeq)
+	}
+}
+
+// generateSplitSANTestPKI 签发 SAN 互不重叠的测试证书（m1 仅含 127.0.0.1，m2 仅含 localhost），
+// 确保跨目标复用单一 ServerName 必然导致 TLS 握手失败。
+func generateSplitSANTestPKI(t *testing.T) (caPath string, m1, m2, cli tlsx.CertKeyPair) {
+	t.Helper()
+	dir := t.TempDir()
+	now := time.Now()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "split-san-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	caPath = filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o644); err != nil {
+		t.Fatalf("write CA cert: %v", err)
+	}
+
+	issue := func(name, role string, serial int64, dnsNames []string, ips []net.IP) tlsx.CertKeyPair {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate %s key: %v", name, err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject: pkix.Name{
+				CommonName:         name,
+				OrganizationalUnit: []string{role},
+			},
+			NotBefore:   now.Add(-time.Hour),
+			NotAfter:    now.Add(24 * time.Hour),
+			KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+			DNSNames:    dnsNames,
+			IPAddresses: ips,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatalf("create %s cert: %v", name, err)
+		}
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatalf("marshal %s key: %v", name, err)
+		}
+		certPath := filepath.Join(dir, name+".crt")
+		keyPath := filepath.Join(dir, name+".key")
+		if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+			t.Fatalf("write %s cert: %v", name, err)
+		}
+		if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+			t.Fatalf("write %s key: %v", name, err)
+		}
+		return tlsx.CertKeyPair{CertPath: certPath, KeyPath: keyPath}
+	}
+
+	m1 = issue("m1", tlsx.RoleMaster, 2, nil, []net.IP{net.ParseIP("127.0.0.1")})
+	m2 = issue("m2", tlsx.RoleMaster, 3, []string{"localhost"}, nil)
+	cli = issue("cli", tlsx.RoleCLI, 4, nil, nil)
+	return caPath, m1, m2, cli
+}
+
 func TestLeaderPoolPerTargetTLSAndFailClosedConfig(t *testing.T) {
 	// 半截 TLS 配置必须在构造阶段 Fail-Closed 拒绝。
 	if _, err := apiv1.NewLeaderPool([]string{"127.0.0.1:9090"}, &tlsx.Config{CertFile: "/nonexistent/cert.pem"}, nil, nil); err == nil {
@@ -1292,13 +1512,14 @@ func TestLeaderPoolPerTargetTLSAndFailClosedConfig(t *testing.T) {
 		t.Fatal("expected NewLeaderPool to reject empty addrs")
 	}
 
-	// 启动两个使用不同 host/SAN 的真实 TLS gRPC 服务端，验证每目标独立 ServerName 校验。
-	pki := tlsx.GenerateTestPKI(t, []string{"m1", "m2"}, nil, nil)
-	startTLSServer := func(id string, addr string) string {
+	// 启动两个 SAN 互不重叠的真实 TLS gRPC 服务端（m1 仅含 127.0.0.1，m2 仅含 localhost），
+	// 确保跨目标复用单一 ServerName 必然握手失败。
+	caPath, m1Cert, m2Cert, cliCert := generateSplitSANTestPKI(t)
+	startTLSServer := func(id string, kp tlsx.CertKeyPair, addr string) string {
 		srvOpt, err := tlsx.NewGRPCServerOption(tlsx.Config{
-			CAFile:            pki.CACertPath,
-			CertFile:          pki.MasterCerts[id].CertPath,
-			KeyFile:           pki.MasterCerts[id].KeyPath,
+			CAFile:            caPath,
+			CertFile:          kp.CertPath,
+			KeyFile:           kp.KeyPath,
 			RequireClientCert: true,
 			AllowedClientOUs:  []string{tlsx.RoleCLI},
 		})
@@ -1327,19 +1548,69 @@ func TestLeaderPoolPerTargetTLSAndFailClosedConfig(t *testing.T) {
 		return lis.Addr().String()
 	}
 
-	addr1 := startTLSServer("m1", "127.0.0.1:0")
-	_, port2, err := net.SplitHostPort(startTLSServer("m2", "127.0.0.1:0"))
+	addr1 := startTLSServer("m1", m1Cert, "127.0.0.1:0")
+	_, port2, err := net.SplitHostPort(startTLSServer("m2", m2Cert, "127.0.0.1:0"))
 	if err != nil {
 		t.Fatalf("SplitHostPort: %v", err)
 	}
 	addr2 := net.JoinHostPort("localhost", port2)
 
+	// 前置断言：将 m1 的 ServerName (127.0.0.1) 误用到 m2 (localhost) 必须握手失败。
+	wrongSNPool, err := apiv1.NewLeaderPool(
+		[]string{addr2},
+		&tlsx.Config{
+			CAFile:     caPath,
+			CertFile:   cliCert.CertPath,
+			KeyFile:    cliCert.KeyPath,
+			ServerName: "127.0.0.1",
+		},
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewLeaderPool(wrongSN) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = wrongSNPool.Close() })
+	wrongCtx, wrongCancel := context.WithTimeout(context.Background(), time.Second)
+	defer wrongCancel()
+	if err := wrongSNPool.CallControlPlane(wrongCtx, false, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, err := client.GetContainer(ctx, &apiv1.GetContainerReq{ID: "c1"}, opts...)
+		return err
+	}); err == nil {
+		t.Fatal("expected TLS handshake failure when reusing 127.0.0.1 ServerName against localhost-only cert")
+	}
+
+	// 同理将 m2 的 ServerName (localhost) 误用到 m1 (127.0.0.1) 也必须握手失败。
+	wrongSNPool2, err := apiv1.NewLeaderPool(
+		[]string{addr1},
+		&tlsx.Config{
+			CAFile:     caPath,
+			CertFile:   cliCert.CertPath,
+			KeyFile:    cliCert.KeyPath,
+			ServerName: "localhost",
+		},
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewLeaderPool(wrongSN2) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = wrongSNPool2.Close() })
+	wrongCtx2, wrongCancel2 := context.WithTimeout(context.Background(), time.Second)
+	defer wrongCancel2()
+	if err := wrongSNPool2.CallControlPlane(wrongCtx2, false, func(ctx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		_, err := client.GetContainer(ctx, &apiv1.GetContainerReq{ID: "c1"}, opts...)
+		return err
+	}); err == nil {
+		t.Fatal("expected TLS handshake failure when reusing localhost ServerName against 127.0.0.1-only cert")
+	}
+
 	pool, err := apiv1.NewLeaderPool(
 		[]string{addr1, addr2},
 		&tlsx.Config{
-			CAFile:   pki.CACertPath,
-			CertFile: pki.CLICert.CertPath,
-			KeyFile:  pki.CLICert.KeyPath,
+			CAFile:   caPath,
+			CertFile: cliCert.CertPath,
+			KeyFile:  cliCert.KeyPath,
 		},
 		nil,
 		nil,
@@ -1364,9 +1635,9 @@ func TestLeaderPoolPerTargetTLSAndFailClosedConfig(t *testing.T) {
 
 	// 验证 tlsCfg == nil 但 dialOpts 显式传入自定义 TLS 凭据时，不会被默认 insecure 覆盖。
 	customOpt, err := tlsx.NewGRPCDialOption(tlsx.Config{
-		CAFile:   pki.CACertPath,
-		CertFile: pki.CLICert.CertPath,
-		KeyFile:  pki.CLICert.KeyPath,
+		CAFile:   caPath,
+		CertFile: cliCert.CertPath,
+		KeyFile:  cliCert.KeyPath,
 	}, addr2)
 	if err != nil {
 		t.Fatalf("NewGRPCDialOption(custom): %v", err)

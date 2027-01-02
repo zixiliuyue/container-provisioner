@@ -230,6 +230,18 @@ func (p *LeaderPool) initialTarget() (target string, nextIdx int) {
 	return p.addrs[0], 1 % len(p.addrs)
 }
 
+// nextCandidate 从轮询游标选取下一候选地址；若集群包含多个去重地址且命中刚失败的 failed，
+// 则再推进一位，避免经 LeaderHint 重定向到故障节点后又紧接着重复重试同一节点。
+func (p *LeaderPool) nextCandidate(failed string, nextIdx int) (string, int) {
+	cand := p.addrs[nextIdx%len(p.addrs)]
+	nextIdx++
+	if len(p.addrs) > 1 && cand == failed {
+		cand = p.addrs[nextIdx%len(p.addrs)]
+		nextIdx++
+	}
+	return cand, nextIdx
+}
+
 func (p *LeaderPool) getConn(ctx context.Context, addr string) (*grpc.ClientConn, error) {
 	p.mu.Lock()
 	if p.closed {
@@ -353,8 +365,7 @@ func (p *LeaderPool) Invoke(
 				return err
 			}
 			p.clearPreferredIf(target)
-			target = p.addrs[nextIdx%len(p.addrs)]
-			nextIdx++
+			target, nextIdx = p.nextCandidate(target, nextIdx)
 			if waitErr := waitLeaderBackoff(ctx, backoffAttempt); waitErr != nil {
 				return waitErr
 			}
@@ -425,8 +436,7 @@ func (p *LeaderPool) Invoke(
 			p.setPreferred(hintAddr)
 			target = hintAddr
 		} else {
-			target = p.addrs[nextIdx%len(p.addrs)]
-			nextIdx++
+			target, nextIdx = p.nextCandidate(target, nextIdx)
 		}
 		if waitErr := waitLeaderBackoff(ctx, backoffAttempt); waitErr != nil {
 			return waitErr
