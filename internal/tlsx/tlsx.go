@@ -63,23 +63,19 @@ func (c Config) Enabled() bool {
 }
 
 // Validate 对 TLS/mTLS 配置执行 fail-closed 校验：
-// 空配置允许明文模式；一旦配置任意字段，则校验成对性、CA/RequireClientCert/AllowedClientOUs 约束、
-// 禁止仅配 ServerName 回退系统根 CA（未提供 Reloader 时），并校验 PEM 可解析性。
+// 空配置允许明文模式；设置 Reloader 时严格比对附加的非空路径/策略字段与 Reloader 一致且不重读磁盘 PEM；
+// 静态模式下则校验成对性、CA/RequireClientCert/AllowedClientOUs 约束、禁止仅配 ServerName 回退系统根 CA 并校验 PEM 可解析性。
 func (c Config) Validate() error {
 	if !c.Enabled() {
 		return nil
+	}
+	if c.Reloader != nil {
+		return c.Reloader.validateConfigMatch(c)
 	}
 	certFile := strings.TrimSpace(c.CertFile)
 	keyFile := strings.TrimSpace(c.KeyFile)
 	caFile := strings.TrimSpace(c.CAFile)
 	serverName := strings.TrimSpace(c.ServerName)
-
-	// Reloader 已完成底层 PEM 校验；若调用方未附加任何静态路径/策略字段则直接放行，
-	// 附加了非空字段时继续执行下方的严格校验以防半配置被忽略。
-	if c.Reloader != nil && caFile == "" && certFile == "" && keyFile == "" &&
-		serverName == "" && !c.RequireClientCert && len(c.AllowedClientOUs) == 0 {
-		return nil
-	}
 
 	// 证书与私钥必须同时提供，防止半配置启动后运行期握手失败或误以为已启用 TLS。
 	if (certFile == "") != (keyFile == "") {
@@ -97,7 +93,7 @@ func (c Config) Validate() error {
 		return errors.New("tlsx: 配置 AllowedClientOUs 时必须启用 RequireClientCert")
 	}
 	// 私有 CA 模型下禁止仅设置 ServerName 而缺失全部证书/CA 路径，防止静默回退到系统根 CA。
-	if c.Reloader == nil && serverName != "" && caFile == "" && certFile == "" && keyFile == "" {
+	if serverName != "" && caFile == "" && certFile == "" && keyFile == "" {
 		return errors.New("tlsx: 仅配置 ServerName 而未提供 ca_file/cert_file/key_file")
 	}
 	if caFile != "" {

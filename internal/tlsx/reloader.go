@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +34,11 @@ type onChangeEntry struct {
 	fn func()
 }
 
+type onErrorEntry struct {
+	id uint64
+	fn func(error)
+}
+
 // CertReloader 管理 CA、证书与私钥文件的零重启热轮换。
 // Reload 阶段先完整读取并校验新凭据再原子替换快照，确保损坏或半写入文件不会中断现有连接与后续合法握手。
 type CertReloader struct {
@@ -48,9 +54,10 @@ type CertReloader struct {
 	// reloadMu 仅串行化写侧 Reload，防止并发轮换发生旧快照覆盖新快照；握手读路径完全无锁。
 	reloadMu sync.Mutex
 
-	cbMu      sync.Mutex
-	nextCBID  uint64
-	callbacks []onChangeEntry
+	cbMu         sync.Mutex
+	nextCBID     uint64
+	callbacks    []onChangeEntry
+	errCallbacks []onErrorEntry
 
 	watchMu     sync.Mutex
 	closed      bool
@@ -201,22 +208,128 @@ func (r *CertReloader) AddOnChange(fn func()) (unregister func()) {
 		defer r.cbMu.Unlock()
 		for i, entry := range r.callbacks {
 			if entry.id == id {
-				r.callbacks = append(r.callbacks[:i], r.callbacks[i+1:]...)
+				copy(r.callbacks[i:], r.callbacks[i+1:])
+				// 显式置零尾槽，避免底层数组继续持有已注销闭包的引用导致内存滞留。
+				r.callbacks[len(r.callbacks)-1] = onChangeEntry{}
+				r.callbacks = r.callbacks[:len(r.callbacks)-1]
 				return
 			}
 		}
 	}
 }
 
+// AddOnError 注册后台 StartWatch 触发 Reload 失败时的错误观测回调，返回幂等注销函数。
+// 回调在锁外按注册顺序执行，便于上层记录日志或上报指标而不阻塞后续握手与轮换重试。
+func (r *CertReloader) AddOnError(fn func(error)) (unregister func()) {
+	if fn == nil {
+		return func() {}
+	}
+	r.cbMu.Lock()
+	r.nextCBID++
+	id := r.nextCBID
+	r.errCallbacks = append(r.errCallbacks, onErrorEntry{id: id, fn: fn})
+	r.cbMu.Unlock()
+
+	return func() {
+		r.cbMu.Lock()
+		defer r.cbMu.Unlock()
+		for i, entry := range r.errCallbacks {
+			if entry.id == id {
+				copy(r.errCallbacks[i:], r.errCallbacks[i+1:])
+				// 显式置零尾槽，避免底层数组继续持有已注销闭包的引用导致内存滞留。
+				r.errCallbacks[len(r.errCallbacks)-1] = onErrorEntry{}
+				r.errCallbacks = r.errCallbacks[:len(r.errCallbacks)-1]
+				return
+			}
+		}
+	}
+}
+
+func (r *CertReloader) notifyError(err error) {
+	r.cbMu.Lock()
+	cbs := make([]func(error), len(r.errCallbacks))
+	for i, entry := range r.errCallbacks {
+		cbs[i] = entry.fn
+	}
+	r.cbMu.Unlock()
+
+	for _, fn := range cbs {
+		fn(err)
+	}
+}
+
+// validateConfigMatch 校验 Config 附带的非空静态路径或策略字段与 Reloader 自身配置一致，
+// 且不重新读取磁盘 PEM，避免文件临时损坏期间破坏 Fail-Safe Keep-Last-Good。
+func (r *CertReloader) validateConfigMatch(cfg Config) error {
+	if r.bundle.Load() == nil {
+		return errors.New("tlsx: CertReloader 尚未初始化凭据")
+	}
+	certFile := strings.TrimSpace(cfg.CertFile)
+	keyFile := strings.TrimSpace(cfg.KeyFile)
+	caFile := strings.TrimSpace(cfg.CAFile)
+
+	if (certFile == "") != (keyFile == "") {
+		return errors.New("tlsx: cert_file 与 key_file 必须同时配置")
+	}
+	if certFile != "" && (r.certFile == "" || filepath.Clean(certFile) != filepath.Clean(r.certFile)) {
+		return errors.New("tlsx: Config.CertFile 与 Reloader 配置不一致")
+	}
+	if keyFile != "" && (r.keyFile == "" || filepath.Clean(keyFile) != filepath.Clean(r.keyFile)) {
+		return errors.New("tlsx: Config.KeyFile 与 Reloader 配置不一致")
+	}
+	if caFile != "" && (r.caFile == "" || filepath.Clean(caFile) != filepath.Clean(r.caFile)) {
+		return errors.New("tlsx: Config.CAFile 与 Reloader 配置不一致")
+	}
+
+	allowedOUs, err := normalizeOUs(cfg.AllowedClientOUs)
+	if err != nil {
+		return err
+	}
+	if len(allowedOUs) > 0 && !cfg.RequireClientCert {
+		return errors.New("tlsx: 配置 AllowedClientOUs 时必须启用 RequireClientCert")
+	}
+	if cfg.RequireClientCert && (!r.requireClientCert || r.caFile == "") {
+		return errors.New("tlsx: Config.RequireClientCert 与 Reloader 策略不一致")
+	}
+	if len(allowedOUs) > 0 && !sameOUSet(allowedOUs, r.allowedOUs) {
+		return errors.New("tlsx: Config.AllowedClientOUs 与 Reloader 策略不一致")
+	}
+	return nil
+}
+
+func sameOUSet(a, b []string) bool {
+	setA := make(map[string]struct{}, len(a))
+	for _, ou := range a {
+		setA[ou] = struct{}{}
+	}
+	setB := make(map[string]struct{}, len(b))
+	for _, ou := range b {
+		setB[ou] = struct{}{}
+	}
+	if len(setA) != len(setB) {
+		return false
+	}
+	for ou := range setA {
+		if _, ok := setB[ou]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // StartWatch 启动后台轮询与/或 SIGHUP 信号监听 goroutine。
 // signal.Notify 在函数返回前同步完成注册，避免刚返回即收到 SIGHUP 时信号丢失；
-// 若已处于监听或已 Close 则幂等忽略，watch 触发的 Reload 失败时保留旧快照并在下次触发时重试。
+// 若 ctx 已取消、已处于监听或已 Close 则直接返回，watch 触发的 Reload 失败时保留旧快照并通过 onError 回调上报。
 func (r *CertReloader) StartWatch(ctx context.Context, interval time.Duration, withSIGHUP bool) {
 	if interval <= 0 && !withSIGHUP {
 		return
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	// 前置检查取消状态，避免对已结束的 ctx 注册信号处理器或启动多余 goroutine。
+	if ctx.Err() != nil {
+		return
 	}
 
 	r.watchMu.Lock()
@@ -261,18 +374,19 @@ func (r *CertReloader) StartWatch(ctx context.Context, interval time.Duration, w
 			r.wg.Done()
 		}()
 
-		if watchCtx.Err() != nil {
-			return
-		}
 		for {
 			select {
 			case <-watchCtx.Done():
 				return
 			case <-sigCh:
-				// watcher 遇到坏文件时保持 last-good 不变，等待下次信号或轮询恢复。
-				_, _ = r.Reload()
+				// watcher 遇到坏文件时保持 last-good 不变，在锁外通过 onError 回调暴露失败原因以便观测告警。
+				if _, err := r.Reload(); err != nil {
+					r.notifyError(err)
+				}
 			case <-tickCh:
-				_, _ = r.Reload()
+				if _, err := r.Reload(); err != nil {
+					r.notifyError(err)
+				}
 			}
 		}
 	}()
@@ -370,10 +484,9 @@ func (r *CertReloader) ClientTransportCredentials(targetAddr string) credentials
 	if serverName == "" {
 		serverName = resolveServerName(targetAddr)
 	}
-	return &reloadingTransportCreds{
-		reloader:           r,
-		serverNameOverride: serverName,
-	}
+	creds := &reloadingTransportCreds{reloader: r}
+	creds.setServerNameOverride(serverName)
+	return creds
 }
 
 // NewHTTPServerTLSConfigWithReloader 基于 CertReloader 构建支持零重启热轮换的 HTTPS 服务端配置。
@@ -385,14 +498,27 @@ func NewHTTPServerTLSConfigWithReloader(r *CertReloader) (*tls.Config, error) {
 }
 
 type reloadingTransportCreds struct {
-	reloader           *CertReloader
-	serverNameOverride string
+	reloader *CertReloader
+	// 使用 atomic.Pointer 保护 serverNameOverride，保证并发 OverrideServerName 与 ClientHandshake/Info/Clone 无数据竞争。
+	serverNameOverride atomic.Pointer[string]
+}
+
+func (c *reloadingTransportCreds) setServerNameOverride(name string) {
+	trimmed := strings.TrimSpace(name)
+	c.serverNameOverride.Store(&trimmed)
+}
+
+func (c *reloadingTransportCreds) getServerNameOverride() string {
+	if p := c.serverNameOverride.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // ClientHandshake 每次握手按最新快照构造独立 *tls.Config 并委托标准 credentials.NewTLS，
 // 完整保留原生 h2 ALPN、SAN/EKU、URI/SPIFFE 与 VerifiedChains 校验行为。
 func (c *reloadingTransportCreds) ClientHandshake(ctx context.Context, authority string, rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
-	tlsCfg, err := c.reloader.buildClientTLSConfig(c.serverNameOverride, authority)
+	tlsCfg, err := c.reloader.buildClientTLSConfig(c.getServerNameOverride(), authority)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -407,18 +533,17 @@ func (c *reloadingTransportCreds) Info() credentials.ProtocolInfo {
 	return credentials.ProtocolInfo{
 		SecurityProtocol: "tls",
 		SecurityVersion:  "1.2",
-		ServerName:       c.serverNameOverride,
+		ServerName:       c.getServerNameOverride(),
 	}
 }
 
 func (c *reloadingTransportCreds) Clone() credentials.TransportCredentials {
-	return &reloadingTransportCreds{
-		reloader:           c.reloader,
-		serverNameOverride: c.serverNameOverride,
-	}
+	clone := &reloadingTransportCreds{reloader: c.reloader}
+	clone.setServerNameOverride(c.getServerNameOverride())
+	return clone
 }
 
 func (c *reloadingTransportCreds) OverrideServerName(serverNameOverride string) error {
-	c.serverNameOverride = strings.TrimSpace(serverNameOverride)
+	c.setServerNameOverride(serverNameOverride)
 	return nil
 }

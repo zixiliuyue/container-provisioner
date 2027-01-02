@@ -20,6 +20,7 @@ import (
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 )
 
@@ -362,7 +363,7 @@ func TestCertReloaderLiveGRPCMtlsRotationAndFailSafe(t *testing.T) {
 		t.Fatalf("根 CA 轮换后旧 CA 客户端必须被拒绝")
 	}
 
-	// 验证 ServerHandshake 经 reloadingTransportCreds 也可正常工作，并且 AllowedClientOUs 拒绝未授权 OU。
+	// 验证 AllowedClientOUs 拒绝未授权 OU。
 	badOUCert := pki2.ReissueLeaf(t, "guest", []string{"127.0.0.1", "localhost"}, []string{"guest"}, nil)
 	badOUOpt, err := NewGRPCDialOption(Config{
 		CAFile:   pki2.CACertPath,
@@ -653,4 +654,422 @@ func TestCertReloaderWatchSIGHUPTickerAndClose(t *testing.T) {
 	if err := cancelOnlyReloader.Close(); err != nil {
 		t.Fatalf("ctx 取消后调用 Close 失败: %v", err)
 	}
+}
+
+func TestConfigReloaderPolicyConsistencyAndCorruptDiskFailSafe(t *testing.T) {
+	pki1 := GenerateTestPKI(t, []string{"master-1"}, []string{"node-1"}, nil)
+	pki2 := GenerateRotatedTestPKI(t, "other-ca", []string{"master-2"}, nil, nil)
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.crt")
+	certPath := filepath.Join(dir, "srv.crt")
+	keyPath := filepath.Join(dir, "srv.key")
+	copyFileAtomic(t, pki1.CACertPath, caPath, 0o644)
+	copyFileAtomic(t, pki1.MasterCerts["master-1"].CertPath, certPath, 0o644)
+	copyFileAtomic(t, pki1.MasterCerts["master-1"].KeyPath, keyPath, 0o600)
+
+	mtlsReloader, err := NewCertReloader(Config{
+		CAFile:            caPath,
+		CertFile:          certPath,
+		KeyFile:           keyPath,
+		RequireClientCert: true,
+		AllowedClientOUs:  []string{RoleCLI, RoleMaster},
+	})
+	if err != nil {
+		t.Fatalf("初始化 mTLS reloader 失败: %v", err)
+	}
+	t.Cleanup(func() { _ = mtlsReloader.Close() })
+
+	tlsOnlyReloader, err := NewCertReloader(Config{
+		CertFile: certPath,
+		KeyFile:  keyPath,
+	})
+	if err != nil {
+		t.Fatalf("初始化单向 TLS reloader 失败: %v", err)
+	}
+	t.Cleanup(func() { _ = tlsOnlyReloader.Close() })
+
+	// 1. 一致的配置（含 OU 乱序与仅附加 ServerName）必须放行。
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{name: "reloader-only", cfg: Config{Reloader: mtlsReloader}},
+		{name: "reloader-with-servername", cfg: Config{Reloader: mtlsReloader, ServerName: "master-1"}},
+		{name: "matching-policy-reversed-ous", cfg: Config{
+			Reloader:          mtlsReloader,
+			RequireClientCert: true,
+			AllowedClientOUs:  []string{RoleMaster, RoleCLI},
+		}},
+		{name: "matching-paths-and-policy", cfg: Config{
+			Reloader:          mtlsReloader,
+			CAFile:            caPath,
+			CertFile:          certPath,
+			KeyFile:           keyPath,
+			RequireClientCert: true,
+			AllowedClientOUs:  []string{RoleMaster, RoleCLI},
+		}},
+		{name: "clean-equivalent-path", cfg: Config{
+			Reloader: mtlsReloader,
+			CAFile:   filepath.Join(dir, ".", "ca.crt"),
+		}},
+	} {
+		t.Run("ok-"+tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err != nil {
+				t.Fatalf("预期 %s Validate 成功，实际: %v", tc.name, err)
+			}
+			if _, err := NewGRPCServerOption(tc.cfg); err != nil {
+				t.Fatalf("预期 %s NewGRPCServerOption 成功，实际: %v", tc.name, err)
+			}
+			if _, err := NewGRPCDialOption(tc.cfg, "127.0.0.1:443"); err != nil {
+				t.Fatalf("预期 %s NewGRPCDialOption 成功，实际: %v", tc.name, err)
+			}
+		})
+	}
+
+	// 2. 路径或策略与 Reloader 不一致时必须 fail-closed，拦截静默 mTLS/OU 降级。
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{name: "zero-value-reloader", cfg: Config{Reloader: &CertReloader{}}},
+		{name: "silent-mtls-downgrade", cfg: Config{Reloader: tlsOnlyReloader, RequireClientCert: true}},
+		{name: "ous-without-require-client", cfg: Config{Reloader: mtlsReloader, AllowedClientOUs: []string{RoleCLI}}},
+		{name: "narrower-ous-mismatch", cfg: Config{Reloader: mtlsReloader, RequireClientCert: true, AllowedClientOUs: []string{RoleCLI}}},
+		{name: "wider-ous-mismatch", cfg: Config{Reloader: mtlsReloader, RequireClientCert: true, AllowedClientOUs: []string{RoleCLI, RoleMaster, RoleAgent}}},
+		{name: "blank-ou-entry", cfg: Config{Reloader: mtlsReloader, RequireClientCert: true, AllowedClientOUs: []string{" "}}},
+		{name: "ca-path-mismatch", cfg: Config{Reloader: mtlsReloader, CAFile: pki2.CACertPath}},
+		{name: "ca-path-on-no-ca-reloader", cfg: Config{Reloader: tlsOnlyReloader, CAFile: caPath}},
+		{name: "cert-key-path-mismatch", cfg: Config{
+			Reloader: mtlsReloader,
+			CertFile: pki2.MasterCerts["master-2"].CertPath,
+			KeyFile:  pki2.MasterCerts["master-2"].KeyPath,
+		}},
+		{name: "half-cert-without-key", cfg: Config{Reloader: mtlsReloader, CertFile: certPath}},
+	} {
+		t.Run("reject-"+tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("预期 %s Validate 返回错误，实际 nil", tc.name)
+			}
+			if _, err := NewServerTLSConfig(tc.cfg); err == nil {
+				t.Fatalf("预期 %s NewServerTLSConfig 返回错误，实际 nil", tc.name)
+			}
+			if _, err := NewGRPCDialOption(tc.cfg, "127.0.0.1:443"); err == nil {
+				t.Fatalf("预期 %s NewGRPCDialOption 返回错误，实际 nil", tc.name)
+			}
+		})
+	}
+
+	// 3. 磁盘 PEM 临时损坏/缺失期间，通过既有 Reloader 构造新选项不得重读磁盘，保持 Fail-Safe Keep-Last-Good。
+	writeFileAtomic(t, caPath, []byte("corrupt"), 0o644)
+	if err := os.Remove(certPath); err != nil {
+		t.Fatal(err)
+	}
+	cfgDuringCorrupt := Config{
+		Reloader:          mtlsReloader,
+		CAFile:            caPath,
+		CertFile:          certPath,
+		KeyFile:           keyPath,
+		RequireClientCert: true,
+		AllowedClientOUs:  []string{RoleCLI, RoleMaster},
+	}
+	if err := cfgDuringCorrupt.Validate(); err != nil {
+		t.Fatalf("磁盘损坏期间 Reloader Validate 不应重读磁盘，实际报错: %v", err)
+	}
+	if _, err := NewGRPCServerOption(cfgDuringCorrupt); err != nil {
+		t.Fatalf("磁盘损坏期间构造服务端选项失败: %v", err)
+	}
+	if _, err := NewGRPCDialOption(cfgDuringCorrupt, "127.0.0.1:443"); err != nil {
+		t.Fatalf("磁盘损坏期间构造客户端选项失败: %v", err)
+	}
+}
+
+func TestCertReloaderStartWatchOnErrorAndUnregister(t *testing.T) {
+	pki1 := GenerateTestPKI(t, []string{"master-1"}, nil, nil)
+	pki2 := GenerateRotatedTestPKI(t, "err-watch-ca-v2", []string{"master-2"}, nil, nil)
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.crt")
+	certPath := filepath.Join(dir, "srv.crt")
+	keyPath := filepath.Join(dir, "srv.key")
+	copyFileAtomic(t, pki1.CACertPath, caPath, 0o644)
+	copyFileAtomic(t, pki1.MasterCerts["master-1"].CertPath, certPath, 0o644)
+	copyFileAtomic(t, pki1.MasterCerts["master-1"].KeyPath, keyPath, 0o600)
+
+	reloader, err := NewCertReloader(Config{CAFile: caPath, CertFile: certPath, KeyFile: keyPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reloader.Close() })
+
+	// 预取消 ctx 启动 StartWatch 必须直接返回且不增加 goroutine。
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	goroutinesBefore := runtime.NumGoroutine()
+	reloader.StartWatch(canceledCtx, 20*time.Millisecond, true)
+	if got := runtime.NumGoroutine(); got > goroutinesBefore {
+		t.Fatalf("预取消 ctx 不应启动 watcher goroutine: before=%d after=%d", goroutinesBefore, got)
+	}
+
+	var errCount atomic.Int32
+	var removedErrCount atomic.Int32
+	var changeCount atomic.Int32
+	errCh := make(chan error, 8)
+	changeCh := make(chan struct{}, 4)
+
+	unregErr := reloader.AddOnError(func(e error) {
+		errCount.Add(1)
+		select {
+		case errCh <- e:
+		default:
+		}
+	})
+	unregRemoved := reloader.AddOnError(func(error) {
+		removedErrCount.Add(1)
+	})
+	// 验证空回调与重复注销均安全无副作用。
+	reloader.AddOnError(nil)()
+	unregRemoved()
+	unregRemoved()
+
+	reloader.AddOnChange(func() {
+		changeCount.Add(1)
+		select {
+		case changeCh <- struct{}{}:
+		default:
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reloader.StartWatch(ctx, 20*time.Millisecond, false)
+
+	// 文件未变化时不得触发 onError 或 onChange。
+	time.Sleep(70 * time.Millisecond)
+	if errCount.Load() != 0 || changeCount.Load() != 0 {
+		t.Fatalf("无变更正常 tick 不得触发回调: err=%d change=%d", errCount.Load(), changeCount.Load())
+	}
+
+	// 破坏 CA 文件应触发 onError，且已注销的回调不得触发。
+	writeFileAtomic(t, caPath, []byte("corrupt-ca-pem"), 0o644)
+	select {
+	case gotErr := <-errCh:
+		if gotErr == nil {
+			t.Fatalf("onError 收到的错误不应为 nil")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("等待 watcher onError 回调超时")
+	}
+	if removedErrCount.Load() != 0 || changeCount.Load() != 0 {
+		t.Fatalf("坏文件期间回调计数异常: removed=%d change=%d", removedErrCount.Load(), changeCount.Load())
+	}
+
+	// 恢复合法新凭据后应触发 onChange，且不再持续触发 onError。
+	copyFileAtomic(t, pki2.CACertPath, caPath, 0o644)
+	copyFileAtomic(t, pki2.MasterCerts["master-2"].CertPath, certPath, 0o644)
+	copyFileAtomic(t, pki2.MasterCerts["master-2"].KeyPath, keyPath, 0o600)
+	select {
+	case <-changeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("等待恢复后 onChange 回调超时")
+	}
+	// 清空恢复窗口内可能已排队的旧错误后，验证稳定期不再递增。
+	time.Sleep(40 * time.Millisecond)
+	settledErr := errCount.Load()
+	time.Sleep(70 * time.Millisecond)
+	if errCount.Load() != settledErr {
+		t.Fatalf("恢复正常后不得继续触发 onError: before=%d after=%d", settledErr, errCount.Load())
+	}
+
+	// 注销 active onError 后再次破坏文件，回调计数不得再增长。
+	unregErr()
+	unregErr()
+	writeFileAtomic(t, caPath, []byte("corrupt-again"), 0o644)
+	time.Sleep(80 * time.Millisecond)
+	if errCount.Load() != settledErr {
+		t.Fatalf("注销 onError 后不应继续收到错误回调: before=%d after=%d", settledErr, errCount.Load())
+	}
+}
+
+func TestReloadingTransportCredsConcurrentAndServerHandshake(t *testing.T) {
+	pki := GenerateTestPKI(t, []string{"master-1"}, nil, nil)
+	evilPKI := GenerateRotatedTestPKI(t, "evil-ca", []string{"master-evil"}, nil, nil)
+
+	srvReloader, err := NewCertReloader(Config{
+		CAFile:            pki.CACertPath,
+		CertFile:          pki.MasterCerts["master-1"].CertPath,
+		KeyFile:           pki.MasterCerts["master-1"].KeyPath,
+		RequireClientCert: true,
+		AllowedClientOUs:  []string{RoleMaster, RoleCLI},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srvReloader.Close() })
+
+	cliReloader, err := NewCertReloader(Config{
+		CAFile:   pki.CACertPath,
+		CertFile: pki.CLICert.CertPath,
+		KeyFile:  pki.CLICert.KeyPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cliReloader.Close() })
+
+	evilReloader, err := NewCertReloader(Config{
+		CAFile:   pki.CACertPath,
+		CertFile: evilPKI.MasterCerts["master-evil"].CertPath,
+		KeyFile:  evilPKI.MasterCerts["master-evil"].KeyPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = evilReloader.Close() })
+
+	srvCreds := srvReloader.ClientTransportCredentials("master-1:443")
+	cliCreds := cliReloader.ClientTransportCredentials("master-1:443")
+	evilCreds := evilReloader.ClientTransportCredentials("master-1:443")
+
+	// 1. 真实验证 reloadingTransportCreds.ServerHandshake 成功（含 VerifiedChains）与拒绝未受信 CA。
+	// 使用 loopback TCP 代替无缓冲 net.Pipe，避免 TLS close_notify 在并发关闭时互相阻塞。
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lis.Close() })
+	doPipe := func(cc, sc *reloadingTransportCreds, wantVerified bool) error {
+		sConnCh := make(chan net.Conn, 1)
+		acceptErrCh := make(chan error, 1)
+		go func() {
+			scConn, err := lis.Accept()
+			if err != nil {
+				acceptErrCh <- err
+				return
+			}
+			sConnCh <- scConn
+		}()
+		cConn, err := net.DialTimeout("tcp", lis.Addr().String(), 2*time.Second)
+		if err != nil {
+			return err
+		}
+		var sConn net.Conn
+		select {
+		case sConn = <-sConnCh:
+		case err := <-acceptErrCh:
+			_ = cConn.Close()
+			return err
+		case <-time.After(2 * time.Second):
+			_ = cConn.Close()
+			return context.DeadlineExceeded
+		}
+
+		srvErrCh := make(chan error, 1)
+		go func() {
+			conn, authInfo, err := sc.ServerHandshake(sConn)
+			if err == nil {
+				if wantVerified {
+					tlsInfo, ok := authInfo.(credentials.TLSInfo)
+					if !ok || len(tlsInfo.State.VerifiedChains) == 0 {
+						t.Errorf("ServerHandshake 缺少 VerifiedChains")
+					}
+				}
+				_ = conn.Close()
+			} else {
+				_ = sConn.Close()
+			}
+			srvErrCh <- err
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		conn, authInfo, cliErr := cc.ClientHandshake(ctx, "master-1:443", cConn)
+		if cliErr == nil {
+			if wantVerified {
+				tlsInfo, ok := authInfo.(credentials.TLSInfo)
+				if !ok || len(tlsInfo.State.VerifiedChains) == 0 {
+					t.Errorf("ClientHandshake 缺少 VerifiedChains")
+				}
+			}
+			_ = conn.Close()
+		} else {
+			_ = cConn.Close()
+		}
+		srvErr := <-srvErrCh
+		if cliErr != nil {
+			return cliErr
+		}
+		return srvErr
+	}
+
+	srvRC := srvCreds.(*reloadingTransportCreds)
+	cliRC := cliCreds.(*reloadingTransportCreds)
+	evilRC := evilCreds.(*reloadingTransportCreds)
+
+	if err := doPipe(cliRC, srvRC, true); err != nil {
+		t.Fatalf("合法 mTLS ServerHandshake/ClientHandshake 失败: %v", err)
+	}
+	if err := doPipe(evilRC, srvRC, false); err == nil {
+		t.Fatalf("未受信 CA 客户端通过 ServerHandshake 必须被拒绝")
+	}
+
+	// 2. 并发压测同一实例的 OverrideServerName / Info / Clone / ClientHandshake（在 -race 下验证无数据竞争）。
+	// 每次握手使用独立 listener，避免多 goroutine 争抢同一个 Accept 队列导致连接配对错位。
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			wLis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Errorf("worker %d listen 失败: %v", id, err)
+				return
+			}
+			defer wLis.Close()
+			for j := 0; j < 20; j++ {
+				if j%2 == 0 {
+					_ = cliCreds.OverrideServerName("master-1")
+				} else {
+					_ = cliCreds.OverrideServerName("127.0.0.1")
+				}
+				_ = cliCreds.Info()
+				cl := cliCreds.Clone().(*reloadingTransportCreds)
+				_ = cl.Info()
+
+				srvErrCh := make(chan error, 1)
+				go func() {
+					sConn, err := wLis.Accept()
+					if err != nil {
+						srvErrCh <- err
+						return
+					}
+					conn, _, err := srvRC.ServerHandshake(sConn)
+					if err == nil {
+						_ = conn.Close()
+					} else {
+						_ = sConn.Close()
+					}
+					srvErrCh <- err
+				}()
+				cConn, err := net.DialTimeout("tcp", wLis.Addr().String(), 2*time.Second)
+				if err != nil {
+					t.Errorf("worker %d iter %d dial 失败: %v", id, j, err)
+					return
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				conn, authInfo, cliErr := cliRC.ClientHandshake(ctx, "master-1:443", cConn)
+				cancel()
+				if cliErr == nil {
+					if tlsInfo, ok := authInfo.(credentials.TLSInfo); !ok || len(tlsInfo.State.VerifiedChains) == 0 {
+						t.Errorf("worker %d iter %d 缺少 VerifiedChains", id, j)
+					}
+					_ = conn.Close()
+				} else {
+					_ = cConn.Close()
+				}
+				if srvErr := <-srvErrCh; cliErr != nil || srvErr != nil {
+					t.Errorf("worker %d iter %d 并发握手失败: cli=%v srv=%v", id, j, cliErr, srvErr)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }
