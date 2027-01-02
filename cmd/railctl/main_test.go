@@ -839,13 +839,21 @@ func TestRunExecSessionCancelsBlockedWinchSendBeforeWait(t *testing.T) {
 }
 
 // fakeClusterNode 模拟多 Master 场景下的单个控制面节点，支持按需脚本化 CreateContainer、
-// StreamEvents、ExecContainer 与 GetClusterStatus 响应以验证 railctl 寻主与续传行为。
+// StreamContainerLogs、StreamEvents、ExecContainer 与 GetClusterStatus 响应以验证 railctl 寻主与续传行为。
 type fakeClusterNode struct {
 	fakeExecControlPlane
 	createFn  func(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
+	logsFn    func(req *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error
 	streamFn  func(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error
 	execFn    func(stream apiv1.ControlPlaneService_ExecContainerServer) error
 	clusterFn func(ctx context.Context, req *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error)
+}
+
+func (n *fakeClusterNode) StreamContainerLogs(req *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error {
+	if n.logsFn != nil {
+		return n.logsFn(req, stream)
+	}
+	return status.Error(codes.Unimplemented, "StreamContainerLogs unimplemented")
 }
 
 func (n *fakeClusterNode) CreateContainer(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
@@ -1203,6 +1211,84 @@ func TestRailctlExecDisconnectOnLeaderLossNoReplay(t *testing.T) {
 	if got := m2ExecCnt.Load(); got != 0 {
 		t.Fatalf("expected 0 replayed exec calls on m2, got %d", got)
 	}
+}
+
+// TestRailctlLogsDoesNotReplayAfterPartialOutput 回归验证：
+// 日志流一旦向 stdout 输出过内容后中断，无论是 follow=false 遇 Unavailable 还是 follow=true 遇 FailedPrecondition+leader hint，
+// 都不得触发 LeaderPool 重试或从头回放重复日志，同时仍向调用方透传原始 gRPC 错误。
+func TestRailctlLogsDoesNotReplayAfterPartialOutput(t *testing.T) {
+	baseTime := time.Date(2027, 1, 2, 3, 15, 0, 0, time.UTC)
+
+	t.Run("follow=false Unavailable after partial output", func(t *testing.T) {
+		var m1Calls, m2Calls atomic.Int32
+		m1 := &fakeClusterNode{
+			logsFn: func(_ *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error {
+				m1Calls.Add(1)
+				if err := stream.Send(&apiv1.LogEntry{Timestamp: baseTime, Stream: "stdout", Line: "line-1"}); err != nil {
+					return err
+				}
+				return status.Error(codes.Unavailable, "stream broken mid-flight")
+			},
+		}
+		m2 := &fakeClusterNode{
+			logsFn: func(_ *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error {
+				m2Calls.Add(1)
+				return stream.Send(&apiv1.LogEntry{Timestamp: baseTime, Stream: "stdout", Line: "line-1"})
+			},
+		}
+		m1Addr := startFakeClusterNode(t, m1)
+		m2Addr := startFakeClusterNode(t, m2)
+
+		var stdout, stderr bytes.Buffer
+		err := run([]string{"-master", m1Addr + "," + m2Addr, "logs", "ctr-1"}, &stdout, &stderr)
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("expected original Unavailable error, got %v", err)
+		}
+		if m1Calls.Load() != 1 || m2Calls.Load() != 0 {
+			t.Fatalf("expected exactly 1 call on m1 and 0 on m2, got m1=%d m2=%d (stdout=%q)", m1Calls.Load(), m2Calls.Load(), stdout.String())
+		}
+		if got := strings.Count(stdout.String(), "line-1"); got != 1 {
+			t.Fatalf("expected line-1 emitted exactly once, got %d:\n%s", got, stdout.String())
+		}
+	})
+
+	t.Run("follow=true FailedPrecondition with leader hint after partial output", func(t *testing.T) {
+		var (
+			m1Calls atomic.Int32
+			m2Calls atomic.Int32
+			m2Addr  string
+		)
+		m1 := &fakeClusterNode{
+			logsFn: func(_ *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error {
+				m1Calls.Add(1)
+				if err := stream.Send(&apiv1.LogEntry{Timestamp: baseTime, Stream: "stdout", Line: "follow-line-1"}); err != nil {
+					return err
+				}
+				apiv1.AttachLeaderHint(stream.Context(), "m2", m2Addr)
+				return apiv1.NewNotLeaderError("m2", m2Addr)
+			},
+		}
+		m2 := &fakeClusterNode{
+			logsFn: func(_ *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error {
+				m2Calls.Add(1)
+				return stream.Send(&apiv1.LogEntry{Timestamp: baseTime, Stream: "stdout", Line: "follow-line-1"})
+			},
+		}
+		m1Addr := startFakeClusterNode(t, m1)
+		m2Addr = startFakeClusterNode(t, m2)
+
+		var stdout, stderr bytes.Buffer
+		err := run([]string{"-master", m1Addr + "," + m2Addr, "logs", "-f", "ctr-1"}, &stdout, &stderr)
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("expected original FailedPrecondition error, got %v", err)
+		}
+		if m1Calls.Load() != 1 || m2Calls.Load() != 0 {
+			t.Fatalf("expected exactly 1 call on m1 and 0 on m2, got m1=%d m2=%d (stdout=%q)", m1Calls.Load(), m2Calls.Load(), stdout.String())
+		}
+		if got := strings.Count(stdout.String(), "follow-line-1"); got != 1 {
+			t.Fatalf("expected follow-line-1 emitted exactly once, got %d:\n%s", got, stdout.String())
+		}
+	})
 }
 
 // TestRailctlClusterCommandAndTLSValidation 验证 cluster 子命令的 table/json 输出，

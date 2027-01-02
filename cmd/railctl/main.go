@@ -84,14 +84,17 @@ func main() {
 // 避免 typo、-h 帮助查询或缺参/错参触发无效 TLS 文件读取或远程拨号。
 type poolDialer func() (*apiv1.LeaderPool, error)
 
-// nonRetryableStreamErr 用于在日志流已经向 stdout 输出内容后中断 LeaderPool 重试，
-// 防止重连回放导致终端出现重复日志行；因未实现 GRPCStatus，LeaderPool 会将其视为不可重试错误立即透传。
+// nonRetryableStreamErr 用于在日志流已经向 stdout 输出内容后阻断 LeaderPool 重试，
+// 防止重连回放导致终端出现重复日志行。
+// 这里故意不实现 Unwrap() 与 GRPCStatus()：因为 grpc/status.FromError 会经 errors.As 沿 Unwrap() 链
+// 提取内层 gRPC 状态码（从而重新触发 Unavailable/FailedPrecondition 重试）；
+// 省略两者后 LeaderPool.Invoke 仅会看到 codes.Unknown 并立即停止，而 cmdLogs 仍经 errors.As(&nrErr)
+// 取回 nrErr.err 向外层调用方原样透传原始 gRPC 错误。
 type nonRetryableStreamErr struct {
 	err error
 }
 
 func (e nonRetryableStreamErr) Error() string { return e.err.Error() }
-func (e nonRetryableStreamErr) Unwrap() error { return e.err }
 
 func run(args []string, stdout, stderr io.Writer) error {
 	root := flag.NewFlagSet("railctl", flag.ContinueOnError)
