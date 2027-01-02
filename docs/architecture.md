@@ -377,7 +377,7 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
   - `Principal`（`Name`、`OUs`、`Groups`）：从已验签客户端证书提取的调用主体身份快照。
 
 ### 12.2 `StateEngine` 分桶索引、幂等隔离与删除守卫 (`internal/store`)
-- **分桶幂等键隔离与命名空间幂等防复活**：保留前缀 `"ns:"` 与 `"dep:"`（控制面在 `CreateNamespace`/`CreateContainer`/`CreateDeployment` 入口显式拒绝调用方携带以 `"ns:"` 或 `"dep:"` 开头的自定义幂等键，返回 `InvalidArgument`）。存储层内部将非 `default` 命名空间容器幂等键隔离为 `"ns:<ns>:<key>"`、Deployment 幂等键隔离为 `"ns:<ns>:dep:<key>"`，`default` 命名空间保持无 `"ns:"` 前缀以兼容存量数据；`CreateNamespace` 通过 `"ns::" + key` 持久化幂等键（因 DNS-1123 禁止空命名空间名故与 `"ns:<ns>:<key>"` 零碰撞）并在 `FinalizeDeleteNamespace` 删除命名空间时墓碑化对应键，防止删后同键重试复活。
+- **分桶幂等键隔离与命名空间幂等防复活**：Phase 8 初始引入 `"ns:"` 与 `"dep:"`；收口至 Phase 11 后，控制面统一由 `reservedIdempotencyPrefixErrMsg` 拦截全部 **9** 类保留前缀（`"dep:"`、`"ns:"`、`"svc:"`、`"hpa:"`、`"ds:"`、`"job:"`、`"cj:"`、`"cjslot:"`、`"sts:"`），拒绝调用方携带这些前缀的自定义幂等键并返回 `InvalidArgument`。存储层内部将非 `default` 命名空间容器幂等键隔离为 `"ns:<ns>:<key>"`、Deployment 幂等键隔离为 `"ns:<ns>:dep:<key>"`，`default` 命名空间保持无 `"ns:"` 前缀以兼容存量数据；`CreateNamespace` 通过 `"ns::" + key` 持久化幂等键（因 DNS-1123 禁止空命名空间名故与 `"ns:<ns>:<key>"` 零碰撞）并在 `FinalizeDeleteNamespace` 删除命名空间时墓碑化对应键，防止删后同键重试复活。
 - **跨租户同名隔离查询**：`GetDeploymentInNamespace(namespace, idOrName)`、`ListDeploymentsFiltered(DeploymentFilter)` 与 `ContainerFilter.Namespace` 保障不同命名空间内同名 Deployment/容器完全隔离共存，避免按名称查询误撞 `default` 或他租户对象。
 - **命名空间删除守卫、局部 RBAC 级联清理与原子 CAS**：`OpFinalizeDeleteNamespace` / `FinalizeDeleteNamespace(name, expectedVersion)` 严禁删除 `default`（返回 `ErrCannotDeleteDefaultNamespace`）；若目标命名空间仍存在未终结删除的容器或 Deployment，拒绝删除并返回 `ErrNamespaceNotEmpty`（控制面映射为 `codes.FailedPrecondition`）；清空后物理移除该命名空间并级联清理其局部 `Role`/`RoleBinding`，同时保留集群级 `ClusterRole`/`ClusterRoleBinding`。`ApplyRole`/`ApplyRoleBinding` 在 `StateEngine` 层执行原子的 `ExpectedVersion` CAS 校验（消除并发删除后静默按 `Version=1` 复活及 Raft 切主竞态）。
 
@@ -421,7 +421,7 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 ### 13.2 存储层持久化与确定性 ClusterIP IPAM (`internal/store`)
 - **可配网段与启动期 Fail-Closed**：`StoreConfig.ServiceCIDR` 与 `RaftStoreConfig.ServiceCIDR` 透传至 `NewStateEngineWithConfig`，在创建 WAL/Raft 目录前即完成 CIDR 校验（空串回落 `DefaultServiceCIDR`）。
 - **确定性 ClusterIP IPAM**：在 `[2, totalHosts-2]` 主机偏移范围内按序分配（跳过 `.0` 网络地址、`.1` 网关/保留地址及广播地址）；Headless（`ClusterIP == "None"`）不占 IP；`Deleting` 期间继续锁定原 IP，直至 `FinalizeDeleteService` 释放 IP、级联删除 `EndpointsRecord` 并按序墓碑化幂等键。
-- **命名空间分桶幂等隔离与守卫**：保留前缀扩展为 `"dep:"`、`"ns:"`、`"svc:"`；非 `default` 命名空间隔离为 `"ns:<ns>:svc:<key>"`；`UpdateService` 严格锁定 `ID`/`Namespace`/`Name`/`ClusterIP` 不可变并校验 CAS 版本；`prepareFinalizeDeleteNamespace` 拦截仍含活跃 Service 的命名空间删除；`prepareUpdateContainer` 在进入 `Pending`/`Stopped`/`Failed` 时清空旧 `IPAddress`；`StateSnapshot` 兼容 Phase 1~8 遗留快照并按字典序确定性重建索引。
+- **命名空间分桶幂等隔离与守卫**：Phase 9 新增 `"svc:"`，收口至 Phase 11 后控制面统一由 `reservedIdempotencyPrefixErrMsg` 拦截全部 **9** 类保留前缀（`"dep:"`、`"ns:"`、`"svc:"`、`"hpa:"`、`"ds:"`、`"job:"`、`"cj:"`、`"cjslot:"`、`"sts:"`）；非 `default` 命名空间隔离为 `"ns:<ns>:svc:<key>"`；`UpdateService` 严格锁定 `ID`/`Namespace`/`Name`/`ClusterIP` 不可变并校验 CAS 版本；`prepareFinalizeDeleteNamespace` 拦截仍含活跃 Service 的命名空间删除；`prepareUpdateContainer` 在进入 `Pending`/`Stopped`/`Failed` 时清空旧 `IPAddress`；`StateSnapshot` 兼容 Phase 1~8 遗留快照并按字典序确定性重建索引。
 
 ### 13.3 线协议、`UpdateServiceReq.Selector` 契约与 `LeaderPool` 重试 (`api/v1`)
 - **6 个新增 `ControlPlaneService` RPC**（全部受 `/provisioner.v1.ControlPlaneService/` mTLS + RBAC 保护）：`CreateService`、`GetService`、`ListServices`、`UpdateService`、`DeleteService`、`GetEndpoints`。
@@ -448,14 +448,14 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
   - `None` 按原子轮询、`ClientIP` 按源 IP FNV-1a 选择候选序列；TCP `handleTCPConn` 在拨号遇拒时顺序故障转移至其余候选后端。
 - **Agent 心跳与优雅退出 (`internal/agent/agent.go`)**：`applyServicesSnapshot` 在 `reconcileMu` 与 `a.mu` 锁外独立同步 DNS/ServiceProxy 并更新 `knownServicesRev`；退出顺序为先停容器，再停 `ServiceProxy` 与 `DNSServer`。
 - **`LinuxDriver` `/etc/resolv.conf` 注入 (`internal/runtime/linux/driver_linux.go`, `rootfs_linux.go`)**：
-  - 首选 `DNSServerIP`（为空时回退网桥网关 IP），追加剥离端口并去重后的 `DNSUpstream`，并写入 `search <ns>.svc.cluster.local svc.cluster.local cluster.local`。
+  - 首选 `DNSServerIP`（为空时回退网桥网关 IP），追加剥离端口并去重后的 `DNSUpstream`，并写入 `search <ns>.svc.<clusterDomain> svc.<clusterDomain> <clusterDomain>`。
   - 在 `pivot_root` / `readOnlyRootfs` 冻结前安全写入，显式拒绝目录、FIFO、多硬链接及符号链接目录越界。
 
 ### 13.6 生产启动旗标、`railctl svc` 与只读 WebUI / Prometheus 指标
 - **`rail-master` (`cmd/rail-master`)**：新增 `-service-cidr`（默认 `10.96.0.0/16`，启动期 `domain.ValidateServiceCIDR` fail-closed 校验）。
 - **`rail-agent` (`cmd/rail-agent`)**：新增 `-dns-enabled`（默认 `false`）、`-dns-listen`（启用且留空时默认 `10.88.0.1:53`）、`-dns-upstreams`（逗号分隔）、`-dns-cluster-domain`（默认 `cluster.local`）、`-service-proxy-enabled`（默认 `false`）、`-service-proxy-listen-host`（可选 IP 校验）。`parseAgentFlags` 对显式非空的 DNS/代理地址及自定义根域执行启动期 fail-closed 校验；`-driver=linux` 且启用 `-service-proxy-enabled`、未设置 `-service-proxy-listen-host` 时自动挂载 `linux.NewNetlinkVIPManager("lo")` 管理 `<ClusterIP>/32` VIP（非 `linux` 驱动或无特权环境需显式配置 `-service-proxy-listen-host` 或手工预置宿主机 VIP，否则启动日志输出告警）；`buildLinuxConfig` 提取 `-dns-listen` 的单播 host 映射至 `linux.Config.DNSServerIP`（`0.0.0.0`/`::`/空 host 回退为空以使用网桥网关），仅在 `-dns-enabled=true` 时透传 `DNSUpstream`，并透传 `DNSClusterDomain`。
 - **`railctl svc`（别名 `service`，`cmd/railctl/service.go`）**：支持 `create`、`get`、`list`、`update`、`delete`、`endpoints`；全部非法参数拨号前 fail-closed 拦截；`create` 默认生成 UUIDv4 幂等键并拦截 `dep:`/`ns:`/`svc:` 保留前缀；`update -selector ""` 可经 gRPC JSON `{}` 清空选择器。
-- **只读 WebUI 与 `/metrics` (`internal/webui`)**：新增可选接口 `ServiceInspector`（由 `ControlPlaneAdapter` 委托 `SnapshotServices`/`SnapshotEndpoints`）；`/api/v1/overview` 新增 `services`、`endpoints`、`summary.services_total` 与 `summary.endpoints_ready_total` 并支持 `?namespace=` 过滤；KPI 网格扩为 8 列并新增只读 Services 面板；`/metrics` 新增 `rail_services_total` 与 `rail_service_endpoints_ready{service_id,namespace,name}`（无 Endpoints 的服务亦输出 `0`）。
+- **只读 WebUI 与 `/metrics` (`internal/webui`)**：新增可选接口 `ServiceInspector`（由 `ControlPlaneAdapter` 委托 `SnapshotServices`/`SnapshotEndpoints`）；`/api/v1/overview` 新增 `services`、`endpoints`、`summary.services_total` 与 `summary.endpoints_ready_total` 并支持 `?namespace=` 过滤；KPI 网格采用 `4×2` 布局（Phase 11 见 §15.4 扩展为 `3×4`）并新增只读 Services 面板；`/metrics` 新增 `rail_services_total` 与 `rail_service_endpoints_ready{service_id,namespace,name}`（无 Endpoints 的服务亦输出 `0`）。
 
 ### 13.7 多节点 HA 端到端集成验证 (`internal/controlplane/phase9_service_ha_test.go`)
 1. `TestPhase9ClusterDNSAndHeadlessE2E`：3 节点 mTLS Raft + 2 真实 `agent.Agent` 验证自定义 `ServiceCIDR`、心跳快照同步、ClusterIP `A`/`SRV`、Headless 多 `A` 轮询、未知集群域 `NXDOMAIN` 零泄漏上游与非集群域转发。
@@ -552,3 +552,40 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 ### 15.5 Phase 11 全栈 HA 集成验证 (`internal/controlplane/phase11_workloads_ha_test.go`)
 1. `TestPhase11WorkloadsHAAndHeadlessDNS`：3 节点 mTLS Raft + 2 真实 `agent.Agent` 验证统一 `reservedIdempotencyPrefixErrMsg`、Headless Service + `OrderedReady` StatefulSet（`Hostname` 透传、序号有序启动、独占 PVC 隔离、单副本 `<pod>.<svc>.<ns>.svc.cluster.local` `A` 记录与 4 标签 `SRV` 目标）、DaemonSet 污点放置与容忍、HPA 基于 Agent 实时上报指标扩容，以及 CronJob 在 Raft Leader 强杀切换后持续追踪子 Job。
 2. `TestPhase11NoExecuteUnreachableFencingAndPinnedNodePreservation`：验证 `Unreachable` 节点叠加 `NoExecute` 污点时无卷 StatefulSet 副本仍受围栏锁定直至 `ForceDeleteStatefulSetPod` 解锁重建；并验证 `Ready` 节点叠加 `NoExecute` 污点时无卷 StatefulSet 副本驱逐后保留 `PinnedNodeID` 不跨节点漂移。
+
+---
+
+## 16. Phase 12：真机特权 Linux 执行面零跳过门禁（0 SKIP）与全栈混沌 E2E
+
+### 16.1 集中式能力探测、严格零跳过门禁与离线靶程序解析 (`internal/runtime/linux/init_linux.go`)
+- **生产代码零 `"testing"` 依赖**：定义最小接口 `TestingFatalSkipper`（`Helper()` / `Skip(args ...any)` / `Fatalf(format string, args ...any)`），避免 `rail-agent` 生产二进制引入 `"testing"` 包及 `-test.*` 启动旗标。
+- **能力位探测**：
+  - `HasContainerPrivileges()`：实时解析 `/proc/self/status` 中的 `CapEff` 位掩码，要求同时具备 `CAP_NET_ADMIN`（bit 12）与 `CAP_SYS_ADMIN`（bit 21）。
+  - `HasCapSysAdmin()`：仅校验 `CAP_SYS_ADMIN`（bit 21），供无需网络特权的 `pivot_root`/mount 隔离测试使用。
+- **严格零跳过门禁 (`RAIL_REQUIRE_PRIVILEGED=1`)**：
+  - `RequirePrivilegedOrSkip(tb, hasPriv, reason)` 与 `RequireContainerPrivilegesOrSkip(tb, reason)` 集中管控全部特权测试入口：非法 `RAIL_REQUIRE_PRIVILEGED` 取值直接 `Fatalf`（fail-closed）；启用严格模式且缺少能力时强制 `Fatalf` 并显式输出 `RAIL_REQUIRE_PRIVILEGED=1`（严禁静默 `SKIP` 产生假绿灯）；默认非特权开发机维持 `Skip`。
+  - `test/linux_e2e/priv_gate_test.go`（`TestPrivilegedGateFailsClosedWhenUnprivileged`）在无特权环境直接复跑预编译 `os.Args[0]` 验证 `TestLinuxE2EFullStackProvisionAndFailover`、`TestPrivilegedOCIOverlayVolumesSeccompClusterE2E` 与 `TestPrivilegedProdClusterEndToEndChaos` 在 `RAIL_REQUIRE_PRIVILEGED=1` 下全部非零 `--- FAIL` 且 `0 SKIP`。
+- **离线靶程序解析 (`ResolveTestWorkloadBinary`)**：按优先级依次尝试 `RAIL_TESTWORKLOAD_BIN` 环境变量、预编译 `./bin/testworkload`、以及将 `fallbackDir` 归一化为绝对路径后回退执行静态 `go build`（`CGO_ENABLED=0`），支持离线将测试二进制拷贝到特权主机直接运行。
+
+### 16.2 全量 9 个特权 Linux 测试入口
+
+| 包路径 | 源文件 | 测试函数 | 能力要求 / 核心验收范围 |
+| --- | --- | --- | --- |
+| `internal/runtime/linux` | `driver_linux_test.go` | `TestLinuxDriverPrivilegedIsolation` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：真实 Namespace、`pivot_root`、cgroup 限额/stats 与端口转发 |
+| `internal/runtime/linux` | `driver_linux_test.go` | `TestLinuxDriverExecValidationAndPrivileged` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：原生容器命名空间 `Exec` 校验与流式交互 |
+| `internal/runtime/linux` | `driver_linux_test.go` | `TestLinuxDriverPrivilegedOCIWhiteoutOverlayVolumesAndSeccomp` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：OCI whiteout、OverlayFS、持久卷、降权与 Seccomp EPERM |
+| `internal/runtime/linux` | `exec_cgo_linux_test.go` | `TestLinuxDriverPrivilegedCGOExecInheritsSecurity` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：CGO `nsexec` 继承 UID/GID、只读根与默认 Seccomp |
+| `internal/runtime/linux` | `network_linux_test.go` | `TestNetworkSetupPrivileged` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：网桥、`veth`、netns 迁入与路由清理 |
+| `internal/runtime/linux` | `rootfs_linux_test.go` | `TestPivotRootAndMountPrivileged` | `CAP_SYS_ADMIN`：独立 mount namespace 与 `pivot_root` 挂载隔离 |
+| `test/linux_e2e` | `provision_linux_test.go` | `TestLinuxE2EFullStackProvisionAndFailover` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：控制面 + 双 Agent 全栈隔离、日志/`Exec`/Stats 与 `DrainNode` 围栏迁移 |
+| `test/linux_e2e` | `oci_security_e2e_test.go` | `TestPrivilegedOCIOverlayVolumesSeccompClusterE2E` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：双层 OCI 镜像、RO Bind/RW 命名卷跨 Stop/Delete 持久化与断连固定节点 |
+| `test/linux_e2e` | `prod_cluster_e2e_test.go` | `TestPrivilegedProdClusterEndToEndChaos` | `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`：3 节点 mTLS Raft + RBAC + 3 台 OverlayFS/Seccomp/DNS/ServiceProxy/GC Agent 全栈混沌验收（跨租户拒绝、反亲和与 `NoExecute` 容忍 Deployment 切主零断流滚动升级、`OrderedReady` StatefulSet 真实 UTS hostname 与 4 标签 Headless DNS/SRV、真实 cgroup 内存 HPA 扩容、OCI GC 保护活跃层与零内核泄漏） |
+
+### 16.3 运行脚本、`Makefile` 目标与手动 CI 工作流
+- **`scripts/run-privileged-e2e.sh`**：
+  - 旗标：`--strict`（默认，`RAIL_REQUIRE_PRIVILEGED=1`）、`--allow-skip`（`RAIL_REQUIRE_PRIVILEGED=0`）、`--skip-build`（跳过重复构建并校验 `BIN_DIR` 下 3 个预编译可执行产物，避免 `sudo` 下生成 root 属主构建文件）、`--dry-run`（输出 preflight 诊断、构建并验证无特权严格门禁 fail-closed 失败但不跑隔离测试）、`-run` / `--run REGEX`（透传 `-test.run=REGEX`）、`-h` / `--help`。
+  - Preflight 校验 Linux、root `uid=0`、`CapEff` 位 12/21（同步打印 `CapBnd`）、`/sys/fs/cgroup`、`ip` 与 `ps`；启动时立即按调用方 `PWD` 归一化相对 `BIN_DIR` 为绝对路径；`--strict` 模式下同时断言 `skip_count == 0` 且两套测试合计 `=== RUN` 计数 `> 0`，杜绝 `-run` 正则拼写错误引发零匹配假绿灯。
+- **`Makefile` 目标**：
+  - `build-linux-e2e`：构建 `./bin/testworkload`、`./bin/linux_runtime.test` 与 `./bin/linux_e2e.test`。
+  - `test-linux-priv-strict`：先依赖 `build-linux-e2e`，再以 `RAIL_REQUIRE_PRIVILEGED=1` 调用 `./scripts/run-privileged-e2e.sh --strict --skip-build`。
+- **`.github/workflows/privileged-linux-e2e.yml`**：与常规非特权 `ci.yml` 解耦，仅通过 `workflow_dispatch` 手动触发（可选 `runner` 默认 `ubuntu-latest` 与可选 `test_filter` 正则）；先运行非特权 `-race` 预检与 `make build-linux-e2e`，再经 `sudo -E env ... ./scripts/run-privileged-e2e.sh --strict --skip-build` 完成零跳过严格验收。

@@ -24,6 +24,7 @@ func TestPrivilegedGateFailsClosedWhenUnprivileged(t *testing.T) {
 	targets := []string{
 		"TestLinuxE2EFullStackProvisionAndFailover",
 		"TestPrivilegedOCIOverlayVolumesSeccompClusterE2E",
+		"TestPrivilegedProdClusterEndToEndChaos",
 	}
 	for _, target := range targets {
 		t.Run(target, func(t *testing.T) {
