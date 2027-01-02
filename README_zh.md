@@ -15,6 +15,7 @@
 - **Phase 5（已完成）**：纯 Go OCI Distribution v2 镜像拉取客户端（`internal/oci`，支持 TLS/CA/`auth.json`/Bearer 鉴权）、本地 CAS 缓存（`images/blobs`、`layers/<hex>.meta.json` whiteout 侧车、`refs`）、Single-Flight 去重拉取与 `ImageConfig` 继承；Agent `ImageDriver` 锁外异步拉取与 `domain.ErrPermanent` 永久失败快速短路；OverlayFS（`-storage-driver=auto|overlay|vfs`，不静默回退 VFS）、白名单宿主机 Bind 挂载（`-volume-allowed-prefixes`）与持久化命名卷（`PinnedNodeID` 调度亲和）、`ReadOnlyRootfs`；以及零 CGO cBPF Seccomp-BPF（`amd64`/`arm64`）、最小特权/非根用户降权链与 `SimDriver`/`ProcDriver` Fail-Closed 拦截。
 - **Phase 6（已完成）**：一等公民多副本 `DeploymentRecord` 与有界 `Revisions`（`RollingUpdate`/`Recreate`、`MaxSurge`/`MaxUnavailable`、`Paused`、`Deleting`、回滚时按 `SpecHash` 复用健康副本）、节点 `Node.Taints` 与容器 `ContainerSpec.Tolerations`（`NoSchedule`、`PreferNoSchedule`、`NoExecute` 及跨切主崩溃安全的 `TaintEvictAfter` 宽限驱逐）、`NodeAffinity`/`ContainerAffinity`/`ContainerAntiAffinity`（自定义 `TopologyKey` 与 `node`/`hostname` 回退）、`schedMu` + `StateEngine` 硬约束双保险校验、`ControlPlaneService` 10 项新增 RPC 与 `LeaderPool` 重试矩阵、`railctl deploy`/`railctl taint`、只读 Web UI 与 Prometheus `rail_deployment*` 指标，以及 3 节点 Raft HA + mTLS 故障转移集成测试。
 - **Phase 8（已完成）**：多租户命名空间、硬配额与细粒度 RBAC（`NamespaceRecord`、`ResourceQuotaSpec`、`PolicyRule`、`RoleRecord`、`RoleBindingRecord`、`Principal`）、分桶幂等键隔离（`"ns:"`、`"dep:"`）与跨租户同名工作负载共存、非空 `DeleteNamespace` 守卫与局部 RBAC 级联清理、`tlsx.ExtractPrincipal`（仅读取 `VerifiedChains[0][0]`）、38 个 `ControlPlaneService` RPC fail-closed 鉴权与集群级节流 `RBACDenied` 审计、`rail-master -rbac-enabled`/`-rbac-admins`、`railctl -n`/`ns`/`role`/`rolebinding`、只读 Web UI `?namespace=` 筛选与 Prometheus `rail_namespace*` 指标，以及 3 节点 Raft HA 多租户故障转移 E2E 测试。
+- **Phase 10（已完成）**：动态 Raft 单步成员变更（`EntryConfChange`、`AddClusterMember`/`RemoveClusterMember`、`rail-master -join`、`railctl cluster add-member|remove-member`）、快照 v2（`0x52414632` 含 `SnapshotMeta.Peers`）、非成员投票门控与 `EvictPeer`；`tlsx.CertReloader` 零重启 mTLS 热轮换（`-tls-reload-interval`、`SIGHUP`、`SessionTicketsDisabled` 与 Raft/Agent/WebUI 连接重置钩子）；以及 `oci.Store` `PinRef` + 两阶段 GC、`LinuxDriver` overlay/容器目录清理、Agent 防 TOCTOU 拉取 Pin 保护、`[Low, High]` 滞回环路（`-gc-*`）与控制面三态 `DiskPressure` 污点 CAS（`node.rail.io/disk-pressure`）。
 
 ---
 
@@ -68,7 +69,7 @@
 | `internal/agent` | 心跳/对账循环、探针执行器、Stats 采样器、事件缓冲与 `Exec` 服务端 |
 | `internal/webui` | 内嵌零构建 HTML/CSS/JS 监控看板（含只读 Deployments 与节点污点视图）、JSON/SSE API 与 Prometheus `/metrics` |
 | `internal/runtime/...` | `RuntimeDriver`（`Stats`/`Exec`/`ImageDriver`）、`PortAllocator`、`pty_linux`、`sim`、`proc`、`linux`（OverlayFS、持久卷、Seccomp-BPF） |
-| `test/chaos` | 资源超卖、分区脑裂围栏、WAL 恢复、CLI 冒烟、Phase 3 与 Phase 4 Raft HA/mTLS 故障转移混沌测试 |
+| `test/chaos` | 资源超卖、分区脑裂围栏、WAL 恢复、CLI 冒烟、Phase 3、Phase 4 Raft HA/mTLS 故障转移与 Phase 10 动态扩缩容/TLS 热轮换/磁盘压力混沌测试 |
 | `test/linux_e2e` | 全栈 `LinuxDriver` E2E 测试套件（含 `Exec`、cgroup 指标与 OCI/卷/安全测试，非特权环境自动跳过） |
 | `docs/architecture.md` | 完整架构规范、WAL 格式、探针/事件/Exec/WebUI、Raft HA、Phase 5 OCI/OverlayFS/Seccomp-BPF 与 Phase 6 Deployment/Affinity/Taints 设计 |
 
@@ -133,6 +134,7 @@
 | `ControlPlaneService` | `GetContainerStats` | 查询控制面内存态汇总的容器 CPU/内存/PID 指标 |
 | `ControlPlaneService` | `ExecContainer` | 双向流式透明代理到目标节点 `NodeAgentService.Exec` |
 | `ControlPlaneService` | `GetClusterStatus` | 查询节点 Raft 角色、Term、提交/应用水位与 Peer 健康状态（Leader/Follower 均可用） |
+| `ControlPlaneService` | `AddClusterMember` / `RemoveClusterMember` | 在 Raft Leader 上执行单步成员扩容/缩容（需 `ResourceCluster` `create`/`delete` 权限，禁止 `Unavailable` 盲目重试） |
 | `ControlPlaneService` | `SetNodeTaints` | 原子“先 `Remove` 后 `Upsert`”维护节点污点，支持可选 `ExpectedVersion` CAS |
 | `ControlPlaneService` | `CreateDeployment` | 创建多副本 Deployment（初始 `Revision=1`），支持 `IdempotencyKey` 与模板校验 |
 | `ControlPlaneService` | `GetDeployment` / `ListDeployments` | 按 ID 或唯一活跃名称查询单个 Deployment，或按 ID 升序列出全部 Deployment |
@@ -344,7 +346,7 @@ curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_namespace'
 核心参数与语义：
 - `rail-master`：`-rbac-enabled`（默认 `false`；启用后 fail-closed 要求同时配置 `-tls-ca`、`-tls-cert`、`-tls-key`）与 `-rbac-admins`（逗号分隔初始集群管理员证书 `CN` 白名单，拒绝空片段）。
 - `railctl`：新增 `-n`/`-namespace` 作用域参数，以及 `ns`（`create`、`get`、`list`、`update-quota`、`delete`）、`role`（`apply`、`get`、`list`、`delete`、`-cluster`、`-include-cluster`）、`rolebinding`（`apply`、`get`、`list`、`delete`、`-n`、`-cluster`、`-role`、`-role-cluster`、`-subject`、`-include-cluster`）。
-- 鉴权语义：`Principal` 严格取自已验签证书链 `VerifiedChains[0][0]`（`CN` 为用户、`O` 为组、`OU` 为角色）；启用 RBAC 后 `ControlPlaneService` 全部 44 个 RPC（41 个 Unary + 3 个流式，含 Phase 9 新增 6 个 Service/Endpoints RPC）默认拒绝；`DeleteNamespace` 拒绝删除 `default` 或非空命名空间（`FailedPrecondition`）；拒绝事件按 10s 窗口节流并以空 `Namespace`（集群级审计作用域）写入 `RBACDenied`。完整规范见 [docs/architecture.md](docs/architecture.md) §12。
+- 鉴权语义：`Principal` 严格取自已验签证书链 `VerifiedChains[0][0]`（`CN` 为用户、`O` 为组、`OU` 为角色）；启用 RBAC 后 `ControlPlaneService` 全部 46 个 RPC（43 个 Unary + 3 个流式，含 Phase 9 新增 6 个 Service/Endpoints RPC 与 Phase 10 新增 2 个集群成员变更 RPC）默认拒绝；`DeleteNamespace` 拒绝删除 `default` 或非空命名空间（`FailedPrecondition`）；拒绝事件按 10s 窗口节流并以空 `Namespace`（集群级审计作用域）写入 `RBACDenied`。完整规范见 [docs/architecture.md](docs/architecture.md) §12。
 
 ### 5.2.4 Phase 9 跨节点服务发现、Cluster DNS 与 L4 代理
 
@@ -382,6 +384,32 @@ curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_service'
 - **`railctl svc` 参数语义**：`create` 端口支持 `[name:]port[:targetPort][/tcp|udp]`（可重复或逗号分隔），未传 `-idempotency-key` 时自动生成 UUIDv4 并拦截 `dep:`/`ns:`/`svc:` 保留前缀；`update` 仅在显式传入 `-expected-version > 0` 时允许 `LeaderPool` 切主重试；`-selector ""` 经无 `omitempty` 的 `json:"selector"` 序列化为 `{}` 以清空既有选择器（未传 `-selector` 时序列化为 `null` 保持不变）。
 - **Prometheus 指标**：`/metrics` 导出 `rail_services_total` 与 `rail_service_endpoints_ready{service_id,namespace,name}`（Headless 或尚无 Endpoints 的 Service 稳定输出 `0`）。完整架构见 [docs/architecture.md](docs/architecture.md) §13。
 
+### 5.2.5 Phase 10 动态 Raft 成员变更、mTLS 零重启热轮换与磁盘 GC 驱逐
+
+```bash
+# 使用已有集群 seed 列表以 -join 模式启动新控制面节点（允许 -node-id 暂不在 -peers 中）
+./bin/rail-master -node-id master-4 -peers "$PEERS" -join -listen 127.0.0.1:9094 -data-dir /tmp/rail-m4 \
+  -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/master-4.crt" -tls-key "$CERT_DIR/master-4.key" \
+  -tls-reload-interval 5s
+
+# 查看集群状态并执行单步成员扩容/缩容（RBAC 模式下需 ResourceCluster 的 create/delete 权限）
+./bin/railctl -master "$MASTERS" cluster status -output table
+./bin/railctl -master "$MASTERS" cluster add-member -id master-4 -addr 127.0.0.1:9094 -output table
+./bin/railctl -master "$MASTERS" cluster remove-member -id master-4 -output table
+./bin/railctl -master "$MASTERS" cluster remove-member master-4 -output json   # 位置参数写法（与 -id 互斥）
+
+# 在 rail-agent 上启用 mTLS 热轮换与磁盘水位 GC/滞回污点上报
+./bin/rail-agent -node-id agent-1 -master "$MASTERS" -driver linux \
+  -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/agent-1.crt" -tls-key "$CERT_DIR/agent-1.key" \
+  -tls-reload-interval 5s \
+  -gc-enabled -gc-high-percent 85 -gc-low-percent 75 -gc-interval 30s -gc-max-unused-bytes 0 -gc-evict-noexecute
+```
+
+核心参数与安全语义：
+- `rail-master`：`-join`（要求同时提供 `-node-id` 与 seed `-peers`）、`-tls-reload-interval`（默认 `5s`；`0` 禁用轮询仅保留 `SIGHUP`，拒绝负数）；快照压缩采用 v2（`0x52414632`）持久化已提交 `SnapshotMeta.Peers`，并只读兼容旧版 v1（`0x52414653`）。
+- `rail-agent`：`-tls-reload-interval`（默认 `5s`；`0` 仅依赖 `SIGHUP`）、`-gc-enabled`（默认 `false`）、`-gc-high-percent`（默认 `85`）、`-gc-low-percent`（默认 `75`，要求 `1 <= low < high <= 99`）、`-gc-interval`（默认 `30s`）、`-gc-max-unused-bytes`（默认 `0`，回收全部未引用镜像）、`-gc-evict-noexecute`（默认 `false`，开启后在持续高压时请求同步施加 `node.rail.io/disk-pressure=true:NoExecute`）。
+- `railctl cluster`：支持 `status`（缺省子命令）、`add-member`（`-id`、`-addr`、`-output`）与 `remove-member`（`-id` 或位置参数 `<node-id>`，互斥，`-output`）。完整规范见 [docs/architecture.md](docs/architecture.md) §14。
+
 ### 5.3 混沌验收测试套件
 
 `test/chaos/cluster_chaos_test.go` 在真实本地 TCP `:0` 端口上覆盖：
@@ -392,6 +420,7 @@ curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_service'
 5. `TestChaosPhase3ProbesEventsExecStatsAndWebUI`：拉起真实 `rail-master`（含 Web HTTP 服务）及 `ProcDriver`/`SimDriver` 双节点，验证 HTTP 就绪/TCP 存活探针、非零内存 `Stats`、真实 TCP gRPC 双向流 `ExecContainer`、事件账本（`Created`/`Scheduled`/`Started`/`ReadinessPassed`）以及 `/metrics` 与 `/api/v1/overview`。
 6. `TestChaosPhase4MultiMasterMTLSAndLeaderFailover`：签发完整 CA 与 `master`/`agent`/`cli` 证书，启动 3 节点 mTLS Raft 控制面与 2 个 mTLS `ProcDriver` Agent；停掉当前 Leader 后验证选主切换、原运行容器在宽限窗口内不迁移且 `RestartCount == 0`（原 OS PID 未重启）、`LeaderPool` 透明重定向执行 `Create`/`Stop`/`Delete` 并触发快照压缩，以及旧 Leader 重启后通过快照/日志追平并拒绝直写（返回 `FailedPrecondition` 与新 Leader 提示）。
 7. `TestChaosPhase4PreVotePartition`：通过每节点独立的本地 TCP 分区代理隔离 1 个 Follower 入站流量，验证出站 `PreVote` 被健康多数派拒绝、集群 `Term` 与 `Leader` 稳定、运行容器零扰动、多数派持续可写且分区愈合后无损追平。
+8. `TestChaosPhase10LiveReconfigTLSHotReloadAndDiskPressure`（`test/chaos/phase10_lifecycle_chaos_test.go`）：在同一个无特权真实 mTLS + Raft + `agent.Agent` 集群上串联验证活跃 2 副本 Deployment 期间 `3 -> 5 -> 3` 在线扩缩容与 Leader 强杀/被移除节点防扰动、零重启 `CA1+CA2 -> PKI2 叶子 -> CA2 单根` 证书热轮换（旧 `PKI1` 客户端被拒），以及注入 `StatfsFn` 触发在途拉取 Pin 保护、未引用镜像/孤儿目录 GC、`NoSchedule+NoExecute` 污点 CAS 零重复事件、驱逐重调度与 `[Low, High)` 滞回/低于 `Low` 恢复可调度。
 
 ---
 

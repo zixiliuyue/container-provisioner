@@ -53,6 +53,8 @@ const (
 	ControlPlaneService_UpdateService_FullMethodName        = "/provisioner.v1.ControlPlaneService/UpdateService"
 	ControlPlaneService_DeleteService_FullMethodName        = "/provisioner.v1.ControlPlaneService/DeleteService"
 	ControlPlaneService_GetEndpoints_FullMethodName         = "/provisioner.v1.ControlPlaneService/GetEndpoints"
+	ControlPlaneService_AddClusterMember_FullMethodName     = "/provisioner.v1.ControlPlaneService/AddClusterMember"
+	ControlPlaneService_RemoveClusterMember_FullMethodName  = "/provisioner.v1.ControlPlaneService/RemoveClusterMember"
 
 	RaftService_RequestVote_FullMethodName     = "/provisioner.v1.RaftService/RequestVote"
 	RaftService_AppendEntries_FullMethodName   = "/provisioner.v1.RaftService/AppendEntries"
@@ -115,6 +117,8 @@ type ControlPlaneServiceClient interface {
 	UpdateService(ctx context.Context, in *UpdateServiceReq, opts ...grpc.CallOption) (*ServiceResp, error)
 	DeleteService(ctx context.Context, in *DeleteServiceReq, opts ...grpc.CallOption) (*ServiceResp, error)
 	GetEndpoints(ctx context.Context, in *GetEndpointsReq, opts ...grpc.CallOption) (*EndpointsResp, error)
+	AddClusterMember(ctx context.Context, in *AddClusterMemberReq, opts ...grpc.CallOption) (*ClusterStatusResp, error)
+	RemoveClusterMember(ctx context.Context, in *RemoveClusterMemberReq, opts ...grpc.CallOption) (*ClusterStatusResp, error)
 }
 
 type controlPlaneServiceClient struct {
@@ -531,6 +535,22 @@ func (c *controlPlaneServiceClient) GetEndpoints(ctx context.Context, in *GetEnd
 	return out, nil
 }
 
+func (c *controlPlaneServiceClient) AddClusterMember(ctx context.Context, in *AddClusterMemberReq, opts ...grpc.CallOption) (*ClusterStatusResp, error) {
+	out := new(ClusterStatusResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_AddClusterMember_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlPlaneServiceClient) RemoveClusterMember(ctx context.Context, in *RemoveClusterMemberReq, opts ...grpc.CallOption) (*ClusterStatusResp, error) {
+	out := new(ClusterStatusResp)
+	if err := c.cc.Invoke(ctx, ControlPlaneService_RemoveClusterMember_FullMethodName, in, out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ControlPlaneService_ExecContainerClient 封装控制面双向流式 Exec 客户端读写通道。
 type ControlPlaneService_ExecContainerClient interface {
 	Send(*ExecFrame) error
@@ -600,6 +620,8 @@ type ControlPlaneServiceServer interface {
 	UpdateService(context.Context, *UpdateServiceReq) (*ServiceResp, error)
 	DeleteService(context.Context, *DeleteServiceReq) (*ServiceResp, error)
 	GetEndpoints(context.Context, *GetEndpointsReq) (*EndpointsResp, error)
+	AddClusterMember(context.Context, *AddClusterMemberReq) (*ClusterStatusResp, error)
+	RemoveClusterMember(context.Context, *RemoveClusterMemberReq) (*ClusterStatusResp, error)
 }
 
 // RegisterControlPlaneServiceServer 将 ControlPlaneService 实现注册到 gRPC Server。
@@ -1417,6 +1439,42 @@ func _ControlPlaneService_GetEndpoints_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ControlPlaneService_AddClusterMember_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AddClusterMemberReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).AddClusterMember(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_AddClusterMember_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).AddClusterMember(ctx, req.(*AddClusterMemberReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlPlaneService_RemoveClusterMember_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RemoveClusterMemberReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlPlaneServiceServer).RemoveClusterMember(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlPlaneService_RemoveClusterMember_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlPlaneServiceServer).RemoveClusterMember(ctx, req.(*RemoveClusterMemberReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ControlPlaneService_ServiceDesc 是 ControlPlaneService 的 gRPC 路由描述表。
 // ServiceName 与方法名同 api/proto/v1/provisioner.proto 保持一致。
 var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
@@ -1586,6 +1644,14 @@ var ControlPlaneService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetEndpoints",
 			Handler:    _ControlPlaneService_GetEndpoints_Handler,
+		},
+		{
+			MethodName: "AddClusterMember",
+			Handler:    _ControlPlaneService_AddClusterMember_Handler,
+		},
+		{
+			MethodName: "RemoveClusterMember",
+			Handler:    _ControlPlaneService_RemoveClusterMember_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

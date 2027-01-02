@@ -177,11 +177,14 @@ type RegisterNodeResp struct {
 
 // HeartbeatReq 节点定期心跳请求，携带当前节点所知全部容器状态上报与待确认的关键事件批次。
 // KnownServicesRevision 上报节点本地已同步的服务目录版本号，使控制面仅在目录有变更时才下发快照，避免无效全量载荷。
+// DiskPressure 采用 *bool 三态语义：nil 表示旧版 Agent 未上报（控制面不改动污点），false/true 显式驱动污点解除或施加。
 type HeartbeatReq struct {
 	NodeID                string                  `json:"node_id"`
 	Containers            []ContainerStatusReport `json:"containers,omitempty"`
 	Events                []AgentEvent            `json:"events,omitempty"`
 	KnownServicesRevision uint64                  `json:"known_services_revision,omitempty"`
+	DiskPressure          *bool                   `json:"disk_pressure,omitempty"`
+	DiskPressureNoExecute bool                    `json:"disk_pressure_no_execute,omitempty"`
 }
 
 // ServiceEndpointsSnapshot 将单个 Service 及其已计算出的就绪后端地址与 EndpointsVersion 打包，
@@ -337,15 +340,16 @@ type AppendEntriesResp struct {
 }
 
 // InstallSnapshotReq 采用分段 Unary RPC 传输状态机快照，便于逐片超时与重试且避免长流泄漏。
-// Done 不带 omitempty，确保非末片 false 语义明确。
+// Done 不带 omitempty，确保非末片 false 语义明确；Peers 用于随快照携带成员配置以避免恢复后拓扑漂移。
 type InstallSnapshotReq struct {
-	Term              uint64 `json:"term"`
-	LeaderID          string `json:"leader_id"`
-	LastIncludedIndex uint64 `json:"last_included_index"`
-	LastIncludedTerm  uint64 `json:"last_included_term"`
-	Offset            uint64 `json:"offset"`
-	Data              []byte `json:"data,omitempty"`
-	Done              bool   `json:"done"`
+	Term              uint64           `json:"term"`
+	LeaderID          string           `json:"leader_id"`
+	LastIncludedIndex uint64           `json:"last_included_index"`
+	LastIncludedTerm  uint64           `json:"last_included_term"`
+	Offset            uint64           `json:"offset"`
+	Data              []byte           `json:"data,omitempty"`
+	Done              bool             `json:"done"`
+	Peers             []RaftPeerStatus `json:"peers,omitempty"`
 }
 
 // InstallSnapshotResp 返回接收方当前任期与分片受理结果；Accepted 不带 omitempty。
@@ -379,6 +383,17 @@ type ClusterStatusResp struct {
 	LastLogIndex  uint64           `json:"last_log_index"`
 	SnapshotIndex uint64           `json:"snapshot_index"`
 	Peers         []RaftPeerStatus `json:"peers,omitempty"`
+}
+
+// AddClusterMemberReq 请求控制面 Leader 将指定节点加入 Raft 成员配置。
+type AddClusterMemberReq struct {
+	NodeID  string `json:"node_id"`
+	Address string `json:"address"`
+}
+
+// RemoveClusterMemberReq 请求控制面 Leader 将指定节点移出 Raft 成员配置。
+type RemoveClusterMemberReq struct {
+	NodeID string `json:"node_id"`
 }
 
 // SetNodeTaintsReq 原子更新节点污点集合；服务端按“先 Remove 后 Upsert”语义执行。

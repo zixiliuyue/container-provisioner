@@ -305,6 +305,29 @@ func (p *LeaderPool) dialTarget(ctx context.Context, addr string) (*grpc.ClientC
 	return Dial(ctx, addr, opts...)
 }
 
+// ResetConns 关闭并清空全部已缓存的底层 gRPC 连接，但不标记 closed，
+// 以便后续 RPC 在证书轮换或凭据刷新后按需重新拨号；关闭操作在锁外执行避免阻塞并发请求。
+func (p *LeaderPool) ResetConns() error {
+	p.mu.Lock()
+	if len(p.conns) == 0 {
+		p.mu.Unlock()
+		return nil
+	}
+	oldConns := p.conns
+	p.conns = make(map[string]*grpc.ClientConn, len(p.addrs))
+	p.mu.Unlock()
+
+	var errs []error
+	for _, cc := range oldConns {
+		if cc != nil {
+			if err := cc.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // Close 关闭所有已缓存的底层 gRPC 连接并拒绝后续请求。
 func (p *LeaderPool) Close() error {
 	p.mu.Lock()
@@ -790,6 +813,30 @@ func (p *LeaderPool) GetEndpoints(ctx context.Context, req *GetEndpointsReq) (*E
 	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
 		var callErr error
 		resp, callErr = client.GetEndpoints(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// AddClusterMember 请求加入 Raft 集群成员；成员变更属于高危状态机配置操作，
+// 禁止在 Unavailable 下自动重试（避免旧 Leader 已提交后引发重复变更或掩盖结果），仅在 Follower 返回 LeaderHint 时定向跳转。
+func (p *LeaderPool) AddClusterMember(ctx context.Context, req *AddClusterMemberReq) (*ClusterStatusResp, error) {
+	var resp *ClusterStatusResp
+	err := p.CallControlPlane(ctx, false, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.AddClusterMember(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// RemoveClusterMember 请求移除 Raft 集群成员；与 AddClusterMember 同理禁止在 Unavailable 下盲目重试，
+// 防止成员移出已提交但断连后误将成功掩盖为错误。
+func (p *LeaderPool) RemoveClusterMember(ctx context.Context, req *RemoveClusterMemberReq) (*ClusterStatusResp, error) {
+	var resp *ClusterStatusResp
+	err := p.CallControlPlane(ctx, false, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.RemoveClusterMember(callCtx, req, opts...)
 		return callErr
 	})
 	return resp, err

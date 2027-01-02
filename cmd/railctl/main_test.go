@@ -605,6 +605,14 @@ func (f *fakeExecControlPlane) GetEndpoints(context.Context, *apiv1.GetEndpoints
 	return nil, status.Error(codes.Unimplemented, "GetEndpoints unimplemented")
 }
 
+// Phase 10.0 Raft 成员变更编译占位桩，待后续 railctl cluster 子命令接入后补齐专项测试。
+func (f *fakeExecControlPlane) AddClusterMember(context.Context, *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+	return nil, status.Error(codes.Unimplemented, "AddClusterMember unimplemented")
+}
+func (f *fakeExecControlPlane) RemoveClusterMember(context.Context, *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+	return nil, status.Error(codes.Unimplemented, "RemoveClusterMember unimplemented")
+}
+
 func (f *fakeExecControlPlane) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
 	first, err := stream.Recv()
 	if err != nil {
@@ -938,47 +946,49 @@ func TestRunExecSessionCancelsBlockedWinchSendBeforeWait(t *testing.T) {
 // Phase 6 Deployment/Taint 与 Phase 8 Namespace/RBAC 响应，以验证 railctl 寻主、续传、CAS 更新与命令输出行为。
 type fakeClusterNode struct {
 	fakeExecControlPlane
-	createFn            func(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
-	getFn               func(ctx context.Context, req *apiv1.GetContainerReq) (*apiv1.ContainerResp, error)
-	listFn              func(ctx context.Context, req *apiv1.ListContainersReq) (*apiv1.ListContainersResp, error)
-	stopFn              func(ctx context.Context, req *apiv1.StopContainerReq) (*apiv1.ContainerResp, error)
-	startFn             func(ctx context.Context, req *apiv1.StartContainerReq) (*apiv1.ContainerResp, error)
-	deleteFn            func(ctx context.Context, req *apiv1.DeleteContainerReq) (*apiv1.ContainerResp, error)
-	logsFn              func(req *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error
-	listEventsFn        func(ctx context.Context, req *apiv1.ListEventsReq) (*apiv1.ListEventsResp, error)
-	streamFn            func(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error
-	statsFn             func(ctx context.Context, req *apiv1.GetContainerStatsReq) (*apiv1.GetContainerStatsResp, error)
-	execFn              func(stream apiv1.ControlPlaneService_ExecContainerServer) error
-	clusterFn           func(ctx context.Context, req *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error)
-	setTaintsFn         func(ctx context.Context, req *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error)
-	createDepFn         func(ctx context.Context, req *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error)
-	getDepFn            func(ctx context.Context, req *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error)
-	listDepsFn          func(ctx context.Context, req *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error)
-	updateDepFn         func(ctx context.Context, req *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error)
-	scaleDepFn          func(ctx context.Context, req *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error)
-	rollbackDepFn       func(ctx context.Context, req *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error)
-	pauseDepFn          func(ctx context.Context, req *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error)
-	resumeDepFn         func(ctx context.Context, req *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error)
-	deleteDepFn         func(ctx context.Context, req *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error)
-	createNSFn          func(ctx context.Context, req *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error)
-	getNSFn             func(ctx context.Context, req *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error)
-	listNSFn            func(ctx context.Context, req *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error)
-	updateNSQuotaFn     func(ctx context.Context, req *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error)
-	deleteNSFn          func(ctx context.Context, req *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error)
-	applyRoleFn         func(ctx context.Context, req *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error)
-	getRoleFn           func(ctx context.Context, req *apiv1.GetRoleReq) (*apiv1.RoleResp, error)
-	listRolesFn         func(ctx context.Context, req *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error)
-	deleteRoleFn        func(ctx context.Context, req *apiv1.DeleteRoleReq) (*apiv1.AckResp, error)
-	applyRoleBindingFn  func(ctx context.Context, req *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error)
-	getRoleBindingFn    func(ctx context.Context, req *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error)
-	listRoleBindingsFn  func(ctx context.Context, req *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error)
-	deleteRoleBindingFn func(ctx context.Context, req *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error)
-	createServiceFn     func(ctx context.Context, req *apiv1.CreateServiceReq) (*apiv1.ServiceResp, error)
-	getServiceFn        func(ctx context.Context, req *apiv1.GetServiceReq) (*apiv1.ServiceResp, error)
-	listServicesFn      func(ctx context.Context, req *apiv1.ListServicesReq) (*apiv1.ListServicesResp, error)
-	updateServiceFn     func(ctx context.Context, req *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error)
-	deleteServiceFn     func(ctx context.Context, req *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error)
-	getEndpointsFn      func(ctx context.Context, req *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error)
+	createFn              func(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
+	getFn                 func(ctx context.Context, req *apiv1.GetContainerReq) (*apiv1.ContainerResp, error)
+	listFn                func(ctx context.Context, req *apiv1.ListContainersReq) (*apiv1.ListContainersResp, error)
+	stopFn                func(ctx context.Context, req *apiv1.StopContainerReq) (*apiv1.ContainerResp, error)
+	startFn               func(ctx context.Context, req *apiv1.StartContainerReq) (*apiv1.ContainerResp, error)
+	deleteFn              func(ctx context.Context, req *apiv1.DeleteContainerReq) (*apiv1.ContainerResp, error)
+	logsFn                func(req *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error
+	listEventsFn          func(ctx context.Context, req *apiv1.ListEventsReq) (*apiv1.ListEventsResp, error)
+	streamFn              func(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error
+	statsFn               func(ctx context.Context, req *apiv1.GetContainerStatsReq) (*apiv1.GetContainerStatsResp, error)
+	execFn                func(stream apiv1.ControlPlaneService_ExecContainerServer) error
+	clusterFn             func(ctx context.Context, req *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error)
+	setTaintsFn           func(ctx context.Context, req *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error)
+	createDepFn           func(ctx context.Context, req *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error)
+	getDepFn              func(ctx context.Context, req *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error)
+	listDepsFn            func(ctx context.Context, req *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error)
+	updateDepFn           func(ctx context.Context, req *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error)
+	scaleDepFn            func(ctx context.Context, req *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error)
+	rollbackDepFn         func(ctx context.Context, req *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error)
+	pauseDepFn            func(ctx context.Context, req *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error)
+	resumeDepFn           func(ctx context.Context, req *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error)
+	deleteDepFn           func(ctx context.Context, req *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error)
+	createNSFn            func(ctx context.Context, req *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error)
+	getNSFn               func(ctx context.Context, req *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error)
+	listNSFn              func(ctx context.Context, req *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error)
+	updateNSQuotaFn       func(ctx context.Context, req *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error)
+	deleteNSFn            func(ctx context.Context, req *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error)
+	applyRoleFn           func(ctx context.Context, req *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error)
+	getRoleFn             func(ctx context.Context, req *apiv1.GetRoleReq) (*apiv1.RoleResp, error)
+	listRolesFn           func(ctx context.Context, req *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error)
+	deleteRoleFn          func(ctx context.Context, req *apiv1.DeleteRoleReq) (*apiv1.AckResp, error)
+	applyRoleBindingFn    func(ctx context.Context, req *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error)
+	getRoleBindingFn      func(ctx context.Context, req *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error)
+	listRoleBindingsFn    func(ctx context.Context, req *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error)
+	deleteRoleBindingFn   func(ctx context.Context, req *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error)
+	createServiceFn       func(ctx context.Context, req *apiv1.CreateServiceReq) (*apiv1.ServiceResp, error)
+	getServiceFn          func(ctx context.Context, req *apiv1.GetServiceReq) (*apiv1.ServiceResp, error)
+	listServicesFn        func(ctx context.Context, req *apiv1.ListServicesReq) (*apiv1.ListServicesResp, error)
+	updateServiceFn       func(ctx context.Context, req *apiv1.UpdateServiceReq) (*apiv1.ServiceResp, error)
+	deleteServiceFn       func(ctx context.Context, req *apiv1.DeleteServiceReq) (*apiv1.ServiceResp, error)
+	getEndpointsFn        func(ctx context.Context, req *apiv1.GetEndpointsReq) (*apiv1.EndpointsResp, error)
+	addClusterMemberFn    func(ctx context.Context, req *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error)
+	removeClusterMemberFn func(ctx context.Context, req *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error)
 }
 
 func (n *fakeClusterNode) GetContainer(ctx context.Context, req *apiv1.GetContainerReq) (*apiv1.ContainerResp, error) {
@@ -1266,6 +1276,20 @@ func (n *fakeClusterNode) GetEndpoints(ctx context.Context, req *apiv1.GetEndpoi
 		return n.getEndpointsFn(ctx, req)
 	}
 	return nil, status.Error(codes.Unimplemented, "GetEndpoints unimplemented")
+}
+
+func (n *fakeClusterNode) AddClusterMember(ctx context.Context, req *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+	if n.addClusterMemberFn != nil {
+		return n.addClusterMemberFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "AddClusterMember unimplemented")
+}
+
+func (n *fakeClusterNode) RemoveClusterMember(ctx context.Context, req *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+	if n.removeClusterMemberFn != nil {
+		return n.removeClusterMemberFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "RemoveClusterMember unimplemented")
 }
 
 func startFakeClusterNode(t *testing.T, node *fakeClusterNode) string {
@@ -3426,6 +3450,181 @@ func TestRailctlRoleAndBindingCommands(t *testing.T) {
 			}
 			if err == nil || strings.Contains(err.Error(), "dial master") || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantSub)) {
 				t.Fatalf("expected error containing %q without dialing, got %v", tc.wantSub, err)
+			}
+		})
+	}
+}
+
+func TestRailctlClusterSubcommands(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		added    []apiv1.AddClusterMemberReq
+		removed  []apiv1.RemoveClusterMemberReq
+		statusOp int
+		m2Addr   string
+	)
+	m1 := &fakeClusterNode{
+		clusterFn: func(_ context.Context, _ *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
+			mu.Lock()
+			statusOp++
+			mu.Unlock()
+			return &apiv1.ClusterStatusResp{
+				NodeID:   "m1",
+				Role:     "follower",
+				Term:     2,
+				LeaderID: "m2",
+			}, nil
+		},
+		addClusterMemberFn: func(ctx context.Context, _ *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+			apiv1.AttachLeaderHint(ctx, "m2", m2Addr)
+			return nil, apiv1.NewNotLeaderError("m2", m2Addr)
+		},
+		removeClusterMemberFn: func(ctx context.Context, _ *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+			apiv1.AttachLeaderHint(ctx, "m2", m2Addr)
+			return nil, apiv1.NewNotLeaderError("m2", m2Addr)
+		},
+	}
+	m2 := &fakeClusterNode{
+		addClusterMemberFn: func(_ context.Context, req *apiv1.AddClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+			mu.Lock()
+			added = append(added, *req)
+			mu.Unlock()
+			return &apiv1.ClusterStatusResp{
+				NodeID:     "m2",
+				Role:       "leader",
+				Term:       2,
+				LeaderID:   "m2",
+				LeaderAddr: m2Addr,
+				Peers: []apiv1.RaftPeerStatus{
+					{ID: "m1", Address: "127.0.0.1:19091", Healthy: true},
+					{ID: "m3", Address: "127.0.0.1:19093", Healthy: true},
+					{ID: req.NodeID, Address: req.Address, Healthy: true},
+				},
+			}, nil
+		},
+		removeClusterMemberFn: func(_ context.Context, req *apiv1.RemoveClusterMemberReq) (*apiv1.ClusterStatusResp, error) {
+			mu.Lock()
+			removed = append(removed, *req)
+			mu.Unlock()
+			return &apiv1.ClusterStatusResp{
+				NodeID:     "m2",
+				Role:       "leader",
+				Term:       2,
+				LeaderID:   "m2",
+				LeaderAddr: m2Addr,
+				Peers: []apiv1.RaftPeerStatus{
+					{ID: "m1", Address: "127.0.0.1:19091", Healthy: true},
+					{ID: "m3", Address: "127.0.0.1:19093", Healthy: true},
+				},
+			}, nil
+		},
+	}
+	m1Addr := startFakeClusterNode(t, m1)
+	m2Addr = startFakeClusterNode(t, m2)
+	masterList := m1Addr + "," + m2Addr
+
+	// 1. 保持 railctl cluster 零位置参数向后兼容，且 railctl cluster status 等价。
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"bare cluster table", []string{"-master", m1Addr, "cluster"}},
+		{"bare cluster json", []string{"-master", m1Addr, "cluster", "-output", "json"}},
+		{"status subcommand table", []string{"-master", m1Addr, "cluster", "status", "-output", "table"}},
+		{"status subcommand json", []string{"-master", m1Addr, "cluster", "status", "-output", "json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			if err := run(tc.args, &out, &errBuf); err != nil {
+				t.Fatalf("run(%v): %v stderr=%s", tc.args, err, errBuf.String())
+			}
+			if !strings.Contains(out.String(), "m1") {
+				t.Fatalf("expected output containing m1, got:\n%s", out.String())
+			}
+		})
+	}
+	if statusOp != 4 {
+		t.Fatalf("expected 4 status RPCs, got %d", statusOp)
+	}
+
+	// 2. add-member 经过 NotLeader 重定向至 m2，支持 table 与 json 输出。
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"-master", masterList, "cluster", "add-member", "-id", "m4", "-addr", "127.0.0.1:19094", "-output", "table"}, &out, &errBuf); err != nil {
+		t.Fatalf("cluster add-member table: %v stderr=%s", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "m4") || !strings.Contains(out.String(), "PEER_ID") {
+		t.Fatalf("unexpected add-member table output:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"-master", masterList, "cluster", "add-member", "-id", "m5", "-addr", "127.0.0.1:19095", "-output", "json"}, &out, &errBuf); err != nil {
+		t.Fatalf("cluster add-member json: %v stderr=%s", err, errBuf.String())
+	}
+	var addResp apiv1.ClusterStatusResp
+	if err := json.Unmarshal(out.Bytes(), &addResp); err != nil {
+		t.Fatalf("decode add-member json: %v body=%s", err, out.String())
+	}
+	if addResp.NodeID != "m2" || len(addResp.Peers) != 3 {
+		t.Fatalf("unexpected addResp: %+v", addResp)
+	}
+
+	// 3. remove-member 同时支持 -id 与位置参数（含尾部 -output）。
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"-master", masterList, "cluster", "remove-member", "-id", "m4"}, &out, &errBuf); err != nil {
+		t.Fatalf("cluster remove-member -id: %v stderr=%s", err, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"-master", masterList, "cluster", "remove-member", "m5", "-output", "json"}, &out, &errBuf); err != nil {
+		t.Fatalf("cluster remove-member positional: %v stderr=%s", err, errBuf.String())
+	}
+	var rmResp apiv1.ClusterStatusResp
+	if err := json.Unmarshal(out.Bytes(), &rmResp); err != nil {
+		t.Fatalf("decode remove-member json: %v body=%s", err, out.String())
+	}
+	if rmResp.NodeID != "m2" || len(rmResp.Peers) != 2 {
+		t.Fatalf("unexpected rmResp: %+v", rmResp)
+	}
+
+	mu.Lock()
+	if len(added) != 2 || added[0].NodeID != "m4" || added[0].Address != "127.0.0.1:19094" || added[1].NodeID != "m5" {
+		mu.Unlock()
+		t.Fatalf("unexpected added requests: %+v", added)
+	}
+	if len(removed) != 2 || removed[0].NodeID != "m4" || removed[1].NodeID != "m5" {
+		mu.Unlock()
+		t.Fatalf("unexpected removed requests: %+v", removed)
+	}
+	mu.Unlock()
+
+	// 4. 参数校验必须在拨号与读取 TLS 文件前 fail-closed。
+	badTLS := []string{"-master", "127.0.0.1:1", "-tls-ca", "/no/such/ca.pem", "-tls-cert", "/no/such/c.pem", "-tls-key", "/no/such/k.pem"}
+	failCases := []struct {
+		name string
+		args []string
+	}{
+		{"add-member missing id", append(append([]string{}, badTLS...), "cluster", "add-member", "-addr", "127.0.0.1:19094")},
+		{"add-member missing addr", append(append([]string{}, badTLS...), "cluster", "add-member", "-id", "m4")},
+		{"add-member extra positional", append(append([]string{}, badTLS...), "cluster", "add-member", "-id", "m4", "-addr", "127.0.0.1:19094", "extra")},
+		{"add-member bad output", append(append([]string{}, badTLS...), "cluster", "add-member", "-id", "m4", "-addr", "127.0.0.1:19094", "-output", "yaml")},
+		{"remove-member missing id", append(append([]string{}, badTLS...), "cluster", "remove-member")},
+		{"remove-member conflicting id and positional", append(append([]string{}, badTLS...), "cluster", "remove-member", "-id", "m4", "m5")},
+		{"remove-member extra positional", append(append([]string{}, badTLS...), "cluster", "remove-member", "m4", "m5")},
+		{"remove-member bad output", append(append([]string{}, badTLS...), "cluster", "remove-member", "m4", "-output", "xml")},
+		{"status extra positional", append(append([]string{}, badTLS...), "cluster", "status", "extra")},
+		{"unknown cluster subcommand", append(append([]string{}, badTLS...), "cluster", "rebalance")},
+	}
+	for _, tc := range failCases {
+		t.Run("fail-closed/"+tc.name, func(t *testing.T) {
+			var o, e bytes.Buffer
+			err := run(tc.args, &o, &e)
+			if err == nil {
+				t.Fatalf("expected error for %v, got nil", tc.args)
+			}
+			if strings.Contains(err.Error(), "no/such") || strings.Contains(err.Error(), "tls") {
+				t.Fatalf("expected pre-dial argument error before TLS load, got %v", err)
 			}
 		})
 	}

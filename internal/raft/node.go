@@ -2,7 +2,9 @@ package raft
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"log"
 	"math/rand"
@@ -17,12 +19,27 @@ import (
 )
 
 type peerState struct {
-	peer       Peer
-	matchIndex uint64
-	nextIndex  uint64
-	lastAckAt  time.Time
-	triggerCh  chan struct{}
-	hbCh       chan struct{}
+	peer           Peer
+	matchIndex     uint64
+	nextIndex      uint64
+	lastAckAt      time.Time
+	triggerCh      chan struct{}
+	hbCh           chan struct{}
+	stopCh         chan struct{}
+	ctx            context.Context
+	cancel         context.CancelFunc
+	workersStarted bool
+	closed         bool
+}
+
+func newPeerState(p Peer, nextIndex uint64) *peerState {
+	return &peerState{
+		peer:      p,
+		nextIndex: nextIndex,
+		triggerCh: make(chan struct{}, 1),
+		hbCh:      make(chan struct{}, 1),
+		stopCh:    make(chan struct{}),
+	}
 }
 
 type proposalResult struct {
@@ -54,24 +71,21 @@ type snapshotStaging struct {
 }
 
 // Node 是纯 Go 实现的单组 Raft 共识节点，支持 PreVote、当前任期 NoOp 激活屏障、
-// CheckQuorum 失联退位、ReadIndex 批量心跳线性一致读、CRC32 WAL 与分块快照同步。
+// CheckQuorum 失联退位、ReadIndex 批量心跳线性一致读、单步动态成员变更、CRC32 WAL 与分块快照同步。
 //
 // 严格锁序（严禁逆序获取，防止死锁）：
 //  1. applyMu：串行化 StateMachine.Apply / Snapshot / Restore 及自动压缩触发；
 //  2. persistMu：串行化 WAL/快照落盘与对应的任期/投票/日志状态变更，确保低任期写不会覆盖高任期；
-//  3. mu：纯内存叶子锁，保护角色、任期、commitIndex、appliedIndex、等待队列等元数据。
+//  3. mu：纯内存叶子锁，保护角色、任期、成员配置、commitIndex、appliedIndex、等待队列等元数据。
 //
-// 约束：mu 与 storage.metaMu 均不得在磁盘 fsync、网络 RPC、StateMachine 回调或 OnLeaderChange 期间持有。
+// 约束：mu 与 storage.metaMu 均不得在磁盘 fsync、网络 RPC、连接关闭、StateMachine 回调或 OnLeaderChange 期间持有。
 type Node struct {
-	cfg         Config
-	sm          StateMachine
-	storage     *raftStorage
-	transport   Transport
-	selfAddr    string
-	peerMap     map[string]Peer
-	peerList    []Peer
-	clusterSize int
-	quorum      int
+	cfg       Config
+	sm        StateMachine
+	storage   *raftStorage
+	transport Transport
+	// initialPeers 保存启动静态配置（仅在旧版 v1 快照无成员元数据时作只读回退，不可原地修改）。
+	initialPeers []Peer
 
 	applyMu   sync.Mutex
 	persistMu sync.Mutex
@@ -80,9 +94,22 @@ type Node struct {
 	snapRecvMu sync.Mutex
 	snapRecv   snapshotStaging
 
-	mu            sync.Mutex
-	started       bool
-	stopped       bool
+	mu          sync.Mutex
+	started     bool
+	stopped     bool
+	selfAddr    string
+	peerMap     map[string]Peer
+	peerList    []Peer
+	clusterSize int
+	quorum      int
+	// committedPeers 严格对应 appliedIndex 的已提交全量成员集合（含本节点若在配置内）。
+	committedPeers []Peer
+	// committedConfIndex 记录最近一条已提交并应用的 EntryConfChange 索引，用于日志截断回滚计算。
+	committedConfIndex uint64
+	// activePeers 严格对应当前日志最新可见的单步成员配置（已包含尚未提交但已即时采纳的 C_new）。
+	activePeers   []Peer
+	lastConfIndex uint64
+	removed       bool
 	role          Role
 	term          uint64
 	votedFor      string
@@ -120,7 +147,7 @@ type Node struct {
 	wg            sync.WaitGroup
 }
 
-// NewNode 校验配置、打开持久化存储并完成启动期快照恢复与 WAL 回放。
+// NewNode 校验配置、打开持久化存储并完成启动期 v1/v2 快照恢复与 WAL 成员配置回放。
 func NewNode(cfg Config, sm StateMachine) (*Node, error) {
 	if sm == nil {
 		return nil, errors.New("raft: state machine is required")
@@ -135,7 +162,7 @@ func NewNode(cfg Config, sm StateMachine) (*Node, error) {
 		return nil, err
 	}
 
-	snapIdx, snapTerm, snapData, err := storage.LoadSnapshot()
+	snapIdx, snapTerm, snapPeers, snapData, err := storage.LoadSnapshotWithPeers()
 	if err != nil {
 		_ = storage.Close()
 		return nil, err
@@ -148,29 +175,20 @@ func NewNode(cfg Config, sm StateMachine) (*Node, error) {
 		}
 	}
 
-	peerMap := make(map[string]Peer, len(normCfg.Peers))
-	peerStates := make(map[string]*peerState, len(normCfg.Peers))
-	var (
-		peerList []Peer
-		selfAddr string
-	)
-	for _, p := range normCfg.Peers {
-		if p.ID == "" {
-			continue
-		}
+	initialPeers := normalizePeersIncludeSelf(normCfg.NodeID, normCfg.Peers)
+	var committedPeers []Peer
+	if len(snapPeers) > 0 {
+		// v2 快照持久化了已提交权威成员配置，重启时必须优先采用并忽略可能已过期的静态 cfg.Peers。
+		committedPeers = normalizePeersExact(snapPeers)
+	} else {
+		committedPeers = clonePeers(initialPeers)
+	}
+
+	var selfAddr string
+	for _, p := range initialPeers {
 		if p.ID == normCfg.NodeID {
 			selfAddr = p.Address
-			continue
-		}
-		if _, exists := peerMap[p.ID]; exists {
-			continue
-		}
-		peerMap[p.ID] = p
-		peerList = append(peerList, p)
-		peerStates[p.ID] = &peerState{
-			peer:      p,
-			triggerCh: make(chan struct{}, 1),
-			hbCh:      make(chan struct{}, 1),
+			break
 		}
 	}
 
@@ -180,18 +198,17 @@ func NewNode(cfg Config, sm StateMachine) (*Node, error) {
 	}
 
 	hs := storage.HardState()
-	clusterSize := len(peerList) + 1
 	now := time.Now()
-	return &Node{
+	n := &Node{
 		cfg:               normCfg,
 		sm:                sm,
 		storage:           storage,
 		transport:         tr,
+		initialPeers:      initialPeers,
 		selfAddr:          selfAddr,
-		peerMap:           peerMap,
-		peerList:          peerList,
-		clusterSize:       clusterSize,
-		quorum:            clusterSize/2 + 1,
+		peerMap:           make(map[string]Peer),
+		committedPeers:    committedPeers,
+		activePeers:       clonePeers(committedPeers),
 		role:              RoleFollower,
 		term:              hs.CurrentTerm,
 		votedFor:          hs.VotedFor,
@@ -200,7 +217,7 @@ func NewNode(cfg Config, sm StateMachine) (*Node, error) {
 		snapshotIndex:     snapIdx,
 		snapshotTerm:      snapTerm,
 		lastElectionReset: now,
-		peers:             peerStates,
+		peers:             make(map[string]*peerState),
 		pendingProposals:  make(map[uint64]*proposalWaiter),
 		applyWaitCh:       make(chan struct{}),
 		callbackSigCh:     make(chan struct{}, 1),
@@ -208,7 +225,17 @@ func NewNode(cfg Config, sm StateMachine) (*Node, error) {
 		applyCh:           make(chan struct{}, 1),
 		readTriggerCh:     make(chan struct{}, 1),
 		stopCh:            make(chan struct{}),
-	}, nil
+	}
+	if _, err := n.recomputeActiveMembershipLocked(true); err != nil {
+		_ = storage.Close()
+		return nil, err
+	}
+	return n, nil
+}
+
+// ResetTransportConns 清空并关闭底层 Raft 传输连接池但不停止节点，供 TLS 证书轮换等场景触发按需重拨。
+func (n *Node) ResetTransportConns() error {
+	return n.transport.ResetConns()
 }
 
 // RegisterOnGRPC 将 RaftService 服务端路由注册到共享的 gRPC Server。
@@ -233,11 +260,11 @@ func (n *Node) Start(ctx context.Context) error {
 	n.started = true
 	n.ctx, n.cancel = context.WithCancel(ctx)
 	n.lastElectionReset = time.Now()
-	n.mu.Unlock()
 
 	n.callbackWg.Add(1)
 	go n.callbackLoop()
 
+	// 在持有 n.mu 期间统一注册 wg 并拉起成员协程，确保与 addPeerLocked/Stop 互斥，杜绝 WaitGroup 竞态。
 	n.wg.Add(4)
 	go n.electionLoop()
 	go n.heartbeatLoop()
@@ -245,10 +272,9 @@ func (n *Node) Start(ctx context.Context) error {
 	go n.readIndexLoop()
 
 	for _, ps := range n.peers {
-		n.wg.Add(2)
-		go n.peerWorker(ps)
-		go n.heartbeatWorker(ps)
+		n.startPeerWorkersLocked(ps)
 	}
+	n.mu.Unlock()
 	return nil
 }
 
@@ -328,6 +354,9 @@ func (n *Node) Status() Status {
 	}
 	for _, p := range n.peerList {
 		ps := n.peers[p.ID]
+		if ps == nil {
+			continue
+		}
 		healthy := false
 		if n.role == RoleLeader && !ps.lastAckAt.IsZero() && now.Sub(ps.lastAckAt) <= n.cfg.ElectionTimeout {
 			healthy = true
@@ -367,7 +396,7 @@ func (n *Node) Propose(ctx context.Context, data []byte) ([]byte, error) {
 		n.persistMu.Unlock()
 		return nil, ErrStopped
 	}
-	if n.role != RoleLeader || !n.leaderActive {
+	if n.role != RoleLeader || !n.leaderActive || n.removed {
 		err := &NotLeaderError{LeaderID: n.leaderID, LeaderAddr: n.leaderAddr}
 		n.mu.Unlock()
 		n.persistMu.Unlock()
@@ -395,7 +424,7 @@ func (n *Node) Propose(ctx context.Context, data []byte) ([]byte, error) {
 	}
 
 	n.mu.Lock()
-	if n.clusterSize == 1 && n.role == RoleLeader && n.term == term {
+	if n.clusterSize == 1 && n.isSelfMemberLocked() && n.role == RoleLeader && n.term == term {
 		if nextIdx > n.commitIndex {
 			n.commitIndex = nextIdx
 			n.signalApply()
@@ -424,6 +453,132 @@ func (n *Node) Propose(ctx context.Context, data []byte) ([]byte, error) {
 	}
 }
 
+// ProposeConfChange 执行单步动态成员变更（Raft thesis §4.1）：
+// 要求当前节点为已激活 Leader 且上一笔成员变更已提交（commitIndex >= lastConfIndex），
+// 追加 EntryConfChange 后立即切换至 C_new 并等待多数派提交；超时不清除 lastConfIndex，防止重叠变更引发脑裂。
+func (n *Node) ProposeConfChange(ctx context.Context, cc ConfChange) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cc.NodeID == "" {
+		return fmt.Errorf("%w: node id is required", ErrInvalidConfChange)
+	}
+	switch cc.Type {
+	case ConfChangeAddNode:
+		if cc.Address == "" {
+			return fmt.Errorf("%w: address is required for add_node", ErrInvalidConfChange)
+		}
+	case ConfChangeRemoveNode:
+	default:
+		return fmt.Errorf("%w: unknown conf change type %q", ErrInvalidConfChange, cc.Type)
+	}
+
+	payload, err := json.Marshal(cc)
+	if err != nil {
+		return fmt.Errorf("%w: marshal conf change: %v", ErrInvalidConfChange, err)
+	}
+
+	n.persistMu.Lock()
+	n.mu.Lock()
+	if n.stopped {
+		n.mu.Unlock()
+		n.persistMu.Unlock()
+		return ErrStopped
+	}
+	// 自移除移出 activePeers 后（含 Remove(self) 已提交但 drainCommitted 尚未置 removed=true 的竞态窗口），
+	// 必须立即拒绝新的拓扑变更提议（普通 Propose/ReadIndex 仍按 Raft §4.2.2 语义收口），
+	// 防止后续追加 Add(self) 绕过 drainCommitted 中的自移除退位检查。
+	if n.role != RoleLeader || !n.leaderActive || n.removed || !n.isSelfMemberLocked() {
+		err := &NotLeaderError{LeaderID: n.leaderID, LeaderAddr: n.leaderAddr}
+		n.mu.Unlock()
+		n.persistMu.Unlock()
+		return err
+	}
+	// 单步门控：存在未提交成员变更时拒绝并发重叠变更，确保新旧配置始终保持多数派交集。
+	if n.commitIndex < n.lastConfIndex {
+		n.mu.Unlock()
+		n.persistMu.Unlock()
+		return ErrConfChangePending
+	}
+	switch cc.Type {
+	case ConfChangeAddNode:
+		if n.isMemberLocked(cc.NodeID) {
+			n.mu.Unlock()
+			n.persistMu.Unlock()
+			return fmt.Errorf("%w: %s", ErrPeerAlreadyExists, cc.NodeID)
+		}
+	case ConfChangeRemoveNode:
+		if !n.isMemberLocked(cc.NodeID) {
+			n.mu.Unlock()
+			n.persistMu.Unlock()
+			return fmt.Errorf("%w: %s", ErrPeerNotFound, cc.NodeID)
+		}
+		if len(n.activePeers) <= 1 {
+			n.mu.Unlock()
+			n.persistMu.Unlock()
+			return fmt.Errorf("%w: cannot remove last remaining voting member", ErrInvalidConfChange)
+		}
+	}
+
+	term := n.term
+	nextIdx := n.storage.LastIndex() + 1
+	waiter := &proposalWaiter{term: term, ch: make(chan proposalResult, 1)}
+	n.pendingProposals[nextIdx] = waiter
+	n.mu.Unlock()
+
+	entry := apiv1.RaftLogEntry{
+		Index: nextIdx,
+		Term:  term,
+		Type:  EntryConfChange,
+		Data:  payload,
+	}
+	if err := n.storage.AppendEntries([]apiv1.RaftLogEntry{entry}); err != nil {
+		n.mu.Lock()
+		delete(n.pendingProposals, nextIdx)
+		n.mu.Unlock()
+		n.persistMu.Unlock()
+		return err
+	}
+
+	n.mu.Lock()
+	// 追加成功后立即采纳 C_new（新成员 nextIndex 从 1 开始，若本地已有快照则自动转入 InstallSnapshot v2）。
+	nextActive := applyConfChange(n.activePeers, cc)
+	n.lastConfIndex = nextIdx
+	evictIDs := n.applyActiveMembershipLocked(nextActive, 1)
+	if n.clusterSize == 1 && n.isSelfMemberLocked() && n.role == RoleLeader && n.term == term && nextIdx > n.commitIndex {
+		n.commitIndex = nextIdx
+		n.signalApply()
+	}
+	n.mu.Unlock()
+	n.persistMu.Unlock()
+
+	for _, id := range evictIDs {
+		n.transport.EvictPeer(id)
+	}
+	n.triggerAllPeers()
+	n.triggerAllHeartbeats()
+
+	select {
+	case res := <-waiter.ch:
+		return res.err
+	case <-ctx.Done():
+		n.mu.Lock()
+		if cur, ok := n.pendingProposals[nextIdx]; ok && cur == waiter {
+			delete(n.pendingProposals, nextIdx)
+		}
+		n.mu.Unlock()
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return ErrTimeout
+		}
+		return ctx.Err()
+	case <-n.stopCh:
+		return ErrStopped
+	}
+}
+
 // ReadIndex 执行线性一致读屏障：通过一轮可批量的多数派心跳确认当前节点仍为合法 Leader，
 // 并阻塞等待本地状态机至少应用至请求时刻的 commitIndex。
 func (n *Node) ReadIndex(ctx context.Context) error {
@@ -439,7 +594,7 @@ func (n *Node) ReadIndex(ctx context.Context) error {
 		n.mu.Unlock()
 		return ErrStopped
 	}
-	if n.role != RoleLeader || !n.leaderActive {
+	if n.role != RoleLeader || !n.leaderActive || n.removed {
 		err := &NotLeaderError{LeaderID: n.leaderID, LeaderAddr: n.leaderAddr}
 		n.mu.Unlock()
 		return err
@@ -475,7 +630,7 @@ func (n *Node) ReadIndex(ctx context.Context) error {
 			n.mu.Unlock()
 			return ErrStopped
 		}
-		if n.role != RoleLeader || n.term != req.term || !n.leaderActive {
+		if n.role != RoleLeader || n.term != req.term || !n.leaderActive || n.removed {
 			err := &NotLeaderError{LeaderID: n.leaderID, LeaderAddr: n.leaderAddr}
 			n.mu.Unlock()
 			return err
@@ -521,6 +676,11 @@ func (n *Node) RequestVote(_ context.Context, req *apiv1.RequestVoteReq) (*apiv1
 		curLeader := n.leaderID
 		lastContact := n.lastLeaderContact
 		lastVoteGranted := n.lastVoteGrantedAt
+		// 只要当前活跃配置非空，一律拒绝非成员候选人（不受 n.removed 影响），阻止被摘除节点扰动活跃集群。
+		if len(n.activePeers) > 0 && !n.isMemberLocked(req.CandidateID) {
+			n.mu.Unlock()
+			return &apiv1.RequestVoteResp{Term: curTerm, VoteGranted: false}, nil
+		}
 		n.mu.Unlock()
 
 		hasLeaderLease := curRole == RoleLeader ||
@@ -548,6 +708,11 @@ func (n *Node) RequestVote(_ context.Context, req *apiv1.RequestVoteReq) (*apiv1
 	curRole := n.role
 	curLeader := n.leaderID
 	lastContact := n.lastLeaderContact
+	// 必须在检查 req.Term > curTerm 并触发退位之前拦截非成员候选人（不受 n.removed 影响），避免已移除节点凭高任期抬高集群 Term。
+	if len(n.activePeers) > 0 && !n.isMemberLocked(req.CandidateID) {
+		n.mu.Unlock()
+		return &apiv1.RequestVoteResp{Term: curTerm, VoteGranted: false}, nil
+	}
 	n.mu.Unlock()
 
 	hasLeaderLease := curRole == RoleLeader ||
@@ -602,12 +767,11 @@ func (n *Node) AppendEntries(_ context.Context, req *apiv1.AppendEntriesReq) (*a
 
 	// 空心跳快路径：同任期 Follower 不需落盘，避免压缩或批量写入 fsync 期间阻塞心跳而误触发 Leader 退位。
 	if len(req.Entries) == 0 {
-		leaderAddr := n.peerAddr(req.LeaderID)
 		n.mu.Lock()
 		if !n.stopped && n.role == RoleFollower && n.term == req.Term {
 			now := time.Now()
 			n.leaderID = req.LeaderID
-			n.leaderAddr = leaderAddr
+			n.leaderAddr = n.peerAddrLocked(req.LeaderID)
 			n.lastLeaderContact = now
 			n.lastElectionReset = now
 			n.mu.Unlock()
@@ -622,7 +786,13 @@ func (n *Node) AppendEntries(_ context.Context, req *apiv1.AppendEntriesReq) (*a
 	}
 
 	n.persistMu.Lock()
-	defer n.persistMu.Unlock()
+	var evictIDs []string
+	defer func() {
+		n.persistMu.Unlock()
+		for _, id := range evictIDs {
+			n.transport.EvictPeer(id)
+		}
+	}()
 
 	n.mu.Lock()
 	if n.stopped {
@@ -659,6 +829,8 @@ func (n *Node) AppendEntries(_ context.Context, req *apiv1.AppendEntriesReq) (*a
 
 	// 逐条比对：仅在发现首个任期冲突时才截断后缀并追加剩余条目，
 	// 防止乱序到达的旧 AppendEntries 误删已匹配的新后缀。
+	// 一旦发生后缀截断或追加了 EntryConfChange，必须按 committedPeers + WAL 剩余条目重算活跃成员集合。
+	membershipDirty := false
 	if len(req.Entries) > 0 {
 		for i, incoming := range req.Entries {
 			if incoming.Index <= baseIndex {
@@ -668,6 +840,9 @@ func (n *Node) AppendEntries(_ context.Context, req *apiv1.AppendEntriesReq) (*a
 			if incoming.Index > curLast {
 				if err := n.storage.AppendEntries(req.Entries[i:]); err != nil {
 					return nil, err
+				}
+				if hasConfChangeEntry(req.Entries[i:]) {
+					membershipDirty = true
 				}
 				break
 			}
@@ -679,11 +854,30 @@ func (n *Node) AppendEntries(_ context.Context, req *apiv1.AppendEntriesReq) (*a
 				if err := n.storage.TruncateSuffix(incoming.Index - 1); err != nil {
 					return nil, err
 				}
+				membershipDirty = true
 				if err := n.storage.AppendEntries(req.Entries[i:]); err != nil {
+					// 截断已落盘而后续追加失败时仍须立即回滚活跃成员，防止内存态残留已删除的 C_new。
+					var rbErr error
+					n.mu.Lock()
+					evictIDs, rbErr = n.recomputeActiveMembershipLocked(false)
+					n.mu.Unlock()
+					if rbErr != nil {
+						log.Printf("raft node=%s: rollback active membership after append failure failed: %v", n.cfg.NodeID, rbErr)
+					}
 					return nil, err
 				}
 				break
 			}
+		}
+	}
+	if membershipDirty {
+		var rcErr error
+		n.mu.Lock()
+		evictIDs, rcErr = n.recomputeActiveMembershipLocked(false)
+		n.mu.Unlock()
+		if rcErr != nil {
+			log.Printf("raft node=%s: recompute active membership after AppendEntries failed: %v", n.cfg.NodeID, rcErr)
+			return nil, rcErr
 		}
 	}
 
@@ -805,11 +999,19 @@ func (n *Node) InstallSnapshot(_ context.Context, req *apiv1.InstallSnapshotReq)
 		n.mu.Unlock()
 		return &apiv1.InstallSnapshotResp{Term: curTerm, Accepted: true}, nil
 	}
+	incomingPeers := peerStatusesToPeers(req.Peers)
+	// 必须在过滤空 ID 后再判断是否存在有效入站成员，防止全空 ID 切片误覆盖 committedConfIndex。
+	hasIncomingPeers := len(incomingPeers) > 0
+	peersToSave := incomingPeers
+	if !hasIncomingPeers {
+		// 对端未携带有效 Peers（如兼容路径）时保留本地已提交成员配置，防止将 raft.snap v2 元数据清空。
+		peersToSave = clonePeers(n.committedPeers)
+	}
 	n.mu.Unlock()
 
-	// 先原子持久化 raft.snap（不占 persistMu，缩短复制阻塞窗口），再持 persistMu 裁剪旧 WAL，
-	// 最后回调状态机恢复；即使恢复期间崩溃，重启后仍可由完整 raft.snap 重试恢复。
-	if err := n.storage.saveSnapshotAtomic(req.LastIncludedIndex, req.LastIncludedTerm, fullData); err != nil {
+	// 先原子持久化 raft.snap v2（不占 persistMu，缩短复制阻塞窗口），再持 persistMu 裁剪旧 WAL，
+	// 最后回调状态机恢复；即使恢复期间崩溃，重启后仍可由完整 raft.snap v2 重试恢复。
+	if err := n.storage.saveSnapshotWithPeersAtomic(req.LastIncludedIndex, req.LastIncludedTerm, peersToSave, fullData); err != nil {
 		return nil, err
 	}
 	n.persistMu.Lock()
@@ -835,8 +1037,21 @@ func (n *Node) InstallSnapshot(_ context.Context, req *apiv1.InstallSnapshotReq)
 	if req.LastIncludedIndex > n.appliedIndex {
 		n.appliedIndex = req.LastIncludedIndex
 	}
+	if hasIncomingPeers {
+		n.committedPeers = clonePeers(peersToSave)
+		n.committedConfIndex = req.LastIncludedIndex
+	}
+	// 快照裁剪可能丢弃了冲突后缀中的未提交 EntryConfChange，也可能保留了后续合法配置条目，统一重算活跃视图与 removed。
+	evictIDs, rcErr := n.recomputeActiveMembershipLocked(true)
 	n.broadcastApplyLocked()
 	n.mu.Unlock()
+	for _, id := range evictIDs {
+		n.transport.EvictPeer(id)
+	}
+	if rcErr != nil {
+		log.Printf("raft node=%s: recompute active membership after InstallSnapshot failed: %v", n.cfg.NodeID, rcErr)
+		return nil, rcErr
+	}
 	n.signalApply()
 
 	return &apiv1.InstallSnapshotResp{Term: curTerm, Accepted: true}, nil
@@ -1018,24 +1233,34 @@ func (n *Node) signalRead() {
 }
 
 func (n *Node) triggerAllPeers() {
+	n.mu.Lock()
 	for _, ps := range n.peers {
 		select {
 		case ps.triggerCh <- struct{}{}:
 		default:
 		}
 	}
+	n.mu.Unlock()
 }
 
 func (n *Node) triggerAllHeartbeats() {
+	n.mu.Lock()
 	for _, ps := range n.peers {
 		select {
 		case ps.hbCh <- struct{}{}:
 		default:
 		}
 	}
+	n.mu.Unlock()
 }
 
 func (n *Node) peerAddr(id string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.peerAddrLocked(id)
+}
+
+func (n *Node) peerAddrLocked(id string) string {
 	if id == n.cfg.NodeID {
 		return n.selfAddr
 	}
@@ -1043,6 +1268,164 @@ func (n *Node) peerAddr(id string) string {
 		return p.Address
 	}
 	return ""
+}
+
+func (n *Node) isMemberLocked(id string) bool {
+	return containsPeer(n.activePeers, id)
+}
+
+func (n *Node) isSelfMemberLocked() bool {
+	return !n.removed && containsPeer(n.activePeers, n.cfg.NodeID)
+}
+
+func (n *Node) startPeerWorkersLocked(ps *peerState) {
+	if ps.workersStarted || ps.closed || !n.started || n.stopped {
+		return
+	}
+	ps.workersStarted = true
+	ps.ctx, ps.cancel = context.WithCancel(n.ctx)
+	n.wg.Add(2)
+	go n.peerWorker(ps)
+	go n.heartbeatWorker(ps)
+}
+
+func (n *Node) removePeerLocked(id string) {
+	ps, ok := n.peers[id]
+	if !ok {
+		return
+	}
+	delete(n.peers, id)
+	if !ps.closed {
+		ps.closed = true
+		close(ps.stopCh)
+		if ps.cancel != nil {
+			ps.cancel()
+		}
+	}
+}
+
+func (n *Node) addPeerLocked(p Peer, nextIndex uint64) {
+	ps := newPeerState(p, nextIndex)
+	n.peers[p.ID] = ps
+	if n.started && !n.stopped {
+		n.startPeerWorkersLocked(ps)
+	}
+}
+
+// applyActiveMembershipLocked 必须在持有 n.mu 时调用；按新活跃集合原子刷新 peerMap/peerList/peers/quorum，
+// 停掉已移除或变更地址的旧成员协程，并返回需在释放 n.mu 后通过 transport.EvictPeer 关闭连接的节点 ID 列表。
+func (n *Node) applyActiveMembershipLocked(nextActive []Peer, newPeerNextIdx uint64) []string {
+	normalized := normalizePeersExact(nextActive)
+	nextRemote := make([]Peer, 0, len(normalized))
+	nextMap := make(map[string]Peer, len(normalized))
+	newSelfAddr := n.selfAddr
+	for _, p := range normalized {
+		if p.ID == n.cfg.NodeID {
+			newSelfAddr = p.Address
+			continue
+		}
+		nextRemote = append(nextRemote, p)
+		nextMap[p.ID] = p
+	}
+
+	var evictIDs []string
+	for id, ps := range n.peers {
+		np, ok := nextMap[id]
+		if !ok || ps.peer.Address != np.Address {
+			n.removePeerLocked(id)
+			evictIDs = append(evictIDs, id)
+		}
+	}
+	for _, p := range nextRemote {
+		if _, exists := n.peers[p.ID]; !exists {
+			n.addPeerLocked(p, newPeerNextIdx)
+		}
+	}
+
+	n.activePeers = normalized
+	n.peerMap = nextMap
+	n.peerList = nextRemote
+	n.selfAddr = newSelfAddr
+	n.clusterSize = len(normalized)
+	n.quorum = n.clusterSize/2 + 1
+	return evictIDs
+}
+
+// recomputeActiveMembershipLocked 必须在持有 n.mu 时调用（storage.EntriesFrom 仅持只读叶子锁 metaMu）。
+// 以 committedPeers（对应 appliedIndex）与 committedConfIndex 为基线，顺序重放其后 WAL 中的全部 EntryConfChange，
+// 统一服务于启动恢复、AppendEntries 冲突截断回滚与 InstallSnapshot 安装后的成员视图重建。
+// syncRemovedFromActive 为 true（仅用于 NewNode 权威重启重放与 InstallSnapshot 安装）时同步更新 n.removed；
+// 为 false（用于在线 AppendEntries 未提交变更或截断回滚）时绝不提前将 n.removed 置为 true，
+// 但若重放后的 activePeers 已重新包含本节点（如收到 Add(self) 或回滚了未提交 Remove(self)），则恢复 n.removed = false。
+func (n *Node) recomputeActiveMembershipLocked(syncRemovedFromActive bool) ([]string, error) {
+	startIdx := n.appliedIndex + 1
+	if base := n.storage.BaseIndex(); startIdx <= base {
+		startIdx = base + 1
+	}
+	entries, err := n.storage.EntriesFrom(startIdx)
+	if err != nil {
+		return nil, err
+	}
+	nextActive := clonePeers(n.committedPeers)
+	nextLastConf := n.committedConfIndex
+	for _, e := range entries {
+		if e.Type != EntryConfChange {
+			continue
+		}
+		var cc ConfChange
+		if err := json.Unmarshal(e.Data, &cc); err != nil {
+			return nil, fmt.Errorf("%w: decode conf change at index %d: %v", ErrInvalidConfChange, e.Index, err)
+		}
+		nextActive = applyConfChange(nextActive, cc)
+		nextLastConf = e.Index
+	}
+	n.lastConfIndex = nextLastConf
+	evictIDs := n.applyActiveMembershipLocked(nextActive, 1)
+	selfInActive := containsPeer(n.activePeers, n.cfg.NodeID)
+	if syncRemovedFromActive {
+		// 启动重放或快照安装属于权威基线重建：避免旧快照与 WAL 替换全量成员后重启误判 removed=true 死锁。
+		n.removed = !selfInActive
+	} else if selfInActive {
+		n.removed = false
+	}
+	return evictIDs, nil
+}
+
+func hasConfChangeEntry(entries []apiv1.RaftLogEntry) bool {
+	for _, e := range entries {
+		if e.Type == EntryConfChange {
+			return true
+		}
+	}
+	return false
+}
+
+func peersToStatuses(peers []Peer) []apiv1.RaftPeerStatus {
+	if len(peers) == 0 {
+		return nil
+	}
+	out := make([]apiv1.RaftPeerStatus, len(peers))
+	for i, p := range peers {
+		out[i] = apiv1.RaftPeerStatus{
+			ID:      p.ID,
+			Address: p.Address,
+		}
+	}
+	return out
+}
+
+func peerStatusesToPeers(statuses []apiv1.RaftPeerStatus) []Peer {
+	if len(statuses) == 0 {
+		return nil
+	}
+	raw := make([]Peer, 0, len(statuses))
+	for _, s := range statuses {
+		if s.ID == "" {
+			continue
+		}
+		raw = append(raw, Peer{ID: s.ID, Address: s.Address})
+	}
+	return normalizePeersExact(raw)
 }
 
 func (n *Node) enqueueLeaderChange(isLeader bool, term uint64) {
@@ -1140,12 +1523,14 @@ func (n *Node) electionLoop() {
 // runElectionRound 先执行 PreVote 探测多数派可达性，仅在 PreVote 过半后才递增 Term 发起正式选举。
 func (n *Node) runElectionRound() {
 	n.mu.Lock()
-	if n.stopped || n.role == RoleLeader {
+	// 已被移出集群或当前不在活跃配置内的节点绝不发起选举，防止扰动现有集群任期。
+	if n.stopped || n.role == RoleLeader || !n.isSelfMemberLocked() {
 		n.mu.Unlock()
 		return
 	}
 	baseTerm := n.term
 	preTerm := baseTerm + 1
+	quorum := n.quorum
 	n.role = RolePreCandidate
 	n.lastElectionReset = time.Now()
 	n.mu.Unlock()
@@ -1153,13 +1538,13 @@ func (n *Node) runElectionRound() {
 	lastIdx, lastTerm := n.storage.LastLogIndexTerm()
 
 	// 第一阶段：PreVote（不改写 CurrentTerm / VotedFor）。
-	if n.quorum > 1 {
+	if quorum > 1 {
 		granted, maxTerm, _ := n.collectVotes(preTerm, lastIdx, lastTerm, true)
 		if maxTerm > preTerm {
 			_ = n.stepDownOnHigherTerm(maxTerm)
 			return
 		}
-		if granted < n.quorum {
+		if granted < quorum {
 			n.mu.Lock()
 			if n.role == RolePreCandidate && n.term == baseTerm {
 				n.role = RoleFollower
@@ -1172,12 +1557,13 @@ func (n *Node) runElectionRound() {
 	// 第二阶段：晋升 Candidate，先落盘新 Term 与自投记录再发出正式 RequestVote。
 	n.persistMu.Lock()
 	n.mu.Lock()
-	if n.stopped || n.role != RolePreCandidate || n.term != baseTerm {
+	if n.stopped || n.role != RolePreCandidate || n.term != baseTerm || !n.isSelfMemberLocked() {
 		n.mu.Unlock()
 		n.persistMu.Unlock()
 		return
 	}
 	candTerm := baseTerm + 1
+	quorum = n.quorum
 	n.mu.Unlock()
 
 	if err := n.storage.SaveHardState(HardState{
@@ -1204,7 +1590,7 @@ func (n *Node) runElectionRound() {
 
 	lastIdx, lastTerm = n.storage.LastLogIndexTerm()
 	var voters map[string]bool
-	if n.quorum > 1 {
+	if quorum > 1 {
 		var (
 			granted int
 			maxTerm uint64
@@ -1214,7 +1600,7 @@ func (n *Node) runElectionRound() {
 			_ = n.stepDownOnHigherTerm(maxTerm)
 			return
 		}
-		if granted < n.quorum {
+		if granted < quorum {
 			return
 		}
 	}
@@ -1223,7 +1609,7 @@ func (n *Node) runElectionRound() {
 	// 仅在 applyLoop 应用该屏障后才置位 leaderActive 并触发 OnLeaderChange(true, term)。
 	n.persistMu.Lock()
 	n.mu.Lock()
-	if n.stopped || n.role != RoleCandidate || n.term != candTerm {
+	if n.stopped || n.role != RoleCandidate || n.term != candTerm || !n.isSelfMemberLocked() {
 		n.mu.Unlock()
 		n.persistMu.Unlock()
 		return
@@ -1258,7 +1644,7 @@ func (n *Node) runElectionRound() {
 			ps.lastAckAt = time.Time{}
 		}
 	}
-	if n.clusterSize == 1 && noopIdx > n.commitIndex {
+	if n.clusterSize == 1 && n.isSelfMemberLocked() && noopIdx > n.commitIndex {
 		n.commitIndex = noopIdx
 		n.signalApply()
 	}
@@ -1276,15 +1662,25 @@ type voteResult struct {
 	err     error
 }
 
-// collectVotes 并发向全部远端成员拉票，达成多数派或注定失败时立即取消剩余 RPC。
+// collectVotes 并发向当前活跃远端成员拉票，达成多数派或注定失败时立即取消剩余 RPC。
 func (n *Node) collectVotes(reqTerm, lastIdx, lastTerm uint64, preVote bool) (granted int, maxTerm uint64, voters map[string]bool) {
+	n.mu.Lock()
+	if n.stopped || !n.isSelfMemberLocked() {
+		n.mu.Unlock()
+		return 0, 0, nil
+	}
+	peerList := clonePeers(n.peerList)
+	clusterSize := n.clusterSize
+	quorum := n.quorum
+	n.mu.Unlock()
+
 	granted = 1 // 自投算作 1 票
 	voters = make(map[string]bool)
 
 	roundCtx, cancel := context.WithTimeout(n.ctx, n.cfg.ElectionTimeout)
 	defer cancel()
 
-	resCh := make(chan voteResult, len(n.peerList))
+	resCh := make(chan voteResult, len(peerList))
 	req := &apiv1.RequestVoteReq{
 		Term:         reqTerm,
 		CandidateID:  n.cfg.NodeID,
@@ -1294,7 +1690,7 @@ func (n *Node) collectVotes(reqTerm, lastIdx, lastTerm uint64, preVote bool) (gr
 	}
 
 	var rpcWG sync.WaitGroup
-	for _, p := range n.peerList {
+	for _, p := range peerList {
 		peer := p
 		rpcWG.Add(1)
 		go func() {
@@ -1309,8 +1705,8 @@ func (n *Node) collectVotes(reqTerm, lastIdx, lastTerm uint64, preVote bool) (gr
 	}
 
 	rejected := 0
-	maxReject := n.clusterSize - n.quorum
-	for i := 0; i < len(n.peerList); i++ {
+	maxReject := clusterSize - quorum
+	for i := 0; i < len(peerList); i++ {
 		res := <-resCh
 		if res.err != nil {
 			rejected++
@@ -1326,7 +1722,7 @@ func (n *Node) collectVotes(reqTerm, lastIdx, lastTerm uint64, preVote bool) (gr
 		if res.granted {
 			granted++
 			voters[res.peerID] = true
-			if granted >= n.quorum {
+			if granted >= quorum {
 				cancel()
 				break
 			}
@@ -1358,8 +1754,11 @@ func (n *Node) heartbeatLoop() {
 				continue
 			}
 			now := time.Now()
-			// CheckQuorum：自算 1 票，若 ElectionTimeout 内确认活跃成员不足多数派则立即退位。
-			active := 1
+			// CheckQuorum：仅当本节点仍在活跃配置内才自算 1 票，若 ElectionTimeout 内活跃成员不足多数派则立即退位。
+			active := 0
+			if n.isSelfMemberLocked() {
+				active = 1
+			}
 			for _, ps := range n.peers {
 				if !ps.lastAckAt.IsZero() && now.Sub(ps.lastAckAt) <= n.cfg.ElectionTimeout {
 					active++
@@ -1387,9 +1786,11 @@ func (n *Node) heartbeatWorker(ps *peerState) {
 		select {
 		case <-n.stopCh:
 			return
+		case <-ps.stopCh:
+			return
 		case <-ps.hbCh:
 			n.mu.Lock()
-			if n.stopped || n.role != RoleLeader {
+			if n.stopped || ps.closed || n.role != RoleLeader || n.peers[ps.peer.ID] != ps {
 				n.mu.Unlock()
 				continue
 			}
@@ -1408,7 +1809,7 @@ func (n *Node) heartbeatWorker(ps *peerState) {
 				matchTerm = n.storage.BaseTerm()
 			}
 
-			rpcCtx, cancel := context.WithTimeout(n.ctx, n.cfg.ElectionTimeout)
+			rpcCtx, cancel := context.WithTimeout(ps.ctx, n.cfg.ElectionTimeout)
 			resp, err := n.transport.AppendEntries(rpcCtx, ps.peer, &apiv1.AppendEntriesReq{
 				Term:         term,
 				LeaderID:     n.cfg.NodeID,
@@ -1426,7 +1827,7 @@ func (n *Node) heartbeatWorker(ps *peerState) {
 			}
 			if resp.Term == term {
 				n.mu.Lock()
-				if !n.stopped && n.role == RoleLeader && n.term == term {
+				if !n.stopped && !ps.closed && n.role == RoleLeader && n.term == term && n.peers[ps.peer.ID] == ps {
 					ps.lastAckAt = time.Now()
 				}
 				n.mu.Unlock()
@@ -1441,6 +1842,8 @@ func (n *Node) peerWorker(ps *peerState) {
 		select {
 		case <-n.stopCh:
 			return
+		case <-ps.stopCh:
+			return
 		case <-ps.triggerCh:
 			n.replicateToPeer(ps)
 		}
@@ -1450,7 +1853,7 @@ func (n *Node) peerWorker(ps *peerState) {
 func (n *Node) replicateToPeer(ps *peerState) {
 	for {
 		n.mu.Lock()
-		if n.stopped || n.role != RoleLeader {
+		if n.stopped || ps.closed || n.role != RoleLeader || n.peers[ps.peer.ID] != ps {
 			n.mu.Unlock()
 			return
 		}
@@ -1480,7 +1883,7 @@ func (n *Node) replicateToPeer(ps *peerState) {
 			return
 		}
 
-		rpcCtx, cancel := context.WithTimeout(n.ctx, n.cfg.ElectionTimeout)
+		rpcCtx, cancel := context.WithTimeout(ps.ctx, n.cfg.ElectionTimeout)
 		resp, err := n.transport.AppendEntries(rpcCtx, ps.peer, &apiv1.AppendEntriesReq{
 			Term:         term,
 			LeaderID:     n.cfg.NodeID,
@@ -1501,7 +1904,7 @@ func (n *Node) replicateToPeer(ps *peerState) {
 
 		now := time.Now()
 		n.mu.Lock()
-		if n.stopped || n.role != RoleLeader || n.term != term {
+		if n.stopped || ps.closed || n.role != RoleLeader || n.term != term || n.peers[ps.peer.ID] != ps {
 			n.mu.Unlock()
 			return
 		}
@@ -1561,10 +1964,15 @@ func (n *Node) replicateToPeer(ps *peerState) {
 }
 
 func (n *Node) sendSnapshotToPeer(ps *peerState, term uint64) {
-	snapIdx, snapTerm, data, err := n.storage.LoadSnapshot()
+	snapIdx, snapTerm, snapPeers, data, err := n.storage.LoadSnapshotWithPeers()
 	if err != nil || snapIdx == 0 {
 		return
 	}
+	if len(snapPeers) == 0 {
+		// 旧版 v1 快照无成员元数据，回退到节点启动静态配置，避免混入晚于 snapIdx 的配置变更。
+		snapPeers = clonePeers(n.initialPeers)
+	}
+	peerStatuses := peersToStatuses(snapPeers)
 
 	chunkSize := n.cfg.SnapshotChunkBytes
 	if chunkSize <= 0 {
@@ -1575,7 +1983,7 @@ func (n *Node) sendSnapshotToPeer(ps *peerState, term uint64) {
 	var offset int
 	for {
 		n.mu.Lock()
-		if n.stopped || n.role != RoleLeader || n.term != term {
+		if n.stopped || ps.closed || n.role != RoleLeader || n.term != term || n.peers[ps.peer.ID] != ps {
 			n.mu.Unlock()
 			return
 		}
@@ -1591,7 +1999,7 @@ func (n *Node) sendSnapshotToPeer(ps *peerState, term uint64) {
 		}
 		done := end == total
 
-		rpcCtx, cancel := context.WithTimeout(n.ctx, n.cfg.ElectionTimeout*2)
+		rpcCtx, cancel := context.WithTimeout(ps.ctx, n.cfg.ElectionTimeout*2)
 		resp, err := n.transport.InstallSnapshot(rpcCtx, ps.peer, &apiv1.InstallSnapshotReq{
 			Term:              term,
 			LeaderID:          n.cfg.NodeID,
@@ -1600,6 +2008,7 @@ func (n *Node) sendSnapshotToPeer(ps *peerState, term uint64) {
 			Offset:            uint64(offset),
 			Data:              chunk,
 			Done:              done,
+			Peers:             peerStatuses,
 		})
 		cancel()
 		if err != nil || resp == nil {
@@ -1614,7 +2023,7 @@ func (n *Node) sendSnapshotToPeer(ps *peerState, term uint64) {
 		}
 
 		n.mu.Lock()
-		if n.stopped || n.role != RoleLeader || n.term != term {
+		if n.stopped || ps.closed || n.role != RoleLeader || n.term != term || n.peers[ps.peer.ID] != ps {
 			n.mu.Unlock()
 			return
 		}
@@ -1623,7 +2032,7 @@ func (n *Node) sendSnapshotToPeer(ps *peerState, term uint64) {
 
 		if done {
 			n.mu.Lock()
-			if !n.stopped && n.role == RoleLeader && n.term == term {
+			if !n.stopped && !ps.closed && n.role == RoleLeader && n.term == term && n.peers[ps.peer.ID] == ps {
 				if snapIdx > ps.matchIndex {
 					ps.matchIndex = snapIdx
 				}
@@ -1644,12 +2053,18 @@ func (n *Node) sendSnapshotToPeer(ps *peerState, term uint64) {
 	}
 }
 
-// advanceLeaderCommitLocked 必须在持有 n.mu 时调用；严格遵守 Raft §5.4.2 仅提交当前任期日志。
+// advanceLeaderCommitLocked 必须在持有 n.mu 时调用；严格遵守 Raft §5.4.2 仅提交当前任期日志，
+// 且仅在本节点仍属于活跃配置时计入自身复制进度（确保 Leader 自移除须经新多数派全部确认）。
 func (n *Node) advanceLeaderCommitLocked() {
 	matches := make([]uint64, 0, n.clusterSize)
-	matches = append(matches, n.storage.LastIndex())
+	if n.isSelfMemberLocked() {
+		matches = append(matches, n.storage.LastIndex())
+	}
 	for _, ps := range n.peers {
 		matches = append(matches, ps.matchIndex)
+	}
+	if len(matches) < n.quorum {
+		return
 	}
 	sort.Slice(matches, func(i, j int) bool { return matches[i] > matches[j] })
 	candCommit := matches[n.quorum-1]
@@ -1693,7 +2108,7 @@ func (n *Node) processReadBatch() {
 			}
 			return
 		}
-		if n.role != RoleLeader || !n.leaderActive {
+		if n.role != RoleLeader || !n.leaderActive || n.removed {
 			err := &NotLeaderError{LeaderID: n.leaderID, LeaderAddr: n.leaderAddr}
 			n.mu.Unlock()
 			for _, r := range batch {
@@ -1703,9 +2118,13 @@ func (n *Node) processReadBatch() {
 		}
 		roundTerm := n.term
 		leaderCommit := n.commitIndex
+		peerList := clonePeers(n.peerList)
+		clusterSize := n.clusterSize
+		quorum := n.quorum
+		selfMember := n.isSelfMemberLocked()
 		n.mu.Unlock()
 
-		if n.quorum == 1 {
+		if quorum == 1 && selfMember {
 			for _, r := range batch {
 				if r.term == roundTerm {
 					r.done <- nil
@@ -1724,9 +2143,9 @@ func (n *Node) processReadBatch() {
 			term   uint64
 			err    error
 		}
-		resCh := make(chan ackResult, len(n.peerList))
+		resCh := make(chan ackResult, len(peerList))
 		var rpcWG sync.WaitGroup
-		for _, p := range n.peerList {
+		for _, p := range peerList {
 			peer := p
 			rpcWG.Add(1)
 			go func() {
@@ -1750,11 +2169,14 @@ func (n *Node) processReadBatch() {
 			}()
 		}
 
-		acks := 1
+		acks := 0
+		if selfMember {
+			acks = 1
+		}
 		failures := 0
-		maxFail := n.clusterSize - n.quorum
+		maxFail := clusterSize - quorum
 		var higherTerm uint64
-		for i := 0; i < len(n.peerList); i++ {
+		for i := 0; i < len(peerList); i++ {
 			res := <-resCh
 			if res.err != nil {
 				failures++
@@ -1775,10 +2197,12 @@ func (n *Node) processReadBatch() {
 				acks++
 				n.mu.Lock()
 				if n.role == RoleLeader && n.term == roundTerm {
-					n.peers[res.peerID].lastAckAt = time.Now()
+					if ps, ok := n.peers[res.peerID]; ok {
+						ps.lastAckAt = time.Now()
+					}
 				}
 				n.mu.Unlock()
-				if acks >= n.quorum {
+				if acks >= quorum {
 					cancel()
 					break
 				}
@@ -1799,12 +2223,13 @@ func (n *Node) processReadBatch() {
 			continue
 		}
 
-		if acks < n.quorum {
-			n.mu.Lock()
-			err := &NotLeaderError{LeaderID: n.leaderID, LeaderAddr: n.leaderAddr}
-			n.mu.Unlock()
+		n.mu.Lock()
+		stillLeader := !n.stopped && n.role == RoleLeader && n.term == roundTerm && n.leaderActive && !n.removed
+		notLeaderErr := &NotLeaderError{LeaderID: n.leaderID, LeaderAddr: n.leaderAddr}
+		n.mu.Unlock()
+		if acks < quorum || !stillLeader {
 			for _, r := range batch {
-				r.done <- err
+				r.done <- notLeaderErr
 			}
 			continue
 		}
@@ -1856,11 +2281,22 @@ func (n *Node) drainCommitted() {
 		}
 
 		var (
-			applyResp []byte
-			applyErr  error
+			applyResp  []byte
+			applyErr   error
+			confChange *ConfChange
 		)
-		if entry.Type == EntryCommand {
+		switch entry.Type {
+		case EntryCommand:
 			applyResp, applyErr = n.sm.Apply(entry.Index, entry.Data)
+		case EntryConfChange:
+			// 成员变更由 Raft 内核内部提交维护，绝不透传至业务 StateMachine.Apply。
+			var cc ConfChange
+			if err := json.Unmarshal(entry.Data, &cc); err != nil {
+				applyErr = fmt.Errorf("%w: decode conf change at index %d: %v", ErrInvalidConfChange, entry.Index, err)
+				log.Printf("raft node=%s: %v", n.cfg.NodeID, applyErr)
+			} else {
+				confChange = &cc
+			}
 		}
 
 		var (
@@ -1868,6 +2304,8 @@ func (n *Node) drainCommitted() {
 			shouldCompact bool
 			snapIdx       uint64
 			snapTerm      uint64
+			snapPeers     []Peer
+			evictIDs      []string
 		)
 		n.mu.Lock()
 		if entry.Index > n.appliedIndex {
@@ -1877,8 +2315,32 @@ func (n *Node) drainCommitted() {
 			waiter = w
 			delete(n.pendingProposals, entry.Index)
 		}
+		if confChange != nil {
+			n.committedPeers = applyConfChange(n.committedPeers, *confChange)
+			n.committedConfIndex = entry.Index
+			if confChange.Type == ConfChangeAddNode && confChange.NodeID == n.cfg.NodeID {
+				n.removed = false
+				n.selfAddr = confChange.Address
+			}
+			if entry.Index > n.lastConfIndex {
+				var rcErr error
+				evictIDs, rcErr = n.recomputeActiveMembershipLocked(false)
+				if rcErr != nil {
+					log.Printf("raft node=%s: recompute active membership at apply index=%d failed: %v", n.cfg.NodeID, entry.Index, rcErr)
+				}
+			}
+			// 自移除提交生效：必须先摘除本条目 waiter（上方已删除），再退位并禁止后续参选，
+			// 使 ProposeConfChange(Remove self) 调用方仍可正常收到 nil 成功返回。
+			// 若后续已有未提交配置（lastConfIndex > entry.Index）且 activePeers 重新包含本节点，则不误退位。
+			if confChange.Type == ConfChangeRemoveNode && confChange.NodeID == n.cfg.NodeID {
+				if !(n.lastConfIndex > entry.Index && containsPeer(n.activePeers, n.cfg.NodeID)) {
+					n.removed = true
+					n.stepDownLocked(n.term, "", "")
+				}
+			}
+		}
 		// NoOp 屏障完成应用后，才正式激活 Leader 身份并通知上层开始接收业务读写。
-		if n.role == RoleLeader && !n.leaderActive && n.noopIndex > 0 && n.appliedIndex >= n.noopIndex && entry.Term == n.term {
+		if n.role == RoleLeader && !n.leaderActive && !n.removed && n.noopIndex > 0 && n.appliedIndex >= n.noopIndex && entry.Term == n.term {
 			n.leaderActive = true
 			n.enqueueLeaderChange(true, n.term)
 		}
@@ -1893,10 +2355,16 @@ func (n *Node) drainCommitted() {
 			snapIdx = n.appliedIndex
 			if t, tErr := n.storage.Term(snapIdx); tErr == nil {
 				snapTerm = t
+				// 快照持久化 committedPeers（严格对齐 appliedIndex），绝不把未提交 C_new 固化到快照基线。
+				snapPeers = clonePeers(n.committedPeers)
 				shouldCompact = true
 			}
 		}
 		n.mu.Unlock()
+
+		for _, id := range evictIDs {
+			n.transport.EvictPeer(id)
+		}
 
 		if waiter != nil {
 			select {
@@ -1905,11 +2373,11 @@ func (n *Node) drainCommitted() {
 			}
 		}
 
-		// 在持有 applyMu 且不持有 mu/persistMu 的前提下生成快照并写入 raft.snap，
+		// 在持有 applyMu 且不持有 mu/persistMu 的前提下生成快照并写入 raft.snap v2，
 		// 仅在裁剪旧 WAL 前缀阶段短暂持有 persistMu，最大限度降低对复制 RPC 的阻塞；
 		// 任意阶段失败时记录日志并按 SnapshotThreshold 退避，防止每条日志都同步刷盘重试拖垮应用链路。
 		if shouldCompact {
-			if err := n.compactAt(snapIdx, snapTerm); err != nil {
+			if err := n.compactAt(snapIdx, snapTerm, snapPeers); err != nil {
 				log.Printf("raft node=%s: compact snapshot at index=%d term=%d failed: %v", n.cfg.NodeID, snapIdx, snapTerm, err)
 				n.mu.Lock()
 				n.nextCompactAt = snapIdx + threshold
@@ -1928,12 +2396,12 @@ func (n *Node) drainCommitted() {
 	}
 }
 
-func (n *Node) compactAt(snapIdx, snapTerm uint64) error {
+func (n *Node) compactAt(snapIdx, snapTerm uint64, peers []Peer) error {
 	snapData, err := n.sm.Snapshot()
 	if err != nil {
 		return err
 	}
-	if err := n.storage.saveSnapshotAtomic(snapIdx, snapTerm, snapData); err != nil {
+	if err := n.storage.saveSnapshotWithPeersAtomic(snapIdx, snapTerm, peers, snapData); err != nil {
 		return err
 	}
 	n.persistMu.Lock()

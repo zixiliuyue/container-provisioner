@@ -653,3 +653,71 @@ func TestAuthorizeDeniesMalformedClusterScopeWithNamespace(t *testing.T) {
 		t.Fatal("bindingMatchesRole must reject ClusterRole with non-empty Namespace")
 	}
 }
+
+func TestResourceClusterValidationAndAuthorization(t *testing.T) {
+	if ResourceCluster != "cluster" {
+		t.Fatalf("ResourceCluster = %q, want %q", ResourceCluster, "cluster")
+	}
+	rule := PolicyRule{
+		Resources: []string{" Cluster "},
+		Verbs:     []string{VerbUpdate, VerbDelete},
+	}
+	if err := ValidatePolicyRule(rule); err != nil {
+		t.Fatalf("expected ResourceCluster rule to be valid, got: %v", err)
+	}
+	if got := NormalizePolicyRule(rule).Resources; !reflect.DeepEqual(got, []string{ResourceCluster}) {
+		t.Fatalf("normalized resources = %v, want [%s]", got, ResourceCluster)
+	}
+
+	roles := []RoleRecord{
+		{
+			ID:            "crole:cluster-ops",
+			Name:          "cluster-ops",
+			IsClusterRole: true,
+			Rules:         []PolicyRule{{Resources: []string{ResourceCluster}, Verbs: []string{VerbUpdate, VerbDelete}}},
+		},
+	}
+	bindings := []RoleBindingRecord{
+		{
+			ID:               "crb:ops",
+			Name:             "ops-cluster-reconfig",
+			RoleRef:          "cluster-ops",
+			RoleIsCluster:    true,
+			IsClusterBinding: true,
+			Subjects:         []SubjectRef{{Kind: SubjectOU, Name: "platform-ops"}},
+		},
+		{
+			ID:            "rb:team-a-local",
+			Namespace:     "team-a",
+			Name:          "local-cluster-role",
+			RoleRef:       "cluster-ops",
+			RoleIsCluster: true,
+			Subjects:      []SubjectRef{{Kind: SubjectUser, Name: "alice"}},
+		},
+		{
+			ID:               "rb:malformed-star",
+			Namespace:        "*",
+			Name:             "malformed-star",
+			RoleRef:          "cluster-ops",
+			RoleIsCluster:    true,
+			IsClusterBinding: false,
+			Subjects:         []SubjectRef{{Kind: SubjectUser, Name: "mallory"}},
+		},
+	}
+
+	if ok, reason := Authorize(Principal{Name: "op", OUs: []string{"platform-ops"}}, roles, bindings, VerbUpdate, ResourceCluster, "*", ""); !ok {
+		t.Fatalf("expected cluster binding to allow update cluster, denied: %s", reason)
+	}
+	if ok, reason := Authorize(Principal{Name: "op", OUs: []string{"platform-ops"}}, roles, bindings, VerbDelete, ResourceCluster, "*", ""); !ok {
+		t.Fatalf("expected cluster binding to allow delete cluster, denied: %s", reason)
+	}
+	if ok, _ := Authorize(Principal{Name: "op", OUs: []string{"platform-ops"}}, roles, bindings, VerbGet, ResourceCluster, "*", ""); ok {
+		t.Fatal("expected unlisted verb get on cluster to be denied")
+	}
+	if ok, _ := Authorize(Principal{Name: "alice"}, roles, bindings, VerbUpdate, ResourceCluster, "*", ""); ok {
+		t.Fatal("expected namespaced binding to cluster role to be denied on cluster wildcard scope")
+	}
+	if ok, _ := Authorize(Principal{Name: "mallory"}, roles, bindings, VerbUpdate, ResourceCluster, "*", ""); ok {
+		t.Fatal("expected malformed star namespace binding without IsClusterBinding to be denied on cluster resource")
+	}
+}

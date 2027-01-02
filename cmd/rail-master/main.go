@@ -27,6 +27,7 @@ const (
 	defaultRaftSnapshotThreshold = 512
 	defaultRaftHeartbeatInterval = 100 * time.Millisecond
 	defaultRaftElectionTimeout   = 1000 * time.Millisecond
+	defaultTLSReloadInterval     = 5 * time.Second
 )
 
 type masterConfig struct {
@@ -41,14 +42,17 @@ type masterConfig struct {
 	CompactThreshold      int
 	NodeID                string
 	Peers                 []raft.Peer
+	Join                  bool
 	RaftSnapshotThreshold int
 	RaftHeartbeatInterval time.Duration
 	RaftElectionTimeout   time.Duration
 	TLS                   *tlsx.Config
+	TLSReloadInterval     time.Duration
 	RBACEnabled           bool
 	RBACAdmins            []string
 	AgentServerName       string
 	HTTPTLSConfig         *tls.Config
+	HTTPTLSReloader       *tlsx.CertReloader
 	HTTPTLSClientCA       string
 }
 
@@ -73,6 +77,7 @@ func main() {
 		RaftHeartbeatInterval: cfg.RaftHeartbeatInterval,
 		RaftElectionTimeout:   cfg.RaftElectionTimeout,
 		TLS:                   cfg.TLS,
+		TLSReloadInterval:     cfg.TLSReloadInterval,
 		RBAC: controlplane.RBACConfig{
 			Enabled:                cfg.RBACEnabled,
 			BootstrapClusterAdmins: cfg.RBACAdmins,
@@ -80,6 +85,9 @@ func main() {
 		AgentServerName: cfg.AgentServerName,
 	})
 	if err != nil {
+		if cfg.HTTPTLSReloader != nil {
+			_ = cfg.HTTPTLSReloader.Close()
+		}
 		log.Fatalf("rail-master: init failed: %v", err)
 	}
 
@@ -94,19 +102,27 @@ func main() {
 		log.Printf("rail-master: WARNING HTTP TLS flags configured but -http-listen is empty; HTTPS server disabled")
 	}
 
-	var httpDone chan error
+	var (
+		httpDone           chan error
+		stopHTTPReloaderFn func()
+	)
 	if cfg.HTTPListenAddr != "" {
 		httpLis, err := net.Listen("tcp", cfg.HTTPListenAddr)
 		if err != nil {
+			if cfg.HTTPTLSReloader != nil {
+				_ = cfg.HTTPTLSReloader.Close()
+			}
 			srv.Stop()
 			log.Fatalf("rail-master: listen http %s failed: %v", cfg.HTTPListenAddr, err)
 		}
 		if cfg.HTTPTLSConfig != nil {
 			httpLis = tls.NewListener(httpLis, cfg.HTTPTLSConfig)
 		}
+		// 仅在真正启用 HTTP 监听时启动证书热轮换 watch，避免未监听时白起后台 goroutine。
+		stopHTTPReloaderFn = startHTTPReloader(httpCtx, cfg.HTTPTLSReloader, cfg.TLSReloadInterval)
 		handler := webui.NewHandler(webui.NewControlPlaneAdapter(srv))
 		if cfg.HTTPTLSClientCA != "" {
-			// 与无 allowedOUs 的 NewHTTPServerTLSConfig 配合，确保合法 CA 签发的 agent 证书在应用层收到明确的 403 Forbidden。
+			// 与无 AllowedClientOUs 的 httpReloader 配合，确保合法 CA 签发的 agent 证书在应用层收到明确的 403 Forbidden。
 			handler = webui.RequireClientCertOU(handler, tlsx.RoleCLI, tlsx.RoleMaster)
 		}
 		httpDone = make(chan error, 1)
@@ -117,25 +133,40 @@ func main() {
 			httpLis.Addr().String(), cfg.HTTPTLSConfig != nil, cfg.HTTPTLSClientCA != "")
 	}
 
-	log.Printf("rail-master: starting (node_id=%s, peers=%d, listen=%s, http_listen=%s, data_dir=%s, strategy=%s, service_cidr=%s, heartbeat=%s, lease_ttl=%s, reconcile=%s, compact_threshold=%d, raft_snapshot=%d, raft_hb=%s, raft_election=%s, tls=%v, rbac_enabled=%v, http_tls=%v, http_mtls=%v)",
-		cfg.NodeID, len(cfg.Peers), cfg.ListenAddr, cfg.HTTPListenAddr, cfg.DataDir, cfg.Strategy, cfg.ServiceCIDR,
+	log.Printf("rail-master: starting (node_id=%s, peers=%d, join=%v, listen=%s, http_listen=%s, data_dir=%s, strategy=%s, service_cidr=%s, heartbeat=%s, lease_ttl=%s, reconcile=%s, compact_threshold=%d, raft_snapshot=%d, raft_hb=%s, raft_election=%s, tls=%v, tls_reload=%s, rbac_enabled=%v, http_tls=%v, http_mtls=%v)",
+		cfg.NodeID, len(cfg.Peers), cfg.Join, cfg.ListenAddr, cfg.HTTPListenAddr, cfg.DataDir, cfg.Strategy, cfg.ServiceCIDR,
 		cfg.HeartbeatInterval, cfg.LeaseTTL, cfg.ReconcileInterval, cfg.CompactThreshold,
 		cfg.RaftSnapshotThreshold, cfg.RaftHeartbeatInterval, cfg.RaftElectionTimeout,
-		cfg.TLS != nil, cfg.RBACEnabled, cfg.HTTPTLSConfig != nil, cfg.HTTPTLSClientCA != "")
+		cfg.TLS != nil, cfg.TLSReloadInterval, cfg.RBACEnabled, cfg.HTTPTLSConfig != nil, cfg.HTTPTLSClientCA != "")
 
 	serveErr := srv.Start(ctx)
-	// 先取消并等待 HTTP/SSE 全部退出，再关闭底层 Store，避免在途监控请求访问已关闭的 WAL。
+	// 先取消并等待 HTTP/SSE 全部退出，再关闭 HTTPTLSReloader 与底层 Store，避免在途监控请求访问已关闭资源。
 	cancelHTTP()
-	var httpErr error
 	if httpDone != nil {
+		var httpErr error
 		httpErr = <-httpDone
+		if stopHTTPReloaderFn != nil {
+			stopHTTPReloaderFn()
+		}
+		if cfg.HTTPTLSReloader != nil {
+			_ = cfg.HTTPTLSReloader.Close()
+		}
+		srv.Stop()
+		if serveErr != nil {
+			log.Fatalf("rail-master: server exited with error: %v", serveErr)
+		}
+		if httpErr != nil {
+			log.Fatalf("rail-master: http server exited with error: %v", httpErr)
+		}
+		log.Printf("rail-master: stopped gracefully")
+		return
+	}
+	if cfg.HTTPTLSReloader != nil {
+		_ = cfg.HTTPTLSReloader.Close()
 	}
 	srv.Stop()
 	if serveErr != nil {
 		log.Fatalf("rail-master: server exited with error: %v", serveErr)
-	}
-	if httpErr != nil {
-		log.Fatalf("rail-master: http server exited with error: %v", httpErr)
 	}
 	log.Printf("rail-master: stopped gracefully")
 }
@@ -153,8 +184,9 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 	leaseTTL := fs.Duration("lease-ttl", 5*time.Second, "节点租约过期时间")
 	reconcileInterval := fs.Duration("reconcile-interval", 500*time.Millisecond, "控制面对账扫描周期")
 	compactThreshold := fs.Int("compact-threshold", 128, "触发自动 WAL 快照压缩的追加阈值")
-	nodeIDFlag := fs.String("node-id", "", "本地节点 ID（启用 -peers 时必填且必须存在于 -peers 列表中）")
+	nodeIDFlag := fs.String("node-id", "", "本地节点 ID（启用 -peers 时必填；非 -join 模式下必须存在于 -peers 列表中）")
 	peersFlag := fs.String("peers", "", "可选的 Raft 集群成员列表，格式 id1=addr1,id2=addr2")
+	joinFlag := fs.Bool("join", false, "以新成员身份加入已有 Raft 集群（要求同时提供 -node-id 与 seed -peers，允许 -node-id 暂不在 -peers 中）")
 	raftSnapshotThreshold := fs.Int("raft-snapshot-threshold", defaultRaftSnapshotThreshold, "触发自动 Raft 快照压缩的日志条数阈值")
 	raftHeartbeatInterval := fs.Duration("raft-heartbeat-interval", defaultRaftHeartbeatInterval, "Raft 心跳间隔")
 	raftElectionTimeout := fs.Duration("raft-election-timeout", defaultRaftElectionTimeout, "Raft 选举超时时间（必须大于 -raft-heartbeat-interval）")
@@ -163,6 +195,7 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 	tlsKeyFlag := fs.String("tls-key", "", "gRPC 与 Raft mTLS 私钥文件路径")
 	tlsServerNameFlag := fs.String("tls-server-name", "", "可选覆盖 Raft Peer 连接的证书 SAN 校验名")
 	tlsAgentServerNameFlag := fs.String("tls-agent-server-name", "", "可选覆盖回连 Agent NodeAgentService 的证书 SAN 校验名")
+	tlsReloadIntervalFlag := fs.Duration("tls-reload-interval", defaultTLSReloadInterval, "gRPC/Raft 与 WebUI HTTPS 证书热轮换轮询周期（0 禁用定时器仅保留 SIGHUP，禁止负数）")
 	rbacEnabledFlag := fs.Bool("rbac-enabled", false, "启用基于 mTLS Principal 与 Namespace Role/RoleBinding 的多租户 RBAC 鉴权")
 	rbacAdminsFlag := fs.String("rbac-admins", "", "逗号分隔的初始集群管理员证书 CommonName（CN）白名单")
 	httpTLSCertFlag := fs.String("http-tls-cert", "", "HTTPS 监控看板服务端证书文件路径")
@@ -192,16 +225,28 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 		if nodeID == "" {
 			return masterConfig{}, errors.New("-node-id is required when -peers is set")
 		}
-		foundLocal := false
-		for _, p := range peers {
-			if p.ID == nodeID {
-				foundLocal = true
-				break
+		// 非 -join 模式下仍严格校验本地 node-id 必须在初始 -peers 中，防止引导期拓扑配置笔误。
+		if !*joinFlag {
+			foundLocal := false
+			for _, p := range peers {
+				if p.ID == nodeID {
+					foundLocal = true
+					break
+				}
+			}
+			if !foundLocal {
+				return masterConfig{}, fmt.Errorf("local -node-id %q not found in -peers", nodeID)
 			}
 		}
-		if !foundLocal {
-			return masterConfig{}, fmt.Errorf("local -node-id %q not found in -peers", nodeID)
+	}
+	if *joinFlag {
+		// -join 模式必须显式指定新节点 ID 与已有集群 seed 列表，允许本地 node-id 尚未出现在 -peers 中。
+		if nodeID == "" || len(peers) == 0 {
+			return masterConfig{}, errors.New("-join requires both -node-id and -peers (seed members)")
 		}
+	}
+	if *tlsReloadIntervalFlag < 0 {
+		return masterConfig{}, fmt.Errorf("invalid -tls-reload-interval %s (must be >= 0)", *tlsReloadIntervalFlag)
 	}
 
 	if *raftSnapshotThreshold <= 0 {
@@ -258,14 +303,27 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 	httpTLSCert := strings.TrimSpace(*httpTLSCertFlag)
 	httpTLSKey := strings.TrimSpace(*httpTLSKeyFlag)
 	httpTLSClientCA := strings.TrimSpace(*httpTLSClientCAFlag)
-	var httpTLSCfg *tls.Config
+	var (
+		httpTLSCfg   *tls.Config
+		httpReloader *tlsx.CertReloader
+	)
 	if httpTLSCert != "" || httpTLSKey != "" || httpTLSClientCA != "" {
 		if httpTLSCert == "" || httpTLSKey == "" {
 			return masterConfig{}, errors.New("HTTP TLS enabled: -http-tls-cert and -http-tls-key must both be provided")
 		}
-		// 仅传入 CA 而省略 allowedOUs，让合法 CA 签发的 agent 证书通过握手并由 HTTP 中间件返回 403 Forbidden。
-		httpTLSCfg, err = tlsx.NewHTTPServerTLSConfig(httpTLSCert, httpTLSKey, httpTLSClientCA)
+		// 刻意保持 AllowedClientOUs 为 nil，使合法 CA 签发的 agent 证书通过握手后由 webui.RequireClientCertOU 返回明确的 403 Forbidden。
+		httpReloader, err = tlsx.NewCertReloader(tlsx.Config{
+			CAFile:            httpTLSClientCA,
+			CertFile:          httpTLSCert,
+			KeyFile:           httpTLSKey,
+			RequireClientCert: httpTLSClientCA != "",
+		})
 		if err != nil {
+			return masterConfig{}, fmt.Errorf("invalid http tls config: %w", err)
+		}
+		httpTLSCfg, err = tlsx.NewHTTPServerTLSConfigWithReloader(httpReloader)
+		if err != nil {
+			_ = httpReloader.Close()
 			return masterConfig{}, fmt.Errorf("invalid http tls config: %w", err)
 		}
 	}
@@ -282,14 +340,17 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 		CompactThreshold:      *compactThreshold,
 		NodeID:                nodeID,
 		Peers:                 peers,
+		Join:                  *joinFlag,
 		RaftSnapshotThreshold: *raftSnapshotThreshold,
 		RaftHeartbeatInterval: *raftHeartbeatInterval,
 		RaftElectionTimeout:   *raftElectionTimeout,
 		TLS:                   tlsCfg,
+		TLSReloadInterval:     *tlsReloadIntervalFlag,
 		RBACEnabled:           *rbacEnabledFlag,
 		RBACAdmins:            rbacAdmins,
 		AgentServerName:       agentServerName,
 		HTTPTLSConfig:         httpTLSCfg,
+		HTTPTLSReloader:       httpReloader,
 		HTTPTLSClientCA:       httpTLSClientCA,
 	}, nil
 }
@@ -341,6 +402,19 @@ func parseRBACAdmins(raw string) ([]string, error) {
 		admins = append(admins, cn)
 	}
 	return admins, nil
+}
+
+// startHTTPReloader 为 WebUI HTTPS 重载器注册错误观测回调并启动后台轮询与 SIGHUP 监听；
+// 返回幂等的注销函数，便于 main 与单测在退出时对称清理。
+func startHTTPReloader(ctx context.Context, reloader *tlsx.CertReloader, interval time.Duration) func() {
+	if reloader == nil {
+		return func() {}
+	}
+	unregErr := reloader.AddOnError(func(err error) {
+		log.Printf("rail-master: http tls cert reload failed (keeping last-good bundle): %v", err)
+	})
+	reloader.StartWatch(ctx, interval, true)
+	return unregErr
 }
 
 // serveHTTP 在已绑定 listener 上托管看板与指标接口，并在 ctx 取消后优雅排空退出。

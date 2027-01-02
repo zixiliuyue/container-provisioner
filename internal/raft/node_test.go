@@ -127,6 +127,14 @@ func (t *filterTransport) InstallSnapshot(ctx context.Context, peer Peer, req *a
 	return t.inner.InstallSnapshot(ctx, peer, req)
 }
 
+func (t *filterTransport) EvictPeer(peerID string) {
+	t.inner.EvictPeer(peerID)
+}
+
+func (t *filterTransport) ResetConns() error {
+	return t.inner.ResetConns()
+}
+
 func (t *filterTransport) Close() error {
 	return t.inner.Close()
 }

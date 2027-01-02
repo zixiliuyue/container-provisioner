@@ -15,6 +15,7 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 - **Phase 5 — Pure-Go OCI Pull, OverlayFS, Volumes & Seccomp-BPF Isolation**: Pure-Go OCI Distribution v2 client (`internal/oci`) with TLS/CA/`auth.json`/Bearer challenge, local CAS cache (`images/blobs`, `layers/<hex>.meta.json` whiteouts, `refs`), single-flight pull & `ImageConfig` inheritance; Agent `ImageDriver` async pull outside `reconcileMu` with `domain.ErrPermanent` fast-fail; OverlayFS (`-storage-driver=auto|overlay|vfs`) without silent VFS fallback, allowlisted bind mounts (`-volume-allowed-prefixes`) & persistent named volumes (`PinnedNodeID` scheduling affinity), `ReadOnlyRootfs`; and pure-Go cBPF Seccomp-BPF (`amd64`/`arm64`), curated capability drop/ambient chain & `SimDriver`/`ProcDriver` fail-closed guards.
 - **Phase 6 — Multi-Replica Deployments, Affinity/Anti-Affinity & Node Taints/Tolerations**: First-class `DeploymentRecord` with bounded `Revisions` (`RollingUpdate` / `Recreate`, `MaxSurge`/`MaxUnavailable`, `Paused`, `Deleting`, `SpecHash` reuse on rollback), `Node.Taints` / `ContainerSpec.Tolerations` (`NoSchedule`, `PreferNoSchedule`, `NoExecute` with crash-safe `TaintEvictAfter`), `NodeAffinity` / `ContainerAffinity` / `ContainerAntiAffinity` (custom `TopologyKey` & `node`/`hostname` fallback), `schedMu` + `StateEngine` hard-constraint double-check, `ControlPlaneService` RPCs & `LeaderPool` retry matrix, `railctl deploy` / `railctl taint`, read-only Web UI & Prometheus `rail_deployment*` metrics, and 3-node Raft HA + mTLS failover integration tests.
 - **Phase 8 — Multi-Tenant Namespaces, Hard Quotas & Fine-Grained AuthN/RBAC**: `NamespaceRecord` / `ResourceQuotaSpec` / `PolicyRule` / `RoleRecord` / `RoleBindingRecord` / `Principal`, scoped idempotency buckets (`"ns:"`, `"dep:"`) & cross-tenant same-name workload coexistence, non-empty `DeleteNamespace` guard & local RBAC cascade cleanup, `tlsx.ExtractPrincipal` (`VerifiedChains[0][0]`), 38-RPC fail-closed RBAC with throttled cluster-scoped `RBACDenied` audit events, `rail-master -rbac-enabled`/`-rbac-admins`, `railctl -n` / `ns` / `role` / `rolebinding`, read-only Web UI `?namespace=` filtering + Prometheus `rail_namespace*` metrics, and 3-node Raft HA multi-tenant failover E2E tests.
+- **Phase 10 — Dynamic Raft Membership, Zero-Restart mTLS Hot Rotation & OCI GC / Disk-Pressure Eviction**: Single-step `EntryConfChange` (`AddClusterMember` / `RemoveClusterMember`, `rail-master -join`, `railctl cluster add-member|remove-member`), snapshot v2 (`0x52414632` with `SnapshotMeta.Peers`), non-member vote gating & `EvictPeer`; fail-safe `tlsx.CertReloader` (`-tls-reload-interval`, `SIGHUP`, `SessionTicketsDisabled`, connection reset hooks across Raft/Agent/WebUI); and `oci.Store` `PinRef` + 2-phase GC, `LinuxDriver` overlay/container dir pruning, Agent `IsImageReady` TOCTOU-free pull pinning, `[Low, High]` hysteresis loop (`-gc-*`), and Control Plane tri-state `DiskPressure` taint CAS (`node.rail.io/disk-pressure`).
 
 ---
 
@@ -68,7 +69,7 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 | `internal/agent` | Heartbeat/reconcile loops, probe runner, stats sampler, event buffer, `Exec` server |
 | `internal/webui` | Embedded zero-build HTML/CSS/JS dashboard (incl. read-only Deployments & Node Taints), JSON/SSE APIs & Prometheus `/metrics` |
 | `internal/runtime/...` | `RuntimeDriver` (`Stats`/`Exec`/`ImageDriver`), `PortAllocator`, `pty_linux`, `sim`, `proc`, `linux` (OverlayFS, Volumes, Seccomp-BPF) |
-| `test/chaos` | Oversubscription, partition fencing, WAL recovery, CLI smoke, Phase 3 & Phase 4 Raft HA/mTLS failover chaos tests |
+| `test/chaos` | Oversubscription, partition fencing, WAL recovery, CLI smoke, Phase 3, Phase 4 Raft HA/mTLS failover & Phase 10 live reconfig/TLS hot-reload/disk-pressure chaos tests |
 | `test/linux_e2e` | Full-stack `LinuxDriver` E2E test suite incl. `Exec` & cgroup stats (auto-skips unprivileged) |
 | `docs/architecture.md` | Full architecture, WAL format, probes/events/exec/webui, Raft HA, Phase 5 OCI/OverlayFS/Seccomp-BPF & Phase 6 Deployment/Affinity/Taints design |
 
@@ -284,7 +285,7 @@ curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_namespace'
 Key flags & semantics:
 - `rail-master`: `-rbac-enabled` (default `false`; requires `-tls-ca`, `-tls-cert`, `-tls-key` fail-closed) and `-rbac-admins` (comma-separated bootstrap cluster-admin certificate `CN` list; empty entries rejected).
 - `railctl`: `-n`/`-namespace` scoping, plus `ns` (`create`, `get`, `list`, `update-quota`, `delete`), `role` (`apply`, `get`, `list`, `delete`, `-cluster`, `-include-cluster`), and `rolebinding` (`apply`, `get`, `list`, `delete`, `-n`, `-cluster`, `-role`, `-role-cluster`, `-subject`, `-include-cluster`).
-- Enforcement: `Principal` is extracted strictly from `VerifiedChains[0][0]` (`CN` -> user, `O` -> groups, `OU` -> roles); all 44 `ControlPlaneService` RPCs (41 Unary + 3 Streaming, including Phase 9's 6 Service/Endpoints RPCs) fail closed when RBAC is enabled; `DeleteNamespace` rejects `default` and non-empty namespaces (`FailedPrecondition`); denied requests emit throttled cluster-scoped `RBACDenied` events (`Namespace=""`). See [`docs/architecture.md`](docs/architecture.md) §12.
+- Enforcement: `Principal` is extracted strictly from `VerifiedChains[0][0]` (`CN` -> user, `O` -> groups, `OU` -> roles); all 46 `ControlPlaneService` RPCs (43 Unary + 3 Streaming, including Phase 9's 6 Service/Endpoints RPCs and Phase 10's 2 Cluster membership RPCs) fail closed when RBAC is enabled; `DeleteNamespace` rejects `default` and non-empty namespaces (`FailedPrecondition`); denied requests emit throttled cluster-scoped `RBACDenied` events (`Namespace=""`). See [`docs/architecture.md`](docs/architecture.md) §12.
 
 ### Service Discovery, Cluster DNS & L4 Proxy (`Phase 9`)
 
@@ -316,6 +317,32 @@ Key flags & metrics:
 - `rail-master`: `-service-cidr` (default `10.96.0.0/16`, IPv4 prefix length `[8, 29]`, fail-closed validation on startup).
 - `rail-agent`: `-dns-enabled` (default `false`), `-dns-listen` (defaults to `10.88.0.1:53` when `-dns-enabled` is true), `-dns-upstreams` (comma-separated external DNS forwarders), `-dns-cluster-domain` (default `cluster.local`), `-service-proxy-enabled` (default `false`), `-service-proxy-listen-host` (optional IP override). With `-driver=linux` and `-service-proxy-listen-host` omitted, `rail-agent` automatically wires `linux.NewNetlinkVIPManager("lo")` to mount/remove `<ClusterIP>/32` on loopback; outside `-driver=linux` (e.g. `sim`/`proc`) or unprivileged hosts, set `-service-proxy-listen-host` or manage host VIPs externally (a startup warning is logged otherwise). When `-driver=linux`, the unicast host of `-dns-listen` populates `/etc/resolv.conf` (`0.0.0.0`/`::`/empty falls back to the bridge gateway IP) alongside `search <ns>.svc.<clusterDomain> svc.<clusterDomain> <clusterDomain>`.
 - Prometheus metrics on `/metrics`: `rail_services_total` and `rail_service_endpoints_ready{service_id,namespace,name}` (emits `0` for Headless or newly created Services with no Endpoints yet). See [`docs/architecture.md`](docs/architecture.md) §13.
+
+### Dynamic Raft Reconfiguration, Zero-Restart mTLS Hot Rotation & Disk GC (`Phase 10`)
+
+```bash
+# Join a new control-plane node using the existing cluster seed list (-node-id may be absent from -peers)
+./bin/rail-master -node-id master-4 -peers "$PEERS" -join -listen 127.0.0.1:9094 -data-dir /tmp/rail-m4 \
+  -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/master-4.crt" -tls-key "$CERT_DIR/master-4.key" \
+  -tls-reload-interval 5s
+
+# Inspect status and perform single-step Raft membership changes (requires ResourceCluster create/delete under RBAC)
+./bin/railctl -master "$MASTERS" cluster status -output table
+./bin/railctl -master "$MASTERS" cluster add-member -id master-4 -addr 127.0.0.1:9094 -output table
+./bin/railctl -master "$MASTERS" cluster remove-member -id master-4 -output table
+./bin/railctl -master "$MASTERS" cluster remove-member master-4 -output json   # positional <node-id> form (mutually exclusive with -id)
+
+# Enable mTLS hot rotation and disk-pressure GC/hysteresis on rail-agent
+./bin/rail-agent -node-id agent-1 -master "$MASTERS" -driver linux \
+  -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/agent-1.crt" -tls-key "$CERT_DIR/agent-1.key" \
+  -tls-reload-interval 5s \
+  -gc-enabled -gc-high-percent 85 -gc-low-percent 75 -gc-interval 30s -gc-max-unused-bytes 0 -gc-evict-noexecute
+```
+
+Key flags & safety rules:
+- `rail-master`: `-join` (requires both `-node-id` and seed `-peers`), `-tls-reload-interval` (default `5s`; `0` disables polling while keeping `SIGHUP`; negative values fail closed). Snapshot compaction writes snapshot v2 (`0x52414632`) embedding committed `SnapshotMeta.Peers` while keeping read-only compatibility with v1 (`0x52414653`).
+- `rail-agent`: `-tls-reload-interval` (default `5s`; `0` relies on `SIGHUP`), `-gc-enabled` (default `false`), `-gc-high-percent` (default `85`), `-gc-low-percent` (default `75`, requires `1 <= low < high <= 99`), `-gc-interval` (default `30s`), `-gc-max-unused-bytes` (default `0`, evicts all unreferenced images), `-gc-evict-noexecute` (default `false`; when `true`, requests `node.rail.io/disk-pressure=true:NoExecute` alongside `NoSchedule`).
+- `railctl cluster`: `status` (default when omitted), `add-member` (`-id`, `-addr`, `-output`), and `remove-member` (`-id` or positional `<node-id>`, mutually exclusive, `-output`). See [`docs/architecture.md`](docs/architecture.md) §14.
 
 ---
 

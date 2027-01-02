@@ -842,3 +842,71 @@ func TestCloneHelpersDeepCopy(t *testing.T) {
 		t.Fatalf("CloneDeploymentRecord failed to deeply isolate copy: orig=%+v", orig)
 	}
 }
+
+func TestDiskPressureTaintAndTaintsEqual(t *testing.T) {
+	if TaintKeyDiskPressure != "node.rail.io/disk-pressure" {
+		t.Fatalf("TaintKeyDiskPressure = %q, want node.rail.io/disk-pressure", TaintKeyDiskPressure)
+	}
+	if TaintValueDiskPressure != "true" {
+		t.Fatalf("TaintValueDiskPressure = %q, want true", TaintValueDiskPressure)
+	}
+
+	dpNoSched := Taint{Key: TaintKeyDiskPressure, Value: TaintValueDiskPressure, Effect: TaintEffectNoSchedule}
+	dpNoExec := Taint{Key: TaintKeyDiskPressure, Value: TaintValueDiskPressure, Effect: TaintEffectNoExecute}
+	if err := ValidateTaint(dpNoSched); err != nil {
+		t.Fatalf("expected disk-pressure NoSchedule taint valid, got: %v", err)
+	}
+	if err := ValidateTaint(dpNoExec); err != nil {
+		t.Fatalf("expected disk-pressure NoExecute taint valid, got: %v", err)
+	}
+
+	applied, err := ApplyNodeTaints(nil, []Taint{dpNoExec, dpNoSched}, nil)
+	if err != nil {
+		t.Fatalf("ApplyNodeTaints disk-pressure failed: %v", err)
+	}
+	wantOrdered := []Taint{dpNoExec, dpNoSched} // NoExecute < NoSchedule
+	if !TaintsEqual(applied, wantOrdered) {
+		t.Fatalf("TaintsEqual(%+v, %+v) = false, want true", applied, wantOrdered)
+	}
+
+	// nil 与空切片等价；顺序不同仍视为相等，且不修改调用方切片。
+	if !TaintsEqual(nil, nil) {
+		t.Fatal("expected nil == nil")
+	}
+	if !TaintsEqual(nil, []Taint{}) || !TaintsEqual([]Taint{}, nil) {
+		t.Fatal("expected nil and empty slice to compare equal")
+	}
+	unsortedA := []Taint{
+		{Key: "zone", Value: "a", Effect: TaintEffectNoSchedule},
+		dpNoSched,
+	}
+	unsortedB := []Taint{
+		dpNoSched,
+		{Key: "zone", Value: "a", Effect: TaintEffectNoSchedule},
+	}
+	snapshotA := CloneTaints(unsortedA)
+	snapshotB := CloneTaints(unsortedB)
+	if !TaintsEqual(unsortedA, unsortedB) {
+		t.Fatalf("expected reordered taints equal: %+v vs %+v", unsortedA, unsortedB)
+	}
+	if !reflect.DeepEqual(unsortedA, snapshotA) || !reflect.DeepEqual(unsortedB, snapshotB) {
+		t.Fatal("TaintsEqual must not mutate input slices")
+	}
+
+	// Value、Effect、Key、长度或重复项不同均应返回 false。
+	if TaintsEqual([]Taint{dpNoSched}, []Taint{{Key: TaintKeyDiskPressure, Value: "false", Effect: TaintEffectNoSchedule}}) {
+		t.Fatal("expected different taint Value to compare unequal")
+	}
+	if TaintsEqual([]Taint{dpNoSched}, []Taint{dpNoExec}) {
+		t.Fatal("expected different taint Effect to compare unequal")
+	}
+	if TaintsEqual([]Taint{dpNoSched}, []Taint{{Key: "other", Value: TaintValueDiskPressure, Effect: TaintEffectNoSchedule}}) {
+		t.Fatal("expected different taint Key to compare unequal")
+	}
+	if TaintsEqual([]Taint{dpNoSched}, []Taint{dpNoSched, dpNoExec}) {
+		t.Fatal("expected different lengths to compare unequal")
+	}
+	if TaintsEqual([]Taint{dpNoSched, dpNoSched}, []Taint{dpNoSched}) {
+		t.Fatal("expected duplicate unnormalized entry to compare unequal")
+	}
+}

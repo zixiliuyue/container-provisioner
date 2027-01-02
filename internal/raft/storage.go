@@ -28,13 +28,24 @@ const (
 	// maxWALPayloadLen 限制单条 WAL 帧最大 64MiB，防止损坏长度字段引发 OOM。
 	maxWALPayloadLen = 64 * 1024 * 1024
 
-	// snapMagic 为 ASCII "RAFS"，快照采用定长二进制帧头避免 JSON base64 膨胀并支持 CRC32 校验。
+	// snapMagic 为旧版 v1 ASCII "RAFS"，保留只读向后兼容解码（无成员元数据）。
 	snapMagic uint32 = 0x52414653
-	// snapHeaderSize = Magic(4B) + Index(8B) + Term(8B) + DataLen(4B) + CRC32(4B)。
+	// snapMagicV2 为新版 v2 ASCII "RAF2"，在载荷前封装 SnapshotMeta 成员配置并由头部 CRC32 整体校验。
+	snapMagicV2 uint32 = 0x52414632
+	// snapHeaderSize = Magic(4B) + Index(8B) + Term(8B) + PayloadLen(4B) + CRC32(4B)。
 	snapHeaderSize = 28
-	// maxSnapshotLen 限制单份快照最大 256MiB，防止损坏头字段导致异常内存分配。
+	// snapV2MetaLenSize 为 v2 载荷前部记录 SnapshotMeta JSON 字节长度的定长字段。
+	snapV2MetaLenSize = 4
+	// maxSnapshotLen 限制单份快照状态机载荷最大 256MiB，防止损坏头字段导致异常内存分配。
 	maxSnapshotLen = 256 * 1024 * 1024
+	// maxSnapshotMetaLen 限制快照成员元数据最大 1MiB。
+	maxSnapshotMetaLen = 1 * 1024 * 1024
 )
+
+// SnapshotMeta 记录随 v2 raft.snap 原子落盘的已提交集群成员配置，避免重启后退回陈旧静态配置。
+type SnapshotMeta struct {
+	Peers []Peer `json:"peers,omitempty"`
+}
 
 var errCompacted = errors.New("raft: log index compacted")
 
@@ -112,7 +123,7 @@ func openRaftStorageWithOpener(dataDir string, opener walOpener) (*raftStorage, 
 	}
 
 	// 启动时先读取快照以确定 baseIndex/baseTerm，使后续 WAL 回放自动剔除已被快照覆盖的旧前缀。
-	snapIdx, snapTerm, _, err := s.LoadSnapshot()
+	snapIdx, snapTerm, _, _, err := s.LoadSnapshotWithPeers()
 	if err != nil {
 		return nil, err
 	}
@@ -423,11 +434,16 @@ func (s *raftStorage) TruncateSuffix(afterIndex uint64) error {
 	return nil
 }
 
-// Compact 原子写入 raft.snap（tmp -> fsync -> rename -> dir fsync），再原子重写 raft.wal
-// 仅保留 HardState 与索引大于 snapIdx 的后缀条目。若 snapIdx 处现有日志任期与 snapTerm 冲突，
-// 自动丢弃旧后缀以防止 InstallSnapshot 安装新历史后残留旧分叉日志。
+// Compact 原子写入无成员元数据的 v2 raft.snap 并裁剪旧 WAL 前缀，保留给内部兼容路径与存储单测。
 func (s *raftStorage) Compact(snapIdx, snapTerm uint64, data []byte) error {
-	if err := s.saveSnapshotAtomic(snapIdx, snapTerm, data); err != nil {
+	return s.CompactWithPeers(snapIdx, snapTerm, nil, data)
+}
+
+// CompactWithPeers 原子写入包含已提交成员配置的 v2 raft.snap（tmp -> fsync -> rename -> dir fsync），
+// 再原子重写 raft.wal 仅保留 HardState 与索引大于 snapIdx 的后缀条目。若 snapIdx 处现有日志任期与
+// snapTerm 冲突，自动丢弃旧后缀以防止 InstallSnapshot 安装新历史后残留旧分叉日志。
+func (s *raftStorage) CompactWithPeers(snapIdx, snapTerm uint64, peers []Peer, data []byte) error {
+	if err := s.saveSnapshotWithPeersAtomic(snapIdx, snapTerm, peers, data); err != nil {
 		return err
 	}
 	return s.commitCompactWAL(snapIdx, snapTerm)
@@ -492,16 +508,41 @@ func (s *raftStorage) commitCompactWAL(snapIdx, snapTerm uint64) error {
 }
 
 func (s *raftStorage) saveSnapshotAtomic(index, term uint64, data []byte) error {
+	return s.saveSnapshotWithPeersAtomic(index, term, nil, data)
+}
+
+// saveSnapshotWithPeersAtomic 以 v2（0x52414632）帧格式原子写入 raft.snap：
+// 载荷为 [MetaLen(4B)][SnapshotMeta JSON][raw smData]，CRC32 覆盖整段载荷避免元数据被静默篡改。
+func (s *raftStorage) saveSnapshotWithPeersAtomic(index, term uint64, peers []Peer, data []byte) error {
 	if len(data) > maxSnapshotLen {
 		return fmt.Errorf("raft snapshot size %d exceeds max %d", len(data), maxSnapshotLen)
 	}
+	metaBytes, err := json.Marshal(SnapshotMeta{Peers: normalizePeersExact(peers)})
+	if err != nil {
+		return fmt.Errorf("marshal raft snapshot meta: %w", err)
+	}
+	if len(metaBytes) > maxSnapshotMetaLen {
+		return fmt.Errorf("raft snapshot meta size %d exceeds max %d", len(metaBytes), maxSnapshotMetaLen)
+	}
+
+	var metaLenBuf [snapV2MetaLenSize]byte
+	binary.BigEndian.PutUint32(metaLenBuf[:], uint32(len(metaBytes)))
+	payloadLen := uint64(snapV2MetaLenSize) + uint64(len(metaBytes)) + uint64(len(data))
+
+	crcHash := crc32.NewIEEE()
+	_, _ = crcHash.Write(metaLenBuf[:])
+	_, _ = crcHash.Write(metaBytes)
+	if len(data) > 0 {
+		_, _ = crcHash.Write(data)
+	}
+
 	tmpPath := filepath.Join(s.dir, snapTmpFileName)
 	var header [snapHeaderSize]byte
-	binary.BigEndian.PutUint32(header[0:4], snapMagic)
+	binary.BigEndian.PutUint32(header[0:4], snapMagicV2)
 	binary.BigEndian.PutUint64(header[4:12], index)
 	binary.BigEndian.PutUint64(header[12:20], term)
-	binary.BigEndian.PutUint32(header[20:24], uint32(len(data)))
-	binary.BigEndian.PutUint32(header[24:28], crc32.ChecksumIEEE(data))
+	binary.BigEndian.PutUint32(header[20:24], uint32(payloadLen))
+	binary.BigEndian.PutUint32(header[24:28], crcHash.Sum32())
 
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
@@ -510,6 +551,14 @@ func (s *raftStorage) saveSnapshotAtomic(index, term uint64, data []byte) error 
 	if _, err := f.Write(header[:]); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("write temp raft snapshot header: %w", err)
+	}
+	if _, err := f.Write(metaLenBuf[:]); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write temp raft snapshot meta length: %w", err)
+	}
+	if _, err := f.Write(metaBytes); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write temp raft snapshot meta: %w", err)
 	}
 	if len(data) > 0 {
 		if _, err := f.Write(data); err != nil {
@@ -600,37 +649,75 @@ func (s *raftStorage) rewriteWALAtomic(hs HardState, remaining []apiv1.RaftLogEn
 // LoadSnapshot 原子读取 raft.snap（与 Compact 的 rename 语义协同，保证读到完整旧快照或完整新快照）。
 // 文件不存在时返回 (0, 0, nil, nil)；若存在但损坏则返回包装 ErrCorruptedWAL 的显式错误。
 func (s *raftStorage) LoadSnapshot() (index, term uint64, data []byte, err error) {
+	index, term, _, data, err = s.LoadSnapshotWithPeers()
+	return index, term, data, err
+}
+
+// LoadSnapshotWithPeers 同时兼容新版 v2（0x52414632，含 SnapshotMeta.Peers）与旧版 v1（0x52414653，返回 Peers=nil）。
+func (s *raftStorage) LoadSnapshotWithPeers() (index, term uint64, peers []Peer, data []byte, err error) {
 	raw, err := os.ReadFile(s.snapPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return 0, 0, nil, nil
+			return 0, 0, nil, nil, nil
 		}
-		return 0, 0, nil, fmt.Errorf("read raft snapshot %s: %w", s.snapPath, err)
+		return 0, 0, nil, nil, fmt.Errorf("read raft snapshot %s: %w", s.snapPath, err)
 	}
 	if len(raw) < snapHeaderSize {
-		return 0, 0, nil, fmt.Errorf("%w: snapshot too short (%d bytes)", ErrCorruptedWAL, len(raw))
+		return 0, 0, nil, nil, fmt.Errorf("%w: snapshot too short (%d bytes)", ErrCorruptedWAL, len(raw))
 	}
 	magic := binary.BigEndian.Uint32(raw[0:4])
 	index = binary.BigEndian.Uint64(raw[4:12])
 	term = binary.BigEndian.Uint64(raw[12:20])
 	dataLen := binary.BigEndian.Uint32(raw[20:24])
 	storedCRC := binary.BigEndian.Uint32(raw[24:28])
-	if magic != snapMagic {
-		return 0, 0, nil, fmt.Errorf("%w: bad snapshot magic 0x%08x", ErrCorruptedWAL, magic)
-	}
-	if dataLen > maxSnapshotLen || int(dataLen) != len(raw)-snapHeaderSize {
-		return 0, 0, nil, fmt.Errorf("%w: invalid snapshot length %d (file=%d)", ErrCorruptedWAL, dataLen, len(raw))
-	}
 	payload := raw[snapHeaderSize:]
-	if actualCRC := crc32.ChecksumIEEE(payload); actualCRC != storedCRC {
-		return 0, 0, nil, fmt.Errorf("%w: snapshot crc mismatch (stored=0x%08x actual=0x%08x)",
-			ErrCorruptedWAL, storedCRC, actualCRC)
+
+	switch magic {
+	case snapMagic:
+		if dataLen > maxSnapshotLen || int(dataLen) != len(payload) {
+			return 0, 0, nil, nil, fmt.Errorf("%w: invalid snapshot length %d (file=%d)", ErrCorruptedWAL, dataLen, len(raw))
+		}
+		if actualCRC := crc32.ChecksumIEEE(payload); actualCRC != storedCRC {
+			return 0, 0, nil, nil, fmt.Errorf("%w: snapshot crc mismatch (stored=0x%08x actual=0x%08x)",
+				ErrCorruptedWAL, storedCRC, actualCRC)
+		}
+		if len(payload) > 0 {
+			data = make([]byte, len(payload))
+			copy(data, payload)
+		}
+		return index, term, nil, data, nil
+
+	case snapMagicV2:
+		maxV2Payload := uint64(snapV2MetaLenSize) + uint64(maxSnapshotMetaLen) + uint64(maxSnapshotLen)
+		if uint64(dataLen) > maxV2Payload || int(dataLen) != len(payload) || dataLen < snapV2MetaLenSize {
+			return 0, 0, nil, nil, fmt.Errorf("%w: invalid v2 snapshot length %d (file=%d)", ErrCorruptedWAL, dataLen, len(raw))
+		}
+		if actualCRC := crc32.ChecksumIEEE(payload); actualCRC != storedCRC {
+			return 0, 0, nil, nil, fmt.Errorf("%w: v2 snapshot crc mismatch (stored=0x%08x actual=0x%08x)",
+				ErrCorruptedWAL, storedCRC, actualCRC)
+		}
+		metaLen := binary.BigEndian.Uint32(payload[0:snapV2MetaLenSize])
+		if metaLen == 0 || metaLen > maxSnapshotMetaLen || uint64(metaLen) > uint64(len(payload)-snapV2MetaLenSize) {
+			return 0, 0, nil, nil, fmt.Errorf("%w: invalid v2 snapshot meta length %d (payload=%d)", ErrCorruptedWAL, metaLen, len(payload))
+		}
+		var meta SnapshotMeta
+		metaSlice := payload[snapV2MetaLenSize : snapV2MetaLenSize+int(metaLen)]
+		if err := json.Unmarshal(metaSlice, &meta); err != nil {
+			return 0, 0, nil, nil, fmt.Errorf("%w: decode v2 snapshot meta: %v", ErrCorruptedWAL, err)
+		}
+		smSlice := payload[snapV2MetaLenSize+int(metaLen):]
+		if len(smSlice) > maxSnapshotLen {
+			return 0, 0, nil, nil, fmt.Errorf("%w: v2 snapshot state size %d exceeds max %d", ErrCorruptedWAL, len(smSlice), maxSnapshotLen)
+		}
+		if len(smSlice) > 0 {
+			data = make([]byte, len(smSlice))
+			copy(data, smSlice)
+		}
+		return index, term, normalizePeersExact(meta.Peers), data, nil
+
+	default:
+		return 0, 0, nil, nil, fmt.Errorf("%w: bad snapshot magic 0x%08x", ErrCorruptedWAL, magic)
 	}
-	if len(payload) > 0 {
-		data = make([]byte, len(payload))
-		copy(data, payload)
-	}
-	return index, term, data, nil
 }
 
 // HardState 返回当前内存态持久化元数据。
