@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -381,6 +382,36 @@ func PeerCert(ctx context.Context) (*x509.Certificate, error) {
 	return tlsInfo.State.VerifiedChains[0][0], nil
 }
 
+// PrincipalFromCert 从 X.509 证书 Subject 提取 RBAC 主体身份快照。
+// 对 CN/O/OU 执行首尾空白裁剪、剔除空项并保序去重（保留大小写敏感）；
+// 证书为 nil 或三个身份字段均为空时返回 (零值, false)，防止下游误将空证书当作合法主体。
+func PrincipalFromCert(cert *x509.Certificate) (domain.Principal, bool) {
+	if cert == nil {
+		return domain.Principal{}, false
+	}
+	name := strings.TrimSpace(cert.Subject.CommonName)
+	ous := dedupTrimmedStrings(cert.Subject.OrganizationalUnit)
+	groups := dedupTrimmedStrings(cert.Subject.Organization)
+	if name == "" && len(ous) == 0 && len(groups) == 0 {
+		return domain.Principal{}, false
+	}
+	return domain.Principal{
+		Name:   name,
+		OUs:    ous,
+		Groups: groups,
+	}, true
+}
+
+// ExtractPrincipal 从 gRPC context 中提取经 CA 验证的对端证书 Principal。
+// 严格复用 PeerCert 只读取 VerifiedChains[0][0]，绝不回退读取未校验的 PeerCertificates。
+func ExtractPrincipal(ctx context.Context) (domain.Principal, bool) {
+	cert, err := PeerCert(ctx)
+	if err != nil {
+		return domain.Principal{}, false
+	}
+	return PrincipalFromCert(cert)
+}
+
 // CertHasAnyOU 判断证书 Subject.OrganizationalUnit 是否命中 allowed 中的任一角色。
 func CertHasAnyOU(cert *x509.Certificate, allowed ...string) bool {
 	if cert == nil || len(allowed) == 0 {
@@ -485,47 +516,13 @@ func GenerateTestPKI(t testing.TB, masterIDs, agentIDs []string, hosts []string)
 
 	issueLeaf := func(id, role string, extraHosts []string) CertKeyPair {
 		t.Helper()
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatalf("tlsx: 生成 %s(%s) 私钥失败: %v", role, id, err)
-		}
-		serial, err := randSerial()
-		if err != nil {
-			t.Fatalf("tlsx: 生成 %s(%s) 序列号失败: %v", role, id, err)
-		}
-		dnsNames, ips := collectSANs(id, extraHosts)
-		tmpl := &x509.Certificate{
-			SerialNumber: serial,
-			Subject: pkix.Name{
-				CommonName:         id,
-				OrganizationalUnit: []string{role},
-			},
-			NotBefore:   now.Add(-time.Hour),
-			NotAfter:    now.Add(24 * time.Hour),
-			KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-			DNSNames:    dnsNames,
-			IPAddresses: ips,
-		}
-		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
-		if err != nil {
-			t.Fatalf("tlsx: 签发 %s(%s) 证书失败: %v", role, id, err)
-		}
-		keyDER, err := x509.MarshalECPrivateKey(key)
-		if err != nil {
-			t.Fatalf("tlsx: 序列化 %s(%s) 私钥失败: %v", role, id, err)
-		}
 		// 用 role 前缀隔离文件名，防止 masterIDs 与 agentIDs 同名时相互覆盖。
 		base := role + "-" + sanitizeFilename(id)
-		certPath := filepath.Join(dir, base+".crt")
-		keyPath := filepath.Join(dir, base+".key")
-		if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
-			t.Fatalf("tlsx: 写入 %s(%s) 证书失败: %v", role, id, err)
-		}
-		if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
-			t.Fatalf("tlsx: 写入 %s(%s) 私钥失败: %v", role, id, err)
-		}
-		return CertKeyPair{CertPath: certPath, KeyPath: keyPath}
+		return issueTestLeafCert(
+			t, dir, caCert, caKey, now,
+			base, id, nil, []string{role}, extraHosts,
+			fmt.Sprintf("%s(%s)", role, id),
+		)
 	}
 
 	pki := &TestPKI{
@@ -543,6 +540,91 @@ func GenerateTestPKI(t testing.TB, masterIDs, agentIDs []string, hosts []string)
 	}
 	pki.CLICert = issueLeaf("cli", RoleCLI, nil)
 	return pki
+}
+
+// IssueTenantTestCert 使用已有 TestPKI 的 CA 签发携带自定义 O(groups) 与 OU(roleOUs) 的测试叶子证书。
+// 每次调用写入独立的 t.TempDir() 目录，避免同一 id 在不同租户组/角色用例中互相覆盖。
+func IssueTenantTestCert(t testing.TB, pki *TestPKI, id string, groups []string, roleOUs []string, extraHosts ...string) (certFile, keyFile string) {
+	t.Helper()
+	if pki == nil || pki.caCert == nil || pki.caKey == nil {
+		t.Fatalf("tlsx: IssueTenantTestCert 需要由 GenerateTestPKI 生成的有效 TestPKI")
+	}
+	safeID := sanitizeFilename(id)
+	if safeID == "" {
+		safeID = "empty"
+	}
+	pair := issueTestLeafCert(
+		t,
+		t.TempDir(),
+		pki.caCert,
+		pki.caKey,
+		time.Now(),
+		"tenant-"+safeID,
+		id,
+		groups,
+		roleOUs,
+		extraHosts,
+		fmt.Sprintf("tenant(%s)", id),
+	)
+	return pair.CertPath, pair.KeyPath
+}
+
+// issueTestLeafCert 集中封装测试叶子证书的 ECDSA P-256 生成、双端 ExtKeyUsage、SAN 与私钥权限(0600)落盘，
+// 供 GenerateTestPKI 与 IssueTenantTestCert 复用，避免签发模板与安全参数分叉。
+func issueTestLeafCert(
+	t testing.TB,
+	dir string,
+	caCert *x509.Certificate,
+	caKey *ecdsa.PrivateKey,
+	now time.Time,
+	fileBase string,
+	id string,
+	groups []string,
+	roleOUs []string,
+	extraHosts []string,
+	label string,
+) CertKeyPair {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("tlsx: 生成 %s 私钥失败: %v", label, err)
+	}
+	serial, err := randSerial()
+	if err != nil {
+		t.Fatalf("tlsx: 生成 %s 序列号失败: %v", label, err)
+	}
+	dnsNames, ips := collectSANs(id, extraHosts)
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:         id,
+			Organization:       append([]string(nil), groups...),
+			OrganizationalUnit: append([]string(nil), roleOUs...),
+		},
+		NotBefore:   now.Add(-time.Hour),
+		NotAfter:    now.Add(24 * time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		DNSNames:    dnsNames,
+		IPAddresses: ips,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("tlsx: 签发 %s 证书失败: %v", label, err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("tlsx: 序列化 %s 私钥失败: %v", label, err)
+	}
+	certPath := filepath.Join(dir, fileBase+".crt")
+	keyPath := filepath.Join(dir, fileBase+".key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		t.Fatalf("tlsx: 写入 %s 证书失败: %v", label, err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatalf("tlsx: 写入 %s 私钥失败: %v", label, err)
+	}
+	return CertKeyPair{CertPath: certPath, KeyPath: keyPath}
 }
 
 func loadCertPool(caFile string) (*x509.CertPool, error) {
@@ -570,6 +652,28 @@ func normalizeOUs(raw []string) ([]string, error) {
 		out = append(out, trimmed)
 	}
 	return out, nil
+}
+
+// dedupTrimmedStrings 对证书 DN 切片字段裁剪首尾空白、跳过空项并保序去重（大小写敏感）。
+// 全部元素为空白时返回 nil，保证历史无 O 字段证书提取出的 Groups 保持 nil 而非空切片。
+func dedupTrimmedStrings(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	var out []string
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 func resolveServerName(targetAddr string) string {

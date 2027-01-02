@@ -363,3 +363,44 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
   - `/api/v1/overview` 新增 `deployments` 列表与 `summary.deployments_total`，`nodes` 自动携带 `taints`。
   - `/metrics` 新增 4 项 `gauge`（无 Deployment 时仍输出 `rail_deployments_total 0` 及指标头）：`rail_deployments_total`、`rail_deployment_replicas_desired`、`rail_deployment_replicas_ready`、`rail_deployment_replicas_updated`。
   - `static/index.html` 新增 `Deployments` KPI 卡片（含 `Paused`/`Deleting` 计数）、节点表 `污点` 徽章列（`NoExecute` 红、`NoSchedule` 黄、其他默认）及只读 `Deployments` 表格（`Name`、`Strategy`、`Revision`、`Ready / Updated / Desired`、`状态`：`Deleting`/`Paused`/`Active`/`Progressing`），不提供任何写表单或冗余操作按钮。
+
+---
+
+## 12. Phase 8：多租户命名空间、Quota 与细粒度 AuthN/RBAC
+
+### 12.1 领域模型与授权原语 (`internal/domain/rbac.go`)
+- **核心资源模型**：
+  - `NamespaceRecord`（`Name`、`Labels`、`HardQuota *ResourceQuotaSpec`、`Deleting`、`Version`）：系统默认内置保留命名空间 `default`（空 `Namespace` 历史记录经 `NormalizeNamespace` 统一归入 `default`）。
+  - `ResourceQuotaSpec`（`CPUMillis`、`MemoryMB`、`DiskMB`、`MaxContainers`、`MaxDeployments`）：各字段 `0` 表示该维度不限；`CreateContainer` 与 `CreateDeployment`（`MaxDeployments` 同步校验）在超限时返回 gRPC `codes.ResourceExhausted`（Deployment 首批或 `ScaleDeployment` 扩容副本由后台对账器异步调用 `CreateContainer` 落库，命中 `ErrQuotaExceeded` 时阻止超配容器生成并记录控制面告警日志，待配额释放后自动收敛）。
+  - `PolicyRule`（`Resources`、`Verbs`、`ResourceNames`、`APIGroups`）：控制面细粒度策略原子规则，支持资源/动作通配 `*` 与可选对象名白名单；`PolicyRule.APIGroups` 仅做兼容归一化保留，不参与当前 `domain.Authorize` 裁决。
+  - `RoleRecord` 与 `RoleBindingRecord`：统一承载命名空间作用域（`IsClusterRole=false` / 绑定指定 `Namespace`）与集群作用域（`IsClusterRole=true` / `ClusterRoleBinding`）；`RoleBindingRecord.Subjects` 支持 `User`（匹配证书 `CN`）、`Group`（匹配证书 `O`）与 `OU`（匹配证书 `OU`）。
+  - `Principal`（`Name`、`OUs`、`Groups`）：从已验签客户端证书提取的调用主体身份快照。
+
+### 12.2 `StateEngine` 分桶索引、幂等隔离与删除守卫 (`internal/store`)
+- **分桶幂等键隔离与命名空间幂等防复活**：保留前缀 `"ns:"` 与 `"dep:"`（控制面在 `CreateNamespace`/`CreateContainer`/`CreateDeployment` 入口显式拒绝调用方携带以 `"ns:"` 或 `"dep:"` 开头的自定义幂等键，返回 `InvalidArgument`）。存储层内部将非 `default` 命名空间容器幂等键隔离为 `"ns:<ns>:<key>"`、Deployment 幂等键隔离为 `"ns:<ns>:dep:<key>"`，`default` 命名空间保持无 `"ns:"` 前缀以兼容存量数据；`CreateNamespace` 通过 `"ns::" + key` 持久化幂等键（因 DNS-1123 禁止空命名空间名故与 `"ns:<ns>:<key>"` 零碰撞）并在 `FinalizeDeleteNamespace` 删除命名空间时墓碑化对应键，防止删后同键重试复活。
+- **跨租户同名隔离查询**：`GetDeploymentInNamespace(namespace, idOrName)`、`ListDeploymentsFiltered(DeploymentFilter)` 与 `ContainerFilter.Namespace` 保障不同命名空间内同名 Deployment/容器完全隔离共存，避免按名称查询误撞 `default` 或他租户对象。
+- **命名空间删除守卫、局部 RBAC 级联清理与原子 CAS**：`OpFinalizeDeleteNamespace` / `FinalizeDeleteNamespace(name, expectedVersion)` 严禁删除 `default`（返回 `ErrCannotDeleteDefaultNamespace`）；若目标命名空间仍存在未终结删除的容器或 Deployment，拒绝删除并返回 `ErrNamespaceNotEmpty`（控制面映射为 `codes.FailedPrecondition`）；清空后物理移除该命名空间并级联清理其局部 `Role`/`RoleBinding`，同时保留集群级 `ClusterRole`/`ClusterRoleBinding`。`ApplyRole`/`ApplyRoleBinding` 在 `StateEngine` 层执行原子的 `ExpectedVersion` CAS 校验（消除并发删除后静默按 `Version=1` 复活及 Raft 切主竞态）。
+
+### 12.3 mTLS Principal 提取、38-RPC Fail-Closed RBAC 与审计节流 (`internal/tlsx`, `internal/controlplane`)
+- **`tlsx.ExtractPrincipal(ctx)`**：严格复用 `PeerCert(ctx)`，仅读取经 CA 链校验的 `VerifiedChains[0][0]`（绝不回退未验签 `PeerCertificates`），提取并裁剪去重 `CN` -> `Principal.Name`、`O` -> `Principal.Groups`、`OU` -> `Principal.OUs`；三者皆空返回 `false`。
+- **`ControlPlaneService` 38-RPC 默认拒绝鉴权**：`ControlPlaneService` 共 38 个 RPC（35 个 Unary + 3 个流式：`StreamContainerLogs`、`StreamEvents`、`ExecContainer`）。启用 `-rbac-enabled` 后，`authorizeRequest` 按 fail-closed 语义校验：
+  - 缺失已验证 Principal 返回 `codes.Unauthenticated`；
+  - `OU=master` 内部证书与 `-rbac-admins` 指定的 `BootstrapClusterAdmins`（CN 白名单）直接放行；
+  - 其余主体经 `domain.Authorize` 校验命名空间/集群级 `Role`/`RoleBinding`，未授权返回 `codes.PermissionDenied`，并保证 `ExecContainer`/`StreamContainerLogs` 拒绝请求绝不穿透到目标 Agent。
+  - **零存在性预言机**：显式传入调用方已获授权的 `Namespace` 查询/删除越界容器、Deployment、`Role`/`RoleBinding` ID 时统一返回 `codes.NotFound`（与不存在的 ID 消息一致，防可预测 RBAC ID `role:*`/`rb:*`/`crole:*`/`crb:*` 枚举）；未传或显式传未授权命名空间/集群作用域统一返回 `codes.PermissionDenied`。
+  - 未显式指定 Namespace 的 `List*` / `StreamEvents` 按主体授权集合过滤返回，杜绝跨租户数据与事件泄露。
+- **集群级 `RBACDenied` 审计节流**：越权拒绝时仅在当前节点为 Leader 且未停机时经时间窗口节流（`(principal, verb, resource, namespace)` 10s 窗口、最多 1024 个键）尽力写入 `EventWarning` 级 `RBACDenied` 事件；`Namespace` 固定留空（集群级审计作用域），避免受害租户在自身事件流看到他人探测身份。
+
+### 12.4 `rail-master` 启动参数、`railctl` 与只读 WebUI / Prometheus (`cmd/rail-master`, `cmd/railctl`, `internal/webui`)
+- **`rail-master` RBAC 启动旗标**：
+  - `-rbac-enabled`（`bool`，默认 `false`）：开启多租户 RBAC 鉴权；未同时配置 gRPC mTLS（`-tls-ca`/`-tls-cert`/`-tls-key`）时启动阶段 fail-closed 报错 `"-rbac-enabled requires gRPC mTLS (-tls-ca, -tls-cert, -tls-key)"`。
+  - `-rbac-admins`（`string`，默认 `""`）：逗号分隔的初始集群管理员证书 `CN` 白名单；拒绝空片段（如 `"alice,,bob"` 或尾随逗号）并对重复 CN 保序去重。
+- **`railctl` 多租户子命令与命名空间旗标**：
+  - 工作负载与可观测性子命令支持 `-n` / `-namespace` 作用域参数；
+  - `railctl ns`：`create`、`get`、`list`、`update-quota`（支持 `-cpu-millis`、`-mem-mb`、`-disk-mb`、`-max-containers`、`-max-deployments`、`-clear-quota`）、`delete`；
+  - `railctl role`：`apply`、`get`、`list`（`-include-cluster`）、`delete`（支持 `-cluster` 管理 `ClusterRole`）；
+  - `railctl rolebinding`：`apply`、`get`、`list`（`-include-cluster`）、`delete`（支持 `-cluster` 与 `-role-cluster`）。
+- **只读 WebUI 与租户指标**：
+  - 可选接口 `NamespaceInspector { ListNamespaces() []domain.NamespaceRecord }` 由 `ControlPlaneAdapter` 委托 `SnapshotNamespaces()`，Follower 节点同样可直接展示已复制的命名空间与配额视图。
+  - `/api/v1/overview?namespace=<ns>` 对 `deployments`、`containers`、`stats` 与 `events` 执行命名空间筛选（`nodes` 与 `namespaces` 维持集群全量视图以支撑前端筛选下拉框）；`/api/v1/events` 支持精确 `namespace=` 过滤。
+  - `/metrics` 新增 6 项 `gauge`：`rail_namespaces_total`、`rail_namespace_containers_total`、`rail_namespace_deployments_total`、`rail_namespace_quota_cpu_millis`、`rail_namespace_quota_memory_mb`、`rail_namespace_quota_max_containers`。

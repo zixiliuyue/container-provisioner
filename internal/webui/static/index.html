@@ -432,6 +432,9 @@
       <span id="last-updated" class="meta-text">等待数据</span>
     </div>
     <div class="topbar-right">
+      <select id="namespace-select" class="select" aria-label="Namespace 筛选">
+        <option value="">全部 Namespace</option>
+      </select>
       <a class="btn-link" href="/metrics" target="_blank" rel="noopener">Prometheus /metrics</a>
       <button id="refresh-btn" class="btn" type="button">刷新</button>
     </div>
@@ -511,6 +514,7 @@
         <table>
           <thead>
             <tr>
+              <th>Namespace</th>
               <th>Name</th>
               <th>Strategy</th>
               <th>Revision</th>
@@ -532,6 +536,7 @@
           <thead>
             <tr>
               <th>ID</th>
+              <th>Namespace</th>
               <th>名称</th>
               <th>镜像</th>
               <th>节点</th>
@@ -571,6 +576,7 @@
             <tr>
               <th>Seq</th>
               <th>时间</th>
+              <th>Namespace</th>
               <th>级别</th>
               <th>Reason</th>
               <th>资源</th>
@@ -613,6 +619,11 @@
         // 避免轮询/防抖的 /api/v1/overview 提前抬高去重游标而静默丢弃后续到达的 SSE 事件。
         overviewSeq: 0,
         sseCursorSeq: 0,
+        // overviewReqSeq 与 eventsReqSeq 分别递增用于丢弃切换 Namespace 或筛选条件期间迟到的旧响应，
+        // 防止跨租户数据、旧事件或旧 latest_seq 回写覆盖新视图。
+        overviewReqSeq: 0,
+        eventsReqSeq: 0,
+        selectedNamespace: "",
         events: [],
         eventSource: null,
         eventFilter: {
@@ -623,8 +634,8 @@
         },
         refreshTimer: null,
         activeLogContainerID: "",
-        activeLogSource: null,
         activeLogController: null,
+        activeLogSource: null,
         logLineCount: 0,
         raft: null
       };
@@ -633,6 +644,7 @@
         raftStatus: document.getElementById("raft-status"),
         sseStatus: document.getElementById("sse-status"),
         lastUpdated: document.getElementById("last-updated"),
+        namespaceSelect: document.getElementById("namespace-select"),
         refreshBtn: document.getElementById("refresh-btn"),
         errorBanner: document.getElementById("error-banner"),
         followerBanner: document.getElementById("follower-banner"),
@@ -901,12 +913,13 @@
         const list = Array.isArray(deployments) ? deployments : [];
         el.deploymentsCount.textContent = String(list.length);
         if (list.length === 0) {
-          el.deploymentsBody.replaceChildren(makeEmptyRow(5, "暂无 Deployment"));
+          el.deploymentsBody.replaceChildren(makeEmptyRow(6, "暂无 Deployment"));
           return;
         }
         const frag = document.createDocumentFragment();
         for (const dep of list) {
           const tr = document.createElement("tr");
+          tr.appendChild(makeCell(dep.namespace || "default", "mono"));
           const depName = dep.name || dep.id || "-";
           const depID = dep.id || "";
           tr.appendChild(makeCell(depName, "mono truncate-cell", depID ? depName + " (" + depID + ")" : depName));
@@ -953,7 +966,7 @@
       function renderContainers(containers, statsMap) {
         el.containersCount.textContent = String(containers.length);
         if (containers.length === 0) {
-          el.containersBody.replaceChildren(makeEmptyRow(11, "暂无容器"));
+          el.containersBody.replaceChildren(makeEmptyRow(12, "暂无容器"));
           return;
         }
         const frag = document.createDocumentFragment();
@@ -963,6 +976,7 @@
           const ctrName = c.name || "-";
           const ctrImage = (c.spec && c.spec.image) || "-";
           tr.appendChild(makeCell(c.id, "mono"));
+          tr.appendChild(makeCell(c.namespace || "default", "mono"));
           tr.appendChild(makeCell(ctrName, "truncate-cell", ctrName));
           tr.appendChild(makeCell(ctrImage, "mono truncate-cell", ctrImage));
           tr.appendChild(makeCell(c.node_id || "-", "mono"));
@@ -998,7 +1012,7 @@
       function renderEvents() {
         el.eventsCount.textContent = String(state.events.length);
         if (state.events.length === 0) {
-          el.eventsBody.replaceChildren(makeEmptyRow(7, "暂无匹配事件"));
+          el.eventsBody.replaceChildren(makeEmptyRow(8, "暂无匹配事件"));
           return;
         }
         const frag = document.createDocumentFragment();
@@ -1006,6 +1020,7 @@
           const tr = document.createElement("tr");
           tr.appendChild(makeCell(String(ev.seq || 0), "num"));
           tr.appendChild(makeCell(formatTime(ev.timestamp), "num"));
+          tr.appendChild(makeCell(ev.namespace || "-", "mono"));
 
           const typeTd = document.createElement("td");
           typeTd.appendChild(makeBadge(ev.type || "Normal", ev.type === "Warning" ? "badge-warn" : "badge-ok"));
@@ -1020,7 +1035,66 @@
         el.eventsBody.replaceChildren(frag);
       }
 
+      // 合并 data.namespaces、default 与当前数据中观测到的命名空间；
+      // 当服务端未提供 namespaces 列表且处于单租户筛选态时保留既有选项，避免其他租户在下拉框中短暂消失。
+      function renderNamespaceOptions(namespaces, containers, deployments) {
+        const nsSet = new Set();
+        nsSet.add("default");
+        const hasAuthoritative = Array.isArray(namespaces) && namespaces.length > 0;
+        if (hasAuthoritative) {
+          for (const ns of namespaces) {
+            if (ns && ns.name) nsSet.add(String(ns.name));
+          }
+        } else if (state.selectedNamespace) {
+          for (const opt of el.namespaceSelect.options) {
+            if (opt.value) nsSet.add(opt.value);
+          }
+        }
+        for (const c of containers) {
+          nsSet.add((c && c.namespace) ? String(c.namespace) : "default");
+        }
+        for (const d of deployments) {
+          nsSet.add((d && d.namespace) ? String(d.namespace) : "default");
+        }
+        if (state.selectedNamespace) {
+          nsSet.add(state.selectedNamespace);
+        }
+
+        const sorted = Array.from(nsSet).sort();
+        const prevValues = [];
+        for (let i = 1; i < el.namespaceSelect.options.length; i += 1) {
+          prevValues.push(el.namespaceSelect.options[i].value);
+        }
+        if (prevValues.join("\n") !== sorted.join("\n")) {
+          const frag = document.createDocumentFragment();
+          const allOpt = document.createElement("option");
+          allOpt.value = "";
+          allOpt.textContent = "全部 Namespace";
+          frag.appendChild(allOpt);
+          for (const name of sorted) {
+            const opt = document.createElement("option");
+            opt.value = name;
+            opt.textContent = name;
+            frag.appendChild(opt);
+          }
+          el.namespaceSelect.replaceChildren(frag);
+        }
+        el.namespaceSelect.value = state.selectedNamespace;
+      }
+
+      function currentEventFilter() {
+        return {
+          namespace: state.selectedNamespace,
+          resource_kind: state.eventFilter.resource_kind,
+          resource_id: state.eventFilter.resource_id,
+          node_id: state.eventFilter.node_id,
+          reason: state.eventFilter.reason
+        };
+      }
+
       function eventMatchesFilter(ev, filter) {
+        // 与服务端精确匹配一致：选中租户 Namespace 后排除空 namespace 的集群级事件。
+        if (filter.namespace && (ev.namespace || "") !== filter.namespace) return false;
         if (filter.resource_kind && ev.resource_kind !== filter.resource_kind) return false;
         if (filter.resource_id && ev.resource_id !== filter.resource_id) return false;
         if (filter.node_id && ev.node_id !== filter.node_id) return false;
@@ -1030,6 +1104,7 @@
 
       function hasEventFilter() {
         return Boolean(
+          state.selectedNamespace ||
           state.eventFilter.resource_kind ||
           state.eventFilter.resource_id ||
           state.eventFilter.node_id ||
@@ -1085,7 +1160,7 @@
         state.sseCursorSeq = ev.seq;
         el.kpiSeqSub.textContent = "Seq " + displaySeq();
 
-        if (!eventMatchesFilter(ev, state.eventFilter)) return;
+        if (!eventMatchesFilter(ev, currentEventFilter())) return;
         state.events.unshift(ev);
         if (state.events.length > MAX_EVENTS) {
           state.events.length = MAX_EVENTS;
@@ -1104,6 +1179,7 @@
 
       function buildFilterParams(extra) {
         const params = new URLSearchParams();
+        if (state.selectedNamespace) params.set("namespace", state.selectedNamespace);
         if (state.eventFilter.resource_kind) params.set("resource_kind", state.eventFilter.resource_kind);
         if (state.eventFilter.resource_id) params.set("resource_id", state.eventFilter.resource_id);
         if (state.eventFilter.node_id) params.set("node_id", state.eventFilter.node_id);
@@ -1151,12 +1227,23 @@
       }
 
       async function fetchFilteredEvents() {
+        const evReqSeq = state.eventsReqSeq + 1;
+        state.eventsReqSeq = evReqSeq;
         const params = buildFilterParams({ limit: MAX_EVENTS });
-        const resp = await fetch("/api/v1/events?" + params.toString(), { cache: "no-store" });
-        if (!resp.ok) {
-          throw new Error("查询事件失败: HTTP " + resp.status);
+        let data;
+        try {
+          const resp = await fetch("/api/v1/events?" + params.toString(), { cache: "no-store" });
+          if (state.eventsReqSeq !== evReqSeq) return false;
+          if (!resp.ok) {
+            throw new Error("查询事件失败: HTTP " + resp.status);
+          }
+          data = await resp.json();
+        } catch (err) {
+          // 已被更新的 Namespace 切换或筛选提交淘汰的在途请求直接静默放弃，避免旧错误覆盖当前状态。
+          if (state.eventsReqSeq !== evReqSeq) return false;
+          throw err;
         }
-        const data = await resp.json();
+        if (state.eventsReqSeq !== evReqSeq) return false;
         const items = Array.isArray(data.events) ? data.events.slice() : [];
         items.reverse();
         state.events = items;
@@ -1165,16 +1252,24 @@
         state.sseCursorSeq = typeof data.latest_seq === "number" ? data.latest_seq : 0;
         el.kpiSeqSub.textContent = "Seq " + displaySeq();
         renderEvents();
+        return true;
       }
 
       async function fetchOverview(reconnectSSE) {
+        const reqSeq = state.overviewReqSeq + 1;
+        state.overviewReqSeq = reqSeq;
         try {
-          const resp = await fetch("/api/v1/overview", { cache: "no-store" });
+          const overviewURL = state.selectedNamespace
+            ? "/api/v1/overview?namespace=" + encodeURIComponent(state.selectedNamespace)
+            : "/api/v1/overview";
+          const resp = await fetch(overviewURL, { cache: "no-store" });
           if (!resp.ok) {
             throw new Error("加载概览失败: HTTP " + resp.status);
           }
           const data = await resp.json();
+          if (state.overviewReqSeq !== reqSeq) return;
           const summary = data.summary || {};
+          const namespaces = Array.isArray(data.namespaces) ? data.namespaces : [];
           const nodes = Array.isArray(data.nodes) ? data.nodes : [];
           const deployments = Array.isArray(data.deployments) ? data.deployments : [];
           const containers = Array.isArray(data.containers) ? data.containers : [];
@@ -1183,6 +1278,7 @@
 
           // overview 的 latest_seq 仅更新 KPI 展示游标，绝不提前抬高 SSE 去重游标 state.sseCursorSeq。
           state.overviewSeq = latestSeq;
+          renderNamespaceOptions(namespaces, containers, deployments);
           renderRaft(data.raft);
           renderSummary(summary, displaySeq(), deployments);
           renderNodes(nodes);
@@ -1196,8 +1292,9 @@
             }
             el.kpiSeqSub.textContent = "Seq " + displaySeq();
           } else if (reconnectSSE) {
-            // 带筛选条件下手动刷新时同步重拉筛选事件列表，防止事件表停留在旧结果且重连游标失真。
-            await fetchFilteredEvents();
+            // 带筛选条件下手动刷新或切换 Namespace 时同步重拉筛选事件列表，防止事件表停留在旧结果且重连游标失真。
+            const applied = await fetchFilteredEvents();
+            if (!applied || state.overviewReqSeq !== reqSeq) return;
           }
 
           el.lastUpdated.textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
@@ -1206,6 +1303,7 @@
             connectEventStream();
           }
         } catch (err) {
+          if (state.overviewReqSeq !== reqSeq) return;
           showError(err && err.message ? err.message : "加载集群状态失败");
         }
       }
@@ -1344,6 +1442,24 @@
         el.logDrawer.className = "drawer";
       }
 
+      el.namespaceSelect.addEventListener("change", async function () {
+        state.selectedNamespace = el.namespaceSelect.value;
+        // 切换全局 Namespace 后立即失效在途事件请求、关闭旧 SSE 并重置事件表与游标，
+        // 防止旧租户事件响应回写覆盖或旧高 Seq 污染新租户视图与 KPI 展示。
+        state.eventsReqSeq += 1;
+        closeEventStream();
+        if (state.refreshTimer) {
+          window.clearTimeout(state.refreshTimer);
+          state.refreshTimer = null;
+        }
+        state.overviewSeq = 0;
+        state.events = [];
+        state.sseCursorSeq = 0;
+        el.kpiSeqSub.textContent = "Seq 0";
+        renderEvents();
+        await fetchOverview(true);
+      });
+
       el.refreshBtn.addEventListener("click", function () {
         fetchOverview(true);
       });
@@ -1357,7 +1473,8 @@
           reason: el.filterReason.value.trim()
         };
         try {
-          await fetchFilteredEvents();
+          const applied = await fetchFilteredEvents();
+          if (!applied) return;
           showError("");
           connectEventStream();
         } catch (err) {

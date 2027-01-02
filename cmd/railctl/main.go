@@ -173,6 +173,12 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return cmdTop(ctx, buildPool, subArgs, stdout, stderr)
 	case "cluster":
 		return cmdCluster(ctx, buildPool, subArgs, stdout, stderr)
+	case "ns":
+		return cmdNS(ctx, buildPool, subArgs, stdout, stderr)
+	case "role":
+		return cmdRole(ctx, buildPool, subArgs, stdout, stderr)
+	case "rolebinding":
+		return cmdRoleBinding(ctx, buildPool, subArgs, stdout, stderr)
 	default:
 		printUsage(stderr)
 		return fmt.Errorf("unknown subcommand %q", sub)
@@ -216,7 +222,15 @@ func withControlPlanePool(dial poolDialer, fn func(*apiv1.LeaderPool) error) err
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "用法: railctl [-master host1:port,host2:port] [-tls-ca ca -tls-cert cert -tls-key key] <subcommand> [flags/args]")
-	fmt.Fprintln(w, "子命令: create（支持卷挂载与安全策略）, get, list, stop, start, delete, logs, nodes, drain, uncordon, taint, deploy, events, exec, top, cluster")
+	fmt.Fprintln(w, "子命令: create（支持卷挂载与安全策略）, get, list, stop, start, delete, logs, nodes, drain, uncordon, taint, deploy, events, exec, top, cluster, ns, role, rolebinding（工作负载与可观测性子命令支持 -n/-namespace）")
+}
+
+// registerNamespaceFlag 同时注册 -namespace 与简写 -n 绑定至 dst，
+// 保持空值原样传递，以便服务端按 default 命名空间归一化并兼容历史无命名空间行为。
+func registerNamespaceFlag(fs *flag.FlagSet, dst *string) {
+	const usage = "目标命名空间（空值由服务端归一化为 default）"
+	fs.StringVar(dst, "namespace", "", usage)
+	fs.StringVar(dst, "n", "", usage)
 }
 
 // newUUIDv4 使用加密安全随机源生成 RFC 4122 v4 UUID，作为 create 未指定 -idempotency-key 时的单次调用幂等键。
@@ -239,9 +253,12 @@ func cmdCreate(ctx context.Context, dial poolDialer, args []string, stdout, stde
 	idempotencyKey := fs.String("idempotency-key", "", "请求幂等键")
 	failFast := fs.Bool("fail-fast", false, "无可用容量时立即失败返回 ResourceExhausted")
 	name := fs.String("name", "", "容器可读名称")
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 
 	reqSpec, err := specFlags.build(fs, false)
 	if err != nil {
@@ -270,6 +287,7 @@ func cmdCreate(ctx context.Context, dial poolDialer, args []string, stdout, stde
 			var e error
 			resp, e = client.CreateContainer(callCtx, &apiv1.CreateContainerReq{
 				IdempotencyKey: resolvedKey,
+				Namespace:      trimmedNS,
 				Name:           *name,
 				FailFast:       *failFast,
 				Spec:           reqSpec,
@@ -286,7 +304,9 @@ func cmdGet(ctx context.Context, dial poolDialer, args []string, stdout, stderr 
 	fs := flag.NewFlagSet("get", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	output := fs.String("output", "json", "输出格式: json 或 table")
-	id, err := parseSubcommandWithID(fs, args, "usage: railctl get <container-id> [-output json|table]")
+	var ns string
+	registerNamespaceFlag(fs, &ns)
+	id, err := parseSubcommandWithID(fs, args, "usage: railctl get <container-id> [-n ns] [-output json|table]")
 	if err != nil {
 		return err
 	}
@@ -294,13 +314,14 @@ func cmdGet(ctx context.Context, dial poolDialer, args []string, stdout, stderr 
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
 		var resp *apiv1.ContainerResp
 		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
 			var e error
-			resp, e = client.GetContainer(callCtx, &apiv1.GetContainerReq{ID: id}, opts...)
+			resp, e = client.GetContainer(callCtx, &apiv1.GetContainerReq{ID: id, Namespace: trimmedNS}, opts...)
 			return e
 		}); err != nil {
 			return err
@@ -315,6 +336,8 @@ func cmdGet(ctx context.Context, dial poolDialer, args []string, stdout, stderr 
 func cmdList(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	nodeID := fs.String("node", "", "按节点 ID 过滤")
 	desired := fs.String("desired", "", "按期望状态过滤: Running/Stopped/Deleted")
 	actual := fs.String("actual", "", "按实际状态过滤: Pending/Scheduled/Starting/Running/Stopping/Stopped/Failed")
@@ -326,6 +349,7 @@ func cmdList(ctx context.Context, dial poolDialer, args []string, stdout, stderr
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
@@ -334,6 +358,7 @@ func cmdList(ctx context.Context, dial poolDialer, args []string, stdout, stderr
 		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
 			var e error
 			resp, e = client.ListContainers(callCtx, &apiv1.ListContainersReq{
+				Namespace:    trimmedNS,
 				NodeID:       *nodeID,
 				DesiredState: domain.DesiredState(*desired),
 				ActualState:  domain.ActualState(*actual),
@@ -356,11 +381,14 @@ func cmdList(ctx context.Context, dial poolDialer, args []string, stdout, stderr
 func cmdStop(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	grace := fs.Int64("grace", 0, "优雅停止超时秒数（<=0 使用服务端默认值）")
-	id, err := parseSubcommandWithID(fs, args, "usage: railctl stop <container-id> [-grace seconds]")
+	id, err := parseSubcommandWithID(fs, args, "usage: railctl stop <container-id> [-n ns] [-grace seconds]")
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
@@ -368,7 +396,7 @@ func cmdStop(ctx context.Context, dial poolDialer, args []string, stdout, stderr
 		var resp *apiv1.ContainerResp
 		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
 			var e error
-			resp, e = client.StopContainer(callCtx, &apiv1.StopContainerReq{ID: id, GracePeriodSec: *grace}, opts...)
+			resp, e = client.StopContainer(callCtx, &apiv1.StopContainerReq{ID: id, Namespace: trimmedNS, GracePeriodSec: *grace}, opts...)
 			return e
 		}); err != nil {
 			return err
@@ -378,17 +406,23 @@ func cmdStop(ctx context.Context, dial poolDialer, args []string, stdout, stderr
 }
 
 func cmdStart(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
-	id, err := parseSingleIDSubcommand("start", args, "usage: railctl start <container-id>", stderr)
+	fs := flag.NewFlagSet("start", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
+	// 使用 parseSubcommandWithID 替代 parseSingleIDSubcommand，同时支持 `<id> [-n ns]` 与 `[-n ns] <id>` 两种顺序。
+	id, err := parseSubcommandWithID(fs, args, "usage: railctl start <container-id> [-n ns]")
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
 		var resp *apiv1.ContainerResp
 		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
 			var e error
-			resp, e = client.StartContainer(callCtx, &apiv1.StartContainerReq{ID: id}, opts...)
+			resp, e = client.StartContainer(callCtx, &apiv1.StartContainerReq{ID: id, Namespace: trimmedNS}, opts...)
 			return e
 		}); err != nil {
 			return err
@@ -398,17 +432,23 @@ func cmdStart(ctx context.Context, dial poolDialer, args []string, stdout, stder
 }
 
 func cmdDelete(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
-	id, err := parseSingleIDSubcommand("delete", args, "usage: railctl delete <container-id>", stderr)
+	fs := flag.NewFlagSet("delete", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
+	// 使用 parseSubcommandWithID 替代 parseSingleIDSubcommand，同时支持 `<id> [-n ns]` 与 `[-n ns] <id>` 两种顺序。
+	id, err := parseSubcommandWithID(fs, args, "usage: railctl delete <container-id> [-n ns]")
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
 		var resp *apiv1.ContainerResp
 		if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
 			var e error
-			resp, e = client.DeleteContainer(callCtx, &apiv1.DeleteContainerReq{ID: id}, opts...)
+			resp, e = client.DeleteContainer(callCtx, &apiv1.DeleteContainerReq{ID: id, Namespace: trimmedNS}, opts...)
 			return e
 		}); err != nil {
 			return err
@@ -420,12 +460,15 @@ func cmdDelete(ctx context.Context, dial poolDialer, args []string, stdout, stde
 func cmdLogs(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	follow := fs.Bool("f", false, "实时追尾日志")
 	tail := fs.Int("tail", 0, "仅显示最近 N 行（<=0 返回全部历史缓冲）")
-	id, err := parseSubcommandWithID(fs, args, "usage: railctl logs <container-id> [-f] [-tail N]")
+	id, err := parseSubcommandWithID(fs, args, "usage: railctl logs <container-id> [-n ns] [-f] [-tail N]")
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		// follow=true 时绑定可被 SIGINT/SIGTERM 取消的父上下文，避免人为超时截断实时日志流。
@@ -443,6 +486,7 @@ func cmdLogs(ctx context.Context, dial poolDialer, args []string, stdout, stderr
 			client := apiv1.NewControlPlaneServiceClient(cc)
 			stream, err := client.StreamContainerLogs(callCtx, &apiv1.StreamLogsReq{
 				ContainerID: id,
+				Namespace:   trimmedNS,
 				Follow:      *follow,
 				Tail:        *tail,
 			})
@@ -633,6 +677,8 @@ func cmdUncordon(ctx context.Context, dial poolDialer, args []string, stdout, st
 func cmdEvents(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("events", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	resourceID := fs.String("resource-id", "", "按资源 ID（容器或节点）过滤")
 	resourceKind := fs.String("resource-kind", "", "按资源类型过滤: Container/Node/Cluster")
 	nodeID := fs.String("node", "", "按节点 ID 过滤")
@@ -664,6 +710,7 @@ func cmdEvents(ctx context.Context, dial poolDialer, args []string, stdout, stde
 	}
 
 	req := &apiv1.ListEventsReq{
+		Namespace:    strings.TrimSpace(ns),
 		ResourceKind: *resourceKind,
 		ResourceID:   *resourceID,
 		NodeID:       *nodeID,
@@ -829,6 +876,7 @@ func printEventLine(w io.Writer, ev domain.EventRecord) {
 
 type execArgs struct {
 	containerID string
+	namespace   string
 	command     []string
 	env         map[string]string
 	workDir     string
@@ -885,20 +933,23 @@ func parseExecArgs(args []string) (execArgs, error) {
 // 避免标准库 flag.FlagSet 把容器命令自带的 "-c"/"-l" 等参数误解析为 CLI 选项，
 // 并支持 flag 写在 <container-id> 之前或之后两种习惯。
 func parseExecArgsWithOutput(args []string, stderr io.Writer) (execArgs, error) {
-	const usage = "usage: railctl exec [-i] [-t] [-workdir <dir>] [-env K=V] <container-id> -- <command> [args...]"
+	const usage = "usage: railctl exec [-n ns] [-i] [-t] [-workdir <dir>] [-env K=V] <container-id> -- <command> [args...]"
 
 	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, usage)
 	}
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	passStdin := fs.Bool("i", false, "传递标准输入到容器命令")
 	allocTTY := fs.Bool("t", false, "分配伪终端 PTY（在真实 TTY 下自动进入 raw 模式）")
 	workDir := fs.String("workdir", "", "容器内工作目录")
 	var envFlags multiStringFlag
 	fs.Var(&envFlags, "env", "注入环境变量 K=V（可重复传入，支持值中包含逗号或 --）")
 
-	// 定位首个非 flag 值位置的 "--"，避免 "-env BAR=--" 被误认为命令分隔符。
+	// 定位首个非 flag 值位置的 "--"，同时跳过 -n/-namespace 值参数，
+	// 避免类似 "-env BAR=--" 或 "ctr-1 -n -- --help" 把选项值误判为命令分隔符。
 	dashIdx := -1
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
@@ -906,7 +957,8 @@ func parseExecArgsWithOutput(args []string, stderr io.Writer) (execArgs, error) 
 			dashIdx = i
 			break
 		}
-		if tok == "-workdir" || tok == "--workdir" || tok == "-env" || tok == "--env" {
+		if tok == "-workdir" || tok == "--workdir" || tok == "-env" || tok == "--env" ||
+			tok == "-n" || tok == "--n" || tok == "-namespace" || tok == "--namespace" {
 			i++
 		}
 	}
@@ -951,6 +1003,7 @@ func parseExecArgsWithOutput(args []string, stderr io.Writer) (execArgs, error) 
 
 	return execArgs{
 		containerID: id,
+		namespace:   strings.TrimSpace(ns),
 		command:     append([]string(nil), afterDash...),
 		env:         envMap,
 		workDir:     *workDir,
@@ -1026,6 +1079,7 @@ func runExecSessionWithLeaderNotice(
 	if err := sendFrame(&apiv1.ExecFrame{
 		Init: &apiv1.ExecInit{
 			ContainerID: cfg.containerID,
+			Namespace:   cfg.namespace,
 			Command:     cfg.command,
 			Env:         cfg.env,
 			WorkDir:     cfg.workDir,
@@ -1246,6 +1300,8 @@ func makeRawTermios(orig unix.Termios) unix.Termios {
 func cmdTop(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("top", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	nodeID := fs.String("node", "", "按节点 ID 过滤")
 	interval := fs.Duration("interval", 2*time.Second, "刷新周期（>0）")
 	once := fs.Bool("once", false, "仅输出一次快照后退出")
@@ -1255,6 +1311,7 @@ func cmdTop(ctx context.Context, dial poolDialer, args []string, stdout, stderr 
 	if *interval <= 0 {
 		return fmt.Errorf("invalid -interval %v (must be > 0)", *interval)
 	}
+	trimmedNS := strings.TrimSpace(ns)
 
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		renderOnce := func() error {
@@ -1263,7 +1320,7 @@ func cmdTop(ctx context.Context, dial poolDialer, args []string, stdout, stderr 
 			var ctrsResp *apiv1.ListContainersResp
 			if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
 				var e error
-				ctrsResp, e = client.ListContainers(callCtx, &apiv1.ListContainersReq{NodeID: *nodeID}, opts...)
+				ctrsResp, e = client.ListContainers(callCtx, &apiv1.ListContainersReq{Namespace: trimmedNS, NodeID: *nodeID}, opts...)
 				return e
 			}); err != nil {
 				return err
@@ -1271,7 +1328,7 @@ func cmdTop(ctx context.Context, dial poolDialer, args []string, stdout, stderr 
 			var statsResp *apiv1.GetContainerStatsResp
 			if err := pool.CallControlPlane(rpcCtx, true, func(callCtx context.Context, client apiv1.ControlPlaneServiceClient, opts ...grpc.CallOption) error {
 				var e error
-				statsResp, e = client.GetContainerStats(callCtx, &apiv1.GetContainerStatsReq{NodeID: *nodeID}, opts...)
+				statsResp, e = client.GetContainerStats(callCtx, &apiv1.GetContainerStatsReq{Namespace: trimmedNS, NodeID: *nodeID}, opts...)
 				return e
 			}); err != nil {
 				return err
@@ -1376,10 +1433,10 @@ func validateOutputFormat(raw string) (string, error) {
 	}
 }
 
-// renderContainersTable 输出包含 READY 与 RESTARTS 列的紧凑表格，供 list/get -output table 复用。
+// renderContainersTable 输出包含 NAMESPACE、READY 与 RESTARTS 列的紧凑表格，供 list/get -output table 复用。
 func renderContainersTable(w io.Writer, containers []domain.ContainerRecord) error {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNAME\tNODE\tDESIRED\tACTUAL\tREADY\tRESTARTS\tPORTS")
+	fmt.Fprintln(tw, "ID\tNAMESPACE\tNAME\tNODE\tDESIRED\tACTUAL\tREADY\tRESTARTS\tPORTS")
 	for _, c := range containers {
 		name := c.Name
 		if name == "" {
@@ -1389,8 +1446,9 @@ func renderContainersTable(w io.Writer, containers []domain.ContainerRecord) err
 		if node == "" {
 			node = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%t\t%d\t%s\n",
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%t\t%d\t%s\n",
 			c.ID,
+			domain.NormalizeNamespace(c.Namespace),
 			name,
 			node,
 			c.DesiredState,
@@ -1594,29 +1652,56 @@ func parseSingleIDSubcommand(name string, args []string, usage string, stderr io
 	return fs.Arg(0), nil
 }
 
-// parseSubcommandWithID 兼容 `<id> [flags]` 与 `[flags] <id>` 两种常见 CLI 参数顺序，
-// 避免标准库 flag.FlagSet 遇到首个位置参数即终止解析后续 flag。
+// parseSubcommandWithID 兼容 `<id> [flags]`、`[flags] <id>` 与 `[flags] <id> [flags]` 几种常见 CLI 参数顺序
+// （例如 `railctl get -n team-a ctr-1 -output table`、`railctl deploy update -n team-a api -image nginx:1.26`），
+// 避免标准库 flag.FlagSet 遇到首个位置参数即终止解析后续 flag；仅借助 fs.Lookup 动态区分布尔与带值旗标。
 func parseSubcommandWithID(fs *flag.FlagSet, args []string, usage string) (string, error) {
 	if len(args) == 0 {
 		return "", errors.New(usage)
 	}
-	if !strings.HasPrefix(args[0], "-") {
-		id := args[0]
-		if err := fs.Parse(args[1:]); err != nil {
-			return "", err
+	var (
+		flagArgs []string
+		posArgs  []string
+	)
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" {
+			posArgs = append(posArgs, args[i+1:]...)
+			break
 		}
-		if fs.NArg() != 0 {
-			return "", errors.New(usage)
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			posArgs = append(posArgs, tok)
+			continue
 		}
-		return id, nil
+		flagArgs = append(flagArgs, tok)
+		// 已内联 "=" 的旗标自带参数值，无需吞并下一个 token。
+		if strings.Contains(tok, "=") {
+			continue
+		}
+		// 对齐标准库 flag 的单/双短横线规则，避免 "---n" 被误查为 "n"。
+		name := strings.TrimPrefix(tok, "--")
+		if name == tok {
+			name = strings.TrimPrefix(tok, "-")
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			continue
+		}
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			continue
+		}
+		if i+1 < len(args) {
+			flagArgs = append(flagArgs, args[i+1])
+			i++
+		}
 	}
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(flagArgs); err != nil {
 		return "", err
 	}
-	if fs.NArg() != 1 {
+	if len(posArgs) != 1 {
 		return "", errors.New(usage)
 	}
-	return fs.Arg(0), nil
+	return posArgs[0], nil
 }
 
 func parseRestartPolicy(raw string) (domain.RestartPolicy, error) {

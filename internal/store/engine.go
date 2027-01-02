@@ -1,8 +1,12 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -10,21 +14,41 @@ import (
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
 
-// deploymentIdempotencyPrefix 将 Deployment 幂等键与单容器幂等键隔离在同一 idempotency 表内，
-// 防止两者使用相同原始幂等键或 ID 时相互覆盖或误写删除墓碑。
-const deploymentIdempotencyPrefix = "dep:"
+const (
+	// deploymentIdempotencyPrefix 将 default 命名空间内的 Deployment 幂等键与单容器幂等键隔离在同一 idempotency 表内，
+	// 防止两者使用相同原始幂等键或 ID 时相互覆盖或误写删除墓碑。
+	deploymentIdempotencyPrefix = "dep:"
+	// namespaceIdempotencyPrefix 隔离非 default 命名空间的幂等键（容器: "ns:<ns>:<key>"，部署: "ns:<ns>:dep:<key>"），
+	// 保持存量 default 命名空间键布局 100% 向后兼容。
+	namespaceIdempotencyPrefix = "ns:"
+	// namespaceMetaIdempotencyPrefix 复用已保留的 "ns:" 前缀隔离命名空间自身创建的幂等键（"ns::<key>"）。
+	// 因 DNS-1123 禁止空命名空间名，不会与 "ns:<ns>:<key>" 容器/部署分桶碰撞，同时继续拦截调用方伪造 "ns:" 前缀。
+	namespaceMetaIdempotencyPrefix = "ns::"
+)
+
+// rbacScopedKey 以结构化三元组作为 RBAC 名称唯一索引键，彻底杜绝分隔符碰撞注入。
+type rbacScopedKey struct {
+	isCluster bool
+	namespace string
+	name      string
+}
 
 // StateEngine 持有控制面全部内存索引、确定性状态转移、资源/端口对账、有界事件账本与实时订阅分发。
 // 单机 *Store 与多副本 *RaftStore 复用同一 StateEngine 实现，消除领域规则重复与行为分叉。
 // 内部不读墙钟也不使用随机源，且不自带互斥锁；并发访问必须由外层（如 Store.mu / RaftStore.mu）串行保护。
 type StateEngine struct {
-	maxEvents       int
-	lastSeq         uint64
-	nodes           map[string]domain.NodeRecord
-	containers      map[string]domain.ContainerRecord
-	deployments     map[string]domain.DeploymentRecord
-	deploymentNames map[string]string
-	idempotency     map[string]domain.IdempotencyRecord
+	maxEvents        int
+	lastSeq          uint64
+	nodes            map[string]domain.NodeRecord
+	containers       map[string]domain.ContainerRecord
+	deployments      map[string]domain.DeploymentRecord
+	deploymentNames  map[string]string
+	namespaces       map[string]domain.NamespaceRecord
+	roles            map[string]domain.RoleRecord
+	roleIndex        map[rbacScopedKey]string
+	roleBindings     map[string]domain.RoleBindingRecord
+	roleBindingIndex map[rbacScopedKey]string
+	idempotency      map[string]domain.IdempotencyRecord
 	// eventSeq 为独立于 WAL/Raft 事务 lastSeq 的事件单调序列号，避免节点/容器变更造成事件游标无谓跳号。
 	eventSeq    uint64
 	events      []domain.EventRecord
@@ -32,19 +56,28 @@ type StateEngine struct {
 	subscribers map[uint64]chan domain.EventRecord
 }
 
-// NewStateEngine 创建已完成 map 初始化的空状态机；maxEvents <= 0 时回落至 defaultMaxEvents(1000)。
+// NewStateEngine 创建已完成 map 初始化并自动播种 default 命名空间的空状态机；
+// maxEvents <= 0 时回落至 defaultMaxEvents(1000)。
 func NewStateEngine(maxEvents int) *StateEngine {
 	if maxEvents <= 0 {
 		maxEvents = defaultMaxEvents
 	}
+	namespaces := map[string]domain.NamespaceRecord{
+		domain.DefaultNamespace: defaultNamespaceRecord(),
+	}
 	return &StateEngine{
-		maxEvents:       maxEvents,
-		nodes:           make(map[string]domain.NodeRecord),
-		containers:      make(map[string]domain.ContainerRecord),
-		deployments:     make(map[string]domain.DeploymentRecord),
-		deploymentNames: make(map[string]string),
-		idempotency:     make(map[string]domain.IdempotencyRecord),
-		subscribers:     make(map[uint64]chan domain.EventRecord),
+		maxEvents:        maxEvents,
+		nodes:            make(map[string]domain.NodeRecord),
+		containers:       make(map[string]domain.ContainerRecord),
+		deployments:      make(map[string]domain.DeploymentRecord),
+		deploymentNames:  make(map[string]string),
+		namespaces:       namespaces,
+		roles:            make(map[string]domain.RoleRecord),
+		roleIndex:        make(map[rbacScopedKey]string),
+		roleBindings:     make(map[string]domain.RoleBindingRecord),
+		roleBindingIndex: make(map[rbacScopedKey]string),
+		idempotency:      make(map[string]domain.IdempotencyRecord),
+		subscribers:      make(map[uint64]chan domain.EventRecord),
 	}
 }
 
@@ -88,6 +121,20 @@ func (e *StateEngine) PrepareCommand(seq uint64, cmd Command) (ApplyResult, walR
 		return e.prepareUpdateDeployment(seq, cmd)
 	case OpFinalizeDeleteDeployment:
 		return e.prepareFinalizeDeleteDeployment(seq, cmd)
+	case OpUpsertNamespace:
+		return e.prepareUpsertNamespace(seq, cmd)
+	case OpUpdateNamespace:
+		return e.prepareUpdateNamespace(seq, cmd)
+	case OpFinalizeDeleteNamespace:
+		return e.prepareFinalizeDeleteNamespace(seq, cmd)
+	case OpApplyRole:
+		return e.prepareApplyRole(seq, cmd)
+	case OpDeleteRole:
+		return e.prepareDeleteRole(seq, cmd)
+	case OpApplyRoleBinding:
+		return e.prepareApplyRoleBinding(seq, cmd)
+	case OpDeleteRoleBinding:
+		return e.prepareDeleteRoleBinding(seq, cmd)
 	case OpAppendEvent:
 		return e.prepareAppendEvent(seq, cmd)
 	default:
@@ -115,31 +162,92 @@ func (e *StateEngine) ApplyWALRecord(rec walRecord) {
 		e.nodes[node.ID] = cloneNode(node)
 	}
 	if rec.Container != nil {
-		e.containers[rec.Container.ID] = cloneContainer(*rec.Container)
+		nextC := cloneContainer(*rec.Container)
+		// 兼容历史无命名空间 WAL 记录，回放期统一归一化至 default。
+		nextC.Namespace = domain.NormalizeNamespace(nextC.Namespace)
+		e.containers[nextC.ID] = nextC
 	}
 	if rec.DeleteContainerID != "" {
 		delete(e.containers, rec.DeleteContainerID)
 	}
 	if rec.Deployment != nil {
 		nextDep := cloneDeployment(*rec.Deployment)
-		// 同步维护名称唯一索引；若记录发生更名仅在索引仍指向自身时摘除旧名。
-		if prev, exists := e.deployments[nextDep.ID]; exists && prev.Name != nextDep.Name {
-			if e.deploymentNames[prev.Name] == prev.ID {
-				delete(e.deploymentNames, prev.Name)
+		// 兼容历史无命名空间 WAL 记录，在写入 "<ns>/<name>" 索引前归一化至 default。
+		nextDep.Namespace = domain.NormalizeNamespace(nextDep.Namespace)
+		// 同步维护按命名空间隔离的名称唯一索引；若记录发生更名或跨区变更仅在索引仍指向自身时摘除旧键。
+		if prev, exists := e.deployments[nextDep.ID]; exists {
+			prevKey := deploymentNameKey(prev.Namespace, prev.Name)
+			nextKey := deploymentNameKey(nextDep.Namespace, nextDep.Name)
+			if prevKey != nextKey && e.deploymentNames[prevKey] == prev.ID {
+				delete(e.deploymentNames, prevKey)
 			}
 		}
 		e.deployments[nextDep.ID] = nextDep
 		if nextDep.Name != "" {
-			e.deploymentNames[nextDep.Name] = nextDep.ID
+			e.deploymentNames[deploymentNameKey(nextDep.Namespace, nextDep.Name)] = nextDep.ID
 		}
 	}
 	if rec.DeleteDeploymentID != "" {
 		if prev, exists := e.deployments[rec.DeleteDeploymentID]; exists {
-			if e.deploymentNames[prev.Name] == prev.ID {
-				delete(e.deploymentNames, prev.Name)
+			prevKey := deploymentNameKey(prev.Namespace, prev.Name)
+			if e.deploymentNames[prevKey] == prev.ID {
+				delete(e.deploymentNames, prevKey)
 			}
 			delete(e.deployments, rec.DeleteDeploymentID)
 		}
+	}
+	if rec.Namespace != nil {
+		ns := domain.CloneNamespaceRecord(*rec.Namespace)
+		e.namespaces[ns.Name] = ns
+	}
+	if rec.DeleteNamespaceName != "" {
+		delete(e.namespaces, rec.DeleteNamespaceName)
+	}
+	if rec.Role != nil {
+		nextRole := domain.CloneRoleRecord(*rec.Role)
+		if !nextRole.IsClusterRole {
+			nextRole.Namespace = domain.NormalizeNamespace(nextRole.Namespace)
+		}
+		if prev, exists := e.roles[nextRole.ID]; exists {
+			prevKey := roleScopedKey(prev)
+			nextKey := roleScopedKey(nextRole)
+			if prevKey != nextKey && e.roleIndex[prevKey] == prev.ID {
+				delete(e.roleIndex, prevKey)
+			}
+		}
+		e.roles[nextRole.ID] = nextRole
+		if nextRole.Name != "" {
+			e.roleIndex[roleScopedKey(nextRole)] = nextRole.ID
+		}
+	}
+	if rec.DeleteRoleID != "" {
+		e.deleteRoleByID(rec.DeleteRoleID)
+	}
+	for _, id := range rec.DeleteRoleIDs {
+		e.deleteRoleByID(id)
+	}
+	if rec.RoleBinding != nil {
+		nextRB := domain.CloneRoleBindingRecord(*rec.RoleBinding)
+		if !nextRB.IsClusterBinding {
+			nextRB.Namespace = domain.NormalizeNamespace(nextRB.Namespace)
+		}
+		if prev, exists := e.roleBindings[nextRB.ID]; exists {
+			prevKey := roleBindingScopedKey(prev)
+			nextKey := roleBindingScopedKey(nextRB)
+			if prevKey != nextKey && e.roleBindingIndex[prevKey] == prev.ID {
+				delete(e.roleBindingIndex, prevKey)
+			}
+		}
+		e.roleBindings[nextRB.ID] = nextRB
+		if nextRB.Name != "" {
+			e.roleBindingIndex[roleBindingScopedKey(nextRB)] = nextRB.ID
+		}
+	}
+	if rec.DeleteRoleBindingID != "" {
+		e.deleteRoleBindingByID(rec.DeleteRoleBindingID)
+	}
+	for _, id := range rec.DeleteRoleBindingIDs {
+		e.deleteRoleBindingByID(id)
 	}
 	for _, idem := range rec.Idempotencies {
 		e.idempotency[idem.Key] = idem
@@ -148,6 +256,7 @@ func (e *StateEngine) ApplyWALRecord(rec walRecord) {
 		delete(e.idempotency, key)
 	}
 	if rec.Event != nil {
+		// 保持 Event.Namespace 原样（空串表示集群/节点事件），不得归一化为 default。
 		ev := cloneEvent(*rec.Event)
 		if ev.Seq > e.eventSeq {
 			e.eventSeq = ev.Seq
@@ -161,12 +270,15 @@ func (e *StateEngine) ApplyWALRecord(rec walRecord) {
 // ExportSnapshot 导出当前状态机的深拷贝快照，保证外部读写或 JSON 序列化不会污染内存状态。
 func (e *StateEngine) ExportSnapshot() StateSnapshot {
 	snap := StateSnapshot{
-		LastSeq:     e.lastSeq,
-		Nodes:       make(map[string]domain.NodeRecord, len(e.nodes)),
-		Containers:  make(map[string]domain.ContainerRecord, len(e.containers)),
-		Deployments: make(map[string]domain.DeploymentRecord, len(e.deployments)),
-		Idempotency: make(map[string]domain.IdempotencyRecord, len(e.idempotency)),
-		Events:      cloneEventsSlice(e.events),
+		LastSeq:      e.lastSeq,
+		Nodes:        make(map[string]domain.NodeRecord, len(e.nodes)),
+		Containers:   make(map[string]domain.ContainerRecord, len(e.containers)),
+		Deployments:  make(map[string]domain.DeploymentRecord, len(e.deployments)),
+		Namespaces:   make(map[string]domain.NamespaceRecord, len(e.namespaces)),
+		Roles:        make(map[string]domain.RoleRecord, len(e.roles)),
+		RoleBindings: make(map[string]domain.RoleBindingRecord, len(e.roleBindings)),
+		Idempotency:  make(map[string]domain.IdempotencyRecord, len(e.idempotency)),
+		Events:       cloneEventsSlice(e.events),
 	}
 	for k, v := range e.nodes {
 		snap.Nodes[k] = cloneNode(v)
@@ -177,6 +289,15 @@ func (e *StateEngine) ExportSnapshot() StateSnapshot {
 	for k, v := range e.deployments {
 		snap.Deployments[k] = cloneDeployment(v)
 	}
+	for k, v := range e.namespaces {
+		snap.Namespaces[k] = domain.CloneNamespaceRecord(v)
+	}
+	for k, v := range e.roles {
+		snap.Roles[k] = domain.CloneRoleRecord(v)
+	}
+	for k, v := range e.roleBindings {
+		snap.RoleBindings[k] = domain.CloneRoleBindingRecord(v)
+	}
 	for k, v := range e.idempotency {
 		snap.Idempotency[k] = v
 	}
@@ -184,9 +305,9 @@ func (e *StateEngine) ExportSnapshot() StateSnapshot {
 }
 
 // RestoreSnapshot 用目标快照全量替换内存业务状态，并对旧订阅者通道执行安全关闭与重置。
-// 恢复时先按快照事件推进 eventSeq 再裁剪至 maxEvents，且保留既有更高的 eventSeq，
-// 防止重启调小 MaxEvents 或安装旧/空事件快照时破坏事件游标单调性；
-// 同时保留 nextSubID 单调递增，确保快照前的旧退订闭包不会误关恢复后的新订阅者。
+// 恢复时自动播种缺失的 default 命名空间，将历史空命名空间容器/部署归一化至 default 后重建索引，
+// 同时保持事件 Namespace 原样（空串表示集群/节点事件）；
+// 先按快照事件推进 eventSeq 再裁剪至 maxEvents，且保留既有更高的 eventSeq 与单调 nextSubID。
 func (e *StateEngine) RestoreSnapshot(snap StateSnapshot) {
 	nodes := make(map[string]domain.NodeRecord, len(snap.Nodes))
 	for k, v := range snap.Nodes {
@@ -194,7 +315,9 @@ func (e *StateEngine) RestoreSnapshot(snap StateSnapshot) {
 	}
 	containers := make(map[string]domain.ContainerRecord, len(snap.Containers))
 	for k, v := range snap.Containers {
-		containers[k] = cloneContainer(v)
+		c := cloneContainer(v)
+		c.Namespace = domain.NormalizeNamespace(c.Namespace)
+		containers[k] = c
 	}
 	deployments := make(map[string]domain.DeploymentRecord, len(snap.Deployments))
 	deploymentNames := make(map[string]string, len(snap.Deployments))
@@ -206,11 +329,67 @@ func (e *StateEngine) RestoreSnapshot(snap StateSnapshot) {
 	sort.Strings(depIDs)
 	for _, id := range depIDs {
 		dep := cloneDeployment(snap.Deployments[id])
+		dep.Namespace = domain.NormalizeNamespace(dep.Namespace)
 		deployments[id] = dep
 		if dep.Name != "" {
-			deploymentNames[dep.Name] = dep.ID
+			deploymentNames[deploymentNameKey(dep.Namespace, dep.Name)] = dep.ID
 		}
 	}
+	namespaces := make(map[string]domain.NamespaceRecord, len(snap.Namespaces)+1)
+	// 按快照键字典序恢复，避免异常快照中不同 key 归一化到同一 Name 时各 Raft 副本出现非确定覆盖。
+	nsKeys := make([]string, 0, len(snap.Namespaces))
+	for k := range snap.Namespaces {
+		nsKeys = append(nsKeys, k)
+	}
+	sort.Strings(nsKeys)
+	for _, k := range nsKeys {
+		ns := domain.CloneNamespaceRecord(snap.Namespaces[k])
+		if ns.Name == "" {
+			ns.Name = domain.NormalizeNamespace(k)
+		}
+		namespaces[ns.Name] = ns
+	}
+	// 升级自旧快照或异常缺少 default 时自动补种，保证所有历史工作负载归属有效命名空间。
+	if _, ok := namespaces[domain.DefaultNamespace]; !ok {
+		namespaces[domain.DefaultNamespace] = defaultNamespaceRecord()
+	}
+
+	roles := make(map[string]domain.RoleRecord, len(snap.Roles))
+	roleIndex := make(map[rbacScopedKey]string, len(snap.Roles))
+	roleIDs := make([]string, 0, len(snap.Roles))
+	for id := range snap.Roles {
+		roleIDs = append(roleIDs, id)
+	}
+	sort.Strings(roleIDs)
+	for _, id := range roleIDs {
+		r := domain.CloneRoleRecord(snap.Roles[id])
+		if !r.IsClusterRole {
+			r.Namespace = domain.NormalizeNamespace(r.Namespace)
+		}
+		roles[id] = r
+		if r.Name != "" {
+			roleIndex[roleScopedKey(r)] = r.ID
+		}
+	}
+
+	roleBindings := make(map[string]domain.RoleBindingRecord, len(snap.RoleBindings))
+	roleBindingIndex := make(map[rbacScopedKey]string, len(snap.RoleBindings))
+	rbIDs := make([]string, 0, len(snap.RoleBindings))
+	for id := range snap.RoleBindings {
+		rbIDs = append(rbIDs, id)
+	}
+	sort.Strings(rbIDs)
+	for _, id := range rbIDs {
+		rb := domain.CloneRoleBindingRecord(snap.RoleBindings[id])
+		if !rb.IsClusterBinding {
+			rb.Namespace = domain.NormalizeNamespace(rb.Namespace)
+		}
+		roleBindings[id] = rb
+		if rb.Name != "" {
+			roleBindingIndex[roleBindingScopedKey(rb)] = rb.ID
+		}
+	}
+
 	idempotency := make(map[string]domain.IdempotencyRecord, len(snap.Idempotency))
 	for k, v := range snap.Idempotency {
 		idempotency[k] = v
@@ -221,6 +400,11 @@ func (e *StateEngine) RestoreSnapshot(snap StateSnapshot) {
 	e.containers = containers
 	e.deployments = deployments
 	e.deploymentNames = deploymentNames
+	e.namespaces = namespaces
+	e.roles = roles
+	e.roleIndex = roleIndex
+	e.roleBindings = roleBindings
+	e.roleBindingIndex = roleBindingIndex
 	e.idempotency = idempotency
 	e.events = cloneEventsSlice(snap.Events)
 
@@ -245,8 +429,15 @@ func (e *StateEngine) GetContainer(id string) (domain.ContainerRecord, error) {
 
 // ListContainers 按过滤条件返回容器深拷贝切片，并按 CreatedAt 升序、ID 升序稳定排序，便于 FIFO 调度。
 func (e *StateEngine) ListContainers(filter ContainerFilter) []domain.ContainerRecord {
+	wantNS := ""
+	if filter.Namespace != "" {
+		wantNS = domain.NormalizeNamespace(filter.Namespace)
+	}
 	out := make([]domain.ContainerRecord, 0, len(e.containers))
 	for _, rec := range e.containers {
+		if wantNS != "" && domain.NormalizeNamespace(rec.Namespace) != wantNS {
+			continue
+		}
 		if filter.NodeID != "" && rec.NodeID != filter.NodeID {
 			continue
 		}
@@ -291,13 +482,28 @@ func (e *StateEngine) ListNodes() []domain.NodeRecord {
 	return out
 }
 
-// GetDeployment 先按 ID 精确匹配；未命中时回退至唯一活跃名称索引 deploymentNames。
+// GetDeployment 先按 ID 精确匹配；未命中时仅回退至 default 命名空间的活跃名称索引，保持存量调用兼容。
 func (e *StateEngine) GetDeployment(idOrName string) (domain.DeploymentRecord, error) {
 	if dep, ok := e.deployments[idOrName]; ok {
 		return cloneDeployment(dep), nil
 	}
-	if id, ok := e.deploymentNames[idOrName]; ok {
+	if id, ok := e.deploymentNames[deploymentNameKey(domain.DefaultNamespace, idOrName)]; ok {
 		if dep, exists := e.deployments[id]; exists {
+			return cloneDeployment(dep), nil
+		}
+	}
+	return domain.DeploymentRecord{}, ErrNotFound
+}
+
+// GetDeploymentInNamespace 在指定命名空间内查找 Deployment：
+// 先按 ID 精确匹配（且必须归属目标命名空间），未命中再按 "<ns>/<name>" 索引匹配，防止跨命名空间越界读取。
+func (e *StateEngine) GetDeploymentInNamespace(namespace, idOrName string) (domain.DeploymentRecord, error) {
+	ns := domain.NormalizeNamespace(namespace)
+	if dep, ok := e.deployments[idOrName]; ok && domain.NormalizeNamespace(dep.Namespace) == ns {
+		return cloneDeployment(dep), nil
+	}
+	if id, ok := e.deploymentNames[deploymentNameKey(ns, idOrName)]; ok {
+		if dep, exists := e.deployments[id]; exists && domain.NormalizeNamespace(dep.Namespace) == ns {
 			return cloneDeployment(dep), nil
 		}
 	}
@@ -306,9 +512,84 @@ func (e *StateEngine) GetDeployment(idOrName string) (domain.DeploymentRecord, e
 
 // ListDeployments 返回全部 Deployment 深拷贝切片，按 ID 字典序稳定排序。
 func (e *StateEngine) ListDeployments() []domain.DeploymentRecord {
+	return e.ListDeploymentsFiltered(DeploymentFilter{})
+}
+
+// ListDeploymentsFiltered 按过滤条件返回 Deployment 深拷贝切片，按 ID 字典序稳定排序。
+func (e *StateEngine) ListDeploymentsFiltered(filter DeploymentFilter) []domain.DeploymentRecord {
+	wantNS := ""
+	if filter.Namespace != "" {
+		wantNS = domain.NormalizeNamespace(filter.Namespace)
+	}
 	out := make([]domain.DeploymentRecord, 0, len(e.deployments))
 	for _, dep := range e.deployments {
+		if wantNS != "" && domain.NormalizeNamespace(dep.Namespace) != wantNS {
+			continue
+		}
 		out = append(out, cloneDeployment(dep))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// GetNamespace 返回指定命名空间的深拷贝副本；不存在时返回 ErrNotFound。
+func (e *StateEngine) GetNamespace(name string) (domain.NamespaceRecord, error) {
+	ns, ok := e.namespaces[name]
+	if !ok {
+		return domain.NamespaceRecord{}, ErrNotFound
+	}
+	return domain.CloneNamespaceRecord(ns), nil
+}
+
+// ListNamespaces 返回全部命名空间的深拷贝切片，按 Name 字典序稳定排序。
+func (e *StateEngine) ListNamespaces() []domain.NamespaceRecord {
+	out := make([]domain.NamespaceRecord, 0, len(e.namespaces))
+	for _, ns := range e.namespaces {
+		out = append(out, domain.CloneNamespaceRecord(ns))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// GetRole 返回指定 Role/ClusterRole 的深拷贝副本；不存在时返回 ErrNotFound。
+func (e *StateEngine) GetRole(id string) (domain.RoleRecord, error) {
+	r, ok := e.roles[id]
+	if !ok {
+		return domain.RoleRecord{}, ErrNotFound
+	}
+	return domain.CloneRoleRecord(r), nil
+}
+
+// ListRoles 返回全部 Role/ClusterRole 的深拷贝切片，按 ID 字典序稳定排序。
+func (e *StateEngine) ListRoles() []domain.RoleRecord {
+	out := make([]domain.RoleRecord, 0, len(e.roles))
+	for _, r := range e.roles {
+		out = append(out, domain.CloneRoleRecord(r))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// GetRoleBinding 返回指定 RoleBinding/ClusterRoleBinding 的深拷贝副本；不存在时返回 ErrNotFound。
+func (e *StateEngine) GetRoleBinding(id string) (domain.RoleBindingRecord, error) {
+	rb, ok := e.roleBindings[id]
+	if !ok {
+		return domain.RoleBindingRecord{}, ErrNotFound
+	}
+	return domain.CloneRoleBindingRecord(rb), nil
+}
+
+// ListRoleBindings 返回全部 RoleBinding/ClusterRoleBinding 的深拷贝切片，按 ID 字典序稳定排序。
+func (e *StateEngine) ListRoleBindings() []domain.RoleBindingRecord {
+	out := make([]domain.RoleBindingRecord, 0, len(e.roleBindings))
+	for _, rb := range e.roleBindings {
+		out = append(out, domain.CloneRoleBindingRecord(rb))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].ID < out[j].ID
@@ -404,15 +685,40 @@ func (e *StateEngine) BroadcastEvent(ev domain.EventRecord) {
 }
 
 func (e *StateEngine) prepareCreateContainer(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if err := validateIdempotencyKey(cmd.IdempotencyKey); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if cmd.Container == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("create container command requires container")
+	}
+	targetNS := domain.NormalizeNamespace(cmd.Container.Namespace)
+	if err := domain.ValidateNamespaceName(targetNS); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	// 命名空间合法性、存在性与删除态检查必须先于幂等查表，阻止畸形命名空间（如 "team-a:dep"）探测他人分桶或让删除中租户继续重放。
+	nsRec, ok := e.namespaces[targetNS]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace %s", ErrNotFound, targetNS)
+	}
+	if nsRec.Deleting {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("namespace %s is deleting", targetNS)
+	}
+
+	scopedKey := containerIdempotencyKey(targetNS, cmd.IdempotencyKey)
 	if cmd.IdempotencyKey != "" {
-		if idem, ok := e.idempotency[cmd.IdempotencyKey]; ok {
+		if idem, ok := e.idempotency[scopedKey]; ok {
 			if idem.Deleted {
 				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			existing, exists := e.containers[idem.ContainerID]
+			// 纵深防御：在哈希比对与重放前复核记录归属命名空间，避免异常索引错位时跨租户泄漏数据或探测 SpecHash。
+			if exists && domain.NormalizeNamespace(existing.Namespace) != targetNS {
+				return ApplyResult{}, walRecord{}, false, fmt.Errorf("idempotency key %q resolves to container %s in namespace %q, not %q",
+					cmd.IdempotencyKey, existing.ID, domain.NormalizeNamespace(existing.Namespace), targetNS)
 			}
 			if idem.SpecHash != cmd.SpecHash {
 				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
 			}
-			existing, exists := e.containers[idem.ContainerID]
 			if !exists {
 				// 理论不变量兜底：索引指向已移除容器时视同墓碑，防止误创建。
 				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
@@ -421,10 +727,8 @@ func (e *StateEngine) prepareCreateContainer(seq uint64, cmd Command) (ApplyResu
 		}
 	}
 
-	if cmd.Container == nil {
-		return ApplyResult{}, walRecord{}, false, errors.New("create container command requires container")
-	}
 	rec := *cmd.Container
+	rec.Namespace = targetNS
 	if rec.ID == "" {
 		return ApplyResult{}, walRecord{}, false, errors.New("container id must not be empty")
 	}
@@ -438,20 +742,45 @@ func (e *StateEngine) prepareCreateContainer(seq uint64, cmd Command) (ApplyResu
 	if rec.ActualState != "" && rec.ActualState != domain.ActualPending {
 		return ApplyResult{}, walRecord{}, false, fmt.Errorf("create container %s initial actual_state must be empty or %q, got %q", rec.ID, domain.ActualPending, rec.ActualState)
 	}
-	// 引用完整性守卫：托管容器创建时必须指向存在的非删除态 Deployment，防止与级联删除竞争遗留孤儿。
+	// 引用完整性守卫：托管容器创建时必须指向同命名空间内存在的非删除态 Deployment，防止跨区挂载或孤儿遗留。
 	if rec.DeploymentID != "" {
 		dep, exists := e.deployments[rec.DeploymentID]
 		if !exists {
 			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: deployment %s", ErrNotFound, rec.DeploymentID)
 		}
+		if domain.NormalizeNamespace(dep.Namespace) != rec.Namespace {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("deployment %s belongs to namespace %q, not %q",
+				rec.DeploymentID, domain.NormalizeNamespace(dep.Namespace), rec.Namespace)
+		}
 		if dep.Deleting {
 			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: deployment %s", ErrDeploymentDeleting, rec.DeploymentID)
+		}
+	}
+	// 命名空间硬配额守卫：统计同命名空间内所有非 DesiredDeleted 容器，0 表示对应维度不限制。
+	if nsRec.HardQuota != nil {
+		var count int64
+		var used domain.ResourceSpec
+		for _, c := range e.containers {
+			if domain.NormalizeNamespace(c.Namespace) != rec.Namespace || c.DesiredState == domain.DesiredDeleted {
+				continue
+			}
+			count++
+			used = saturatingAddResourceSpec(used, c.Spec.Resources)
+		}
+		if nsRec.HardQuota.MaxContainers > 0 && count+1 > int64(nsRec.HardQuota.MaxContainers) {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace=%s containers %d/%d",
+				ErrQuotaExceeded, rec.Namespace, count+1, nsRec.HardQuota.MaxContainers)
+		}
+		if dim, exceeded := exceedsResourceQuota(used, rec.Spec.Resources, *nsRec.HardQuota); exceeded {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace=%s dimension=%s",
+				ErrQuotaExceeded, rec.Namespace, dim)
 		}
 	}
 
 	// 严格使用调用方传入的确定性时间戳 cmd.Now，禁止读取系统墙钟。
 	now := cmd.Now.UTC()
 	next := cloneContainer(rec)
+	next.Namespace = rec.Namespace
 	next.Spec = next.Spec.Normalized()
 	next.AssignedPorts = normalizePorts(next.AssignedPorts)
 	if next.DesiredState == "" {
@@ -477,7 +806,7 @@ func (e *StateEngine) prepareCreateContainer(seq uint64, cmd Command) (ApplyResu
 	}
 	if cmd.IdempotencyKey != "" {
 		walRec.Idempotencies = []domain.IdempotencyRecord{{
-			Key:         cmd.IdempotencyKey,
+			Key:         scopedKey,
 			SpecHash:    cmd.SpecHash,
 			ContainerID: next.ID,
 			Deleted:     false,
@@ -623,6 +952,11 @@ func (e *StateEngine) prepareUpdateContainer(seq uint64, cmd Command) (ApplyResu
 	if nextC.ID != oldC.ID {
 		return ApplyResult{}, walRecord{}, false, errors.New("container id is immutable")
 	}
+	// 禁止原地变更容器归属的 Namespace，防止绕过目标命名空间配额校验与 RBAC 隔离边界。
+	nextC.Namespace = domain.NormalizeNamespace(nextC.Namespace)
+	if nextC.Namespace != domain.NormalizeNamespace(oldC.Namespace) {
+		return ApplyResult{}, walRecord{}, false, errors.New("container namespace is immutable")
+	}
 	// 禁止原地变更容器归属的 DeploymentID，防止跨 Deployment 越界篡改或绕过级联删除引用计数检查。
 	if nextC.DeploymentID != oldC.DeploymentID {
 		return ApplyResult{}, walRecord{}, false, errors.New("container deployment_id is immutable")
@@ -692,8 +1026,8 @@ func (e *StateEngine) prepareFinalizeDeleteContainer(seq uint64, cmd Command) (A
 
 	var tombstones []domain.IdempotencyRecord
 	for _, idem := range e.idempotency {
-		// 跳过 "dep:" 命名空间，避免单容器删除误墓碑化同 ID Deployment 的幂等键。
-		if strings.HasPrefix(idem.Key, deploymentIdempotencyPrefix) {
+		// 仅匹配当前容器所属命名空间的容器幂等键分桶，避免误墓碑化 Deployment 或其他命名空间的键。
+		if !idempotencyKeyInScope(idem.Key, oldC.Namespace, false) {
 			continue
 		}
 		if idem.ContainerID == cmd.ContainerID && !idem.Deleted {
@@ -735,8 +1069,8 @@ func (e *StateEngine) prepareRollbackUnscheduledContainer(seq uint64, cmd Comman
 
 	var delKeys []string
 	for key, idem := range e.idempotency {
-		// 跳过 "dep:" 命名空间且仅物理移除尚未墓碑化的单容器关联幂等键。
-		if strings.HasPrefix(key, deploymentIdempotencyPrefix) {
+		// 仅物理移除当前容器所属命名空间的容器幂等键分桶中尚未墓碑化的记录。
+		if !idempotencyKeyInScope(key, oldC.Namespace, false) {
 			continue
 		}
 		if idem.ContainerID == cmd.ContainerID && !idem.Deleted {
@@ -897,16 +1231,40 @@ func (e *StateEngine) prepareMarkNodeUnreachable(seq uint64, cmd Command) (Apply
 }
 
 func (e *StateEngine) prepareCreateDeployment(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if err := validateIdempotencyKey(cmd.IdempotencyKey); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if cmd.Deployment == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("create deployment command requires deployment")
+	}
+	targetNS := domain.NormalizeNamespace(cmd.Deployment.Namespace)
+	if err := domain.ValidateNamespaceName(targetNS); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	// 命名空间合法性、存在性与删除态检查必须先于幂等查表，阻止畸形命名空间探测他人分桶或让删除中租户继续重放。
+	nsRec, ok := e.namespaces[targetNS]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace %s", ErrNotFound, targetNS)
+	}
+	if nsRec.Deleting {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("namespace %s is deleting", targetNS)
+	}
+
+	scopedKey := deploymentIdempotencyKey(targetNS, cmd.IdempotencyKey)
 	if cmd.IdempotencyKey != "" {
-		scopedKey := deploymentIdempotencyPrefix + cmd.IdempotencyKey
 		if idem, ok := e.idempotency[scopedKey]; ok {
 			if idem.Deleted {
 				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
 			}
+			existing, exists := e.deployments[idem.ContainerID]
+			// 纵深防御：在哈希比对与重放前复核记录归属命名空间，避免异常索引错位时跨租户泄漏数据或探测 SpecHash。
+			if exists && domain.NormalizeNamespace(existing.Namespace) != targetNS {
+				return ApplyResult{}, walRecord{}, false, fmt.Errorf("idempotency key %q resolves to deployment %s in namespace %q, not %q",
+					cmd.IdempotencyKey, existing.ID, domain.NormalizeNamespace(existing.Namespace), targetNS)
+			}
 			if idem.SpecHash != cmd.SpecHash {
 				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
 			}
-			existing, exists := e.deployments[idem.ContainerID]
 			if !exists {
 				// 索引指向已清除记录时按墓碑处理，防止延迟重试误重建。
 				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
@@ -915,10 +1273,8 @@ func (e *StateEngine) prepareCreateDeployment(seq uint64, cmd Command) (ApplyRes
 		}
 	}
 
-	if cmd.Deployment == nil {
-		return ApplyResult{}, walRecord{}, false, errors.New("create deployment command requires deployment")
-	}
 	rec := *cmd.Deployment
+	rec.Namespace = targetNS
 	if rec.ID == "" {
 		return ApplyResult{}, walRecord{}, false, errors.New("deployment id must not be empty")
 	}
@@ -928,12 +1284,25 @@ func (e *StateEngine) prepareCreateDeployment(seq uint64, cmd Command) (ApplyRes
 	if _, exists := e.deployments[rec.ID]; exists {
 		return ApplyResult{}, walRecord{}, false, fmt.Errorf("deployment %s already exists", rec.ID)
 	}
-	if _, exists := e.deploymentNames[rec.Name]; exists {
-		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: deployment name %q already exists", ErrDuplicateName, rec.Name)
+	if _, exists := e.deploymentNames[deploymentNameKey(rec.Namespace, rec.Name)]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: deployment %s/%s already exists", ErrDuplicateName, rec.Namespace, rec.Name)
+	}
+	if nsRec.HardQuota != nil && nsRec.HardQuota.MaxDeployments > 0 {
+		var count int64
+		for _, dep := range e.deployments {
+			if domain.NormalizeNamespace(dep.Namespace) == rec.Namespace {
+				count++
+			}
+		}
+		if count+1 > int64(nsRec.HardQuota.MaxDeployments) {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace=%s deployments %d/%d",
+				ErrQuotaExceeded, rec.Namespace, count+1, nsRec.HardQuota.MaxDeployments)
+		}
 	}
 
 	now := cmd.Now.UTC()
 	next := cloneDeployment(rec)
+	next.Namespace = rec.Namespace
 	next.Strategy = next.Strategy.Normalized()
 	next.Template = domain.NormalizeDeploymentTemplate(next.Name, next.Template)
 	if next.RevisionHistoryLimit <= 0 {
@@ -956,7 +1325,7 @@ func (e *StateEngine) prepareCreateDeployment(seq uint64, cmd Command) (ApplyRes
 	}
 	if cmd.IdempotencyKey != "" {
 		walRec.Idempotencies = []domain.IdempotencyRecord{{
-			Key:         deploymentIdempotencyPrefix + cmd.IdempotencyKey,
+			Key:         scopedKey,
 			SpecHash:    cmd.SpecHash,
 			ContainerID: next.ID,
 			Deleted:     false,
@@ -981,6 +1350,10 @@ func (e *StateEngine) prepareUpdateDeployment(seq uint64, cmd Command) (ApplyRes
 	nextD := cloneDeployment(*cmd.Deployment)
 	if nextD.ID != oldD.ID {
 		return ApplyResult{}, walRecord{}, false, errors.New("deployment id is immutable")
+	}
+	nextD.Namespace = domain.NormalizeNamespace(nextD.Namespace)
+	if nextD.Namespace != domain.NormalizeNamespace(oldD.Namespace) {
+		return ApplyResult{}, walRecord{}, false, errors.New("deployment namespace is immutable")
 	}
 	if nextD.Name != oldD.Name {
 		return ApplyResult{}, walRecord{}, false, errors.New("deployment name is immutable")
@@ -1027,8 +1400,8 @@ func (e *StateEngine) prepareFinalizeDeleteDeployment(seq uint64, cmd Command) (
 
 	var tombstones []domain.IdempotencyRecord
 	for _, idem := range e.idempotency {
-		// 仅墓碑化 "dep:" 命名空间内归属该 Deployment 的活跃幂等键，隔离单容器命名空间。
-		if strings.HasPrefix(idem.Key, deploymentIdempotencyPrefix) && idem.ContainerID == cmd.DeploymentID && !idem.Deleted {
+		// 仅墓碑化当前 Deployment 所属命名空间的部署幂等键分桶，隔离容器及其他命名空间。
+		if idempotencyKeyInScope(idem.Key, oldD.Namespace, true) && idem.ContainerID == cmd.DeploymentID && !idem.Deleted {
 			idem.Deleted = true
 			tombstones = append(tombstones, idem)
 		}
@@ -1044,6 +1417,359 @@ func (e *StateEngine) prepareFinalizeDeleteDeployment(seq uint64, cmd Command) (
 		Idempotencies:      tombstones,
 	}
 	return ApplyResult{Deployment: cloneDeployment(oldD)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareUpsertNamespace(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if err := validateIdempotencyKey(cmd.IdempotencyKey); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if cmd.Namespace == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("upsert namespace command requires namespace")
+	}
+	next := domain.CloneNamespaceRecord(*cmd.Namespace)
+	if err := domain.ValidateNamespaceRecord(next); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if next.Name == domain.DefaultNamespace && next.Deleting {
+		return ApplyResult{}, walRecord{}, false, ErrCannotDeleteDefaultNamespace
+	}
+
+	scopedKey := ""
+	if cmd.IdempotencyKey != "" {
+		scopedKey = namespaceMetaIdempotencyPrefix + cmd.IdempotencyKey
+		if idem, ok := e.idempotency[scopedKey]; ok {
+			if idem.Deleted {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			if idem.SpecHash != cmd.SpecHash {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
+			}
+			existing, exists := e.namespaces[idem.ContainerID]
+			if !exists {
+				// 索引指向已清除命名空间时视同墓碑，防止重试意外复活。
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			return ApplyResult{Namespace: domain.CloneNamespaceRecord(existing), Replayed: true}, walRecord{}, true, nil
+		}
+	}
+
+	// 创建入口拒绝覆盖已存在命名空间，防止并发创建或不同幂等键静默重置配额或 Deleting 标记。
+	if _, exists := e.namespaces[next.Name]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace %q already exists", ErrDuplicateName, next.Name)
+	}
+
+	now := cmd.Now.UTC()
+	if next.Version == 0 {
+		next.Version = 1
+	}
+	if next.CreatedAt.IsZero() {
+		next.CreatedAt = now
+	}
+	if next.UpdatedAt.IsZero() {
+		next.UpdatedAt = next.CreatedAt
+	}
+
+	walRec := walRecord{
+		Seq:       seq,
+		Type:      walOpUpsertNamespace,
+		Namespace: ptrNamespace(domain.CloneNamespaceRecord(next)),
+	}
+	if scopedKey != "" {
+		walRec.Idempotencies = []domain.IdempotencyRecord{{
+			Key:         scopedKey,
+			SpecHash:    cmd.SpecHash,
+			ContainerID: next.Name,
+			Deleted:     false,
+			CreatedAt:   now,
+		}}
+	}
+	return ApplyResult{Namespace: domain.CloneNamespaceRecord(next)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareUpdateNamespace(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if cmd.Namespace == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("update namespace command requires namespace")
+	}
+	next := domain.CloneNamespaceRecord(*cmd.Namespace)
+	oldNS, ok := e.namespaces[next.Name]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldNS.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	if err := domain.ValidateNamespaceRecord(next); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	// 禁止将 default 标记为删除中，防止默认租户被软锁定无法继续创建工作负载。
+	if next.Name == domain.DefaultNamespace && next.Deleting {
+		return ApplyResult{}, walRecord{}, false, ErrCannotDeleteDefaultNamespace
+	}
+
+	next.Version = oldNS.Version + 1
+	if next.UpdatedAt.Equal(oldNS.UpdatedAt) {
+		next.UpdatedAt = cmd.Now.UTC()
+	}
+
+	walRec := walRecord{
+		Seq:       seq,
+		Type:      walOpUpsertNamespace,
+		Namespace: ptrNamespace(domain.CloneNamespaceRecord(next)),
+	}
+	return ApplyResult{Namespace: domain.CloneNamespaceRecord(next)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareFinalizeDeleteNamespace(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	name := cmd.DeleteNamespaceName
+	if name == domain.DefaultNamespace {
+		return ApplyResult{}, walRecord{}, false, ErrCannotDeleteDefaultNamespace
+	}
+	oldNS, ok := e.namespaces[name]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldNS.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+
+	var remainContainers []string
+	for id, c := range e.containers {
+		if domain.NormalizeNamespace(c.Namespace) == name {
+			remainContainers = append(remainContainers, id)
+		}
+	}
+	var remainDeployments []string
+	for id, dep := range e.deployments {
+		if domain.NormalizeNamespace(dep.Namespace) == name {
+			remainDeployments = append(remainDeployments, id)
+		}
+	}
+	if len(remainContainers) > 0 || len(remainDeployments) > 0 {
+		sort.Strings(remainContainers)
+		sort.Strings(remainDeployments)
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace=%s containers=%v deployments=%v",
+			ErrNamespaceNotEmpty, name, remainContainers, remainDeployments)
+	}
+
+	// 按排序 ID 收集本命名空间内残留的局部角色、绑定及 "ns::" 创建幂等键墓碑，保持 WAL 在多副本间字节一致。
+	var delRoleIDs []string
+	for id, r := range e.roles {
+		if !r.IsClusterRole && domain.NormalizeNamespace(r.Namespace) == name {
+			delRoleIDs = append(delRoleIDs, id)
+		}
+	}
+	sort.Strings(delRoleIDs)
+
+	var delBindingIDs []string
+	for id, rb := range e.roleBindings {
+		if !rb.IsClusterBinding && domain.NormalizeNamespace(rb.Namespace) == name {
+			delBindingIDs = append(delBindingIDs, id)
+		}
+	}
+	sort.Strings(delBindingIDs)
+
+	var tombstones []domain.IdempotencyRecord
+	for k, idem := range e.idempotency {
+		if !idem.Deleted && strings.HasPrefix(k, namespaceMetaIdempotencyPrefix) && idem.ContainerID == name {
+			idem.Deleted = true
+			tombstones = append(tombstones, idem)
+		}
+	}
+	sort.Slice(tombstones, func(i, j int) bool {
+		return tombstones[i].Key < tombstones[j].Key
+	})
+
+	walRec := walRecord{
+		Seq:                  seq,
+		Type:                 walOpDeleteNamespace,
+		DeleteNamespaceName:  name,
+		DeleteRoleIDs:        delRoleIDs,
+		DeleteRoleBindingIDs: delBindingIDs,
+		Idempotencies:        tombstones,
+	}
+	return ApplyResult{Namespace: domain.CloneNamespaceRecord(oldNS)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareApplyRole(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if cmd.Role == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("apply role command requires role")
+	}
+	next := domain.NormalizeRoleRecord(*cmd.Role)
+	if err := domain.ValidateRoleRecord(next); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if !next.IsClusterRole {
+		nsRec, ok := e.namespaces[next.Namespace]
+		if !ok {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace %s", ErrNotFound, next.Namespace)
+		}
+		if nsRec.Deleting {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("namespace %s is deleting", next.Namespace)
+		}
+	}
+
+	var existing domain.RoleRecord
+	hasID := false
+	if next.ID != "" {
+		existing, hasID = e.roles[next.ID]
+	}
+	key := roleScopedKey(next)
+	keyID, hasKey := e.roleIndex[key]
+	// 显式指定的 ID 与既有 (isCluster, ns, name) 指向的主键不一致时拒绝静默覆盖，防止身份错位。
+	if next.ID != "" && hasKey && keyID != next.ID {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: role %q conflicts with existing id %s", ErrDuplicateName, next.Name, keyID)
+	}
+
+	found := false
+	if hasID {
+		if existing.IsClusterRole != next.IsClusterRole || (!next.IsClusterRole && domain.NormalizeNamespace(existing.Namespace) != next.Namespace) {
+			return ApplyResult{}, walRecord{}, false, errors.New("role scope and namespace are immutable")
+		}
+		found = true
+	} else if hasKey {
+		existing = e.roles[keyID]
+		found = true
+	}
+	// 原子 CAS 校验：ExpectedVersion > 0 时要求目标存在且版本严格一致，
+	// 防止并发删除后更新静默按 Version=1 复活角色或 Raft 切主期间绕过控制面预校验。
+	if cmd.ExpectedVersion > 0 && (!found || existing.Version != cmd.ExpectedVersion) {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: role %q", ErrVersionConflict, next.Name)
+	}
+
+	now := cmd.Now.UTC()
+	if found {
+		next.ID = existing.ID
+		next.Version = existing.Version + 1
+		next.CreatedAt = existing.CreatedAt
+		if next.CreatedAt.IsZero() {
+			next.CreatedAt = now
+		}
+		if next.UpdatedAt.IsZero() || next.UpdatedAt.Equal(existing.UpdatedAt) {
+			next.UpdatedAt = now
+		}
+	} else {
+		if next.ID == "" {
+			next.ID = deriveDeterministicRBACID(e.roles, next.IsClusterRole, next.Namespace, next.Name, "crole:", "role:", seq)
+		}
+		next.Version = 1
+		if next.CreatedAt.IsZero() {
+			next.CreatedAt = now
+		}
+		if next.UpdatedAt.IsZero() {
+			next.UpdatedAt = next.CreatedAt
+		}
+	}
+
+	walRec := walRecord{
+		Seq:  seq,
+		Type: walOpApplyRole,
+		Role: ptrRole(domain.CloneRoleRecord(next)),
+	}
+	return ApplyResult{Role: domain.CloneRoleRecord(next)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareDeleteRole(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldR, ok := e.roles[cmd.DeleteRoleID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	walRec := walRecord{
+		Seq:          seq,
+		Type:         walOpDeleteRole,
+		DeleteRoleID: cmd.DeleteRoleID,
+	}
+	return ApplyResult{Role: domain.CloneRoleRecord(oldR)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareApplyRoleBinding(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if cmd.RoleBinding == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("apply role binding command requires role_binding")
+	}
+	next := domain.NormalizeRoleBindingRecord(*cmd.RoleBinding)
+	if err := domain.ValidateRoleBindingRecord(next); err != nil {
+		return ApplyResult{}, walRecord{}, false, err
+	}
+	if !next.IsClusterBinding {
+		nsRec, ok := e.namespaces[next.Namespace]
+		if !ok {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: namespace %s", ErrNotFound, next.Namespace)
+		}
+		if nsRec.Deleting {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("namespace %s is deleting", next.Namespace)
+		}
+	}
+
+	var existing domain.RoleBindingRecord
+	hasID := false
+	if next.ID != "" {
+		existing, hasID = e.roleBindings[next.ID]
+	}
+	key := roleBindingScopedKey(next)
+	keyID, hasKey := e.roleBindingIndex[key]
+	// 显式指定的 ID 与既有 (isCluster, ns, name) 指向的主键不一致时拒绝静默覆盖，防止身份错位。
+	if next.ID != "" && hasKey && keyID != next.ID {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: role binding %q conflicts with existing id %s", ErrDuplicateName, next.Name, keyID)
+	}
+
+	found := false
+	if hasID {
+		if existing.IsClusterBinding != next.IsClusterBinding || (!next.IsClusterBinding && domain.NormalizeNamespace(existing.Namespace) != next.Namespace) {
+			return ApplyResult{}, walRecord{}, false, errors.New("role binding scope and namespace are immutable")
+		}
+		found = true
+	} else if hasKey {
+		existing = e.roleBindings[keyID]
+		found = true
+	}
+	// 原子 CAS 校验：ExpectedVersion > 0 时要求目标存在且版本严格一致，
+	// 防止并发删除后更新静默按 Version=1 复活绑定或 Raft 切主期间绕过控制面预校验。
+	if cmd.ExpectedVersion > 0 && (!found || existing.Version != cmd.ExpectedVersion) {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: role binding %q", ErrVersionConflict, next.Name)
+	}
+
+	now := cmd.Now.UTC()
+	if found {
+		next.ID = existing.ID
+		next.Version = existing.Version + 1
+		next.CreatedAt = existing.CreatedAt
+		if next.CreatedAt.IsZero() {
+			next.CreatedAt = now
+		}
+		if next.UpdatedAt.IsZero() || next.UpdatedAt.Equal(existing.UpdatedAt) {
+			next.UpdatedAt = now
+		}
+	} else {
+		if next.ID == "" {
+			next.ID = deriveDeterministicRBACID(e.roleBindings, next.IsClusterBinding, next.Namespace, next.Name, "crb:", "rb:", seq)
+		}
+		next.Version = 1
+		if next.CreatedAt.IsZero() {
+			next.CreatedAt = now
+		}
+		if next.UpdatedAt.IsZero() {
+			next.UpdatedAt = next.CreatedAt
+		}
+	}
+
+	walRec := walRecord{
+		Seq:         seq,
+		Type:        walOpApplyRoleBinding,
+		RoleBinding: ptrRoleBinding(domain.CloneRoleBindingRecord(next)),
+	}
+	return ApplyResult{RoleBinding: domain.CloneRoleBindingRecord(next)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareDeleteRoleBinding(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldRB, ok := e.roleBindings[cmd.DeleteRoleBindingID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	walRec := walRecord{
+		Seq:                 seq,
+		Type:                walOpDeleteRoleBinding,
+		DeleteRoleBindingID: cmd.DeleteRoleBindingID,
+	}
+	return ApplyResult{RoleBinding: domain.CloneRoleBindingRecord(oldRB)}, walRec, false, nil
 }
 
 func (e *StateEngine) prepareAppendEvent(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
@@ -1297,11 +2023,207 @@ func ptrDeployment(d domain.DeploymentRecord) *domain.DeploymentRecord {
 	return &d
 }
 
+func ptrNamespace(ns domain.NamespaceRecord) *domain.NamespaceRecord {
+	return &ns
+}
+
+func ptrRole(r domain.RoleRecord) *domain.RoleRecord {
+	return &r
+}
+
+func ptrRoleBinding(rb domain.RoleBindingRecord) *domain.RoleBindingRecord {
+	return &rb
+}
+
 func ptrEvent(ev domain.EventRecord) *domain.EventRecord {
 	return &ev
 }
 
+func defaultNamespaceRecord() domain.NamespaceRecord {
+	return domain.NamespaceRecord{
+		Name:    domain.DefaultNamespace,
+		Version: 1,
+	}
+}
+
+func deploymentNameKey(ns, name string) string {
+	return domain.NormalizeNamespace(ns) + "/" + name
+}
+
+// validateIdempotencyKey 拦截内部保留分桶前缀，防止直连 StateEngine/Store 的调用方伪造跨命名空间或跨资源类型的幂等键。
+func validateIdempotencyKey(key string) error {
+	if strings.HasPrefix(key, namespaceIdempotencyPrefix) || strings.HasPrefix(key, deploymentIdempotencyPrefix) {
+		return fmt.Errorf("idempotency key must not start with reserved prefix %q or %q",
+			namespaceIdempotencyPrefix, deploymentIdempotencyPrefix)
+	}
+	return nil
+}
+
+func containerIdempotencyKey(ns, key string) string {
+	if key == "" {
+		return ""
+	}
+	norm := domain.NormalizeNamespace(ns)
+	if norm == domain.DefaultNamespace {
+		return key
+	}
+	return namespaceIdempotencyPrefix + norm + ":" + key
+}
+
+func deploymentIdempotencyKey(ns, key string) string {
+	if key == "" {
+		return ""
+	}
+	norm := domain.NormalizeNamespace(ns)
+	if norm == domain.DefaultNamespace {
+		return deploymentIdempotencyPrefix + key
+	}
+	return namespaceIdempotencyPrefix + norm + ":" + deploymentIdempotencyPrefix + key
+}
+
+// idempotencyKeyInScope 精确判断幂等键是否归属指定 (namespace, isDeployment) 分桶，
+// 防止删除或回滚操作误触其他命名空间或同前缀命名空间（如 team-a 与 team-a-2）的键。
+func idempotencyKeyInScope(key, ns string, isDeployment bool) bool {
+	norm := domain.NormalizeNamespace(ns)
+	if norm == domain.DefaultNamespace {
+		if isDeployment {
+			return strings.HasPrefix(key, deploymentIdempotencyPrefix)
+		}
+		return !strings.HasPrefix(key, deploymentIdempotencyPrefix) && !strings.HasPrefix(key, namespaceIdempotencyPrefix)
+	}
+	ctrPrefix := namespaceIdempotencyPrefix + norm + ":"
+	depPrefix := ctrPrefix + deploymentIdempotencyPrefix
+	if isDeployment {
+		return strings.HasPrefix(key, depPrefix)
+	}
+	return strings.HasPrefix(key, ctrPrefix) && !strings.HasPrefix(key, depPrefix)
+}
+
+// saturatingAddInt64 执行防溢出饱和加法，避免多个超大容器累计资源回绕为负数而绕过配额校验。
+func saturatingAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func saturatingAddResourceSpec(a, b domain.ResourceSpec) domain.ResourceSpec {
+	return domain.ResourceSpec{
+		CPUMillis: saturatingAddInt64(a.CPUMillis, b.CPUMillis),
+		MemoryMB:  saturatingAddInt64(a.MemoryMB, b.MemoryMB),
+		DiskMB:    saturatingAddInt64(a.DiskMB, b.DiskMB),
+	}
+}
+
+// computeNamespaceCreateHash 计算命名空间创建规格的确定性 SHA256 哈希，
+// 显式按字典序排序 Labels 键并将空 map 与 nil 视为等价，确保幂等重试跨副本一致。
+func computeNamespaceCreateHash(ns domain.NamespaceRecord) (string, error) {
+	type labelKV struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	}
+	var labels []labelKV
+	if len(ns.Labels) > 0 {
+		keys := make([]string, 0, len(ns.Labels))
+		for k := range ns.Labels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		labels = make([]labelKV, len(keys))
+		for i, k := range keys {
+			labels[i] = labelKV{Key: k, Value: ns.Labels[k]}
+		}
+	}
+	payload := struct {
+		Name      string                    `json:"name"`
+		Labels    []labelKV                 `json:"labels,omitempty"`
+		HardQuota *domain.ResourceQuotaSpec `json:"hard_quota,omitempty"`
+	}{
+		Name:      ns.Name,
+		Labels:    labels,
+		HardQuota: ns.HardQuota,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal namespace hash payload: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// exceedsResourceQuota 以防溢出减法校验新增容器资源是否突破硬配额；quota 维度为 0 表示不限制。
+func exceedsResourceQuota(used, req domain.ResourceSpec, q domain.ResourceQuotaSpec) (string, bool) {
+	if q.CPUMillis > 0 && (used.CPUMillis > q.CPUMillis || req.CPUMillis > q.CPUMillis-used.CPUMillis) {
+		return "cpu_millis", true
+	}
+	if q.MemoryMB > 0 && (used.MemoryMB > q.MemoryMB || req.MemoryMB > q.MemoryMB-used.MemoryMB) {
+		return "memory_mb", true
+	}
+	if q.DiskMB > 0 && (used.DiskMB > q.DiskMB || req.DiskMB > q.DiskMB-used.DiskMB) {
+		return "disk_mb", true
+	}
+	return "", false
+}
+
+func roleScopedKey(r domain.RoleRecord) rbacScopedKey {
+	if r.IsClusterRole {
+		return rbacScopedKey{isCluster: true, name: r.Name}
+	}
+	return rbacScopedKey{isCluster: false, namespace: domain.NormalizeNamespace(r.Namespace), name: r.Name}
+}
+
+func roleBindingScopedKey(rb domain.RoleBindingRecord) rbacScopedKey {
+	if rb.IsClusterBinding {
+		return rbacScopedKey{isCluster: true, name: rb.Name}
+	}
+	return rbacScopedKey{isCluster: false, namespace: domain.NormalizeNamespace(rb.Namespace), name: rb.Name}
+}
+
+// deriveDeterministicRBACID 在调用方未指定 ID 时生成跨 Raft 副本完全一致的确定性主键；
+// 仅当目标基础 ID 已被改名后的历史记录占用时才追加当前日志序号消歧。
+func deriveDeterministicRBACID[V any](existing map[string]V, isCluster bool, ns, name, clusterPrefix, nsPrefix string, seq uint64) string {
+	id := clusterPrefix + name
+	if !isCluster {
+		id = nsPrefix + ns + ":" + name
+	}
+	if _, taken := existing[id]; taken {
+		return fmt.Sprintf("%s-%d", id, seq)
+	}
+	return id
+}
+
+func (e *StateEngine) deleteRoleByID(id string) {
+	prev, exists := e.roles[id]
+	if !exists {
+		return
+	}
+	key := roleScopedKey(prev)
+	if e.roleIndex[key] == prev.ID {
+		delete(e.roleIndex, key)
+	}
+	delete(e.roles, id)
+}
+
+func (e *StateEngine) deleteRoleBindingByID(id string) {
+	prev, exists := e.roleBindings[id]
+	if !exists {
+		return
+	}
+	key := roleBindingScopedKey(prev)
+	if e.roleBindingIndex[key] == prev.ID {
+		delete(e.roleBindingIndex, key)
+	}
+	delete(e.roleBindings, id)
+}
+
 func matchEvent(ev domain.EventRecord, filter EventFilter) bool {
+	// Namespace 过滤采用精确匹配，防止空 Namespace 的集群/节点事件泄漏进租户（含 default）视图。
+	if filter.Namespace != "" && ev.Namespace != filter.Namespace {
+		return false
+	}
 	if filter.ResourceKind != "" && ev.ResourceKind != filter.ResourceKind {
 		return false
 	}

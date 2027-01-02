@@ -14,6 +14,7 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 - **Phase 4 — Multi-Master Raft HA & Full-Link mTLS**: Pure-Go Raft consensus (`PreVote`, `CheckQuorum`, `ReadIndex`, CRC32 WAL, chunked snapshots) via `store.RaftStore`, leader lease grace window, `GetClusterStatus` + `x-rail-leader-addr` failover hints, `api/v1.LeaderPool`, end-to-end mTLS with role/NodeID binding (`internal/tlsx`), Follower HTTP `409 Conflict` log guarding & HTTPS/mTLS Web UI (`-http-tls-*`), `railctl cluster` / auto-UUID `create` / reconnecting `events -follow` / non-replaying `exec` disconnect, and 3-node mTLS failover + `PreVote` chaos tests.
 - **Phase 5 — Pure-Go OCI Pull, OverlayFS, Volumes & Seccomp-BPF Isolation**: Pure-Go OCI Distribution v2 client (`internal/oci`) with TLS/CA/`auth.json`/Bearer challenge, local CAS cache (`images/blobs`, `layers/<hex>.meta.json` whiteouts, `refs`), single-flight pull & `ImageConfig` inheritance; Agent `ImageDriver` async pull outside `reconcileMu` with `domain.ErrPermanent` fast-fail; OverlayFS (`-storage-driver=auto|overlay|vfs`) without silent VFS fallback, allowlisted bind mounts (`-volume-allowed-prefixes`) & persistent named volumes (`PinnedNodeID` scheduling affinity), `ReadOnlyRootfs`; and pure-Go cBPF Seccomp-BPF (`amd64`/`arm64`), curated capability drop/ambient chain & `SimDriver`/`ProcDriver` fail-closed guards.
 - **Phase 6 — Multi-Replica Deployments, Affinity/Anti-Affinity & Node Taints/Tolerations**: First-class `DeploymentRecord` with bounded `Revisions` (`RollingUpdate` / `Recreate`, `MaxSurge`/`MaxUnavailable`, `Paused`, `Deleting`, `SpecHash` reuse on rollback), `Node.Taints` / `ContainerSpec.Tolerations` (`NoSchedule`, `PreferNoSchedule`, `NoExecute` with crash-safe `TaintEvictAfter`), `NodeAffinity` / `ContainerAffinity` / `ContainerAntiAffinity` (custom `TopologyKey` & `node`/`hostname` fallback), `schedMu` + `StateEngine` hard-constraint double-check, `ControlPlaneService` RPCs & `LeaderPool` retry matrix, `railctl deploy` / `railctl taint`, read-only Web UI & Prometheus `rail_deployment*` metrics, and 3-node Raft HA + mTLS failover integration tests.
+- **Phase 8 — Multi-Tenant Namespaces, Hard Quotas & Fine-Grained AuthN/RBAC**: `NamespaceRecord` / `ResourceQuotaSpec` / `PolicyRule` / `RoleRecord` / `RoleBindingRecord` / `Principal`, scoped idempotency buckets (`"ns:"`, `"dep:"`) & cross-tenant same-name workload coexistence, non-empty `DeleteNamespace` guard & local RBAC cascade cleanup, `tlsx.ExtractPrincipal` (`VerifiedChains[0][0]`), 38-RPC fail-closed RBAC with throttled cluster-scoped `RBACDenied` audit events, `rail-master -rbac-enabled`/`-rbac-admins`, `railctl -n` / `ns` / `role` / `rolebinding`, read-only Web UI `?namespace=` filtering + Prometheus `rail_namespace*` metrics, and 3-node Raft HA multi-tenant failover E2E tests.
 
 ---
 
@@ -250,6 +251,40 @@ Key CLI & scheduling semantics:
 - **`TolerationSeconds` & draining**: `*TolerationSeconds == 0` blocks scheduling onto the tainted node to prevent immediate-eviction livelocks. `*TolerationSeconds > 0` permits scheduling while persisting a crash-safe `TaintEvictAfter` deadline across Leader failover; when draining or barring evicted containers from re-placing onto the tainted node, pair `key=val:NoSchedule` with `key=val:NoExecute`.
 - **`DeploymentStatus.AvailableReplicas`**: Counts all active `DesiredRunning && ActualRunning && Ready` replicas across revisions (matching Kubernetes semantics), while `UpdatedReplicas` counts active replicas matching the current `SpecHash` and `UnavailableReplicas` reports `max(0, max(desired, replicas) - ready)`.
 - **mTLS & `LeaderPool` retries**: All 10 new RPCs (`SetNodeTaints`, `CreateDeployment`, `GetDeployment`, `ListDeployments`, `UpdateDeployment`, `ScaleDeployment`, `RollbackDeployment`, `PauseDeployment`, `ResumeDeployment`, `DeleteDeployment`) live under `/provisioner.v1.ControlPlaneService/` (`OU=cli` or `OU=master`). `CreateDeployment` retries on `Unavailable` only when `IdempotencyKey` is non-empty; `UpdateDeployment` and `RollbackDeployment` retry only when `ExpectedVersion > 0`. See [`docs/architecture.md`](docs/architecture.md) §11 for the full specification.
+
+### Multi-Tenant Namespaces, Quotas & RBAC (`Phase 8`)
+
+```bash
+# Start rail-master with RBAC enabled (fail-closed: requires -tls-ca, -tls-cert, -tls-key)
+./bin/rail-master -node-id master-1 -peers "$PEERS" -listen 127.0.0.1:9091 -data-dir /tmp/rail-m1 \
+  -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/master-1.crt" -tls-key "$CERT_DIR/master-1.key" \
+  -rbac-enabled -rbac-admins "cluster-admin,platform-ops"
+
+# Admin creates namespace with hard quotas and binds a tenant Role to certificate group O=team-a
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/admin.crt" -tls-key "$CERT_DIR/admin.key" \
+  ns create team-a -cpu-millis 1000 -mem-mb 1024 -max-containers 3 -max-deployments 2
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/admin.crt" -tls-key "$CERT_DIR/admin.key" \
+  ns update-quota team-a -cpu-millis 2000 -mem-mb 2048 -max-containers 6
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/admin.crt" -tls-key "$CERT_DIR/admin.key" \
+  role apply -n team-a -name tenant-dev -rule 'verbs=*;resources=containers,deployments,events,stats,containers/exec,containers/logs'
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/admin.crt" -tls-key "$CERT_DIR/admin.key" \
+  rolebinding apply -n team-a -name tenant-dev-binding -role tenant-dev -subject Group:team-a
+
+# Tenant operates strictly inside -n team-a (cross-tenant & cluster-scoped RPCs return PermissionDenied)
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/alice.crt" -tls-key "$CERT_DIR/alice.key" \
+  deploy create -n team-a -name web -image busybox -cmd "/bin/sh -c 'sleep 300'" -replicas 1
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/alice.crt" -tls-key "$CERT_DIR/alice.key" \
+  deploy list -n team-a -output table
+
+# Read-only Web UI & Prometheus tenant views (works on both Leader and replicated Followers)
+curl -s "http://127.0.0.1:8081/api/v1/overview?namespace=team-a"
+curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_namespace'
+```
+
+Key flags & semantics:
+- `rail-master`: `-rbac-enabled` (default `false`; requires `-tls-ca`, `-tls-cert`, `-tls-key` fail-closed) and `-rbac-admins` (comma-separated bootstrap cluster-admin certificate `CN` list; empty entries rejected).
+- `railctl`: `-n`/`-namespace` scoping, plus `ns` (`create`, `get`, `list`, `update-quota`, `delete`), `role` (`apply`, `get`, `list`, `delete`, `-cluster`, `-include-cluster`), and `rolebinding` (`apply`, `get`, `list`, `delete`, `-n`, `-cluster`, `-role`, `-role-cluster`, `-subject`, `-include-cluster`).
+- Enforcement: `Principal` is extracted strictly from `VerifiedChains[0][0]` (`CN` -> user, `O` -> groups, `OU` -> roles); all 38 `ControlPlaneService` RPCs fail closed when RBAC is enabled; `DeleteNamespace` rejects `default` and non-empty namespaces (`FailedPrecondition`); denied requests emit throttled cluster-scoped `RBACDenied` events (`Namespace=""`). See [`docs/architecture.md`](docs/architecture.md) §12.
 
 ---
 

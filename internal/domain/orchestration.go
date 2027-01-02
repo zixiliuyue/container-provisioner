@@ -229,7 +229,9 @@ type DeploymentSpec struct {
 
 // DeploymentRecord 表示控制面持久化的多副本 Deployment 完整状态与有界历史修订。
 type DeploymentRecord struct {
-	ID                   string               `json:"id"`
+	ID string `json:"id"`
+	// Namespace 标记 Deployment 所属租户命名空间（不写入 Template 以保持 SpecHash 稳定）；omitempty 兼容历史 JSON。
+	Namespace            string               `json:"namespace,omitempty"`
 	Name                 string               `json:"name"`
 	Replicas             int32                `json:"replicas"`
 	Paused               bool                 `json:"paused,omitempty"`
@@ -1050,6 +1052,14 @@ func CloneDeploymentRecord(d DeploymentRecord) DeploymentRecord {
 	} else {
 		out.Revisions = nil
 	}
+	return out
+}
+
+// NormalizeDeploymentRecord 返回已深拷贝且命名空间已归一化（空值补全为 DefaultNamespace）的 DeploymentRecord。
+// 与 CloneDeploymentRecord 区分开，防止在持久化读取历史空命名空间记录时提前写入 "default" 破坏 omitempty 兼容。
+func NormalizeDeploymentRecord(d DeploymentRecord) DeploymentRecord {
+	out := CloneDeploymentRecord(d)
+	out.Namespace = NormalizeNamespace(out.Namespace)
 	return out
 }
 

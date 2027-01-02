@@ -57,7 +57,13 @@ type DeploymentInspector interface {
 	ListDeployments() []domain.DeploymentRecord
 }
 
-// ControlPlaneAdapter 将 *controlplane.Server 适配为 ClusterInspector、RaftInspector 与 DeploymentInspector。
+// NamespaceInspector 为可选接口，供支持多租户命名空间的控制面适配器向监控看板与指标暴露命名空间列表。
+// 通过类型断言接入以保持既有 ClusterInspector 实现与只读单测夹具向后兼容，避免强制改动旧夹具。
+type NamespaceInspector interface {
+	ListNamespaces() []domain.NamespaceRecord
+}
+
+// ControlPlaneAdapter 将 *controlplane.Server 适配为 ClusterInspector、RaftInspector、DeploymentInspector 与 NamespaceInspector。
 // 直接复用控制面本地只读快照方法与日志代理流，避免在进程内额外建立本地 gRPC loopback 连接，
 // 同时确保 Follower 节点上的 /api/v1/overview 与 /metrics 仍能展示已复制的集群状态。
 type ControlPlaneAdapter struct {
@@ -92,6 +98,15 @@ func (a *ControlPlaneAdapter) ListDeployments() []domain.DeploymentRecord {
 		return nil
 	}
 	return a.srv.SnapshotDeployments()
+}
+
+// ListNamespaces 读取控制面本地状态机视图下的全部 Namespace 记录（含可选硬配额），
+// 确保 Follower 节点上的只读看板与 /metrics 仍能展示已复制的多租户命名空间状态。
+func (a *ControlPlaneAdapter) ListNamespaces() []domain.NamespaceRecord {
+	if a == nil || a.srv == nil {
+		return nil
+	}
+	return a.srv.SnapshotNamespaces()
 }
 
 // RaftStatus 返回控制面当前的 Raft 共识状态快照；未注入控制面实例时返回零值状态。
@@ -203,6 +218,7 @@ type RaftSummary struct {
 // OverviewResponse 封装 /api/v1/overview 一次拉取所需的全部只读集群状态。
 type OverviewResponse struct {
 	Summary     OverviewSummary                  `json:"summary"`
+	Namespaces  []domain.NamespaceRecord         `json:"namespaces"`
 	Nodes       []domain.NodeRecord              `json:"nodes"`
 	Containers  []domain.ContainerRecord         `json:"containers"`
 	Deployments []domain.DeploymentRecord        `json:"deployments"`
@@ -272,12 +288,44 @@ func (s *server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(indexHTML)
 }
 
-func (s *server) handleOverview(w http.ResponseWriter, _ *http.Request) {
+func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	nsFilter := strings.TrimSpace(r.URL.Query().Get("namespace"))
+	// Nodes 与 Namespaces 始终保持集群全量视图：Node 属集群级资源，而 Namespaces 需驱动前端下拉选项不被自身筛空。
 	nodes := s.sortedNodes()
+	namespaces := s.sortedNamespaces()
 	containers := s.sortedContainers()
 	deployments := s.sortedDeployments()
 	stats := s.snapshotStatsNonNil()
-	events := s.inspector.SnapshotEvents(store.EventFilter{Limit: defaultOverviewEventsLimit})
+
+	if nsFilter != "" {
+		// 工作负载支持将空 Namespace 历史记录归一化为 default；过滤结果保持非 nil 空切片以便 JSON 输出 []。
+		filteredDeployments := make([]domain.DeploymentRecord, 0, len(deployments))
+		for _, d := range deployments {
+			if domain.NormalizeNamespace(d.Namespace) == nsFilter {
+				filteredDeployments = append(filteredDeployments, d)
+			}
+		}
+		deployments = filteredDeployments
+
+		filteredContainers := make([]domain.ContainerRecord, 0, len(containers))
+		filteredStats := make(map[string]domain.ContainerStats)
+		for _, c := range containers {
+			if domain.NormalizeNamespace(c.Namespace) == nsFilter {
+				filteredContainers = append(filteredContainers, c)
+				if st, ok := stats[c.ID]; ok {
+					filteredStats[c.ID] = st
+				}
+			}
+		}
+		containers = filteredContainers
+		stats = filteredStats
+	}
+
+	// 事件过滤透传原始 nsFilter，与 store.Engine 精确等值语义保持一致，避免空 Namespace 集群事件混入租户视图。
+	events := s.inspector.SnapshotEvents(store.EventFilter{
+		Namespace: nsFilter,
+		Limit:     defaultOverviewEventsLimit,
+	})
 	if events == nil {
 		events = []domain.EventRecord{}
 	}
@@ -329,6 +377,7 @@ func (s *server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 
 	writeJSON(w, http.StatusOK, OverviewResponse{
 		Summary:     summary,
+		Namespaces:  namespaces,
 		Nodes:       nodes,
 		Containers:  containers,
 		Deployments: deployments,
@@ -342,6 +391,7 @@ func (s *server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	filter := store.EventFilter{
+		Namespace:    strings.TrimSpace(q.Get("namespace")),
 		ResourceKind: strings.TrimSpace(q.Get("resource_kind")),
 		ResourceID:   strings.TrimSpace(q.Get("resource_id")),
 		NodeID:       strings.TrimSpace(q.Get("node_id")),
@@ -596,6 +646,7 @@ func (s *server) serveContainerLogsSSE(w http.ResponseWriter, r *http.Request, r
 
 func (s *server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	nodes := s.sortedNodes()
+	namespaces := s.sortedNamespaces()
 	containers := s.sortedContainers()
 	deployments := s.sortedDeployments()
 	stats := s.snapshotStatsNonNil()
@@ -785,6 +836,79 @@ func (s *server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			escapePromLabel(d.ID), escapePromLabel(d.Name), d.Status.UpdatedReplicas)
 	}
 
+	// 新增独立命名空间级聚合指标，保持既有容器/部署/事件指标标签集合不变，避免破坏 Phase 1-7 既有告警规则。
+	nsSet := make(map[string]struct{}, len(namespaces))
+	nsContainers := make(map[string]int)
+	nsDeployments := make(map[string]int)
+	quotaNamespaces := make([]domain.NamespaceRecord, 0, len(namespaces))
+	for _, ns := range namespaces {
+		nsSet[ns.Name] = struct{}{}
+		if ns.HardQuota != nil {
+			quotaNamespaces = append(quotaNamespaces, ns)
+		}
+	}
+	for _, c := range containers {
+		ns := domain.NormalizeNamespace(c.Namespace)
+		nsSet[ns] = struct{}{}
+		nsContainers[ns]++
+	}
+	for _, d := range deployments {
+		ns := domain.NormalizeNamespace(d.Namespace)
+		nsSet[ns] = struct{}{}
+		nsDeployments[ns]++
+	}
+	nsKeys := make([]string, 0, len(nsSet))
+	for ns := range nsSet {
+		nsKeys = append(nsKeys, ns)
+	}
+	sort.Slice(nsKeys, func(i, j int) bool {
+		ei, ej := escapePromLabel(nsKeys[i]), escapePromLabel(nsKeys[j])
+		if ei != ej {
+			return ei < ej
+		}
+		return nsKeys[i] < nsKeys[j]
+	})
+	sort.Slice(quotaNamespaces, func(i, j int) bool {
+		ei, ej := escapePromLabel(quotaNamespaces[i].Name), escapePromLabel(quotaNamespaces[j].Name)
+		if ei != ej {
+			return ei < ej
+		}
+		return quotaNamespaces[i].Name < quotaNamespaces[j].Name
+	})
+
+	writeMetricHeader(&b, "rail_namespaces_total", "Total number of registered namespaces.", "gauge")
+	fmt.Fprintf(&b, "rail_namespaces_total %d\n", len(namespaces))
+
+	writeMetricHeader(&b, "rail_namespace_containers_total", "Number of containers per normalized namespace.", "gauge")
+	for _, ns := range nsKeys {
+		fmt.Fprintf(&b, "rail_namespace_containers_total{namespace=\"%s\"} %d\n",
+			escapePromLabel(ns), nsContainers[ns])
+	}
+
+	writeMetricHeader(&b, "rail_namespace_deployments_total", "Number of deployments per normalized namespace.", "gauge")
+	for _, ns := range nsKeys {
+		fmt.Fprintf(&b, "rail_namespace_deployments_total{namespace=\"%s\"} %d\n",
+			escapePromLabel(ns), nsDeployments[ns])
+	}
+
+	writeMetricHeader(&b, "rail_namespace_quota_cpu_millis", "Configured hard CPU quota per namespace in millicores (0 = unlimited).", "gauge")
+	for _, ns := range quotaNamespaces {
+		fmt.Fprintf(&b, "rail_namespace_quota_cpu_millis{namespace=\"%s\"} %d\n",
+			escapePromLabel(ns.Name), ns.HardQuota.CPUMillis)
+	}
+
+	writeMetricHeader(&b, "rail_namespace_quota_memory_mb", "Configured hard memory quota per namespace in MB (0 = unlimited).", "gauge")
+	for _, ns := range quotaNamespaces {
+		fmt.Fprintf(&b, "rail_namespace_quota_memory_mb{namespace=\"%s\"} %d\n",
+			escapePromLabel(ns.Name), ns.HardQuota.MemoryMB)
+	}
+
+	writeMetricHeader(&b, "rail_namespace_quota_max_containers", "Configured hard container count quota per namespace (0 = unlimited).", "gauge")
+	for _, ns := range quotaNamespaces {
+		fmt.Fprintf(&b, "rail_namespace_quota_max_containers{namespace=\"%s\"} %d\n",
+			escapePromLabel(ns.Name), ns.HardQuota.MaxContainers)
+	}
+
 	if st, ok := s.raftStatus(); ok {
 		nodeLabel := escapePromLabel(st.NodeID)
 		writeMetricHeader(&b, "rail_raft_role", "Current Raft role of this master node (1 for active role).", "gauge")
@@ -906,6 +1030,24 @@ func (s *server) sortedDeployments() []domain.DeploymentRecord {
 	return out
 }
 
+func (s *server) sortedNamespaces() []domain.NamespaceRecord {
+	ni, ok := s.inspector.(NamespaceInspector)
+	if !ok || ni == nil {
+		// 兼容未实现 NamespaceInspector 的旧桩对象，始终返回非 nil 空切片以便 JSON 输出 []。
+		return []domain.NamespaceRecord{}
+	}
+	namespaces := ni.ListNamespaces()
+	if len(namespaces) == 0 {
+		return []domain.NamespaceRecord{}
+	}
+	out := make([]domain.NamespaceRecord, len(namespaces))
+	copy(out, namespaces)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
 func (s *server) snapshotStatsNonNil() map[string]domain.ContainerStats {
 	stats := s.inspector.SnapshotStats()
 	if stats == nil {
@@ -1007,6 +1149,11 @@ func parseBoolFlag(raw string) bool {
 }
 
 func matchEventFilter(ev domain.EventRecord, filter store.EventFilter) bool {
+	// 与 store.Engine 和控制面保持精确等值匹配：按租户筛选时显式排除 Namespace 为空的集群级事件，
+	// 防止节点或 Raft 等全局事件混入指定租户的实时 SSE 流。
+	if filter.Namespace != "" && ev.Namespace != filter.Namespace {
+		return false
+	}
 	if filter.ResourceKind != "" && ev.ResourceKind != filter.ResourceKind {
 		return false
 	}

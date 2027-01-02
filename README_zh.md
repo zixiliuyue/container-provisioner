@@ -14,6 +14,7 @@
 - **Phase 4（已完成）**：纯 Go Raft 共识高可用（`PreVote`、`CheckQuorum`、`ReadIndex`、CRC32 WAL、分块快照）与 `store.RaftStore` 复制状态机、Leader 选举租约宽限窗口、`GetClusterStatus` 与 `x-rail-leader-addr` 寻主提示、零依赖全链路 mTLS 角色/NodeID 鉴权（`internal/tlsx`）、`api/v1.LeaderPool` 自动故障转移、Follower 日志 HTTP `409 Conflict` 拦截与 HTTPS/mTLS Web UI（`-http-tls-*`）、`railctl cluster` / `create` 自动 UUID / `events -follow` 无缝续订 / `exec` 失主断开提示，以及 3 节点 mTLS 故障转移与 `PreVote` 分区混沌测试。
 - **Phase 5（已完成）**：纯 Go OCI Distribution v2 镜像拉取客户端（`internal/oci`，支持 TLS/CA/`auth.json`/Bearer 鉴权）、本地 CAS 缓存（`images/blobs`、`layers/<hex>.meta.json` whiteout 侧车、`refs`）、Single-Flight 去重拉取与 `ImageConfig` 继承；Agent `ImageDriver` 锁外异步拉取与 `domain.ErrPermanent` 永久失败快速短路；OverlayFS（`-storage-driver=auto|overlay|vfs`，不静默回退 VFS）、白名单宿主机 Bind 挂载（`-volume-allowed-prefixes`）与持久化命名卷（`PinnedNodeID` 调度亲和）、`ReadOnlyRootfs`；以及零 CGO cBPF Seccomp-BPF（`amd64`/`arm64`）、最小特权/非根用户降权链与 `SimDriver`/`ProcDriver` Fail-Closed 拦截。
 - **Phase 6（已完成）**：一等公民多副本 `DeploymentRecord` 与有界 `Revisions`（`RollingUpdate`/`Recreate`、`MaxSurge`/`MaxUnavailable`、`Paused`、`Deleting`、回滚时按 `SpecHash` 复用健康副本）、节点 `Node.Taints` 与容器 `ContainerSpec.Tolerations`（`NoSchedule`、`PreferNoSchedule`、`NoExecute` 及跨切主崩溃安全的 `TaintEvictAfter` 宽限驱逐）、`NodeAffinity`/`ContainerAffinity`/`ContainerAntiAffinity`（自定义 `TopologyKey` 与 `node`/`hostname` 回退）、`schedMu` + `StateEngine` 硬约束双保险校验、`ControlPlaneService` 10 项新增 RPC 与 `LeaderPool` 重试矩阵、`railctl deploy`/`railctl taint`、只读 Web UI 与 Prometheus `rail_deployment*` 指标，以及 3 节点 Raft HA + mTLS 故障转移集成测试。
+- **Phase 8（已完成）**：多租户命名空间、硬配额与细粒度 RBAC（`NamespaceRecord`、`ResourceQuotaSpec`、`PolicyRule`、`RoleRecord`、`RoleBindingRecord`、`Principal`）、分桶幂等键隔离（`"ns:"`、`"dep:"`）与跨租户同名工作负载共存、非空 `DeleteNamespace` 守卫与局部 RBAC 级联清理、`tlsx.ExtractPrincipal`（仅读取 `VerifiedChains[0][0]`）、38 个 `ControlPlaneService` RPC fail-closed 鉴权与集群级节流 `RBACDenied` 审计、`rail-master -rbac-enabled`/`-rbac-admins`、`railctl -n`/`ns`/`role`/`rolebinding`、只读 Web UI `?namespace=` 筛选与 Prometheus `rail_namespace*` 指标，以及 3 节点 Raft HA 多租户故障转移 E2E 测试。
 
 ---
 
@@ -310,6 +311,40 @@ CERT_DIR=/tmp/rail-pki # 需含 ca.crt、master-{1,2,3}.{crt,key}、agent-{1,2}.
 - **`TolerationSeconds` 与排空配对约定**：`*TolerationSeconds == 0` 会在调度阶段直接禁止落点，防止容器一落地即被驱逐引发调度活锁；`*TolerationSeconds > 0` 允许调度落点，同时持久化跨 Leader 故障切换崩溃安全的 `TaintEvictAfter` 到期驱逐时间。执行节点排空或禁止被驱逐容器重新落回原污点节点时，应成对配置 `key=val:NoSchedule` 与 `key=val:NoExecute`。
 - **`DeploymentStatus.AvailableReplicas` 语义**：跨修订统计全部处于 `DesiredRunning && ActualRunning && Ready` 状态的活跃副本总数（对齐 Kubernetes 语义），`UpdatedReplicas` 统计匹配当前 `SpecHash` 的活跃副本数，`UnavailableReplicas` 为 `max(0, max(desired, replicas) - ready)`。
 - **mTLS 与 `LeaderPool` 重试规则**：全部 10 个新增 RPC（`SetNodeTaints`、`CreateDeployment`、`GetDeployment`、`ListDeployments`、`UpdateDeployment`、`ScaleDeployment`、`RollbackDeployment`、`PauseDeployment`、`ResumeDeployment`、`DeleteDeployment`）均位于 `/provisioner.v1.ControlPlaneService/`（仅放行 `OU=cli` 或 `OU=master`）。`CreateDeployment` 仅在 `IdempotencyKey` 非空时对 `Unavailable` 自动重试；`UpdateDeployment` 与 `RollbackDeployment` 仅在 `ExpectedVersion > 0` 时对 `Unavailable` 自动重试。完整规范见 [docs/architecture.md](docs/architecture.md) §11。
+
+### 5.2.3 Phase 8 多租户命名空间、Quota 与 RBAC
+
+```bash
+# 启动启用多租户 RBAC 的控制面（fail-closed：必须同时提供 -tls-ca、-tls-cert、-tls-key）
+./bin/rail-master -node-id master-1 -peers "$PEERS" -listen 127.0.0.1:9091 -data-dir /tmp/rail-m1 \
+  -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/master-1.crt" -tls-key "$CERT_DIR/master-1.key" \
+  -rbac-enabled -rbac-admins "cluster-admin,platform-ops"
+
+# 管理员创建带硬配额的命名空间，并将租户 Role 绑定到证书组 O=team-a
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/admin.crt" -tls-key "$CERT_DIR/admin.key" \
+  ns create team-a -cpu-millis 1000 -mem-mb 1024 -max-containers 3 -max-deployments 2
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/admin.crt" -tls-key "$CERT_DIR/admin.key" \
+  ns update-quota team-a -cpu-millis 2000 -mem-mb 2048 -max-containers 6
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/admin.crt" -tls-key "$CERT_DIR/admin.key" \
+  role apply -n team-a -name tenant-dev -rule 'verbs=*;resources=containers,deployments,events,stats,containers/exec,containers/logs'
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/admin.crt" -tls-key "$CERT_DIR/admin.key" \
+  rolebinding apply -n team-a -name tenant-dev-binding -role tenant-dev -subject Group:team-a
+
+# 租户仅能在 -n team-a 作用域内操作（跨租户与集群级 RPC 返回 PermissionDenied）
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/alice.crt" -tls-key "$CERT_DIR/alice.key" \
+  deploy create -n team-a -name web -image busybox -cmd "/bin/sh -c 'sleep 300'" -replicas 1
+./bin/railctl -master "$MASTERS" -tls-ca "$CERT_DIR/ca.crt" -tls-cert "$CERT_DIR/alice.crt" -tls-key "$CERT_DIR/alice.key" \
+  deploy list -n team-a -output table
+
+# 只读 Web 看板与 Prometheus 租户指标（Leader 与已复制 Follower 均可用）
+curl -s "http://127.0.0.1:8081/api/v1/overview?namespace=team-a"
+curl -s "http://127.0.0.1:8081/metrics" | grep '^rail_namespace'
+```
+
+核心参数与语义：
+- `rail-master`：`-rbac-enabled`（默认 `false`；启用后 fail-closed 要求同时配置 `-tls-ca`、`-tls-cert`、`-tls-key`）与 `-rbac-admins`（逗号分隔初始集群管理员证书 `CN` 白名单，拒绝空片段）。
+- `railctl`：新增 `-n`/`-namespace` 作用域参数，以及 `ns`（`create`、`get`、`list`、`update-quota`、`delete`）、`role`（`apply`、`get`、`list`、`delete`、`-cluster`、`-include-cluster`）、`rolebinding`（`apply`、`get`、`list`、`delete`、`-n`、`-cluster`、`-role`、`-role-cluster`、`-subject`、`-include-cluster`）。
+- 鉴权语义：`Principal` 严格取自已验签证书链 `VerifiedChains[0][0]`（`CN` 为用户、`O` 为组、`OU` 为角色）；启用 RBAC 后 `ControlPlaneService` 全部 38 个 RPC 默认拒绝；`DeleteNamespace` 拒绝删除 `default` 或非空命名空间（`FailedPrecondition`）；拒绝事件按 10s 窗口节流并以空 `Namespace`（集群级审计作用域）写入 `RBACDenied`。完整规范见 [docs/architecture.md](docs/architecture.md) §12。
 
 ### 5.3 混沌验收测试套件
 

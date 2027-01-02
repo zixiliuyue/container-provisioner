@@ -1504,3 +1504,99 @@ func TestStoreDeploymentWALReplayAndLegacySnapshotCompat(t *testing.T) {
 		t.Fatalf("CreateDeployment on legacy snapshot store failed: %v", err)
 	}
 }
+
+// TestStoreLegacyNamespaceSnapshotMigration 验证磁盘级 Phase 7 旧快照加载后自动播种 default 命名空间、
+// 迁移空命名空间容器与部署至 default、保留空命名空间集群事件，并支持新命名空间/RBAC 持久化与压缩重开。
+func TestStoreLegacyNamespaceSnapshotMigration(t *testing.T) {
+	dir := t.TempDir()
+	legacyJSON := `{
+		"last_seq": 5,
+		"nodes": {},
+		"containers": {
+			"c-old": {"id":"c-old","spec":{"image":"busybox","resources":{"cpu_millis":100,"memory_mb":64,"disk_mb":32}},"desired_state":"Running","actual_state":"Pending","version":1}
+		},
+		"deployments": {
+			"d-old": {"id":"d-old","name":"old-web","replicas":1,"template":{"image":"nginx","resources":{"cpu_millis":100,"memory_mb":64,"disk_mb":32}},"version":1}
+		},
+		"idempotency": {},
+		"events": [
+			{"id":"ev-1","seq":1,"type":"Normal","reason":"NodeRegistered","resource_kind":"Node","resource_id":"n1","message":"ok"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(dir, snapFileName), []byte(legacyJSON), 0o644); err != nil {
+		t.Fatalf("write legacy snapshot: %v", err)
+	}
+
+	st, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 64})
+	if err != nil {
+		t.Fatalf("Open legacy snapshot: %v", err)
+	}
+	if _, err := st.GetNamespace(domain.DefaultNamespace); err != nil {
+		t.Fatalf("expected default namespace seeded: %v", err)
+	}
+	if c, err := st.GetContainer("c-old"); err != nil || c.Namespace != domain.DefaultNamespace {
+		t.Fatalf("expected c-old migrated to default, got %+v err=%v", c, err)
+	}
+	if d, err := st.GetDeploymentInNamespace(domain.DefaultNamespace, "old-web"); err != nil || d.ID != "d-old" || d.Namespace != domain.DefaultNamespace {
+		t.Fatalf("expected d-old migrated to default/old-web, got %+v err=%v", d, err)
+	}
+	if evs := st.ListEvents(EventFilter{}); len(evs) != 1 || evs[0].Namespace != "" {
+		t.Fatalf("expected cluster event namespace kept empty, got %+v", evs)
+	}
+
+	// 新增命名空间（含幂等键）、角色与绑定并压缩重开验证完整持久化。
+	if _, replayed, err := st.CreateNamespace(domain.NamespaceRecord{Name: "team-b"}, "ns-team-b-k1"); err != nil || replayed {
+		t.Fatalf("CreateNamespace team-b: replayed=%v err=%v", replayed, err)
+	}
+	role, err := st.ApplyRole(domain.RoleRecord{
+		Namespace: "team-b",
+		Name:      "viewer",
+		Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"get", "list"}}},
+	}, 0)
+	if err != nil {
+		t.Fatalf("ApplyRole viewer: %v", err)
+	}
+	rb, err := st.ApplyRoleBinding(domain.RoleBindingRecord{
+		Namespace: "team-b",
+		Name:      "viewer-rb",
+		RoleRef:   "viewer",
+		Subjects:  []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "bob"}},
+	}, 0)
+	if err != nil {
+		t.Fatalf("ApplyRoleBinding viewer-rb: %v", err)
+	}
+	// 创建并删除临时命名空间，验证幂等墓碑在压缩重开后依然生效。
+	if _, _, err := st.CreateNamespace(domain.NamespaceRecord{Name: "team-temp"}, "ns-temp-k1"); err != nil {
+		t.Fatalf("CreateNamespace team-temp: %v", err)
+	}
+	if err := st.FinalizeDeleteNamespace("team-temp", 1); err != nil {
+		t.Fatalf("FinalizeDeleteNamespace team-temp: %v", err)
+	}
+	if err := st.Compact(); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	st2, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 64})
+	if err != nil {
+		t.Fatalf("reopen after compact: %v", err)
+	}
+	defer st2.Close()
+	if _, err := st2.GetNamespace("team-b"); err != nil {
+		t.Fatalf("GetNamespace team-b after reopen: %v", err)
+	}
+	if _, replayed, err := st2.CreateNamespace(domain.NamespaceRecord{Name: "team-b"}, "ns-team-b-k1"); err != nil || !replayed {
+		t.Fatalf("CreateNamespace team-b replay after reopen failed: replayed=%v err=%v", replayed, err)
+	}
+	if _, _, err := st2.CreateNamespace(domain.NamespaceRecord{Name: "team-temp"}, "ns-temp-k1"); !errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected ErrIdempotencyDeleted for team-temp after reopen, got %v", err)
+	}
+	if gotR, err := st2.GetRole(role.ID); err != nil || gotR.Version != role.Version {
+		t.Fatalf("GetRole after reopen mismatch: %+v err=%v", gotR, err)
+	}
+	if gotB, err := st2.GetRoleBinding(rb.ID); err != nil || gotB.Version != rb.Version {
+		t.Fatalf("GetRoleBinding after reopen mismatch: %+v err=%v", gotB, err)
+	}
+}

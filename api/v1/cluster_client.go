@@ -574,6 +574,155 @@ func (p *LeaderPool) DeleteDeployment(ctx context.Context, req *DeleteDeployment
 	return resp, err
 }
 
+// CreateNamespace 创建多租户命名空间；仅当携带非空白 IdempotencyKey 时才在 Unavailable 下重试，
+// 防止未带幂等键的请求在旧 Leader 已提交后产生重复或误报冲突。
+func (p *LeaderPool) CreateNamespace(ctx context.Context, req *CreateNamespaceReq) (*NamespaceResp, error) {
+	retry := req != nil && strings.TrimSpace(req.IdempotencyKey) != ""
+	var resp *NamespaceResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.CreateNamespace(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// GetNamespace 查询单个命名空间详情；只读操作始终允许在 Unavailable 下故障转移重试。
+func (p *LeaderPool) GetNamespace(ctx context.Context, req *GetNamespaceReq) (*NamespaceResp, error) {
+	var resp *NamespaceResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.GetNamespace(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// ListNamespaces 查询全部命名空间列表；只读操作始终允许在 Unavailable 下故障转移重试。
+func (p *LeaderPool) ListNamespaces(ctx context.Context, req *ListNamespacesReq) (*ListNamespacesResp, error) {
+	var resp *ListNamespacesResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ListNamespaces(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// UpdateNamespaceQuota 更新命名空间标签与硬配额；仅当携带 ExpectedVersion > 0（CAS 版本锁）时才允许在
+// Unavailable 下重试，防止无版本锁请求在超时后覆盖并发写入。
+func (p *LeaderPool) UpdateNamespaceQuota(ctx context.Context, req *UpdateNamespaceQuotaReq) (*NamespaceResp, error) {
+	retry := req != nil && req.ExpectedVersion > 0
+	var resp *NamespaceResp
+	err := p.CallControlPlane(ctx, retry, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.UpdateNamespaceQuota(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// DeleteNamespace 将命名空间置为 Deleting 状态；该状态转移幂等，允许在 Unavailable 下安全重试。
+func (p *LeaderPool) DeleteNamespace(ctx context.Context, req *DeleteNamespaceReq) (*NamespaceResp, error) {
+	var resp *NamespaceResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.DeleteNamespace(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// ApplyRole 创建或更新 Role/ClusterRole；ExpectedVersion==0 时按 (Namespace, Name) 幂等 upsert，
+// ExpectedVersion>0 时由 CAS 守卫（过期版本返回 Aborted），因此在 Unavailable 下均允许安全重试。
+func (p *LeaderPool) ApplyRole(ctx context.Context, req *ApplyRoleReq) (*RoleResp, error) {
+	var resp *RoleResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ApplyRole(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// GetRole 查询指定 Role 或 ClusterRole；只读操作始终允许在 Unavailable 下故障转移重试。
+func (p *LeaderPool) GetRole(ctx context.Context, req *GetRoleReq) (*RoleResp, error) {
+	var resp *RoleResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.GetRole(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// ListRoles 查询 Role/ClusterRole 列表；只读操作始终允许在 Unavailable 下故障转移重试。
+func (p *LeaderPool) ListRoles(ctx context.Context, req *ListRolesReq) (*ListRolesResp, error) {
+	var resp *ListRolesResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ListRoles(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// DeleteRole 删除指定 Role/ClusterRole；禁止在 Unavailable 下重试，避免已提交删除断连后重试把成功掩盖为 NotFound。
+func (p *LeaderPool) DeleteRole(ctx context.Context, req *DeleteRoleReq) (*AckResp, error) {
+	var resp *AckResp
+	err := p.CallControlPlane(ctx, false, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.DeleteRole(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// ApplyRoleBinding 创建或更新 RoleBinding/ClusterRoleBinding；ExpectedVersion==0 时按 (Namespace, Name) 幂等 upsert，
+// ExpectedVersion>0 时由 CAS 守卫，因此在 Unavailable 下允许安全重试。
+func (p *LeaderPool) ApplyRoleBinding(ctx context.Context, req *ApplyRoleBindingReq) (*RoleBindingResp, error) {
+	var resp *RoleBindingResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ApplyRoleBinding(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// GetRoleBinding 查询指定 RoleBinding 或 ClusterRoleBinding；只读操作始终允许在 Unavailable 下故障转移重试。
+func (p *LeaderPool) GetRoleBinding(ctx context.Context, req *GetRoleBindingReq) (*RoleBindingResp, error) {
+	var resp *RoleBindingResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.GetRoleBinding(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// ListRoleBindings 查询 RoleBinding/ClusterRoleBinding 列表；只读操作始终允许在 Unavailable 下故障转移重试。
+func (p *LeaderPool) ListRoleBindings(ctx context.Context, req *ListRoleBindingsReq) (*ListRoleBindingsResp, error) {
+	var resp *ListRoleBindingsResp
+	err := p.CallControlPlane(ctx, true, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.ListRoleBindings(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
+// DeleteRoleBinding 删除指定 RoleBinding/ClusterRoleBinding；禁止在 Unavailable 下重试，避免已提交删除断连后重试把成功掩盖为 NotFound。
+func (p *LeaderPool) DeleteRoleBinding(ctx context.Context, req *DeleteRoleBindingReq) (*AckResp, error) {
+	var resp *AckResp
+	err := p.CallControlPlane(ctx, false, func(callCtx context.Context, client ControlPlaneServiceClient, opts ...grpc.CallOption) error {
+		var callErr error
+		resp, callErr = client.DeleteRoleBinding(callCtx, req, opts...)
+		return callErr
+	})
+	return resp, err
+}
+
 // waitLeaderBackoff 执行受 ctx 取消控制的指数抖动退避（严格收敛在 [30ms, 300ms]），避免切主瞬间全量 Agent 同步惊群。
 func waitLeaderBackoff(ctx context.Context, attempt int) error {
 	limit := leaderRetryBaseBackoff

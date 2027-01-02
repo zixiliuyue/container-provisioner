@@ -746,3 +746,278 @@ func TestRaftStoreReplicatesDeploymentsAndNodeTaints(t *testing.T) {
 		return true
 	})
 }
+
+// TestRaftStoreReplicatesNamespacesAndRBAC 验证 3 节点 RaftStore 对命名空间、硬配额、
+// 跨命名空间部署/容器/事件隔离、Role 与 RoleBinding CRUD 及 Follower 重启回放的强一致复制。
+func TestRaftStoreReplicatesNamespacesAndRBAC(t *testing.T) {
+	ids := []string{"m1", "m2", "m3"}
+	listeners := make([]net.Listener, len(ids))
+	peers := make([]raft.Peer, len(ids))
+	dataDirs := make([]string, len(ids))
+	for i, id := range ids {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen %s: %v", id, err)
+		}
+		listeners[i] = lis
+		peers[i] = raft.Peer{ID: id, Address: lis.Addr().String()}
+		dataDirs[i] = t.TempDir()
+	}
+
+	nodes := make([]*raftStoreClusterNode, len(ids))
+	for i, id := range ids {
+		nodes[i] = openRaftStoreTestNode(t, id, peers, dataDirs[i], listeners[i], 4)
+	}
+	t.Cleanup(func() {
+		for _, n := range nodes {
+			if n != nil {
+				n.stop()
+			}
+		}
+	})
+
+	leader := waitRaftStoreLeader(t, nodes, 10*time.Second)
+
+	// Follower 在本地读或 mutate 前必须拒绝 UpdateNamespace。
+	for _, n := range nodes {
+		if n.id == leader.id {
+			continue
+		}
+		called := false
+		_, err := n.store.UpdateNamespace(domain.DefaultNamespace, 1, func(*domain.NamespaceRecord) error {
+			called = true
+			return nil
+		})
+		if !errors.Is(err, raft.ErrNotLeader) || called {
+			t.Fatalf("expected follower %s UpdateNamespace rejected before mutate, called=%v err=%v", n.id, called, err)
+		}
+	}
+
+	// 1. 创建命名空间并验证 Raft 持久化幂等键、冲突检测、不同键重名拒绝与删后防复活。
+	quota := domain.ResourceQuotaSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 2048, MaxContainers: 1, MaxDeployments: 1}
+	nsAReq := domain.NamespaceRecord{
+		Name:      "team-a",
+		Labels:    map[string]string{"owner": "alpha"},
+		HardQuota: &quota,
+	}
+	nsA, replayed, err := leader.store.CreateNamespace(nsAReq, "ns-team-a-k1")
+	if err != nil || replayed {
+		t.Fatalf("CreateNamespace team-a: replayed=%v err=%v", replayed, err)
+	}
+	if nsAReplay, replayed, err := leader.store.CreateNamespace(nsAReq, "ns-team-a-k1"); err != nil || !replayed || nsAReplay.Name != "team-a" {
+		t.Fatalf("CreateNamespace team-a replay failed: ns=%+v replayed=%v err=%v", nsAReplay, replayed, err)
+	}
+	if _, _, err := leader.store.CreateNamespace(domain.NamespaceRecord{
+		Name:   "team-a",
+		Labels: map[string]string{"owner": "beta"},
+	}, "ns-team-a-k1"); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict for same key different spec, got %v", err)
+	}
+	if _, _, err := leader.store.CreateNamespace(nsAReq, "ns-team-a-k2"); !errors.Is(err, ErrDuplicateName) {
+		t.Fatalf("expected ErrDuplicateName for different key existing namespace, got %v", err)
+	}
+	nsTemp, _, err := leader.store.CreateNamespace(domain.NamespaceRecord{Name: "team-temp"}, "ns-temp-k1")
+	if err != nil {
+		t.Fatalf("CreateNamespace team-temp: %v", err)
+	}
+	if err := leader.store.FinalizeDeleteNamespace(nsTemp.Name, nsTemp.Version); err != nil {
+		t.Fatalf("FinalizeDeleteNamespace team-temp: %v", err)
+	}
+	if _, _, err := leader.store.CreateNamespace(domain.NamespaceRecord{Name: "team-temp"}, "ns-temp-k1"); !errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected ErrIdempotencyDeleted after delete team-temp, got %v", err)
+	}
+	nsA, err = leader.store.UpdateNamespace("team-a", nsA.Version, func(ns *domain.NamespaceRecord) error {
+		ns.Labels["tier"] = "gold"
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateNamespace team-a: %v", err)
+	}
+
+	// 2. 创建 ClusterRole / Namespaced Role / Binding，校验 scoped key upsert 与原子 expectedVersion 防复活。
+	cRole, err := leader.store.ApplyRole(domain.RoleRecord{
+		ID:            "cr-ops",
+		Name:          "ops",
+		IsClusterRole: true,
+		Rules:         []domain.PolicyRule{{Resources: []string{"nodes"}, Verbs: []string{"get", "list"}}},
+	}, 0)
+	if err != nil {
+		t.Fatalf("ApplyRole cr-ops: %v", err)
+	}
+	nsRole, err := leader.store.ApplyRole(domain.RoleRecord{
+		Namespace: "team-a",
+		Name:      "dev",
+		Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"get"}}},
+	}, 0)
+	if err != nil {
+		t.Fatalf("ApplyRole team-a/dev: %v", err)
+	}
+	nsRole, err = leader.store.ApplyRole(domain.RoleRecord{
+		Namespace: "team-a",
+		Name:      "dev",
+		Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"get", "list"}}},
+	}, nsRole.Version)
+	if err != nil || nsRole.Version != 2 {
+		t.Fatalf("upsert ApplyRole team-a/dev expected version 2, got %+v err=%v", nsRole, err)
+	}
+	tempRole, err := leader.store.ApplyRole(domain.RoleRecord{
+		Namespace: "team-a",
+		Name:      "temp-role",
+		Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"get"}}},
+	}, 0)
+	if err != nil {
+		t.Fatalf("ApplyRole temp-role v1: %v", err)
+	}
+	tempRole, err = leader.store.ApplyRole(domain.RoleRecord{
+		Namespace: "team-a",
+		Name:      "temp-role",
+		Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"get", "list"}}},
+	}, tempRole.Version)
+	if err != nil || tempRole.Version != 2 {
+		t.Fatalf("ApplyRole temp-role v2: %+v err=%v", tempRole, err)
+	}
+	if err := leader.store.DeleteRole(tempRole.ID); err != nil {
+		t.Fatalf("DeleteRole temp-role: %v", err)
+	}
+	if _, err := leader.store.ApplyRole(domain.RoleRecord{
+		Namespace: "team-a",
+		Name:      "temp-role",
+		Rules:     []domain.PolicyRule{{Resources: []string{"containers"}, Verbs: []string{"*"}}},
+	}, 2); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("expected ErrVersionConflict when updating deleted role with expectedVersion=2, got %v", err)
+	}
+	if _, err := leader.store.GetRole(tempRole.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted role must not resurrect on raft store, got %v", err)
+	}
+	cBinding, err := leader.store.ApplyRoleBinding(domain.RoleBindingRecord{
+		ID:               "crb-ops",
+		Name:             "ops-all",
+		RoleRef:          "ops",
+		RoleIsCluster:    true,
+		IsClusterBinding: true,
+		Subjects:         []domain.SubjectRef{{Kind: domain.SubjectGroup, Name: "sre"}},
+	}, 0)
+	if err != nil {
+		t.Fatalf("ApplyRoleBinding crb-ops: %v", err)
+	}
+	nsBinding, err := leader.store.ApplyRoleBinding(domain.RoleBindingRecord{
+		Namespace: "team-a",
+		Name:      "dev-rb",
+		RoleRef:   "dev",
+		Subjects:  []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "alice"}},
+	}, 0)
+	if err != nil {
+		t.Fatalf("ApplyRoleBinding team-a/dev-rb: %v", err)
+	}
+
+	// 3. 在 default 与 team-a 创建同名 Deployment 与同幂等键容器，并验证配额拒写。
+	spec := domain.ContainerSpec{Image: "nginx:1.25", Resources: domain.ResourceSpec{CPUMillis: 400, MemoryMB: 256, DiskMB: 128}}
+	if _, _, err := leader.store.CreateDeployment(domain.DeploymentRecord{ID: "d-def", Name: "web", Replicas: 1, Template: spec}, "dk-1", "dh-1"); err != nil {
+		t.Fatalf("CreateDeployment default/web: %v", err)
+	}
+	depA, _, err := leader.store.CreateDeployment(domain.DeploymentRecord{ID: "d-a", Namespace: "team-a", Name: "web", Replicas: 1, Template: spec}, "dk-1", "dh-1")
+	if err != nil {
+		t.Fatalf("CreateDeployment team-a/web: %v", err)
+	}
+	ctrA, _, err := leader.store.CreateContainer(domain.ContainerRecord{ID: "c-a", Namespace: "team-a", DeploymentID: depA.ID, Spec: spec}, "ck-1", "ch-1")
+	if err != nil {
+		t.Fatalf("CreateContainer team-a/c-a: %v", err)
+	}
+	if _, _, err := leader.store.CreateContainer(domain.ContainerRecord{ID: "c-a-2", Namespace: "team-a", Spec: spec}, "ck-2", "ch-2"); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded on second container in team-a, got %v", err)
+	}
+	if _, err := leader.store.AppendEvent(domain.EventRecord{Namespace: "team-a", Reason: "Created", ResourceKind: "Container", ResourceID: ctrA.ID}); err != nil {
+		t.Fatalf("AppendEvent team-a: %v", err)
+	}
+
+	// 停机并重启一个 Follower 触发快照 + 日志回放。
+	followerIdx := -1
+	for i, n := range nodes {
+		if n.id != leader.id {
+			followerIdx = i
+			break
+		}
+	}
+	fID, fAddr, fDir := nodes[followerIdx].id, nodes[followerIdx].addr, nodes[followerIdx].dataDir
+	nodes[followerIdx].stop()
+	nodes[followerIdx] = nil
+
+	reLis, err := net.Listen("tcp", fAddr)
+	if err != nil {
+		t.Fatalf("re-listen follower %s: %v", fID, err)
+	}
+	nodes[followerIdx] = openRaftStoreTestNode(t, fID, peers, fDir, reLis, 4)
+
+	if err := leader.store.ReadBarrier(context.Background()); err != nil {
+		t.Fatalf("ReadBarrier failed: %v", err)
+	}
+
+	wantNS, _ := json.Marshal(leader.store.ListNamespaces())
+	wantRoles, _ := json.Marshal(leader.store.ListRoles())
+	wantBindings, _ := json.Marshal(leader.store.ListRoleBindings())
+	wantDepsA, _ := json.Marshal(leader.store.ListDeploymentsFiltered(DeploymentFilter{Namespace: "team-a"}))
+
+	waitUntilStore(t, 10*time.Second, "all nodes byte-consistent namespaces and RBAC", func() bool {
+		for _, n := range nodes {
+			nsJSON, _ := json.Marshal(n.store.ListNamespaces())
+			rJSON, _ := json.Marshal(n.store.ListRoles())
+			bJSON, _ := json.Marshal(n.store.ListRoleBindings())
+			dJSON, _ := json.Marshal(n.store.ListDeploymentsFiltered(DeploymentFilter{Namespace: "team-a"}))
+			if string(nsJSON) != string(wantNS) || string(rJSON) != string(wantRoles) ||
+				string(bJSON) != string(wantBindings) || string(dJSON) != string(wantDepsA) {
+				return false
+			}
+			if d, err := n.store.GetDeploymentInNamespace("team-a", "web"); err != nil || d.ID != "d-a" {
+				return false
+			}
+			if ctrs := n.store.ListContainers(ContainerFilter{Namespace: "team-a"}); len(ctrs) != 1 || ctrs[0].ID != "c-a" {
+				return false
+			}
+			if evs := n.store.ListEvents(EventFilter{Namespace: "team-a"}); len(evs) != 1 {
+				return false
+			}
+		}
+		return true
+	})
+
+	// 4. 非空命名空间拒绝删除；清空资源后级联清理命名空间 RBAC，保留集群 RBAC。
+	if err := leader.store.FinalizeDeleteNamespace("team-a", nsA.Version); !errors.Is(err, ErrNamespaceNotEmpty) {
+		t.Fatalf("expected ErrNamespaceNotEmpty, got %v", err)
+	}
+	if err := leader.store.FinalizeDeleteContainer(ctrA.ID, ctrA.Version); err != nil {
+		t.Fatalf("FinalizeDeleteContainer c-a: %v", err)
+	}
+	if err := leader.store.FinalizeDeleteDeployment(depA.ID, depA.Version); err != nil {
+		t.Fatalf("FinalizeDeleteDeployment d-a: %v", err)
+	}
+	if err := leader.store.FinalizeDeleteNamespace("team-a", nsA.Version); err != nil {
+		t.Fatalf("FinalizeDeleteNamespace team-a: %v", err)
+	}
+	if err := leader.store.DeleteRole(cRole.ID); err != nil {
+		t.Fatalf("DeleteRole cr-ops: %v", err)
+	}
+	if err := leader.store.DeleteRoleBinding(cBinding.ID); err != nil {
+		t.Fatalf("DeleteRoleBinding crb-ops: %v", err)
+	}
+
+	waitUntilStore(t, 10*time.Second, "all nodes replicate namespace cascade and RBAC deletes", func() bool {
+		for _, n := range nodes {
+			if _, err := n.store.GetNamespace("team-a"); !errors.Is(err, ErrNotFound) {
+				return false
+			}
+			if _, err := n.store.GetRole(nsRole.ID); !errors.Is(err, ErrNotFound) {
+				return false
+			}
+			if _, err := n.store.GetRoleBinding(nsBinding.ID); !errors.Is(err, ErrNotFound) {
+				return false
+			}
+			if _, err := n.store.GetRole(cRole.ID); !errors.Is(err, ErrNotFound) {
+				return false
+			}
+			if _, err := n.store.GetRoleBinding(cBinding.ID); !errors.Is(err, ErrNotFound) {
+				return false
+			}
+		}
+		return true
+	})
+}

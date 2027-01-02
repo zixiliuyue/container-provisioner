@@ -36,18 +36,31 @@ import (
 const testBufSize = 1024 * 1024
 
 type stubControlPlaneServer struct {
-	createFn           func(context.Context, *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
-	streamFn           func(*apiv1.StreamLogsReq, apiv1.ControlPlaneService_StreamContainerLogsServer) error
-	setNodeTaintsFn    func(context.Context, *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error)
-	createDeploymentFn func(context.Context, *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error)
-	getDeploymentFn    func(context.Context, *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error)
-	listDeploymentsFn  func(context.Context, *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error)
-	updateDeploymentFn func(context.Context, *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error)
-	scaleDeploymentFn  func(context.Context, *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error)
-	rollbackDeployFn   func(context.Context, *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error)
-	pauseDeploymentFn  func(context.Context, *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error)
-	resumeDeploymentFn func(context.Context, *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error)
-	deleteDeploymentFn func(context.Context, *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error)
+	createFn               func(context.Context, *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
+	streamFn               func(*apiv1.StreamLogsReq, apiv1.ControlPlaneService_StreamContainerLogsServer) error
+	setNodeTaintsFn        func(context.Context, *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error)
+	createDeploymentFn     func(context.Context, *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error)
+	getDeploymentFn        func(context.Context, *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error)
+	listDeploymentsFn      func(context.Context, *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error)
+	updateDeploymentFn     func(context.Context, *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error)
+	scaleDeploymentFn      func(context.Context, *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error)
+	rollbackDeployFn       func(context.Context, *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error)
+	pauseDeploymentFn      func(context.Context, *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error)
+	resumeDeploymentFn     func(context.Context, *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error)
+	deleteDeploymentFn     func(context.Context, *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error)
+	createNamespaceFn      func(context.Context, *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error)
+	getNamespaceFn         func(context.Context, *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error)
+	listNamespacesFn       func(context.Context, *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error)
+	updateNamespaceQuotaFn func(context.Context, *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error)
+	deleteNamespaceFn      func(context.Context, *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error)
+	applyRoleFn            func(context.Context, *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error)
+	getRoleFn              func(context.Context, *apiv1.GetRoleReq) (*apiv1.RoleResp, error)
+	listRolesFn            func(context.Context, *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error)
+	deleteRoleFn           func(context.Context, *apiv1.DeleteRoleReq) (*apiv1.AckResp, error)
+	applyRoleBindingFn     func(context.Context, *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error)
+	getRoleBindingFn       func(context.Context, *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error)
+	listRoleBindingsFn     func(context.Context, *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error)
+	deleteRoleBindingFn    func(context.Context, *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error)
 }
 
 func (s *stubControlPlaneServer) CreateContainer(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
@@ -256,6 +269,97 @@ func (s *stubControlPlaneServer) DeleteDeployment(ctx context.Context, req *apiv
 		return s.deleteDeploymentFn(ctx, req)
 	}
 	return &apiv1.DeploymentResp{Deployment: domain.DeploymentRecord{ID: req.ID, Deleting: true}}, nil
+}
+
+func (s *stubControlPlaneServer) CreateNamespace(ctx context.Context, req *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error) {
+	if s.createNamespaceFn != nil {
+		return s.createNamespaceFn(ctx, req)
+	}
+	return &apiv1.NamespaceResp{Namespace: domain.NamespaceRecord{Name: req.Name, Labels: req.Labels, HardQuota: req.HardQuota}}, nil
+}
+
+func (s *stubControlPlaneServer) GetNamespace(ctx context.Context, req *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error) {
+	if s.getNamespaceFn != nil {
+		return s.getNamespaceFn(ctx, req)
+	}
+	return &apiv1.NamespaceResp{Namespace: domain.NamespaceRecord{Name: req.Name}}, nil
+}
+
+func (s *stubControlPlaneServer) ListNamespaces(ctx context.Context, req *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error) {
+	if s.listNamespacesFn != nil {
+		return s.listNamespacesFn(ctx, req)
+	}
+	return &apiv1.ListNamespacesResp{Namespaces: []domain.NamespaceRecord{{Name: domain.DefaultNamespace}}}, nil
+}
+
+func (s *stubControlPlaneServer) UpdateNamespaceQuota(ctx context.Context, req *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error) {
+	if s.updateNamespaceQuotaFn != nil {
+		return s.updateNamespaceQuotaFn(ctx, req)
+	}
+	return &apiv1.NamespaceResp{Namespace: domain.NamespaceRecord{Name: req.Name, Labels: req.Labels, HardQuota: req.HardQuota, Version: req.ExpectedVersion + 1}}, nil
+}
+
+func (s *stubControlPlaneServer) DeleteNamespace(ctx context.Context, req *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error) {
+	if s.deleteNamespaceFn != nil {
+		return s.deleteNamespaceFn(ctx, req)
+	}
+	return &apiv1.NamespaceResp{Namespace: domain.NamespaceRecord{Name: req.Name, Deleting: true}}, nil
+}
+
+func (s *stubControlPlaneServer) ApplyRole(ctx context.Context, req *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error) {
+	if s.applyRoleFn != nil {
+		return s.applyRoleFn(ctx, req)
+	}
+	return &apiv1.RoleResp{Role: req.Role}, nil
+}
+
+func (s *stubControlPlaneServer) GetRole(ctx context.Context, req *apiv1.GetRoleReq) (*apiv1.RoleResp, error) {
+	if s.getRoleFn != nil {
+		return s.getRoleFn(ctx, req)
+	}
+	return &apiv1.RoleResp{Role: domain.RoleRecord{ID: req.ID, Namespace: req.Namespace, IsClusterRole: req.IsClusterRole}}, nil
+}
+
+func (s *stubControlPlaneServer) ListRoles(ctx context.Context, req *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error) {
+	if s.listRolesFn != nil {
+		return s.listRolesFn(ctx, req)
+	}
+	return &apiv1.ListRolesResp{Roles: []domain.RoleRecord{{ID: "role-1", Namespace: req.Namespace}}}, nil
+}
+
+func (s *stubControlPlaneServer) DeleteRole(ctx context.Context, req *apiv1.DeleteRoleReq) (*apiv1.AckResp, error) {
+	if s.deleteRoleFn != nil {
+		return s.deleteRoleFn(ctx, req)
+	}
+	return &apiv1.AckResp{Accepted: true, Message: req.ID}, nil
+}
+
+func (s *stubControlPlaneServer) ApplyRoleBinding(ctx context.Context, req *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+	if s.applyRoleBindingFn != nil {
+		return s.applyRoleBindingFn(ctx, req)
+	}
+	return &apiv1.RoleBindingResp{RoleBinding: req.RoleBinding}, nil
+}
+
+func (s *stubControlPlaneServer) GetRoleBinding(ctx context.Context, req *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+	if s.getRoleBindingFn != nil {
+		return s.getRoleBindingFn(ctx, req)
+	}
+	return &apiv1.RoleBindingResp{RoleBinding: domain.RoleBindingRecord{ID: req.ID, Namespace: req.Namespace, IsClusterBinding: req.IsClusterBinding}}, nil
+}
+
+func (s *stubControlPlaneServer) ListRoleBindings(ctx context.Context, req *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error) {
+	if s.listRoleBindingsFn != nil {
+		return s.listRoleBindingsFn(ctx, req)
+	}
+	return &apiv1.ListRoleBindingsResp{RoleBindings: []domain.RoleBindingRecord{{ID: "rb-1", Namespace: req.Namespace}}}, nil
+}
+
+func (s *stubControlPlaneServer) DeleteRoleBinding(ctx context.Context, req *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error) {
+	if s.deleteRoleBindingFn != nil {
+		return s.deleteRoleBindingFn(ctx, req)
+	}
+	return &apiv1.AckResp{Accepted: true, Message: req.ID}, nil
 }
 
 type stubRaftServer struct {
@@ -2439,6 +2543,820 @@ func TestLeaderPoolDeploymentWriteRetryMatrix(t *testing.T) {
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			for _, tc := range retryCases {
+				t.Run(tc.name, func(t *testing.T) {
+					var n1Hits, n2Hits atomic.Int32
+					s1, s2 := makeStubs(&n1Hits, &n2Hits, mode.redirect)
+					pool := newPairPool(t, s1, s2)
+					if err := tc.call(pool); err != nil {
+						t.Fatalf("%s (%s) failed: %v", tc.name, mode.name, err)
+					}
+					if n1Hits.Load() != 1 || n2Hits.Load() != 1 || pool.PreferredLeader() != "n2" {
+						t.Fatalf("%s (%s) unexpected stats: n1=%d n2=%d preferred=%q",
+							tc.name, mode.name, n1Hits.Load(), n2Hits.Load(), pool.PreferredLeader())
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestGRPCContractsPhase8NamespacesAndRBAC 验证 Phase 8 新增的 13 个 ControlPlaneService RPC 及多租户 Namespace 线协议：
+// 1) 方法全限定路径与 provisioner.proto 一致且 Streams 索引 0/1/2 未移位；
+// 2) NamespaceRecord/HardQuota/RoleRecord/RoleBindingRecord 及 19 个既存请求结构体 Namespace 字段完整往返；
+// 3) JSON omitempty 边界（Namespace 空值省略，Replayed=false 与 Accepted=false 显式输出）；
+// 4) 既有 ControlPlaneService 前缀 mTLS ACL 自动拒绝 OU=agent 并放行 OU=cli。
+func TestGRPCContractsPhase8NamespacesAndRBAC(t *testing.T) {
+	now := time.Date(2027, 1, 2, 15, 0, 0, 0, time.UTC)
+	var seenMethods []string
+	var mu sync.Mutex
+	methodRecorder := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+		mu.Lock()
+		seenMethods = append(seenMethods, info.FullMethod)
+		mu.Unlock()
+		return handler(ctx, req)
+	}
+
+	var gotRoleReq *apiv1.GetRoleReq
+	var gotBindingReq *apiv1.GetRoleBindingReq
+	var gotDeleteRoleReq *apiv1.DeleteRoleReq
+	var gotDeleteBindingReq *apiv1.DeleteRoleBindingReq
+	var gotListRolesReq *apiv1.ListRolesReq
+	var gotListBindingsReq *apiv1.ListRoleBindingsReq
+
+	stub := &stubControlPlaneServer{
+		createNamespaceFn: func(_ context.Context, req *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error) {
+			return &apiv1.NamespaceResp{
+				Namespace: domain.NamespaceRecord{
+					Name:      req.Name,
+					Labels:    req.Labels,
+					HardQuota: req.HardQuota,
+					Version:   1,
+					CreatedAt: now,
+					UpdatedAt: now,
+				},
+				Replayed: req.IdempotencyKey == "replay",
+			}, nil
+		},
+		getNamespaceFn: func(_ context.Context, req *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error) {
+			return &apiv1.NamespaceResp{
+				Namespace: domain.NamespaceRecord{Name: req.Name, Version: 2},
+			}, nil
+		},
+		listNamespacesFn: func(_ context.Context, _ *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error) {
+			return &apiv1.ListNamespacesResp{
+				Namespaces: []domain.NamespaceRecord{{Name: "default"}, {Name: "team-a"}},
+			}, nil
+		},
+		updateNamespaceQuotaFn: func(_ context.Context, req *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error) {
+			return &apiv1.NamespaceResp{
+				Namespace: domain.NamespaceRecord{
+					Name:      req.Name,
+					Labels:    req.Labels,
+					HardQuota: req.HardQuota,
+					Version:   req.ExpectedVersion + 1,
+				},
+			}, nil
+		},
+		deleteNamespaceFn: func(_ context.Context, req *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error) {
+			return &apiv1.NamespaceResp{
+				Namespace: domain.NamespaceRecord{Name: req.Name, Deleting: true, Version: 3},
+			}, nil
+		},
+		applyRoleFn: func(_ context.Context, req *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error) {
+			r := req.Role
+			r.Version = req.ExpectedVersion + 1
+			r.CreatedAt = now
+			r.UpdatedAt = now
+			return &apiv1.RoleResp{Role: r}, nil
+		},
+		getRoleFn: func(_ context.Context, req *apiv1.GetRoleReq) (*apiv1.RoleResp, error) {
+			gotRoleReq = req
+			return &apiv1.RoleResp{
+				Role: domain.RoleRecord{ID: req.ID, Namespace: req.Namespace, IsClusterRole: req.IsClusterRole},
+			}, nil
+		},
+		listRolesFn: func(_ context.Context, req *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error) {
+			gotListRolesReq = req
+			return &apiv1.ListRolesResp{
+				Roles: []domain.RoleRecord{{ID: "r-1", Namespace: req.Namespace, Name: "dev"}},
+			}, nil
+		},
+		deleteRoleFn: func(_ context.Context, req *apiv1.DeleteRoleReq) (*apiv1.AckResp, error) {
+			gotDeleteRoleReq = req
+			return &apiv1.AckResp{Accepted: false, Message: "pending"}, nil
+		},
+		applyRoleBindingFn: func(_ context.Context, req *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+			b := req.RoleBinding
+			b.Version = req.ExpectedVersion + 1
+			b.CreatedAt = now
+			b.UpdatedAt = now
+			return &apiv1.RoleBindingResp{RoleBinding: b}, nil
+		},
+		getRoleBindingFn: func(_ context.Context, req *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+			gotBindingReq = req
+			return &apiv1.RoleBindingResp{
+				RoleBinding: domain.RoleBindingRecord{ID: req.ID, Namespace: req.Namespace, IsClusterBinding: req.IsClusterBinding},
+			}, nil
+		},
+		listRoleBindingsFn: func(_ context.Context, req *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error) {
+			gotListBindingsReq = req
+			return &apiv1.ListRoleBindingsResp{
+				RoleBindings: []domain.RoleBindingRecord{{ID: "rb-1", Namespace: req.Namespace, Name: "dev-bind"}},
+			}, nil
+		},
+		deleteRoleBindingFn: func(_ context.Context, req *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error) {
+			gotDeleteBindingReq = req
+			return &apiv1.AckResp{Accepted: true, Message: req.ID}, nil
+		},
+	}
+
+	lis := startBufconnServer(t, false, func(srv *grpc.Server) {
+		apiv1.RegisterControlPlaneServiceServer(srv, stub)
+	}, grpc.UnaryInterceptor(methodRecorder))
+	conn := dialBufconn(t, lis, true)
+	cp := apiv1.NewControlPlaneServiceClient(conn)
+
+	// 1. 13 个新增 Unary RPC 完整往返。
+	quota := &domain.ResourceQuotaSpec{CPUMillis: 4000, MemoryMB: 8192, DiskMB: 20480, MaxContainers: 10, MaxDeployments: 0}
+	nsResp, err := cp.CreateNamespace(context.Background(), &apiv1.CreateNamespaceReq{
+		IdempotencyKey: "ns-k1",
+		Name:           "team-a",
+		Labels:         map[string]string{"env": "prod"},
+		HardQuota:      quota,
+	})
+	if err != nil {
+		t.Fatalf("CreateNamespace failed: %v", err)
+	}
+	if nsResp.Replayed || nsResp.Namespace.Name != "team-a" || nsResp.Namespace.HardQuota == nil ||
+		nsResp.Namespace.HardQuota.CPUMillis != 4000 || nsResp.Namespace.HardQuota.MaxContainers != 10 || nsResp.Namespace.HardQuota.MaxDeployments != 0 {
+		t.Fatalf("CreateNamespace response mismatch: %+v", nsResp)
+	}
+	if resp, err := cp.GetNamespace(context.Background(), &apiv1.GetNamespaceReq{Name: "team-a"}); err != nil || resp.Namespace.Version != 2 {
+		t.Fatalf("GetNamespace mismatch: resp=%+v err=%v", resp, err)
+	}
+	if resp, err := cp.ListNamespaces(context.Background(), &apiv1.ListNamespacesReq{}); err != nil || len(resp.Namespaces) != 2 {
+		t.Fatalf("ListNamespaces mismatch: resp=%+v err=%v", resp, err)
+	}
+	if resp, err := cp.UpdateNamespaceQuota(context.Background(), &apiv1.UpdateNamespaceQuotaReq{
+		Name:            "team-a",
+		Labels:          map[string]string{"tier": "gold"},
+		HardQuota:       quota,
+		ExpectedVersion: 2,
+	}); err != nil || resp.Namespace.Version != 3 || resp.Namespace.Labels["tier"] != "gold" {
+		t.Fatalf("UpdateNamespaceQuota mismatch: resp=%+v err=%v", resp, err)
+	}
+	if resp, err := cp.DeleteNamespace(context.Background(), &apiv1.DeleteNamespaceReq{Name: "team-a"}); err != nil || !resp.Namespace.Deleting {
+		t.Fatalf("DeleteNamespace mismatch: resp=%+v err=%v", resp, err)
+	}
+
+	roleResp, err := cp.ApplyRole(context.Background(), &apiv1.ApplyRoleReq{
+		Role: domain.RoleRecord{
+			ID:        "r-dev",
+			Namespace: "team-a",
+			Name:      "developer",
+			Rules: []domain.PolicyRule{
+				{APIGroups: []string{""}, Resources: []string{domain.ResourceContainers}, Verbs: []string{domain.VerbGet, domain.VerbList}, ResourceNames: []string{"web"}},
+			},
+		},
+		ExpectedVersion: 4,
+	})
+	if err != nil || roleResp.Role.Version != 5 || len(roleResp.Role.Rules) != 1 || roleResp.Role.Rules[0].ResourceNames[0] != "web" {
+		t.Fatalf("ApplyRole mismatch: resp=%+v err=%v", roleResp, err)
+	}
+	if resp, err := cp.GetRole(context.Background(), &apiv1.GetRoleReq{ID: "r-cluster", IsClusterRole: true}); err != nil || !resp.Role.IsClusterRole || gotRoleReq.ID != "r-cluster" {
+		t.Fatalf("GetRole mismatch: resp=%+v req=%+v err=%v", resp, gotRoleReq, err)
+	}
+	if resp, err := cp.ListRoles(context.Background(), &apiv1.ListRolesReq{Namespace: "team-a", IncludeCluster: true}); err != nil || len(resp.Roles) != 1 || !gotListRolesReq.IncludeCluster {
+		t.Fatalf("ListRoles mismatch: resp=%+v req=%+v err=%v", resp, gotListRolesReq, err)
+	}
+	if ack, err := cp.DeleteRole(context.Background(), &apiv1.DeleteRoleReq{ID: "r-dev", Namespace: "team-a", IsClusterRole: false}); err != nil || ack.Accepted || ack.Message != "pending" || gotDeleteRoleReq.Namespace != "team-a" {
+		t.Fatalf("DeleteRole mismatch: ack=%+v req=%+v err=%v", ack, gotDeleteRoleReq, err)
+	}
+
+	bindResp, err := cp.ApplyRoleBinding(context.Background(), &apiv1.ApplyRoleBindingReq{
+		RoleBinding: domain.RoleBindingRecord{
+			ID:               "rb-admin",
+			Name:             "cluster-admins",
+			RoleRef:          "admin",
+			RoleIsCluster:    true,
+			IsClusterBinding: true,
+			Subjects:         []domain.SubjectRef{{Kind: domain.SubjectOU, Name: tlsx.RoleCLI}, {Kind: domain.SubjectUser, Name: "alice"}},
+		},
+		ExpectedVersion: 7,
+	})
+	if err != nil || bindResp.RoleBinding.Version != 8 || !bindResp.RoleBinding.IsClusterBinding || len(bindResp.RoleBinding.Subjects) != 2 {
+		t.Fatalf("ApplyRoleBinding mismatch: resp=%+v err=%v", bindResp, err)
+	}
+	if resp, err := cp.GetRoleBinding(context.Background(), &apiv1.GetRoleBindingReq{ID: "rb-admin", IsClusterBinding: true}); err != nil || !resp.RoleBinding.IsClusterBinding || gotBindingReq.ID != "rb-admin" {
+		t.Fatalf("GetRoleBinding mismatch: resp=%+v req=%+v err=%v", resp, gotBindingReq, err)
+	}
+	if resp, err := cp.ListRoleBindings(context.Background(), &apiv1.ListRoleBindingsReq{Namespace: "team-a", IncludeCluster: true}); err != nil || len(resp.RoleBindings) != 1 || !gotListBindingsReq.IncludeCluster {
+		t.Fatalf("ListRoleBindings mismatch: resp=%+v req=%+v err=%v", resp, gotListBindingsReq, err)
+	}
+	if ack, err := cp.DeleteRoleBinding(context.Background(), &apiv1.DeleteRoleBindingReq{ID: "rb-admin", IsClusterBinding: true}); err != nil || !ack.Accepted || !gotDeleteBindingReq.IsClusterBinding {
+		t.Fatalf("DeleteRoleBinding mismatch: ack=%+v req=%+v err=%v", ack, gotDeleteBindingReq, err)
+	}
+
+	wantMethods := []string{
+		apiv1.ControlPlaneService_CreateNamespace_FullMethodName,
+		apiv1.ControlPlaneService_GetNamespace_FullMethodName,
+		apiv1.ControlPlaneService_ListNamespaces_FullMethodName,
+		apiv1.ControlPlaneService_UpdateNamespaceQuota_FullMethodName,
+		apiv1.ControlPlaneService_DeleteNamespace_FullMethodName,
+		apiv1.ControlPlaneService_ApplyRole_FullMethodName,
+		apiv1.ControlPlaneService_GetRole_FullMethodName,
+		apiv1.ControlPlaneService_ListRoles_FullMethodName,
+		apiv1.ControlPlaneService_DeleteRole_FullMethodName,
+		apiv1.ControlPlaneService_ApplyRoleBinding_FullMethodName,
+		apiv1.ControlPlaneService_GetRoleBinding_FullMethodName,
+		apiv1.ControlPlaneService_ListRoleBindings_FullMethodName,
+		apiv1.ControlPlaneService_DeleteRoleBinding_FullMethodName,
+	}
+	wantProtoPaths := []string{
+		"/provisioner.v1.ControlPlaneService/CreateNamespace",
+		"/provisioner.v1.ControlPlaneService/GetNamespace",
+		"/provisioner.v1.ControlPlaneService/ListNamespaces",
+		"/provisioner.v1.ControlPlaneService/UpdateNamespaceQuota",
+		"/provisioner.v1.ControlPlaneService/DeleteNamespace",
+		"/provisioner.v1.ControlPlaneService/ApplyRole",
+		"/provisioner.v1.ControlPlaneService/GetRole",
+		"/provisioner.v1.ControlPlaneService/ListRoles",
+		"/provisioner.v1.ControlPlaneService/DeleteRole",
+		"/provisioner.v1.ControlPlaneService/ApplyRoleBinding",
+		"/provisioner.v1.ControlPlaneService/GetRoleBinding",
+		"/provisioner.v1.ControlPlaneService/ListRoleBindings",
+		"/provisioner.v1.ControlPlaneService/DeleteRoleBinding",
+	}
+	if !reflect.DeepEqual(wantMethods, wantProtoPaths) {
+		t.Fatalf("method constants mismatch: got %v want %v", wantMethods, wantProtoPaths)
+	}
+	if !reflect.DeepEqual(seenMethods, wantProtoPaths) {
+		t.Fatalf("interceptor observed methods %v, want %v", seenMethods, wantProtoPaths)
+	}
+
+	// 2. 校验 Streams 索引 0/1/2 保持不变，防止流式 RPC 客户端错位。
+	wantStreams := []string{"StreamContainerLogs", "StreamEvents", "ExecContainer"}
+	if len(apiv1.ControlPlaneService_ServiceDesc.Streams) != len(wantStreams) {
+		t.Fatalf("unexpected Streams count: %d", len(apiv1.ControlPlaneService_ServiceDesc.Streams))
+	}
+	for i, name := range wantStreams {
+		if apiv1.ControlPlaneService_ServiceDesc.Streams[i].StreamName != name {
+			t.Fatalf("Streams[%d] = %q, want %q", i, apiv1.ControlPlaneService_ServiceDesc.Streams[i].StreamName, name)
+		}
+	}
+
+	// 3. 校验全部 19 个既有请求结构体支持 Namespace 序列化/反序列化且空值 omitempty。
+	codec := encoding.GetCodec(apiv1.CodecName)
+	nsCases := []struct {
+		name string
+		zero any
+		set  any
+		get  func(raw []byte) (string, error)
+	}{
+		{"CreateContainerReq", &apiv1.CreateContainerReq{}, &apiv1.CreateContainerReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.CreateContainerReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"GetContainerReq", &apiv1.GetContainerReq{}, &apiv1.GetContainerReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.GetContainerReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"ListContainersReq", &apiv1.ListContainersReq{}, &apiv1.ListContainersReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.ListContainersReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"StopContainerReq", &apiv1.StopContainerReq{}, &apiv1.StopContainerReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.StopContainerReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"StartContainerReq", &apiv1.StartContainerReq{}, &apiv1.StartContainerReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.StartContainerReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"DeleteContainerReq", &apiv1.DeleteContainerReq{}, &apiv1.DeleteContainerReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.DeleteContainerReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"StreamLogsReq", &apiv1.StreamLogsReq{}, &apiv1.StreamLogsReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.StreamLogsReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"ExecInit", &apiv1.ExecInit{}, &apiv1.ExecInit{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.ExecInit
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"CreateDeploymentReq", &apiv1.CreateDeploymentReq{}, &apiv1.CreateDeploymentReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.CreateDeploymentReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"GetDeploymentReq", &apiv1.GetDeploymentReq{}, &apiv1.GetDeploymentReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.GetDeploymentReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"ListDeploymentsReq", &apiv1.ListDeploymentsReq{}, &apiv1.ListDeploymentsReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.ListDeploymentsReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"UpdateDeploymentReq", &apiv1.UpdateDeploymentReq{}, &apiv1.UpdateDeploymentReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.UpdateDeploymentReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"ScaleDeploymentReq", &apiv1.ScaleDeploymentReq{}, &apiv1.ScaleDeploymentReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.ScaleDeploymentReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"RollbackDeploymentReq", &apiv1.RollbackDeploymentReq{}, &apiv1.RollbackDeploymentReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.RollbackDeploymentReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"PauseDeploymentReq", &apiv1.PauseDeploymentReq{}, &apiv1.PauseDeploymentReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.PauseDeploymentReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"ResumeDeploymentReq", &apiv1.ResumeDeploymentReq{}, &apiv1.ResumeDeploymentReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.ResumeDeploymentReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"DeleteDeploymentReq", &apiv1.DeleteDeploymentReq{}, &apiv1.DeleteDeploymentReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.DeleteDeploymentReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"ListEventsReq", &apiv1.ListEventsReq{}, &apiv1.ListEventsReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.ListEventsReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+		{"GetContainerStatsReq", &apiv1.GetContainerStatsReq{}, &apiv1.GetContainerStatsReq{Namespace: "ns-1"}, func(b []byte) (string, error) {
+			var v apiv1.GetContainerStatsReq
+			return v.Namespace, codec.Unmarshal(b, &v)
+		}},
+	}
+	for _, tc := range nsCases {
+		zeroRaw, err := codec.Marshal(tc.zero)
+		if err != nil {
+			t.Fatalf("%s marshal zero failed: %v", tc.name, err)
+		}
+		if bytes.Contains(zeroRaw, []byte(`"namespace"`)) {
+			t.Fatalf("%s zero value leaked namespace field: %s", tc.name, string(zeroRaw))
+		}
+		setRaw, err := codec.Marshal(tc.set)
+		if err != nil {
+			t.Fatalf("%s marshal namespace failed: %v", tc.name, err)
+		}
+		got, err := tc.get(setRaw)
+		if err != nil || got != "ns-1" {
+			t.Fatalf("%s namespace roundtrip mismatch: got=%q err=%v raw=%s", tc.name, got, err, string(setRaw))
+		}
+	}
+
+	// 4. 验证 NamespaceResp.Replayed=false 与 AckResp.Accepted=false 显式序列化。
+	rawNSResp, err := codec.Marshal(&apiv1.NamespaceResp{Namespace: domain.NamespaceRecord{Name: "default"}, Replayed: false})
+	if err != nil {
+		t.Fatalf("marshal NamespaceResp failed: %v", err)
+	}
+	if !bytes.Contains(rawNSResp, []byte(`"replayed":false`)) {
+		t.Fatalf("expected explicit replayed:false in NamespaceResp JSON, got %s", string(rawNSResp))
+	}
+	rawAckResp, err := codec.Marshal(&apiv1.AckResp{Accepted: false})
+	if err != nil {
+		t.Fatalf("marshal AckResp failed: %v", err)
+	}
+	if !bytes.Contains(rawAckResp, []byte(`"accepted":false`)) {
+		t.Fatalf("expected explicit accepted:false in AckResp JSON, got %s", string(rawAckResp))
+	}
+
+	// 5. 验证 mTLS ACL：OU=agent 被拒绝（PermissionDenied），OU=cli 与 OU=master 放行。
+	caPath, masterKP, cliKP, agentKP := generatePhase6RolePKI(t)
+	srvOpt, err := tlsx.NewGRPCServerOption(tlsx.Config{
+		CAFile:            caPath,
+		CertFile:          masterKP.CertPath,
+		KeyFile:           masterKP.KeyPath,
+		RequireClientCert: true,
+		AllowedClientOUs:  []string{tlsx.RoleMaster, tlsx.RoleCLI, tlsx.RoleAgent},
+	})
+	if err != nil {
+		t.Fatalf("NewGRPCServerOption: %v", err)
+	}
+	unaryAuth, streamAuth := tlsx.NewAuthInterceptors([]tlsx.MethodAuthRule{
+		{Prefix: "/provisioner.v1.ControlPlaneService/", AllowedOUs: []string{tlsx.RoleCLI, tlsx.RoleMaster}},
+		{Prefix: "/", AllowedOUs: []string{tlsx.RoleMaster}},
+	})
+	tlsLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mTLS: %v", err)
+	}
+	tlsSrv := apiv1.NewServer(srvOpt, grpc.ChainUnaryInterceptor(unaryAuth), grpc.ChainStreamInterceptor(streamAuth))
+	apiv1.RegisterControlPlaneServiceServer(tlsSrv, stub)
+	go func() { _ = tlsSrv.Serve(tlsLis) }()
+	t.Cleanup(func() {
+		tlsSrv.Stop()
+		_ = tlsLis.Close()
+	})
+
+	dialAsRole := func(kp tlsx.CertKeyPair) apiv1.ControlPlaneServiceClient {
+		t.Helper()
+		opt, err := tlsx.NewGRPCDialOption(tlsx.Config{
+			CAFile:   caPath,
+			CertFile: kp.CertPath,
+			KeyFile:  kp.KeyPath,
+		}, tlsLis.Addr().String())
+		if err != nil {
+			t.Fatalf("NewGRPCDialOption: %v", err)
+		}
+		cc, err := apiv1.Dial(context.Background(), tlsLis.Addr().String(), opt)
+		if err != nil {
+			t.Fatalf("dial mTLS: %v", err)
+		}
+		t.Cleanup(func() { _ = cc.Close() })
+		return apiv1.NewControlPlaneServiceClient(cc)
+	}
+
+	agentCP := dialAsRole(agentKP)
+	if _, err := agentCP.CreateNamespace(context.Background(), &apiv1.CreateNamespaceReq{Name: "denied"}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected OU=agent CreateNamespace PermissionDenied, got %v", err)
+	}
+	if _, err := agentCP.ApplyRole(context.Background(), &apiv1.ApplyRoleReq{Role: domain.RoleRecord{Name: "r"}}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected OU=agent ApplyRole PermissionDenied, got %v", err)
+	}
+	if _, err := agentCP.DeleteRoleBinding(context.Background(), &apiv1.DeleteRoleBindingReq{ID: "rb-1"}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected OU=agent DeleteRoleBinding PermissionDenied, got %v", err)
+	}
+
+	cliCP := dialAsRole(cliKP)
+	if _, err := cliCP.CreateNamespace(context.Background(), &apiv1.CreateNamespaceReq{Name: "ok-cli"}); err != nil {
+		t.Fatalf("expected OU=cli CreateNamespace allowed, got %v", err)
+	}
+	if _, err := cliCP.ApplyRole(context.Background(), &apiv1.ApplyRoleReq{Role: domain.RoleRecord{Name: "ok-cli"}}); err != nil {
+		t.Fatalf("expected OU=cli ApplyRole allowed, got %v", err)
+	}
+	if _, err := cliCP.DeleteRoleBinding(context.Background(), &apiv1.DeleteRoleBindingReq{ID: "rb-1"}); err != nil {
+		t.Fatalf("expected OU=cli DeleteRoleBinding allowed, got %v", err)
+	}
+}
+
+// TestLeaderPoolPhase8RetryMatrix 严格验证 Phase 8 全部 13 个 LeaderPool 包装方法的重定向与重试边界：
+//   - 未带幂等键的 CreateNamespace、ExpectedVersion==0 的 UpdateNamespaceQuota、DeleteRole 与 DeleteRoleBinding
+//     遇 Unavailable 时必须仅调用 1 次且不重试（防止重复创建、覆盖并发配额或把已提交删除误报为 NotFound）；
+//   - 带幂等键 CreateNamespace、ExpectedVersion>0 UpdateNamespaceQuota、读操作、DeleteNamespace、ApplyRole 与 ApplyRoleBinding
+//     支持 Unavailable 故障转移重试；全部 13 个方法均支持 FailedPrecondition+LeaderHint 定向跳转。
+func TestLeaderPoolPhase8RetryMatrix(t *testing.T) {
+	newPairPool := func(t *testing.T, node1Stub, node2Stub *stubControlPlaneServer) *apiv1.LeaderPool {
+		t.Helper()
+		lis1 := startBufconnServer(t, false, func(srv *grpc.Server) {
+			apiv1.RegisterControlPlaneServiceServer(srv, node1Stub)
+		})
+		lis2 := startBufconnServer(t, false, func(srv *grpc.Server) {
+			apiv1.RegisterControlPlaneServiceServer(srv, node2Stub)
+		})
+		listeners := map[string]*bufconn.Listener{"n1": lis1, "n2": lis2}
+		pool, err := apiv1.NewLeaderPool([]string{"n1", "n2"}, nil, nil, func(ctx context.Context, addr string) (*grpc.ClientConn, error) {
+			lis := listeners[addr]
+			return apiv1.Dial(ctx, addr,
+				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			)
+		})
+		if err != nil {
+			t.Fatalf("NewLeaderPool failed: %v", err)
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+		return pool
+	}
+
+	makeStubs := func(n1Hits, n2Hits *atomic.Int32, redirect bool) (*stubControlPlaneServer, *stubControlPlaneServer) {
+		n1Err := func(ctx context.Context) error {
+			n1Hits.Add(1)
+			if redirect {
+				apiv1.AttachLeaderHint(ctx, "m2", "n2")
+				return apiv1.NewNotLeaderError("m2", "n2")
+			}
+			return status.Error(codes.Unavailable, "n1 unavailable")
+		}
+		nsOK := func() (*apiv1.NamespaceResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.NamespaceResp{Namespace: domain.NamespaceRecord{Name: "ns-n2"}}, nil
+		}
+		roleOK := func() (*apiv1.RoleResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.RoleResp{Role: domain.RoleRecord{ID: "role-n2"}}, nil
+		}
+		rbOK := func() (*apiv1.RoleBindingResp, error) {
+			n2Hits.Add(1)
+			return &apiv1.RoleBindingResp{RoleBinding: domain.RoleBindingRecord{ID: "rb-n2"}}, nil
+		}
+		s1 := &stubControlPlaneServer{
+			createNamespaceFn: func(ctx context.Context, _ *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error) {
+				return nil, n1Err(ctx)
+			},
+			getNamespaceFn: func(ctx context.Context, _ *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error) {
+				return nil, n1Err(ctx)
+			},
+			listNamespacesFn: func(ctx context.Context, _ *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error) {
+				return nil, n1Err(ctx)
+			},
+			updateNamespaceQuotaFn: func(ctx context.Context, _ *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error) {
+				return nil, n1Err(ctx)
+			},
+			deleteNamespaceFn: func(ctx context.Context, _ *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error) {
+				return nil, n1Err(ctx)
+			},
+			applyRoleFn:  func(ctx context.Context, _ *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error) { return nil, n1Err(ctx) },
+			getRoleFn:    func(ctx context.Context, _ *apiv1.GetRoleReq) (*apiv1.RoleResp, error) { return nil, n1Err(ctx) },
+			listRolesFn:  func(ctx context.Context, _ *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error) { return nil, n1Err(ctx) },
+			deleteRoleFn: func(ctx context.Context, _ *apiv1.DeleteRoleReq) (*apiv1.AckResp, error) { return nil, n1Err(ctx) },
+			applyRoleBindingFn: func(ctx context.Context, _ *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+				return nil, n1Err(ctx)
+			},
+			getRoleBindingFn: func(ctx context.Context, _ *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+				return nil, n1Err(ctx)
+			},
+			listRoleBindingsFn: func(ctx context.Context, _ *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error) {
+				return nil, n1Err(ctx)
+			},
+			deleteRoleBindingFn: func(ctx context.Context, _ *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error) {
+				return nil, n1Err(ctx)
+			},
+		}
+		s2 := &stubControlPlaneServer{
+			createNamespaceFn: func(context.Context, *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error) { return nsOK() },
+			getNamespaceFn:    func(context.Context, *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error) { return nsOK() },
+			listNamespacesFn: func(context.Context, *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error) {
+				n2Hits.Add(1)
+				return &apiv1.ListNamespacesResp{Namespaces: []domain.NamespaceRecord{{Name: "ns-n2"}}}, nil
+			},
+			updateNamespaceQuotaFn: func(context.Context, *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error) { return nsOK() },
+			deleteNamespaceFn:      func(context.Context, *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error) { return nsOK() },
+			applyRoleFn:            func(context.Context, *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error) { return roleOK() },
+			getRoleFn:              func(context.Context, *apiv1.GetRoleReq) (*apiv1.RoleResp, error) { return roleOK() },
+			listRolesFn: func(context.Context, *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error) {
+				n2Hits.Add(1)
+				return &apiv1.ListRolesResp{Roles: []domain.RoleRecord{{ID: "role-n2"}}}, nil
+			},
+			deleteRoleFn: func(context.Context, *apiv1.DeleteRoleReq) (*apiv1.AckResp, error) {
+				n2Hits.Add(1)
+				return &apiv1.AckResp{Accepted: true, Message: "role-n2"}, nil
+			},
+			applyRoleBindingFn: func(context.Context, *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error) { return rbOK() },
+			getRoleBindingFn:   func(context.Context, *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error) { return rbOK() },
+			listRoleBindingsFn: func(context.Context, *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error) {
+				n2Hits.Add(1)
+				return &apiv1.ListRoleBindingsResp{RoleBindings: []domain.RoleBindingRecord{{ID: "rb-n2"}}}, nil
+			},
+			deleteRoleBindingFn: func(context.Context, *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error) {
+				n2Hits.Add(1)
+				return &apiv1.AckResp{Accepted: true, Message: "rb-n2"}, nil
+			},
+		}
+		return s1, s2
+	}
+
+	nonRetryableCases := []struct {
+		name string
+		call func(*apiv1.LeaderPool) error
+	}{
+		{
+			name: "CreateNamespace_unkeyed",
+			call: func(p *apiv1.LeaderPool) error {
+				_, err := p.CreateNamespace(context.Background(), &apiv1.CreateNamespaceReq{Name: "unkeyed"})
+				return err
+			},
+		},
+		{
+			name: "CreateNamespace_whitespace_key",
+			call: func(p *apiv1.LeaderPool) error {
+				_, err := p.CreateNamespace(context.Background(), &apiv1.CreateNamespaceReq{IdempotencyKey: "   ", Name: "ws"})
+				return err
+			},
+		},
+		{
+			name: "CreateNamespace_nil_req",
+			call: func(p *apiv1.LeaderPool) error {
+				_, err := p.CreateNamespace(context.Background(), nil)
+				return err
+			},
+		},
+		{
+			name: "UpdateNamespaceQuota_zero_expected_version",
+			call: func(p *apiv1.LeaderPool) error {
+				_, err := p.UpdateNamespaceQuota(context.Background(), &apiv1.UpdateNamespaceQuotaReq{Name: "ns-1", ExpectedVersion: 0})
+				return err
+			},
+		},
+		{
+			name: "UpdateNamespaceQuota_nil_req",
+			call: func(p *apiv1.LeaderPool) error {
+				_, err := p.UpdateNamespaceQuota(context.Background(), nil)
+				return err
+			},
+		},
+		{
+			name: "DeleteRole",
+			call: func(p *apiv1.LeaderPool) error {
+				_, err := p.DeleteRole(context.Background(), &apiv1.DeleteRoleReq{ID: "r-1"})
+				return err
+			},
+		},
+		{
+			name: "DeleteRoleBinding",
+			call: func(p *apiv1.LeaderPool) error {
+				_, err := p.DeleteRoleBinding(context.Background(), &apiv1.DeleteRoleBindingReq{ID: "rb-1"})
+				return err
+			},
+		},
+	}
+
+	t.Run("non_retryable_on_unavailable", func(t *testing.T) {
+		for _, tc := range nonRetryableCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var n1Hits, n2Hits atomic.Int32
+				s1, s2 := makeStubs(&n1Hits, &n2Hits, false)
+				pool := newPairPool(t, s1, s2)
+				err := tc.call(pool)
+				if status.Code(err) != codes.Unavailable || n1Hits.Load() != 1 || n2Hits.Load() != 0 {
+					t.Fatalf("%s must invoke n1 once and never retry n2: err=%v n1=%d n2=%d",
+						tc.name, err, n1Hits.Load(), n2Hits.Load())
+				}
+			})
+		}
+	})
+
+	retryCases := []struct {
+		name string
+		call func(*apiv1.LeaderPool) error
+	}{
+		{
+			name: "CreateNamespace_keyed",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.CreateNamespace(context.Background(), &apiv1.CreateNamespaceReq{IdempotencyKey: "ns-k", Name: "team-a"})
+				if err == nil && resp.Namespace.Name != "ns-n2" {
+					return errors.New("unexpected namespace name")
+				}
+				return err
+			},
+		},
+		{
+			name: "GetNamespace",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.GetNamespace(context.Background(), &apiv1.GetNamespaceReq{Name: "team-a"})
+				if err == nil && resp.Namespace.Name != "ns-n2" {
+					return errors.New("unexpected namespace name")
+				}
+				return err
+			},
+		},
+		{
+			name: "ListNamespaces",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.ListNamespaces(context.Background(), &apiv1.ListNamespacesReq{})
+				if err == nil && (len(resp.Namespaces) != 1 || resp.Namespaces[0].Name != "ns-n2") {
+					return errors.New("unexpected namespaces list")
+				}
+				return err
+			},
+		},
+		{
+			name: "UpdateNamespaceQuota_cas",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.UpdateNamespaceQuota(context.Background(), &apiv1.UpdateNamespaceQuotaReq{Name: "team-a", ExpectedVersion: 2})
+				if err == nil && resp.Namespace.Name != "ns-n2" {
+					return errors.New("unexpected namespace name")
+				}
+				return err
+			},
+		},
+		{
+			name: "DeleteNamespace",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.DeleteNamespace(context.Background(), &apiv1.DeleteNamespaceReq{Name: "team-a"})
+				if err == nil && resp.Namespace.Name != "ns-n2" {
+					return errors.New("unexpected namespace name")
+				}
+				return err
+			},
+		},
+		{
+			name: "ApplyRole_upsert",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.ApplyRole(context.Background(), &apiv1.ApplyRoleReq{Role: domain.RoleRecord{Name: "dev"}})
+				if err == nil && resp.Role.ID != "role-n2" {
+					return errors.New("unexpected role id")
+				}
+				return err
+			},
+		},
+		{
+			name: "ApplyRole_cas",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.ApplyRole(context.Background(), &apiv1.ApplyRoleReq{Role: domain.RoleRecord{Name: "dev"}, ExpectedVersion: 3})
+				if err == nil && resp.Role.ID != "role-n2" {
+					return errors.New("unexpected role id")
+				}
+				return err
+			},
+		},
+		{
+			name: "GetRole",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.GetRole(context.Background(), &apiv1.GetRoleReq{ID: "r-1"})
+				if err == nil && resp.Role.ID != "role-n2" {
+					return errors.New("unexpected role id")
+				}
+				return err
+			},
+		},
+		{
+			name: "ListRoles",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.ListRoles(context.Background(), &apiv1.ListRolesReq{Namespace: "team-a"})
+				if err == nil && (len(resp.Roles) != 1 || resp.Roles[0].ID != "role-n2") {
+					return errors.New("unexpected roles list")
+				}
+				return err
+			},
+		},
+		{
+			name: "ApplyRoleBinding_upsert",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.ApplyRoleBinding(context.Background(), &apiv1.ApplyRoleBindingReq{RoleBinding: domain.RoleBindingRecord{Name: "b-1"}})
+				if err == nil && resp.RoleBinding.ID != "rb-n2" {
+					return errors.New("unexpected role binding id")
+				}
+				return err
+			},
+		},
+		{
+			name: "ApplyRoleBinding_cas",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.ApplyRoleBinding(context.Background(), &apiv1.ApplyRoleBindingReq{RoleBinding: domain.RoleBindingRecord{Name: "b-1"}, ExpectedVersion: 5})
+				if err == nil && resp.RoleBinding.ID != "rb-n2" {
+					return errors.New("unexpected role binding id")
+				}
+				return err
+			},
+		},
+		{
+			name: "GetRoleBinding",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.GetRoleBinding(context.Background(), &apiv1.GetRoleBindingReq{ID: "rb-1"})
+				if err == nil && resp.RoleBinding.ID != "rb-n2" {
+					return errors.New("unexpected role binding id")
+				}
+				return err
+			},
+		},
+		{
+			name: "ListRoleBindings",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.ListRoleBindings(context.Background(), &apiv1.ListRoleBindingsReq{Namespace: "team-a"})
+				if err == nil && (len(resp.RoleBindings) != 1 || resp.RoleBindings[0].ID != "rb-n2") {
+					return errors.New("unexpected role bindings list")
+				}
+				return err
+			},
+		},
+	}
+
+	redirectOnlyCases := []struct {
+		name string
+		call func(*apiv1.LeaderPool) error
+	}{
+		{
+			name: "DeleteRole_redirect",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.DeleteRole(context.Background(), &apiv1.DeleteRoleReq{ID: "r-1"})
+				if err == nil && (!resp.Accepted || resp.Message != "role-n2") {
+					return errors.New("unexpected delete role ack")
+				}
+				return err
+			},
+		},
+		{
+			name: "DeleteRoleBinding_redirect",
+			call: func(p *apiv1.LeaderPool) error {
+				resp, err := p.DeleteRoleBinding(context.Background(), &apiv1.DeleteRoleBindingReq{ID: "rb-1"})
+				if err == nil && (!resp.Accepted || resp.Message != "rb-n2") {
+					return errors.New("unexpected delete role binding ack")
+				}
+				return err
+			},
+		},
+	}
+
+	for _, mode := range []struct {
+		name     string
+		redirect bool
+	}{
+		{name: "retry_on_unavailable", redirect: false},
+		{name: "redirect_on_leader_hint", redirect: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			cases := retryCases
+			if mode.redirect {
+				cases = append(append([]struct {
+					name string
+					call func(*apiv1.LeaderPool) error
+				}{}, retryCases...), redirectOnlyCases...)
+			}
+			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
 					var n1Hits, n2Hits atomic.Int32
 					s1, s2 := makeStubs(&n1Hits, &n2Hits, mode.redirect)

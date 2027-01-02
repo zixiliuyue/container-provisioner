@@ -544,6 +544,47 @@ func (f *fakeExecControlPlane) DeleteDeployment(context.Context, *apiv1.DeleteDe
 	return nil, errors.New("unused")
 }
 
+// Phase 8 新增 ControlPlaneService 方法占位桩；待后续任务接入 railctl ns/rbac 子命令后由专项测试覆盖。
+func (f *fakeExecControlPlane) CreateNamespace(context.Context, *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) GetNamespace(context.Context, *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ListNamespaces(context.Context, *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) UpdateNamespaceQuota(context.Context, *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) DeleteNamespace(context.Context, *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ApplyRole(context.Context, *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) GetRole(context.Context, *apiv1.GetRoleReq) (*apiv1.RoleResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ListRoles(context.Context, *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) DeleteRole(context.Context, *apiv1.DeleteRoleReq) (*apiv1.AckResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ApplyRoleBinding(context.Context, *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) GetRoleBinding(context.Context, *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) ListRoleBindings(context.Context, *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error) {
+	return nil, errors.New("unused")
+}
+func (f *fakeExecControlPlane) DeleteRoleBinding(context.Context, *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error) {
+	return nil, errors.New("unused")
+}
+
 func (f *fakeExecControlPlane) ExecContainer(stream apiv1.ControlPlaneService_ExecContainerServer) error {
 	first, err := stream.Recv()
 	if err != nil {
@@ -873,25 +914,94 @@ func TestRunExecSessionCancelsBlockedWinchSendBeforeWait(t *testing.T) {
 }
 
 // fakeClusterNode 模拟多 Master 场景下的单个控制面节点，支持按需脚本化 CreateContainer、
-// StreamContainerLogs、StreamEvents、ExecContainer、GetClusterStatus 及 Phase 6 Deployment/Taint 响应，
-// 以验证 railctl 寻主、续传、CAS 更新与命令输出行为。
+// 容器生命周期/查询、StreamContainerLogs、StreamEvents、ExecContainer、GetClusterStatus、
+// Phase 6 Deployment/Taint 与 Phase 8 Namespace/RBAC 响应，以验证 railctl 寻主、续传、CAS 更新与命令输出行为。
 type fakeClusterNode struct {
 	fakeExecControlPlane
-	createFn      func(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
-	logsFn        func(req *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error
-	streamFn      func(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error
-	execFn        func(stream apiv1.ControlPlaneService_ExecContainerServer) error
-	clusterFn     func(ctx context.Context, req *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error)
-	setTaintsFn   func(ctx context.Context, req *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error)
-	createDepFn   func(ctx context.Context, req *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error)
-	getDepFn      func(ctx context.Context, req *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error)
-	listDepsFn    func(ctx context.Context, req *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error)
-	updateDepFn   func(ctx context.Context, req *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error)
-	scaleDepFn    func(ctx context.Context, req *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error)
-	rollbackDepFn func(ctx context.Context, req *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error)
-	pauseDepFn    func(ctx context.Context, req *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error)
-	resumeDepFn   func(ctx context.Context, req *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error)
-	deleteDepFn   func(ctx context.Context, req *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error)
+	createFn            func(ctx context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error)
+	getFn               func(ctx context.Context, req *apiv1.GetContainerReq) (*apiv1.ContainerResp, error)
+	listFn              func(ctx context.Context, req *apiv1.ListContainersReq) (*apiv1.ListContainersResp, error)
+	stopFn              func(ctx context.Context, req *apiv1.StopContainerReq) (*apiv1.ContainerResp, error)
+	startFn             func(ctx context.Context, req *apiv1.StartContainerReq) (*apiv1.ContainerResp, error)
+	deleteFn            func(ctx context.Context, req *apiv1.DeleteContainerReq) (*apiv1.ContainerResp, error)
+	logsFn              func(req *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error
+	listEventsFn        func(ctx context.Context, req *apiv1.ListEventsReq) (*apiv1.ListEventsResp, error)
+	streamFn            func(req *apiv1.ListEventsReq, stream apiv1.ControlPlaneService_StreamEventsServer) error
+	statsFn             func(ctx context.Context, req *apiv1.GetContainerStatsReq) (*apiv1.GetContainerStatsResp, error)
+	execFn              func(stream apiv1.ControlPlaneService_ExecContainerServer) error
+	clusterFn           func(ctx context.Context, req *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error)
+	setTaintsFn         func(ctx context.Context, req *apiv1.SetNodeTaintsReq) (*apiv1.NodeResp, error)
+	createDepFn         func(ctx context.Context, req *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error)
+	getDepFn            func(ctx context.Context, req *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error)
+	listDepsFn          func(ctx context.Context, req *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error)
+	updateDepFn         func(ctx context.Context, req *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error)
+	scaleDepFn          func(ctx context.Context, req *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error)
+	rollbackDepFn       func(ctx context.Context, req *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error)
+	pauseDepFn          func(ctx context.Context, req *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error)
+	resumeDepFn         func(ctx context.Context, req *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error)
+	deleteDepFn         func(ctx context.Context, req *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error)
+	createNSFn          func(ctx context.Context, req *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error)
+	getNSFn             func(ctx context.Context, req *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error)
+	listNSFn            func(ctx context.Context, req *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error)
+	updateNSQuotaFn     func(ctx context.Context, req *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error)
+	deleteNSFn          func(ctx context.Context, req *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error)
+	applyRoleFn         func(ctx context.Context, req *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error)
+	getRoleFn           func(ctx context.Context, req *apiv1.GetRoleReq) (*apiv1.RoleResp, error)
+	listRolesFn         func(ctx context.Context, req *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error)
+	deleteRoleFn        func(ctx context.Context, req *apiv1.DeleteRoleReq) (*apiv1.AckResp, error)
+	applyRoleBindingFn  func(ctx context.Context, req *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error)
+	getRoleBindingFn    func(ctx context.Context, req *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error)
+	listRoleBindingsFn  func(ctx context.Context, req *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error)
+	deleteRoleBindingFn func(ctx context.Context, req *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error)
+}
+
+func (n *fakeClusterNode) GetContainer(ctx context.Context, req *apiv1.GetContainerReq) (*apiv1.ContainerResp, error) {
+	if n.getFn != nil {
+		return n.getFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "GetContainer unimplemented")
+}
+
+func (n *fakeClusterNode) ListContainers(ctx context.Context, req *apiv1.ListContainersReq) (*apiv1.ListContainersResp, error) {
+	if n.listFn != nil {
+		return n.listFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "ListContainers unimplemented")
+}
+
+func (n *fakeClusterNode) StopContainer(ctx context.Context, req *apiv1.StopContainerReq) (*apiv1.ContainerResp, error) {
+	if n.stopFn != nil {
+		return n.stopFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "StopContainer unimplemented")
+}
+
+func (n *fakeClusterNode) StartContainer(ctx context.Context, req *apiv1.StartContainerReq) (*apiv1.ContainerResp, error) {
+	if n.startFn != nil {
+		return n.startFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "StartContainer unimplemented")
+}
+
+func (n *fakeClusterNode) DeleteContainer(ctx context.Context, req *apiv1.DeleteContainerReq) (*apiv1.ContainerResp, error) {
+	if n.deleteFn != nil {
+		return n.deleteFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "DeleteContainer unimplemented")
+}
+
+func (n *fakeClusterNode) ListEvents(ctx context.Context, req *apiv1.ListEventsReq) (*apiv1.ListEventsResp, error) {
+	if n.listEventsFn != nil {
+		return n.listEventsFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "ListEvents unimplemented")
+}
+
+func (n *fakeClusterNode) GetContainerStats(ctx context.Context, req *apiv1.GetContainerStatsReq) (*apiv1.GetContainerStatsResp, error) {
+	if n.statsFn != nil {
+		return n.statsFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "GetContainerStats unimplemented")
 }
 
 func (n *fakeClusterNode) StreamContainerLogs(req *apiv1.StreamLogsReq, stream apiv1.ControlPlaneService_StreamContainerLogsServer) error {
@@ -997,6 +1107,97 @@ func (n *fakeClusterNode) DeleteDeployment(ctx context.Context, req *apiv1.Delet
 		return n.deleteDepFn(ctx, req)
 	}
 	return nil, status.Error(codes.Unimplemented, "DeleteDeployment unimplemented")
+}
+
+func (n *fakeClusterNode) CreateNamespace(ctx context.Context, req *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error) {
+	if n.createNSFn != nil {
+		return n.createNSFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "CreateNamespace unimplemented")
+}
+
+func (n *fakeClusterNode) GetNamespace(ctx context.Context, req *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error) {
+	if n.getNSFn != nil {
+		return n.getNSFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "GetNamespace unimplemented")
+}
+
+func (n *fakeClusterNode) ListNamespaces(ctx context.Context, req *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error) {
+	if n.listNSFn != nil {
+		return n.listNSFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "ListNamespaces unimplemented")
+}
+
+func (n *fakeClusterNode) UpdateNamespaceQuota(ctx context.Context, req *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error) {
+	if n.updateNSQuotaFn != nil {
+		return n.updateNSQuotaFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "UpdateNamespaceQuota unimplemented")
+}
+
+func (n *fakeClusterNode) DeleteNamespace(ctx context.Context, req *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error) {
+	if n.deleteNSFn != nil {
+		return n.deleteNSFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "DeleteNamespace unimplemented")
+}
+
+func (n *fakeClusterNode) ApplyRole(ctx context.Context, req *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error) {
+	if n.applyRoleFn != nil {
+		return n.applyRoleFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "ApplyRole unimplemented")
+}
+
+func (n *fakeClusterNode) GetRole(ctx context.Context, req *apiv1.GetRoleReq) (*apiv1.RoleResp, error) {
+	if n.getRoleFn != nil {
+		return n.getRoleFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "GetRole unimplemented")
+}
+
+func (n *fakeClusterNode) ListRoles(ctx context.Context, req *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error) {
+	if n.listRolesFn != nil {
+		return n.listRolesFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "ListRoles unimplemented")
+}
+
+func (n *fakeClusterNode) DeleteRole(ctx context.Context, req *apiv1.DeleteRoleReq) (*apiv1.AckResp, error) {
+	if n.deleteRoleFn != nil {
+		return n.deleteRoleFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "DeleteRole unimplemented")
+}
+
+func (n *fakeClusterNode) ApplyRoleBinding(ctx context.Context, req *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+	if n.applyRoleBindingFn != nil {
+		return n.applyRoleBindingFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "ApplyRoleBinding unimplemented")
+}
+
+func (n *fakeClusterNode) GetRoleBinding(ctx context.Context, req *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+	if n.getRoleBindingFn != nil {
+		return n.getRoleBindingFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "GetRoleBinding unimplemented")
+}
+
+func (n *fakeClusterNode) ListRoleBindings(ctx context.Context, req *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error) {
+	if n.listRoleBindingsFn != nil {
+		return n.listRoleBindingsFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "ListRoleBindings unimplemented")
+}
+
+func (n *fakeClusterNode) DeleteRoleBinding(ctx context.Context, req *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error) {
+	if n.deleteRoleBindingFn != nil {
+		return n.deleteRoleBindingFn(ctx, req)
+	}
+	return nil, status.Error(codes.Unimplemented, "DeleteRoleBinding unimplemented")
 }
 
 func startFakeClusterNode(t *testing.T, node *fakeClusterNode) string {
@@ -2468,4 +2669,696 @@ func TestDeployCommandsEndToEndMockPool(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestRailctlNamespaceFlagPropagation 验证 -n / -namespace 完整透传至所有容器、可观测性与 Deployment RPC，
+// 并重点覆盖 exec 的 "--" 扫描器跳过命名空间参数、start/delete 两种参数顺序以及表格 NAMESPACE 列归一化渲染。
+func TestRailctlNamespaceFlagPropagation(t *testing.T) {
+	now := time.Date(2027, 1, 2, 15, 0, 0, 0, time.UTC)
+	var (
+		mu              sync.Mutex
+		gotCreateNS     string
+		gotGetNS        string
+		gotListNS       string
+		gotStopNS       string
+		gotStartReqs    []apiv1.StartContainerReq
+		gotDeleteReqs   []apiv1.DeleteContainerReq
+		gotLogsNS       string
+		gotExecInit     *apiv1.ExecInit
+		gotListEventsNS string
+		gotStreamEvNS   string
+		gotStatsNS      string
+		gotDepCreateNS  string
+		gotDepGetReqs   []apiv1.GetDeploymentReq
+		gotDepListNS    string
+		gotDepUpdateNS  string
+		gotDepScaleNS   string
+		gotDepPauseNS   string
+		gotDepResumeNS  string
+		gotDepRollNS    string
+		gotDepDeleteNS  string
+	)
+	baseDep := domain.DeploymentRecord{
+		ID:              "dep-ns",
+		Namespace:       "team-a",
+		Name:            "api",
+		Replicas:        2,
+		Version:         3,
+		CurrentRevision: 1,
+		Strategy:        domain.DeploymentStrategy{Type: domain.StrategyRollingUpdate},
+		Template:        domain.ContainerSpec{Image: "nginx:alpine", Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 128, DiskMB: 256}},
+		Revisions:       []domain.DeploymentRevision{{Revision: 1, Template: domain.ContainerSpec{Image: "nginx:alpine"}, CreatedAt: now}},
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	var addr string
+	node := &fakeClusterNode{
+		createFn: func(_ context.Context, req *apiv1.CreateContainerReq) (*apiv1.CreateContainerResp, error) {
+			mu.Lock()
+			gotCreateNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.CreateContainerResp{Container: domain.ContainerRecord{ID: "ctr-1", Namespace: req.Namespace}}, nil
+		},
+		getFn: func(_ context.Context, req *apiv1.GetContainerReq) (*apiv1.ContainerResp, error) {
+			mu.Lock()
+			gotGetNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.ContainerResp{Container: domain.ContainerRecord{ID: req.ID, Namespace: req.Namespace}}, nil
+		},
+		listFn: func(_ context.Context, req *apiv1.ListContainersReq) (*apiv1.ListContainersResp, error) {
+			mu.Lock()
+			gotListNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.ListContainersResp{Containers: []domain.ContainerRecord{{ID: "ctr-1", Namespace: req.Namespace}}}, nil
+		},
+		stopFn: func(_ context.Context, req *apiv1.StopContainerReq) (*apiv1.ContainerResp, error) {
+			mu.Lock()
+			gotStopNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.ContainerResp{Container: domain.ContainerRecord{ID: req.ID, Namespace: req.Namespace}}, nil
+		},
+		startFn: func(_ context.Context, req *apiv1.StartContainerReq) (*apiv1.ContainerResp, error) {
+			mu.Lock()
+			gotStartReqs = append(gotStartReqs, *req)
+			mu.Unlock()
+			return &apiv1.ContainerResp{Container: domain.ContainerRecord{ID: req.ID, Namespace: req.Namespace}}, nil
+		},
+		deleteFn: func(_ context.Context, req *apiv1.DeleteContainerReq) (*apiv1.ContainerResp, error) {
+			mu.Lock()
+			gotDeleteReqs = append(gotDeleteReqs, *req)
+			mu.Unlock()
+			return &apiv1.ContainerResp{Container: domain.ContainerRecord{ID: req.ID, Namespace: req.Namespace}}, nil
+		},
+		logsFn: func(req *apiv1.StreamLogsReq, _ apiv1.ControlPlaneService_StreamContainerLogsServer) error {
+			mu.Lock()
+			gotLogsNS = req.Namespace
+			mu.Unlock()
+			return nil
+		},
+		clusterFn: func(context.Context, *apiv1.ClusterStatusReq) (*apiv1.ClusterStatusResp, error) {
+			return &apiv1.ClusterStatusResp{NodeID: "m1", Role: "leader", LeaderID: "m1", LeaderAddr: addr}, nil
+		},
+		execFn: func(stream apiv1.ControlPlaneService_ExecContainerServer) error {
+			first, err := stream.Recv()
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			copied := *first.Init
+			copied.Command = append([]string(nil), first.Init.Command...)
+			gotExecInit = &copied
+			mu.Unlock()
+			return stream.Send(&apiv1.ExecFrame{Exited: true, ExitCode: 0})
+		},
+		listEventsFn: func(_ context.Context, req *apiv1.ListEventsReq) (*apiv1.ListEventsResp, error) {
+			mu.Lock()
+			gotListEventsNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.ListEventsResp{}, nil
+		},
+		streamFn: func(req *apiv1.ListEventsReq, _ apiv1.ControlPlaneService_StreamEventsServer) error {
+			mu.Lock()
+			gotStreamEvNS = req.Namespace
+			mu.Unlock()
+			return nil
+		},
+		statsFn: func(_ context.Context, req *apiv1.GetContainerStatsReq) (*apiv1.GetContainerStatsResp, error) {
+			mu.Lock()
+			gotStatsNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.GetContainerStatsResp{}, nil
+		},
+		createDepFn: func(_ context.Context, req *apiv1.CreateDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			gotDepCreateNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.DeploymentResp{Deployment: baseDep}, nil
+		},
+		getDepFn: func(_ context.Context, req *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			gotDepGetReqs = append(gotDepGetReqs, *req)
+			mu.Unlock()
+			return &apiv1.DeploymentResp{Deployment: domain.CloneDeploymentRecord(baseDep)}, nil
+		},
+		listDepsFn: func(_ context.Context, req *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error) {
+			mu.Lock()
+			gotDepListNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.ListDeploymentsResp{Deployments: []domain.DeploymentRecord{baseDep}}, nil
+		},
+		updateDepFn: func(_ context.Context, req *apiv1.UpdateDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			gotDepUpdateNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.DeploymentResp{Deployment: domain.CloneDeploymentRecord(baseDep)}, nil
+		},
+		scaleDepFn: func(_ context.Context, req *apiv1.ScaleDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			gotDepScaleNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.DeploymentResp{Deployment: domain.CloneDeploymentRecord(baseDep)}, nil
+		},
+		pauseDepFn: func(_ context.Context, req *apiv1.PauseDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			gotDepPauseNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.DeploymentResp{Deployment: domain.CloneDeploymentRecord(baseDep)}, nil
+		},
+		resumeDepFn: func(_ context.Context, req *apiv1.ResumeDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			gotDepResumeNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.DeploymentResp{Deployment: domain.CloneDeploymentRecord(baseDep)}, nil
+		},
+		rollbackDepFn: func(_ context.Context, req *apiv1.RollbackDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			gotDepRollNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.DeploymentResp{Deployment: domain.CloneDeploymentRecord(baseDep)}, nil
+		},
+		deleteDepFn: func(_ context.Context, req *apiv1.DeleteDeploymentReq) (*apiv1.DeploymentResp, error) {
+			mu.Lock()
+			gotDepDeleteNS = req.Namespace
+			mu.Unlock()
+			return &apiv1.DeploymentResp{Deployment: domain.CloneDeploymentRecord(baseDep)}, nil
+		},
+	}
+	addr = startFakeClusterNode(t, node)
+
+	mustRun := func(args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		full := append([]string{"-master", addr}, args...)
+		if err := run(full, &stdout, &stderr); err != nil {
+			t.Fatalf("run(%v) failed: %v (stderr=%s)", args, err, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	mustRun("create", "-n", " team-a ", "-image", "busybox")
+	mustRun("get", "-namespace", "team-a", "ctr-1", "-output", "table")
+	mustRun("list", "-n", "team-a")
+	mustRun("stop", "ctr-1", "-n", "team-a")
+	mustRun("start", "-n", "team-a", "ctr-1")
+	mustRun("start", "ctr-2", "-namespace", "team-b")
+	mustRun("delete", "-n", "team-a", "ctr-1")
+	mustRun("delete", "ctr-2", "-namespace", "team-b")
+	mustRun("logs", "-n", "team-a", "ctr-1")
+	mustRun("exec", "-n", "team-a", "ctr-1", "--", "sh", "-c", "id")
+	if gotExecInit == nil || gotExecInit.Namespace != "team-a" || gotExecInit.ContainerID != "ctr-1" || !reflect.DeepEqual(gotExecInit.Command, []string{"sh", "-c", "id"}) {
+		t.Fatalf("exec flag-before-id mismatch: %+v", gotExecInit)
+	}
+	mustRun("exec", "ctr-1", "-n", "team-a", "--", "sh", "-c", "--")
+	if gotExecInit == nil || gotExecInit.Namespace != "team-a" || !reflect.DeepEqual(gotExecInit.Command, []string{"sh", "-c", "--"}) {
+		t.Fatalf("exec id-before-flag mismatch: %+v", gotExecInit)
+	}
+	mustRun("events", "-n", "team-a")
+	mustRun("events", "-namespace", "team-b", "-follow")
+	mustRun("top", "-n", "team-a", "-once")
+
+	if gotCreateNS != "team-a" || gotGetNS != "team-a" || gotListNS != "team-a" || gotStopNS != "team-a" ||
+		gotLogsNS != "team-a" || gotListEventsNS != "team-a" || gotStreamEvNS != "team-b" || gotStatsNS != "team-a" {
+		t.Fatalf("container/obs namespace mismatch: create=%q get=%q list=%q stop=%q logs=%q events=%q stream=%q stats=%q",
+			gotCreateNS, gotGetNS, gotListNS, gotStopNS, gotLogsNS, gotListEventsNS, gotStreamEvNS, gotStatsNS)
+	}
+	wantStarts := []apiv1.StartContainerReq{{ID: "ctr-1", Namespace: "team-a"}, {ID: "ctr-2", Namespace: "team-b"}}
+	wantDeletes := []apiv1.DeleteContainerReq{{ID: "ctr-1", Namespace: "team-a"}, {ID: "ctr-2", Namespace: "team-b"}}
+	if !reflect.DeepEqual(gotStartReqs, wantStarts) || !reflect.DeepEqual(gotDeleteReqs, wantDeletes) {
+		t.Fatalf("start/delete reqs mismatch: starts=%+v deletes=%+v", gotStartReqs, gotDeleteReqs)
+	}
+
+	// 验证 exec 的 "--" 扫描器跳过 -n / -namespace 的值位置，避免误把 --help 当作容器命令。
+	if _, err := parseExecArgs([]string{"ctr-1", "-n", "--", "--help"}); err == nil {
+		t.Fatal("expected parseExecArgs to reject 'ctr-1 -n -- --help' without misparsing '--' separator")
+	}
+
+	// Deployment 全子命令命名空间透传。
+	mustRun("deploy", "create", "-n", "team-a", "-name", "api", "-image", "nginx:alpine")
+	mustRun("deploy", "get", "-namespace", "team-a", "api")
+	mustRun("deploy", "list", "-n", "team-a")
+	mustRun("deploy", "history", "-n", "team-a", "api")
+	mustRun("deploy", "update", "-n", "team-a", "api", "-image", "nginx:1.26")
+	mustRun("deploy", "scale", "-n", "team-a", "api", "-replicas", "4")
+	mustRun("deploy", "pause", "-n", "team-a", "api")
+	mustRun("deploy", "resume", "-n", "team-a", "api")
+	mustRun("deploy", "rollback", "-n", "team-a", "api", "-revision", "1")
+	mustRun("deploy", "delete", "-n", "team-a", "api")
+
+	if gotDepCreateNS != "team-a" || gotDepListNS != "team-a" || gotDepUpdateNS != "team-a" ||
+		gotDepScaleNS != "team-a" || gotDepPauseNS != "team-a" || gotDepResumeNS != "team-a" ||
+		gotDepRollNS != "team-a" || gotDepDeleteNS != "team-a" {
+		t.Fatalf("deploy namespace mismatch: create=%q list=%q update=%q scale=%q pause=%q resume=%q rollback=%q delete=%q",
+			gotDepCreateNS, gotDepListNS, gotDepUpdateNS, gotDepScaleNS, gotDepPauseNS, gotDepResumeNS, gotDepRollNS, gotDepDeleteNS)
+	}
+	if len(gotDepGetReqs) != 4 {
+		t.Fatalf("expected 4 GetDeployment calls (get/history/update/rollback), got %d: %+v", len(gotDepGetReqs), gotDepGetReqs)
+	}
+	for i, r := range gotDepGetReqs {
+		if r.Namespace != "team-a" {
+			t.Fatalf("GetDeployment[%d].Namespace = %q, want team-a", i, r.Namespace)
+		}
+	}
+
+	// 验证表格渲染均输出 NAMESPACE 列且空值归一化为 default。
+	var ctrTbl, depTbl bytes.Buffer
+	if err := renderContainersTable(&ctrTbl, []domain.ContainerRecord{
+		{ID: "ctr-empty"},
+		{ID: "ctr-a", Namespace: "team-a"},
+	}); err != nil {
+		t.Fatalf("renderContainersTable: %v", err)
+	}
+	for _, want := range []string{"NAMESPACE", "default", "team-a", "ctr-empty", "ctr-a"} {
+		if !strings.Contains(ctrTbl.String(), want) {
+			t.Fatalf("containers table missing %q:\n%s", want, ctrTbl.String())
+		}
+	}
+	if err := renderDeploymentsTable(&depTbl, []domain.DeploymentRecord{
+		{ID: "dep-empty", Name: "d0"},
+		baseDep,
+	}); err != nil {
+		t.Fatalf("renderDeploymentsTable: %v", err)
+	}
+	for _, want := range []string{"NAMESPACE", "default", "team-a", "dep-empty", "dep-ns"} {
+		if !strings.Contains(depTbl.String(), want) {
+			t.Fatalf("deployments table missing %q:\n%s", want, depTbl.String())
+		}
+	}
+
+	// 验证 printUsage 包含 ns/role/rolebinding 与 -n/-namespace。
+	var usageBuf bytes.Buffer
+	printUsage(&usageBuf)
+	for _, want := range []string{"ns", "role", "rolebinding", "-n", "-namespace"} {
+		if !strings.Contains(usageBuf.String(), want) {
+			t.Fatalf("printUsage missing %q:\n%s", want, usageBuf.String())
+		}
+	}
+}
+
+// TestRailctlNamespaceCommands 验证 railctl ns 全子命令、HardQuota 仅在 visited 时分配、
+// update-quota 合并现有配额并保留标签的 CAS 语义、-clear-quota 冲突拦截与 table/json 输出。
+func TestRailctlNamespaceCommands(t *testing.T) {
+	now := time.Date(2027, 1, 2, 16, 0, 0, 0, time.UTC)
+	existing := domain.NamespaceRecord{
+		Name:   "team-a",
+		Labels: map[string]string{"owner": "platform", "env": "staging"},
+		HardQuota: &domain.ResourceQuotaSpec{
+			CPUMillis:      4000,
+			MemoryMB:       8192,
+			DiskMB:         20480,
+			MaxContainers:  10,
+			MaxDeployments: 4,
+		},
+		Version:   5,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	var (
+		mu            sync.Mutex
+		gotCreateReqs []apiv1.CreateNamespaceReq
+		gotUpdateReqs []apiv1.UpdateNamespaceQuotaReq
+		gotDeleteName string
+		callOrder     []string
+	)
+	node := &fakeClusterNode{
+		createNSFn: func(_ context.Context, req *apiv1.CreateNamespaceReq) (*apiv1.NamespaceResp, error) {
+			mu.Lock()
+			gotCreateReqs = append(gotCreateReqs, *req)
+			mu.Unlock()
+			return &apiv1.NamespaceResp{Namespace: domain.NamespaceRecord{Name: req.Name, Labels: req.Labels, HardQuota: req.HardQuota, Version: 1}}, nil
+		},
+		getNSFn: func(_ context.Context, req *apiv1.GetNamespaceReq) (*apiv1.NamespaceResp, error) {
+			mu.Lock()
+			callOrder = append(callOrder, "get:"+req.Name)
+			mu.Unlock()
+			return &apiv1.NamespaceResp{Namespace: domain.CloneNamespaceRecord(existing)}, nil
+		},
+		listNSFn: func(context.Context, *apiv1.ListNamespacesReq) (*apiv1.ListNamespacesResp, error) {
+			return &apiv1.ListNamespacesResp{Namespaces: []domain.NamespaceRecord{domain.CloneNamespaceRecord(existing)}}, nil
+		},
+		updateNSQuotaFn: func(_ context.Context, req *apiv1.UpdateNamespaceQuotaReq) (*apiv1.NamespaceResp, error) {
+			mu.Lock()
+			callOrder = append(callOrder, "update:"+req.Name)
+			gotUpdateReqs = append(gotUpdateReqs, *req)
+			mu.Unlock()
+			out := domain.CloneNamespaceRecord(existing)
+			out.Labels = req.Labels
+			out.HardQuota = req.HardQuota
+			out.Version++
+			return &apiv1.NamespaceResp{Namespace: out}, nil
+		},
+		deleteNSFn: func(_ context.Context, req *apiv1.DeleteNamespaceReq) (*apiv1.NamespaceResp, error) {
+			mu.Lock()
+			gotDeleteName = req.Name
+			mu.Unlock()
+			out := domain.CloneNamespaceRecord(existing)
+			out.Deleting = true
+			return &apiv1.NamespaceResp{Namespace: out}, nil
+		},
+	}
+	addr := startFakeClusterNode(t, node)
+
+	// 1) create 无配额参数时 HardQuota 必须保持 nil，且自动生成 UUIDv4 幂等键。
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"-master", addr, "ns", "create", "team-empty", "-label", "tier=dev"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ns create without quota failed: %v (stderr=%s)", err, stderr.String())
+	}
+	if len(gotCreateReqs) != 1 || gotCreateReqs[0].HardQuota != nil || !uuidv4Re.MatchString(gotCreateReqs[0].IdempotencyKey) || gotCreateReqs[0].Labels["tier"] != "dev" {
+		t.Fatalf("unexpected ns create req without quota: %+v", gotCreateReqs)
+	}
+
+	// 2) create 带配额与显式幂等键 + table 输出。
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "ns", "create", "team-q", "-cpu-millis", "2000", "-mem-mb", "4096", "-max-containers", "5", "-idempotency-key", "ns-key-1", "-output", "table"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ns create with quota failed: %v (stderr=%s)", err, stderr.String())
+	}
+	req2 := gotCreateReqs[1]
+	if req2.IdempotencyKey != "ns-key-1" || req2.HardQuota == nil || req2.HardQuota.CPUMillis != 2000 || req2.HardQuota.MemoryMB != 4096 || req2.HardQuota.MaxContainers != 5 {
+		t.Fatalf("unexpected ns create req with quota: %+v", req2)
+	}
+	for _, want := range []string{"NAME", "team-q", "2000", "4096"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("ns create table missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	// 3) get / list table & json。
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "ns", "get", "team-a", "-output", "table"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ns get table failed: %v", err)
+	}
+	for _, want := range []string{"team-a", "4000", "8192", "owner=platform"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("ns get table missing %q:\n%s", want, stdout.String())
+		}
+	}
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "ns", "list", "-output", "json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ns list json failed: %v", err)
+	}
+	var nsList []domain.NamespaceRecord
+	if err := json.Unmarshal(stdout.Bytes(), &nsList); err != nil || len(nsList) != 1 || nsList[0].Name != "team-a" {
+		t.Fatalf("ns list json unexpected: err=%v list=%+v raw=%s", err, nsList, stdout.String())
+	}
+
+	// 4) update-quota 仅修改 -cpu-millis，应保留其他配额维度与 Labels 并自动带 ExpectedVersion=cur.Version。
+	mu.Lock()
+	callOrder = nil
+	mu.Unlock()
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "ns", "update-quota", "team-a", "-cpu-millis", "6000"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ns update-quota merge failed: %v (stderr=%s)", err, stderr.String())
+	}
+	if !reflect.DeepEqual(callOrder, []string{"get:team-a", "update:team-a"}) {
+		t.Fatalf("update-quota callOrder = %v, want [get:team-a update:team-a]", callOrder)
+	}
+	u1 := gotUpdateReqs[0]
+	if u1.ExpectedVersion != 5 || !reflect.DeepEqual(u1.Labels, existing.Labels) || u1.HardQuota == nil ||
+		u1.HardQuota.CPUMillis != 6000 || u1.HardQuota.MemoryMB != 8192 || u1.HardQuota.DiskMB != 20480 ||
+		u1.HardQuota.MaxContainers != 10 || u1.HardQuota.MaxDeployments != 4 {
+		t.Fatalf("unexpected merged update-quota req: %+v quota=%+v", u1, u1.HardQuota)
+	}
+
+	// 5) update-quota -clear-quota + 显式 -expected-version。
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "ns", "update-quota", "team-a", "-clear-quota", "-expected-version", "9"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ns update-quota clear failed: %v", err)
+	}
+	u2 := gotUpdateReqs[1]
+	if u2.ExpectedVersion != 9 || u2.HardQuota != nil || !reflect.DeepEqual(u2.Labels, existing.Labels) {
+		t.Fatalf("unexpected clear update-quota req: %+v", u2)
+	}
+
+	// 6) delete。
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "ns", "delete", "team-a"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ns delete failed: %v", err)
+	}
+	if gotDeleteName != "team-a" {
+		t.Fatalf("delete name = %q, want team-a", gotDeleteName)
+	}
+
+	// 7) 本地 fail-fast 校验不拨号。
+	failCases := []struct {
+		name    string
+		args    []string
+		wantSub string
+	}{
+		{"missing ns subcommand", []string{"-master", "127.0.0.1:1", "ns"}, "missing ns subcommand"},
+		{"invalid ns name", []string{"-master", "127.0.0.1:1", "ns", "create", "Bad/Name"}, "namespace"},
+		{"negative cpu quota", []string{"-master", "127.0.0.1:1", "ns", "create", "team-x", "-cpu-millis", "-1"}, "cpu-millis"},
+		{"update-quota missing flags", []string{"-master", "127.0.0.1:1", "ns", "update-quota", "team-a"}, "quota"},
+		{"update-quota clear conflict", []string{"-master", "127.0.0.1:1", "ns", "update-quota", "team-a", "-clear-quota", "-cpu-millis", "100"}, "clear-quota"},
+		{"update-quota clear false alone", []string{"-master", "127.0.0.1:1", "ns", "update-quota", "team-a", "-clear-quota=false"}, "quota"},
+	}
+	for _, tc := range failCases {
+		t.Run("fail-fast/"+tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			start := time.Now()
+			err := run(tc.args, &out, &errBuf)
+			if time.Since(start) >= 500*time.Millisecond {
+				t.Fatalf("expected fail-fast <500ms, took %v (err=%v)", time.Since(start), err)
+			}
+			if err == nil || strings.Contains(err.Error(), "dial master") || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantSub)) {
+				t.Fatalf("expected error containing %q without dialing, got %v", tc.wantSub, err)
+			}
+		})
+	}
+}
+
+// TestRailctlRoleAndBindingCommands 验证 role/rolebinding apply/get/list/delete、table/json 渲染、
+// 主体名冒号保留以及非法 -rule / -subject / 作用域冲突在拨号前的 fail-fast 拦截。
+func TestRailctlRoleAndBindingCommands(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		gotApplyRole    *apiv1.ApplyRoleReq
+		gotGetRole      *apiv1.GetRoleReq
+		gotListRoles    *apiv1.ListRolesReq
+		gotDeleteRole   *apiv1.DeleteRoleReq
+		gotApplyBinding *apiv1.ApplyRoleBindingReq
+		gotGetBinding   *apiv1.GetRoleBindingReq
+		gotListBindings *apiv1.ListRoleBindingsReq
+		gotDelBinding   *apiv1.DeleteRoleBindingReq
+	)
+	node := &fakeClusterNode{
+		applyRoleFn: func(_ context.Context, req *apiv1.ApplyRoleReq) (*apiv1.RoleResp, error) {
+			mu.Lock()
+			copied := *req
+			gotApplyRole = &copied
+			mu.Unlock()
+			out := domain.CloneRoleRecord(req.Role)
+			if out.ID == "" {
+				out.ID = "role-gen"
+			}
+			out.Version = 2
+			return &apiv1.RoleResp{Role: out}, nil
+		},
+		getRoleFn: func(_ context.Context, req *apiv1.GetRoleReq) (*apiv1.RoleResp, error) {
+			mu.Lock()
+			copied := *req
+			gotGetRole = &copied
+			mu.Unlock()
+			return &apiv1.RoleResp{Role: domain.RoleRecord{
+				ID: req.ID, Namespace: req.Namespace, IsClusterRole: req.IsClusterRole, Name: "dev", Version: 2,
+				Rules: []domain.PolicyRule{{Verbs: []string{"get", "list"}, Resources: []string{"containers"}, ResourceNames: []string{"foo"}}},
+			}}, nil
+		},
+		listRolesFn: func(_ context.Context, req *apiv1.ListRolesReq) (*apiv1.ListRolesResp, error) {
+			mu.Lock()
+			copied := *req
+			gotListRoles = &copied
+			mu.Unlock()
+			return &apiv1.ListRolesResp{Roles: []domain.RoleRecord{
+				{ID: "r1", Namespace: "team-a", Name: "dev", Version: 1, Rules: []domain.PolicyRule{{Verbs: []string{"get"}, Resources: []string{"containers"}}}},
+				{ID: "cr1", IsClusterRole: true, Name: "admin", Version: 3, Rules: []domain.PolicyRule{{Verbs: []string{"*"}, Resources: []string{"*"}}}},
+			}}, nil
+		},
+		deleteRoleFn: func(_ context.Context, req *apiv1.DeleteRoleReq) (*apiv1.AckResp, error) {
+			mu.Lock()
+			copied := *req
+			gotDeleteRole = &copied
+			mu.Unlock()
+			return &apiv1.AckResp{Accepted: true, Message: "deleted"}, nil
+		},
+		applyRoleBindingFn: func(_ context.Context, req *apiv1.ApplyRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+			mu.Lock()
+			copied := *req
+			gotApplyBinding = &copied
+			mu.Unlock()
+			out := domain.CloneRoleBindingRecord(req.RoleBinding)
+			if out.ID == "" {
+				out.ID = "rb-gen"
+			}
+			out.Version = 4
+			return &apiv1.RoleBindingResp{RoleBinding: out}, nil
+		},
+		getRoleBindingFn: func(_ context.Context, req *apiv1.GetRoleBindingReq) (*apiv1.RoleBindingResp, error) {
+			mu.Lock()
+			copied := *req
+			gotGetBinding = &copied
+			mu.Unlock()
+			return &apiv1.RoleBindingResp{RoleBinding: domain.RoleBindingRecord{
+				ID: req.ID, Namespace: req.Namespace, IsClusterBinding: req.IsClusterBinding,
+				Name: "dev-bind", RoleRef: "dev", RoleIsCluster: req.IsClusterBinding,
+				Subjects: []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "alice"}, {Kind: domain.SubjectGroup, Name: "team:ops"}},
+				Version:  4,
+			}}, nil
+		},
+		listRoleBindingsFn: func(_ context.Context, req *apiv1.ListRoleBindingsReq) (*apiv1.ListRoleBindingsResp, error) {
+			mu.Lock()
+			copied := *req
+			gotListBindings = &copied
+			mu.Unlock()
+			return &apiv1.ListRoleBindingsResp{RoleBindings: []domain.RoleBindingRecord{
+				{ID: "rb1", Namespace: "team-a", Name: "dev-bind", RoleRef: "dev", Subjects: []domain.SubjectRef{{Kind: domain.SubjectUser, Name: "alice"}}, Version: 1},
+				{ID: "crb1", IsClusterBinding: true, RoleIsCluster: true, Name: "admin-bind", RoleRef: "admin", Subjects: []domain.SubjectRef{{Kind: domain.SubjectOU, Name: "ops"}}, Version: 2},
+			}}, nil
+		},
+		deleteRoleBindingFn: func(_ context.Context, req *apiv1.DeleteRoleBindingReq) (*apiv1.AckResp, error) {
+			mu.Lock()
+			copied := *req
+			gotDelBinding = &copied
+			mu.Unlock()
+			return &apiv1.AckResp{Accepted: true, Message: "deleted"}, nil
+		},
+	}
+	addr := startFakeClusterNode(t, node)
+
+	// 1) role apply/get/list/delete。
+	var stdout, stderr bytes.Buffer
+	err := run([]string{
+		"-master", addr, "role", "apply",
+		"-name", "dev", "-id", "r-dev", "-n", "team-a", "-expected-version", "1",
+		"-rule", "verbs=get,list;resources=containers;resourceNames=foo",
+		"-rule", "verbs=logs;resources=containers/logs;apiGroups=v1",
+		"-output", "table",
+	}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("role apply failed: %v (stderr=%s)", err, stderr.String())
+	}
+	if gotApplyRole == nil || gotApplyRole.ExpectedVersion != 1 || gotApplyRole.Role.ID != "r-dev" ||
+		gotApplyRole.Role.Namespace != "team-a" || gotApplyRole.Role.IsClusterRole || len(gotApplyRole.Role.Rules) != 2 {
+		t.Fatalf("unexpected ApplyRoleReq: %+v", gotApplyRole)
+	}
+	for _, want := range []string{"SCOPE", "Role", "team-a", "dev", "verbs=get,list;resources=containers;resourceNames=foo"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("role apply table missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "role", "get", "cr-admin", "-cluster", "-output", "table"}, &stdout, &stderr); err != nil {
+		t.Fatalf("role get cluster failed: %v", err)
+	}
+	if gotGetRole == nil || !gotGetRole.IsClusterRole || gotGetRole.Namespace != "" || gotGetRole.ID != "cr-admin" {
+		t.Fatalf("unexpected GetRoleReq: %+v", gotGetRole)
+	}
+	if !strings.Contains(stdout.String(), "ClusterRole") {
+		t.Fatalf("role get table missing ClusterRole:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "role", "list", "-n", "team-a", "-include-cluster", "-output", "table"}, &stdout, &stderr); err != nil {
+		t.Fatalf("role list failed: %v", err)
+	}
+	if gotListRoles == nil || gotListRoles.Namespace != "team-a" || !gotListRoles.IncludeCluster {
+		t.Fatalf("unexpected ListRolesReq: %+v", gotListRoles)
+	}
+	for _, want := range []string{"r1", "cr1", "ClusterRole", "admin"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("role list table missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "role", "delete", "cr-admin", "-cluster"}, &stdout, &stderr); err != nil {
+		t.Fatalf("role delete failed: %v", err)
+	}
+	if gotDeleteRole == nil || gotDeleteRole.ID != "cr-admin" || !gotDeleteRole.IsClusterRole {
+		t.Fatalf("unexpected DeleteRoleReq: %+v", gotDeleteRole)
+	}
+
+	// 2) rolebinding apply/get/list/delete（含 Subject 冒号保留与 ClusterRoleBinding）。
+	stdout.Reset()
+	err = run([]string{
+		"-master", addr, "rolebinding", "apply",
+		"-name", "admin-cb", "-cluster", "-role", "admin", "-role-cluster",
+		"-subject", "User:alice", "-subject", "Group:team:ops", "-subject", "OU:platform",
+		"-expected-version", "3", "-output", "table",
+	}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("rolebinding apply cluster failed: %v (stderr=%s)", err, stderr.String())
+	}
+	if gotApplyBinding == nil || gotApplyBinding.ExpectedVersion != 3 || !gotApplyBinding.RoleBinding.IsClusterBinding ||
+		!gotApplyBinding.RoleBinding.RoleIsCluster || gotApplyBinding.RoleBinding.Namespace != "" ||
+		len(gotApplyBinding.RoleBinding.Subjects) != 3 || gotApplyBinding.RoleBinding.Subjects[1].Name != "team:ops" {
+		t.Fatalf("unexpected ApplyRoleBindingReq: %+v", gotApplyBinding)
+	}
+	for _, want := range []string{"ClusterRoleBinding", "ClusterRole/admin", "Group:team:ops"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("rolebinding apply table missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "rolebinding", "get", "rb1", "-n", "team-a", "-output", "json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("rolebinding get failed: %v", err)
+	}
+	if gotGetBinding == nil || gotGetBinding.ID != "rb1" || gotGetBinding.Namespace != "team-a" || gotGetBinding.IsClusterBinding {
+		t.Fatalf("unexpected GetRoleBindingReq: %+v", gotGetBinding)
+	}
+
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "rolebinding", "list", "-n", "team-a", "-include-cluster", "-output", "table"}, &stdout, &stderr); err != nil {
+		t.Fatalf("rolebinding list failed: %v", err)
+	}
+	if gotListBindings == nil || gotListBindings.Namespace != "team-a" || !gotListBindings.IncludeCluster {
+		t.Fatalf("unexpected ListRoleBindingsReq: %+v", gotListBindings)
+	}
+	for _, want := range []string{"rb1", "crb1", "Role/dev", "ClusterRole/admin"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("rolebinding list table missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	stdout.Reset()
+	if err := run([]string{"-master", addr, "rolebinding", "delete", "rb1", "-n", "team-a"}, &stdout, &stderr); err != nil {
+		t.Fatalf("rolebinding delete failed: %v", err)
+	}
+	if gotDelBinding == nil || gotDelBinding.ID != "rb1" || gotDelBinding.Namespace != "team-a" || gotDelBinding.IsClusterBinding {
+		t.Fatalf("unexpected DeleteRoleBindingReq: %+v", gotDelBinding)
+	}
+
+	// 3) 本地 fail-fast 校验不拨号。
+	failCases := []struct {
+		name    string
+		args    []string
+		wantSub string
+	}{
+		{"role cluster with ns", []string{"-master", "127.0.0.1:1", "role", "apply", "-name", "x", "-cluster", "-n", "team-a"}, "-cluster"},
+		{"role empty verbs", []string{"-master", "127.0.0.1:1", "role", "apply", "-name", "x", "-rule", "verbs=;resources=containers"}, "verbs"},
+		{"role empty resources", []string{"-master", "127.0.0.1:1", "role", "apply", "-name", "x", "-rule", "verbs=get;resources="}, "resources"},
+		{"role unknown rule field", []string{"-master", "127.0.0.1:1", "role", "apply", "-name", "x", "-rule", "verbs=get;resources=containers;foo=bar"}, "unknown"},
+		{"role missing rule separator", []string{"-master", "127.0.0.1:1", "role", "apply", "-name", "x", "-rule", "verbs:get"}, "="},
+		{"role unknown verb enum", []string{"-master", "127.0.0.1:1", "role", "apply", "-name", "x", "-rule", "verbs=drop;resources=containers"}, "unknown verb"},
+		{"role get cluster with ns", []string{"-master", "127.0.0.1:1", "role", "get", "r1", "-cluster", "-n", "team-a"}, "-cluster"},
+		{"rolebinding cluster with ns", []string{"-master", "127.0.0.1:1", "rolebinding", "apply", "-name", "x", "-cluster", "-n", "team-a", "-role", "admin", "-role-cluster", "-subject", "User:alice"}, "-cluster"},
+		{"rolebinding cluster missing role-cluster", []string{"-master", "127.0.0.1:1", "rolebinding", "apply", "-name", "x", "-cluster", "-role", "admin", "-subject", "User:alice"}, "role_is_cluster"},
+		{"rolebinding invalid subject missing colon", []string{"-master", "127.0.0.1:1", "rolebinding", "apply", "-name", "x", "-role", "dev", "-subject", "alice"}, "kind:name"},
+		{"rolebinding invalid subject kind", []string{"-master", "127.0.0.1:1", "rolebinding", "apply", "-name", "x", "-role", "dev", "-subject", "ServiceAccount:bot"}, "user, group, or ou"},
+		{"rolebinding empty subject name", []string{"-master", "127.0.0.1:1", "rolebinding", "apply", "-name", "x", "-role", "dev", "-subject", "User:  "}, "must not be empty"},
+		{"rolebinding missing subject", []string{"-master", "127.0.0.1:1", "rolebinding", "apply", "-name", "x", "-role", "dev"}, "subjects"},
+	}
+	for _, tc := range failCases {
+		t.Run("fail-fast/"+tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			start := time.Now()
+			err := run(tc.args, &out, &errBuf)
+			if time.Since(start) >= 500*time.Millisecond {
+				t.Fatalf("expected fail-fast <500ms, took %v (err=%v)", time.Since(start), err)
+			}
+			if err == nil || strings.Contains(err.Error(), "dial master") || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantSub)) {
+				t.Fatalf("expected error containing %q without dialing, got %v", tc.wantSub, err)
+			}
+		})
+	}
 }

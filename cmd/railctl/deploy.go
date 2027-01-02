@@ -141,6 +141,8 @@ func cmdDeployCreate(ctx context.Context, dial poolDialer, args []string, stdout
 	fs := flag.NewFlagSet("deploy create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	name := fs.String("name", "", "Deployment 唯一名称（必填）")
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	replicas := fs.Int("replicas", 1, "期望副本数（>=0）")
 	strategyRaw := fs.String("strategy", string(domain.StrategyRollingUpdate), "发布策略: RollingUpdate 或 Recreate")
 	maxSurge := fs.Int("max-surge", 0, "滚动升级最大激增副本数（不传由服务端按默认规则补全）")
@@ -263,6 +265,7 @@ func cmdDeployCreate(ctx context.Context, dial poolDialer, args []string, stdout
 		// 重试策略由 LeaderPool.CreateDeployment 统一把关（此处已保证 resolvedKey 非空）。
 		resp, err := pool.CreateDeployment(rpcCtx, &apiv1.CreateDeploymentReq{
 			IdempotencyKey:       resolvedKey,
+			Namespace:            strings.TrimSpace(ns),
 			Name:                 *name,
 			Replicas:             replicas32,
 			Strategy:             strategy,
@@ -282,8 +285,10 @@ func cmdDeployCreate(ctx context.Context, dial poolDialer, args []string, stdout
 func cmdDeployGet(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("deploy get", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	output := fs.String("output", "json", "输出格式: json 或 table")
-	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy get <id|name> [-output json|table]")
+	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy get <id|name> [-n ns] [-output json|table]")
 	if err != nil {
 		return err
 	}
@@ -291,10 +296,11 @@ func cmdDeployGet(ctx context.Context, dial poolDialer, args []string, stdout, s
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := pool.GetDeployment(rpcCtx, &apiv1.GetDeploymentReq{ID: target})
+		resp, err := pool.GetDeployment(rpcCtx, &apiv1.GetDeploymentReq{ID: target, Namespace: trimmedNS})
 		if err != nil {
 			return err
 		}
@@ -308,21 +314,24 @@ func cmdDeployGet(ctx context.Context, dial poolDialer, args []string, stdout, s
 func cmdDeployList(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("deploy list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	output := fs.String("output", "json", "输出格式: json 或 table")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: railctl deploy list [-output json|table]")
+		return errors.New("usage: railctl deploy list [-n ns] [-output json|table]")
 	}
 	format, err := validateOutputFormat(*output)
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := pool.ListDeployments(rpcCtx, &apiv1.ListDeploymentsReq{})
+		resp, err := pool.ListDeployments(rpcCtx, &apiv1.ListDeploymentsReq{Namespace: trimmedNS})
 		if err != nil {
 			return err
 		}
@@ -340,8 +349,10 @@ func cmdDeployList(ctx context.Context, dial poolDialer, args []string, stdout, 
 func cmdDeployHistory(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("deploy history", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	output := fs.String("output", "json", "输出格式: json 或 table")
-	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy history <id|name> [-output json|table]")
+	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy history <id|name> [-n ns] [-output json|table]")
 	if err != nil {
 		return err
 	}
@@ -349,10 +360,11 @@ func cmdDeployHistory(ctx context.Context, dial poolDialer, args []string, stdou
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := pool.GetDeployment(rpcCtx, &apiv1.GetDeploymentReq{ID: target})
+		resp, err := pool.GetDeployment(rpcCtx, &apiv1.GetDeploymentReq{ID: target, Namespace: trimmedNS})
 		if err != nil {
 			return err
 		}
@@ -373,9 +385,11 @@ func cmdDeployHistory(ctx context.Context, dial poolDialer, args []string, stdou
 // cmdDeployUpdate 先拉取远端 Deployment 并读取 Version，再仅把 fs.Visit 命中的旗标合入克隆模板，
 // 最终携带 ExpectedVersion=dep.Version 执行 CAS 更新，防止并发覆盖或网络重试重复递增 Revision。
 func cmdDeployUpdate(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
-	const usage = "usage: railctl deploy update <id|name> [template/strategy flags] [-change-reason text] [-output json|table]"
+	const usage = "usage: railctl deploy update <id|name> [-n ns] [template/strategy flags] [-change-reason text] [-output json|table]"
 	fs := flag.NewFlagSet("deploy update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 
 	// 显式注册 -replicas 并在访问时立即拒绝并引导使用 deploy scale，避免报错信息含糊。
 	_ = fs.Int("replicas", 0, "不支持在 update 中修改，请使用 railctl deploy scale <id|name> -replicas <N>")
@@ -495,10 +509,11 @@ func cmdDeployUpdate(ctx context.Context, dial poolDialer, args []string, stdout
 		}
 	}
 
+	trimmedNS := strings.TrimSpace(ns)
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		getResp, err := pool.GetDeployment(rpcCtx, &apiv1.GetDeploymentReq{ID: target})
+		getResp, err := pool.GetDeployment(rpcCtx, &apiv1.GetDeploymentReq{ID: target, Namespace: trimmedNS})
 		if err != nil {
 			return err
 		}
@@ -581,6 +596,7 @@ func cmdDeployUpdate(ctx context.Context, dial poolDialer, args []string, stdout
 		// Unavailable 重试守卫由 LeaderPool.UpdateDeployment 统一依据 ExpectedVersion > 0 判定。
 		updateResp, err := pool.UpdateDeployment(rpcCtx, &apiv1.UpdateDeploymentReq{
 			ID:                   dep.ID,
+			Namespace:            trimmedNS,
 			Template:             tmpl,
 			Strategy:             strategyPtr,
 			RevisionHistoryLimit: parsedRevLimit,
@@ -600,9 +616,11 @@ func cmdDeployUpdate(ctx context.Context, dial poolDialer, args []string, stdout
 func cmdDeployScale(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("deploy scale", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	replicas := fs.Int("replicas", -1, "目标期望副本数（必填，>=0）")
 	output := fs.String("output", "json", "输出格式: json 或 table")
-	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy scale <id|name> -replicas <N> [-output json|table]")
+	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy scale <id|name> [-n ns] -replicas <N> [-output json|table]")
 	if err != nil {
 		return err
 	}
@@ -618,12 +636,14 @@ func cmdDeployScale(ctx context.Context, dial poolDialer, args []string, stdout,
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
 		resp, err := pool.ScaleDeployment(rpcCtx, &apiv1.ScaleDeploymentReq{
-			ID:       target,
-			Replicas: replicas32,
+			ID:        target,
+			Namespace: trimmedNS,
+			Replicas:  replicas32,
 		})
 		if err != nil {
 			return err
@@ -638,8 +658,10 @@ func cmdDeployScale(ctx context.Context, dial poolDialer, args []string, stdout,
 func cmdDeployPause(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("deploy pause", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	output := fs.String("output", "json", "输出格式: json 或 table")
-	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy pause <id|name> [-output json|table]")
+	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy pause <id|name> [-n ns] [-output json|table]")
 	if err != nil {
 		return err
 	}
@@ -647,10 +669,11 @@ func cmdDeployPause(ctx context.Context, dial poolDialer, args []string, stdout,
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := pool.PauseDeployment(rpcCtx, &apiv1.PauseDeploymentReq{ID: target})
+		resp, err := pool.PauseDeployment(rpcCtx, &apiv1.PauseDeploymentReq{ID: target, Namespace: trimmedNS})
 		if err != nil {
 			return err
 		}
@@ -664,8 +687,10 @@ func cmdDeployPause(ctx context.Context, dial poolDialer, args []string, stdout,
 func cmdDeployResume(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("deploy resume", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	output := fs.String("output", "json", "输出格式: json 或 table")
-	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy resume <id|name> [-output json|table]")
+	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy resume <id|name> [-n ns] [-output json|table]")
 	if err != nil {
 		return err
 	}
@@ -673,10 +698,11 @@ func cmdDeployResume(ctx context.Context, dial poolDialer, args []string, stdout
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := pool.ResumeDeployment(rpcCtx, &apiv1.ResumeDeploymentReq{ID: target})
+		resp, err := pool.ResumeDeployment(rpcCtx, &apiv1.ResumeDeploymentReq{ID: target, Namespace: trimmedNS})
 		if err != nil {
 			return err
 		}
@@ -692,9 +718,11 @@ func cmdDeployResume(ctx context.Context, dial poolDialer, args []string, stdout
 func cmdDeployRollback(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("deploy rollback", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	revision := fs.Uint64("revision", 0, "目标历史修订号（0 表示回退至上一修订）")
 	output := fs.String("output", "json", "输出格式: json 或 table")
-	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy rollback <id|name> [-revision N] [-output json|table]")
+	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy rollback <id|name> [-n ns] [-revision N] [-output json|table]")
 	if err != nil {
 		return err
 	}
@@ -702,10 +730,11 @@ func cmdDeployRollback(ctx context.Context, dial poolDialer, args []string, stdo
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		getResp, err := pool.GetDeployment(rpcCtx, &apiv1.GetDeploymentReq{ID: target})
+		getResp, err := pool.GetDeployment(rpcCtx, &apiv1.GetDeploymentReq{ID: target, Namespace: trimmedNS})
 		if err != nil {
 			return err
 		}
@@ -713,6 +742,7 @@ func cmdDeployRollback(ctx context.Context, dial poolDialer, args []string, stdo
 		// Unavailable 重试守卫由 LeaderPool.RollbackDeployment 统一依据 ExpectedVersion > 0 判定。
 		resp, err := pool.RollbackDeployment(rpcCtx, &apiv1.RollbackDeploymentReq{
 			ID:              dep.ID,
+			Namespace:       trimmedNS,
 			Revision:        *revision,
 			ExpectedVersion: dep.Version,
 		})
@@ -729,8 +759,10 @@ func cmdDeployRollback(ctx context.Context, dial poolDialer, args []string, stdo
 func cmdDeployDelete(ctx context.Context, dial poolDialer, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("deploy delete", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	var ns string
+	registerNamespaceFlag(fs, &ns)
 	output := fs.String("output", "json", "输出格式: json 或 table")
-	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy delete <id|name> [-output json|table]")
+	target, err := parseSubcommandWithID(fs, args, "usage: railctl deploy delete <id|name> [-n ns] [-output json|table]")
 	if err != nil {
 		return err
 	}
@@ -738,10 +770,11 @@ func cmdDeployDelete(ctx context.Context, dial poolDialer, args []string, stdout
 	if err != nil {
 		return err
 	}
+	trimmedNS := strings.TrimSpace(ns)
 	return withControlPlanePool(dial, func(pool *apiv1.LeaderPool) error {
 		rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
 		defer cancel()
-		resp, err := pool.DeleteDeployment(rpcCtx, &apiv1.DeleteDeploymentReq{ID: target})
+		resp, err := pool.DeleteDeployment(rpcCtx, &apiv1.DeleteDeploymentReq{ID: target, Namespace: trimmedNS})
 		if err != nil {
 			return err
 		}
@@ -776,7 +809,7 @@ func formatTaints(taints []domain.Taint) string {
 
 func renderDeploymentsTable(w io.Writer, items []domain.DeploymentRecord) error {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNAME\tDESIRED\tREPLICAS\tUPDATED\tREADY\tAVAILABLE\tUNAVAILABLE\tREV\tSTRATEGY\tSTATE\tIMAGE")
+	fmt.Fprintln(tw, "ID\tNAMESPACE\tNAME\tDESIRED\tREPLICAS\tUPDATED\tREADY\tAVAILABLE\tUNAVAILABLE\tREV\tSTRATEGY\tSTATE\tIMAGE")
 	for _, d := range items {
 		state := "Active"
 		switch {
@@ -789,8 +822,9 @@ func renderDeploymentsTable(w io.Writer, items []domain.DeploymentRecord) error 
 		if image == "" {
 			image = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n",
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n",
 			d.ID,
+			domain.NormalizeNamespace(d.Namespace),
 			d.Name,
 			d.Replicas,
 			d.Status.Replicas,

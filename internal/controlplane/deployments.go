@@ -30,6 +30,8 @@ var errInvalidArg = errors.New("invalid argument")
 // 这样幂等重试时若修改了 Replicas/Strategy/RevisionHistoryLimit 会被识别为冲突拒绝，
 // 同时日常 Scale/Pause/Strategy 调整也不会误触发模板版本递增或副本滚动重启。
 type deploymentCreateHashPayload struct {
+	// default 命名空间下保持空串以 omitempty 省略，确保与 Phase 6 历史幂等哈希字节级一致。
+	Namespace            string                    `json:"namespace,omitempty"`
 	Name                 string                    `json:"name"`
 	Replicas             int32                     `json:"replicas"`
 	Strategy             domain.DeploymentStrategy `json:"strategy"`
@@ -45,6 +47,9 @@ func (s *Server) SetNodeTaints(ctx context.Context, req *apiv1.SetNodeTaintsReq)
 	}
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
+	}
+	if _, err := s.authorizeRequest(ctx, domain.VerbTaint, domain.ResourceNodes, "*", req.NodeID); err != nil {
+		return nil, err
 	}
 	// 提前校验全部增删污点语法，确保非法输入在节点不存在或重试前即返回 InvalidArgument。
 	if _, err := domain.ApplyNodeTaints(nil, req.Upsert, req.Remove); err != nil {
@@ -100,6 +105,16 @@ func (s *Server) CreateDeployment(ctx context.Context, req *apiv1.CreateDeployme
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request must not be nil")
 	}
+	ns, err := validateExplicitNamespace(req.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.authorizeRequest(ctx, domain.VerbCreate, domain.ResourceDeployments, ns, req.Name); err != nil {
+		return nil, err
+	}
+	if isReservedIdempotencyPrefix(req.IdempotencyKey) {
+		return nil, status.Error(codes.InvalidArgument, "idempotency_key must not start with reserved prefix \"dep:\" or \"ns:\"")
+	}
 
 	normStrategy, normLimit, normTemplate, err := domain.ValidateDeploymentCreate(
 		req.Name, req.Replicas, req.Strategy, req.RevisionHistoryLimit, req.Template,
@@ -112,7 +127,7 @@ func (s *Server) CreateDeployment(ctx context.Context, req *apiv1.CreateDeployme
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "hash deployment template: %v", err)
 	}
-	createIdemHash, err := computeDeploymentCreateHash(req.Name, req.Replicas, normStrategy, normLimit, tmplSpecHash)
+	createIdemHash, err := computeDeploymentCreateHash(ns, req.Name, req.Replicas, normStrategy, normLimit, tmplSpecHash)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "hash deployment create args: %v", err)
 	}
@@ -124,6 +139,7 @@ func (s *Server) CreateDeployment(ctx context.Context, req *apiv1.CreateDeployme
 	now := s.now()
 	rec := domain.DeploymentRecord{
 		ID:                   id,
+		Namespace:            ns,
 		Name:                 req.Name,
 		Replicas:             req.Replicas,
 		Strategy:             normStrategy,
@@ -150,9 +166,15 @@ func (s *Server) CreateDeployment(ctx context.Context, req *apiv1.CreateDeployme
 			log.Printf("controlplane: auto compact failed after create deployment %s: %v", created.ID, err)
 		case errors.Is(err, raft.ErrNotLeader):
 			return nil, s.notLeaderErrFrom(ctx, err)
+		case errors.Is(err, store.ErrNotFound):
+			return nil, status.Errorf(codes.NotFound, "create deployment %s: %v", req.Name, err)
+		case errors.Is(err, store.ErrQuotaExceeded):
+			return nil, status.Error(codes.ResourceExhausted, err.Error())
 		case errors.Is(err, store.ErrIdempotencyConflict), errors.Is(err, store.ErrDuplicateName):
 			return nil, status.Error(codes.AlreadyExists, err.Error())
 		case errors.Is(err, store.ErrIdempotencyDeleted):
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		case strings.Contains(err.Error(), "is deleting"):
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		default:
 			return nil, status.Errorf(codes.Internal, "create deployment %s: %v", req.Name, err)
@@ -167,13 +189,14 @@ func (s *Server) CreateDeployment(ctx context.Context, req *apiv1.CreateDeployme
 		Reason:       "DeploymentCreated",
 		ResourceKind: "Deployment",
 		ResourceID:   created.ID,
+		Namespace:    created.Namespace,
 		Message:      fmt.Sprintf("deployment %s (%s) created (replicas=%d, revision=1)", created.Name, created.ID, created.Replicas),
 	})
 	s.triggerReconcileAsync()
 	return &apiv1.DeploymentResp{Deployment: created, Replayed: false}, nil
 }
 
-// GetDeployment 优先按 ID 精确匹配，未命中时回退至唯一活跃名称查询。
+// GetDeployment 优先在指定命名空间内按 ID 或名称匹配；未指定命名空间时回退全局 ID 或 default 名称。
 func (s *Server) GetDeployment(ctx context.Context, req *apiv1.GetDeploymentReq) (*apiv1.DeploymentResp, error) {
 	if err := s.requireLeaderRead(ctx); err != nil {
 		return nil, err
@@ -181,22 +204,53 @@ func (s *Server) GetDeployment(ctx context.Context, req *apiv1.GetDeploymentReq)
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "deployment id must not be empty")
 	}
-	dep, err := s.store.GetDeployment(req.ID)
+	dep, err := s.resolveAuthorizedDeployment(ctx, domain.VerbGet, req.Namespace, req.ID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, status.Errorf(codes.NotFound, "deployment %s not found", req.ID)
-		}
-		return nil, status.Errorf(codes.Internal, "get deployment %s: %v", req.ID, err)
+		return nil, err
 	}
 	return &apiv1.DeploymentResp{Deployment: dep}, nil
 }
 
-// ListDeployments 返回集群全部 Deployment 快照（按 ID 字典序排列）。
-func (s *Server) ListDeployments(ctx context.Context, _ *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error) {
+// ListDeployments 返回授权命名空间内的 Deployment 快照（按 ID 字典序排列）。
+func (s *Server) ListDeployments(ctx context.Context, req *apiv1.ListDeploymentsReq) (*apiv1.ListDeploymentsResp, error) {
 	if err := s.requireLeaderRead(ctx); err != nil {
 		return nil, err
 	}
-	return &apiv1.ListDeploymentsResp{Deployments: s.store.ListDeployments()}, nil
+	if req != nil && req.Namespace != "" {
+		ns, err := validateExplicitNamespace(req.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := s.authorizeRequest(ctx, domain.VerbList, domain.ResourceDeployments, ns, ""); err != nil {
+			return nil, err
+		}
+		return &apiv1.ListDeploymentsResp{
+			Deployments: s.store.ListDeploymentsFiltered(store.DeploymentFilter{Namespace: ns}),
+		}, nil
+	}
+	p, bypass, err := s.resolvePrincipalForList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if bypass {
+		return &apiv1.ListDeploymentsResp{Deployments: s.store.ListDeployments()}, nil
+	}
+	allNS, allowedNS := s.allowedNamespacesFor(p, domain.VerbList, domain.ResourceDeployments)
+	if !allNS && len(allowedNS) == 0 {
+		s.emitRBACDenied(p, domain.VerbList, domain.ResourceDeployments, "*", "", "no accessible namespaces")
+		return nil, status.Error(codes.PermissionDenied, "permission denied: no accessible namespaces")
+	}
+	all := s.store.ListDeployments()
+	if allNS {
+		return &apiv1.ListDeploymentsResp{Deployments: all}, nil
+	}
+	filtered := make([]domain.DeploymentRecord, 0, len(all))
+	for _, dep := range all {
+		if _, ok := allowedNS[domain.NormalizeNamespace(dep.Namespace)]; ok {
+			filtered = append(filtered, dep)
+		}
+	}
+	return &apiv1.ListDeploymentsResp{Deployments: filtered}, nil
 }
 
 // SnapshotDeployments 返回本地状态机视图下的全部 Deployment 副本（按 ID 升序），不触发 Raft 读屏障。
@@ -215,9 +269,9 @@ func (s *Server) UpdateDeployment(ctx context.Context, req *apiv1.UpdateDeployme
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "deployment id must not be empty")
 	}
-	cur, err := s.store.GetDeployment(req.ID)
+	cur, err := s.resolveAuthorizedDeployment(ctx, domain.VerbUpdate, req.Namespace, req.ID)
 	if err != nil {
-		return nil, s.mapDeploymentErr(ctx, err, "get deployment", req.ID)
+		return nil, err
 	}
 
 	now := s.now()
@@ -289,6 +343,7 @@ func (s *Server) UpdateDeployment(ctx context.Context, req *apiv1.UpdateDeployme
 			Reason:       "DeploymentUpdated",
 			ResourceKind: "Deployment",
 			ResourceID:   updated.ID,
+			Namespace:    updated.Namespace,
 			Message:      fmt.Sprintf("deployment %s updated (revision=%d, spec_hash=%s)", updated.Name, updated.CurrentRevision, shortHash(updated.SpecHash)),
 		})
 		// 提交完成后仅异步唤醒对账，严禁将后续领导权抖动映射为 FailedPrecondition+LeaderHint。
@@ -308,9 +363,9 @@ func (s *Server) ScaleDeployment(ctx context.Context, req *apiv1.ScaleDeployment
 	if req.Replicas < 0 {
 		return nil, status.Errorf(codes.InvalidArgument, "deployment replicas must be >= 0, got %d", req.Replicas)
 	}
-	cur, err := s.store.GetDeployment(req.ID)
+	cur, err := s.resolveAuthorizedDeployment(ctx, domain.VerbScale, req.Namespace, req.ID)
 	if err != nil {
-		return nil, s.mapDeploymentErr(ctx, err, "get deployment", req.ID)
+		return nil, err
 	}
 
 	var prevReplicas int32
@@ -334,6 +389,7 @@ func (s *Server) ScaleDeployment(ctx context.Context, req *apiv1.ScaleDeployment
 			Reason:       "DeploymentScaled",
 			ResourceKind: "Deployment",
 			ResourceID:   updated.ID,
+			Namespace:    updated.Namespace,
 			Message:      fmt.Sprintf("deployment %s scaled %d -> %d", updated.Name, prevReplicas, updated.Replicas),
 		})
 		s.triggerReconcileAsync()
@@ -350,9 +406,9 @@ func (s *Server) RollbackDeployment(ctx context.Context, req *apiv1.RollbackDepl
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "deployment id must not be empty")
 	}
-	cur, err := s.store.GetDeployment(req.ID)
+	cur, err := s.resolveAuthorizedDeployment(ctx, domain.VerbRollback, req.Namespace, req.ID)
 	if err != nil {
-		return nil, s.mapDeploymentErr(ctx, err, "get deployment", req.ID)
+		return nil, err
 	}
 
 	now := s.now()
@@ -405,6 +461,7 @@ func (s *Server) RollbackDeployment(ctx context.Context, req *apiv1.RollbackDepl
 			Reason:       "DeploymentRolledBack",
 			ResourceKind: "Deployment",
 			ResourceID:   updated.ID,
+			Namespace:    updated.Namespace,
 			Message:      fmt.Sprintf("deployment %s rolled back to revision %d (new revision=%d)", updated.Name, targetRev, updated.CurrentRevision),
 		})
 		s.triggerReconcileAsync()
@@ -420,9 +477,9 @@ func (s *Server) PauseDeployment(ctx context.Context, req *apiv1.PauseDeployment
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "deployment id must not be empty")
 	}
-	cur, err := s.store.GetDeployment(req.ID)
+	cur, err := s.resolveAuthorizedDeployment(ctx, domain.VerbUpdate, req.Namespace, req.ID)
 	if err != nil {
-		return nil, s.mapDeploymentErr(ctx, err, "get deployment", req.ID)
+		return nil, err
 	}
 	updated, changed, err := s.updateDeploymentCAS(cur.ID, func(d *domain.DeploymentRecord) error {
 		if d.Deleting {
@@ -443,6 +500,7 @@ func (s *Server) PauseDeployment(ctx context.Context, req *apiv1.PauseDeployment
 			Reason:       "DeploymentPaused",
 			ResourceKind: "Deployment",
 			ResourceID:   updated.ID,
+			Namespace:    updated.Namespace,
 			Message:      fmt.Sprintf("deployment %s paused", updated.Name),
 		})
 	}
@@ -457,9 +515,9 @@ func (s *Server) ResumeDeployment(ctx context.Context, req *apiv1.ResumeDeployme
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "deployment id must not be empty")
 	}
-	cur, err := s.store.GetDeployment(req.ID)
+	cur, err := s.resolveAuthorizedDeployment(ctx, domain.VerbUpdate, req.Namespace, req.ID)
 	if err != nil {
-		return nil, s.mapDeploymentErr(ctx, err, "get deployment", req.ID)
+		return nil, err
 	}
 	updated, changed, err := s.updateDeploymentCAS(cur.ID, func(d *domain.DeploymentRecord) error {
 		if d.Deleting {
@@ -480,6 +538,7 @@ func (s *Server) ResumeDeployment(ctx context.Context, req *apiv1.ResumeDeployme
 			Reason:       "DeploymentResumed",
 			ResourceKind: "Deployment",
 			ResourceID:   updated.ID,
+			Namespace:    updated.Namespace,
 			Message:      fmt.Sprintf("deployment %s resumed", updated.Name),
 		})
 		s.triggerReconcileAsync()
@@ -496,9 +555,9 @@ func (s *Server) DeleteDeployment(ctx context.Context, req *apiv1.DeleteDeployme
 	if req == nil || req.ID == "" {
 		return nil, status.Error(codes.InvalidArgument, "deployment id must not be empty")
 	}
-	cur, err := s.store.GetDeployment(req.ID)
+	cur, err := s.resolveAuthorizedDeployment(ctx, domain.VerbDelete, req.Namespace, req.ID)
 	if err != nil {
-		return nil, s.mapDeploymentErr(ctx, err, "get deployment", req.ID)
+		return nil, err
 	}
 	updated, changed, err := s.updateDeploymentCAS(cur.ID, func(d *domain.DeploymentRecord) error {
 		if d.Deleting {
@@ -516,6 +575,7 @@ func (s *Server) DeleteDeployment(ctx context.Context, req *apiv1.DeleteDeployme
 			Reason:       "DeploymentDeleting",
 			ResourceKind: "Deployment",
 			ResourceID:   updated.ID,
+			Namespace:    updated.Namespace,
 			Message:      fmt.Sprintf("deployment %s marked deleting", updated.Name),
 		})
 	}
@@ -653,6 +713,7 @@ func (s *Server) setOrTightenTaintEvictDeadlineLocked(c domain.ContainerRecord, 
 			Reason:       "TaintEvictScheduled",
 			ResourceKind: "Container",
 			ResourceID:   c.ID,
+			Namespace:    c.Namespace,
 			NodeID:       nodeID,
 			Epoch:        updatedEpoch,
 			Message:      msg,
@@ -662,7 +723,10 @@ func (s *Server) setOrTightenTaintEvictDeadlineLocked(c domain.ContainerRecord, 
 }
 
 func (s *Server) evictContainerForTaintLocked(containerID, nodeID, reason string, now time.Time) error {
-	var evictedEpoch uint64
+	var (
+		evictedEpoch uint64
+		evictedNS    string
+	)
 	_, evicted, err := s.updateContainerCAS(containerID, func(cur *domain.ContainerRecord) error {
 		if cur.NodeID != nodeID || cur.DesiredState != domain.DesiredRunning || !isReleasableActualState(cur.ActualState) {
 			return errNoOp
@@ -672,6 +736,7 @@ func (s *Server) evictContainerForTaintLocked(containerID, nodeID, reason string
 			cur.PinnedNodeID = nodeID
 		}
 		evictedEpoch = cur.PlacementEpoch
+		evictedNS = cur.Namespace
 		evictAt := now.UTC()
 		cur.ActualState = domain.ActualPending
 		cur.NodeID = ""
@@ -703,6 +768,7 @@ func (s *Server) evictContainerForTaintLocked(containerID, nodeID, reason string
 			Reason:       "TaintEvicted",
 			ResourceKind: "Container",
 			ResourceID:   containerID,
+			Namespace:    evictedNS,
 			NodeID:       nodeID,
 			Epoch:        evictedEpoch,
 			Message:      fmt.Sprintf("evicted container %s from node %s (%s)", containerID, nodeID, reason),
@@ -787,6 +853,7 @@ func (s *Server) reconcileDeploymentDeleteLocked(dep domain.DeploymentRecord, al
 		Reason:       "DeploymentDeleted",
 		ResourceKind: "Deployment",
 		ResourceID:   dep.ID,
+		Namespace:    dep.Namespace,
 		Message:      fmt.Sprintf("deployment %s (%s) deleted", dep.Name, dep.ID),
 	})
 	return nil
@@ -958,6 +1025,7 @@ func (s *Server) createAndScheduleReplicaLocked(ctx context.Context, dep domain.
 	}
 	rec := domain.ContainerRecord{
 		ID:                 id,
+		Namespace:          dep.Namespace,
 		Name:               fmt.Sprintf("%s-r%d-%s", dep.Name, dep.CurrentRevision, strings.TrimPrefix(id, "ctr-")),
 		Spec:               dep.Template,
 		DesiredState:       domain.DesiredRunning,
@@ -979,6 +1047,7 @@ func (s *Server) createAndScheduleReplicaLocked(ctx context.Context, dep domain.
 		Reason:       "Created",
 		ResourceKind: "Container",
 		ResourceID:   created.ID,
+		Namespace:    created.Namespace,
 		Message:      fmt.Sprintf("container %s created for deployment %s (rev=%d)", created.ID, dep.ID, dep.CurrentRevision),
 	})
 
@@ -1023,6 +1092,7 @@ func (s *Server) createAndScheduleReplicaLocked(ctx context.Context, dep domain.
 			Reason:       "Scheduled",
 			ResourceKind: "Container",
 			ResourceID:   scheduledRec.ID,
+			Namespace:    scheduledRec.Namespace,
 			NodeID:       scheduledRec.NodeID,
 			Epoch:        scheduledRec.PlacementEpoch,
 			Message:      fmt.Sprintf("scheduled onto node %s (epoch=%d)", scheduledRec.NodeID, scheduledRec.PlacementEpoch),
@@ -1031,10 +1101,10 @@ func (s *Server) createAndScheduleReplicaLocked(ctx context.Context, dep domain.
 		return scheduledRec, nil
 	}
 	if scheduledRec.ID != "" {
-		s.emitScheduleFailedThrottled(created.ID, scheduledRec.StatusMessage)
+		s.emitScheduleFailedThrottled(created.Namespace, created.ID, scheduledRec.StatusMessage)
 		return scheduledRec, nil
 	}
-	s.emitScheduleFailedThrottled(created.ID, "")
+	s.emitScheduleFailedThrottled(created.Namespace, created.ID, "")
 	return created, nil
 }
 
@@ -1343,13 +1413,17 @@ func taintsEqual(a, b []domain.Taint) bool {
 	return true
 }
 
-func computeDeploymentCreateHash(name string, replicas int32, strategy domain.DeploymentStrategy, limit int32, tmplSpecHash string) (string, error) {
+func computeDeploymentCreateHash(namespace, name string, replicas int32, strategy domain.DeploymentStrategy, limit int32, tmplSpecHash string) (string, error) {
+	normNS := domain.NormalizeNamespace(namespace)
 	payload := deploymentCreateHashPayload{
 		Name:                 name,
 		Replicas:             replicas,
 		Strategy:             strategy,
 		RevisionHistoryLimit: limit,
 		TemplateSpecHash:     tmplSpecHash,
+	}
+	if normNS != domain.DefaultNamespace {
+		payload.Namespace = normNS
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {

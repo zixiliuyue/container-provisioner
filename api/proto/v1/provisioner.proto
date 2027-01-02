@@ -192,6 +192,7 @@ message DeploymentRecord {
   uint64 version = 13;
   google.protobuf.Timestamp created_at = 14;
   google.protobuf.Timestamp updated_at = 15;
+  string namespace = 16;
 }
 
 message VolumeMount {
@@ -295,6 +296,61 @@ message ContainerRecord {
   uint64 deployment_revision = 20;
   string deployment_spec_hash = 21;
   google.protobuf.Timestamp taint_evict_after = 22;
+  string namespace = 23;
+}
+
+message ResourceQuotaSpec {
+  int64 cpu_millis = 1;
+  int64 memory_mb = 2;
+  int64 disk_mb = 3;
+  int32 max_containers = 4;
+  int32 max_deployments = 5;
+}
+
+message NamespaceRecord {
+  string name = 1;
+  map<string, string> labels = 2;
+  ResourceQuotaSpec hard_quota = 3;
+  bool deleting = 4;
+  uint64 version = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+message PolicyRule {
+  repeated string api_groups = 1;
+  repeated string resources = 2;
+  repeated string verbs = 3;
+  repeated string resource_names = 4;
+}
+
+message RoleRecord {
+  string id = 1;
+  string namespace = 2;
+  string name = 3;
+  repeated PolicyRule rules = 4;
+  bool is_cluster_role = 5;
+  uint64 version = 6;
+  google.protobuf.Timestamp created_at = 7;
+  google.protobuf.Timestamp updated_at = 8;
+}
+
+message SubjectRef {
+  string kind = 1;
+  string name = 2;
+}
+
+message RoleBindingRecord {
+  string id = 1;
+  string namespace = 2;
+  string name = 3;
+  string role_ref = 4;
+  bool role_is_cluster = 5;
+  bool is_cluster_binding = 6;
+  repeated SubjectRef subjects = 7;
+  uint64 version = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
 }
 
 message EventRecord {
@@ -308,6 +364,7 @@ message EventRecord {
   string node_id = 8;
   uint64 epoch = 9;
   string message = 10;
+  string namespace = 11;
 }
 
 // AgentEvent 由节点 Agent 在心跳批次中携带，防止短周期重启或探针抖动在两次心跳之间丢失状态边沿。
@@ -379,6 +436,7 @@ message CreateContainerReq {
   string name = 2;
   ContainerSpec spec = 3;
   bool fail_fast = 4;
+  string namespace = 5;
 }
 
 message CreateContainerResp {
@@ -388,6 +446,7 @@ message CreateContainerResp {
 
 message GetContainerReq {
   string id = 1;
+  string namespace = 2;
 }
 
 message ContainerResp {
@@ -398,6 +457,7 @@ message ListContainersReq {
   string node_id = 1;
   DesiredState desired_state = 2;
   ActualState actual_state = 3;
+  string namespace = 4;
 }
 
 message ListContainersResp {
@@ -407,20 +467,24 @@ message ListContainersResp {
 message StopContainerReq {
   string id = 1;
   int64 grace_period_sec = 2;
+  string namespace = 3;
 }
 
 message StartContainerReq {
   string id = 1;
+  string namespace = 2;
 }
 
 message DeleteContainerReq {
   string id = 1;
+  string namespace = 2;
 }
 
 message StreamLogsReq {
   string container_id = 1;
   bool follow = 2;
   int32 tail = 3;
+  string namespace = 4;
 }
 
 message ListNodesReq {}
@@ -458,6 +522,7 @@ message CreateDeploymentReq {
   DeploymentStrategy strategy = 4;
   int32 revision_history_limit = 5;
   ContainerSpec template = 6;
+  string namespace = 7;
 }
 
 message DeploymentResp {
@@ -467,9 +532,12 @@ message DeploymentResp {
 
 message GetDeploymentReq {
   string id = 1;
+  string namespace = 2;
 }
 
-message ListDeploymentsReq {}
+message ListDeploymentsReq {
+  string namespace = 1;
+}
 
 message ListDeploymentsResp {
   repeated DeploymentRecord deployments = 1;
@@ -482,29 +550,128 @@ message UpdateDeploymentReq {
   int32 revision_history_limit = 4;
   string change_reason = 5;
   uint64 expected_version = 6;
+  string namespace = 7;
 }
 
 message ScaleDeploymentReq {
   string id = 1;
   int32 replicas = 2;
+  string namespace = 3;
 }
 
 message RollbackDeploymentReq {
   string id = 1;
   uint64 revision = 2;
   uint64 expected_version = 3;
+  string namespace = 4;
 }
 
 message PauseDeploymentReq {
   string id = 1;
+  string namespace = 2;
 }
 
 message ResumeDeploymentReq {
   string id = 1;
+  string namespace = 2;
 }
 
 message DeleteDeploymentReq {
   string id = 1;
+  string namespace = 2;
+}
+
+message CreateNamespaceReq {
+  string idempotency_key = 1;
+  string name = 2;
+  map<string, string> labels = 3;
+  ResourceQuotaSpec hard_quota = 4;
+}
+
+message NamespaceResp {
+  NamespaceRecord namespace = 1;
+  bool replayed = 2;
+}
+
+message GetNamespaceReq {
+  string name = 1;
+}
+
+message ListNamespacesReq {}
+
+message ListNamespacesResp {
+  repeated NamespaceRecord namespaces = 1;
+}
+
+message UpdateNamespaceQuotaReq {
+  string name = 1;
+  map<string, string> labels = 2;
+  ResourceQuotaSpec hard_quota = 3;
+  uint64 expected_version = 4;
+}
+
+message DeleteNamespaceReq {
+  string name = 1;
+}
+
+message ApplyRoleReq {
+  RoleRecord role = 1;
+  uint64 expected_version = 2;
+}
+
+message RoleResp {
+  RoleRecord role = 1;
+}
+
+message GetRoleReq {
+  string id = 1;
+  string namespace = 2;
+  bool is_cluster_role = 3;
+}
+
+message ListRolesReq {
+  string namespace = 1;
+  bool include_cluster = 2;
+}
+
+message ListRolesResp {
+  repeated RoleRecord roles = 1;
+}
+
+message DeleteRoleReq {
+  string id = 1;
+  string namespace = 2;
+  bool is_cluster_role = 3;
+}
+
+message ApplyRoleBindingReq {
+  RoleBindingRecord role_binding = 1;
+  uint64 expected_version = 2;
+}
+
+message RoleBindingResp {
+  RoleBindingRecord role_binding = 1;
+}
+
+message GetRoleBindingReq {
+  string id = 1;
+  string namespace = 2;
+  bool is_cluster_binding = 3;
+}
+
+message ListRoleBindingsReq {
+  string namespace = 1;
+  bool include_cluster = 2;
+}
+
+message ListRoleBindingsResp {
+  repeated RoleBindingRecord role_bindings = 1;
+}
+
+message DeleteRoleBindingReq {
+  string id = 1;
+  string namespace = 2;
+  bool is_cluster_binding = 3;
 }
 
 message RegisterNodeReq {
@@ -560,6 +727,7 @@ message ListEventsReq {
   string reason = 4;
   uint64 since_seq = 5;
   int32 limit = 6;
+  string namespace = 7;
 }
 
 message ListEventsResp {
@@ -569,6 +737,7 @@ message ListEventsResp {
 message GetContainerStatsReq {
   string container_id = 1;
   string node_id = 2;
+  string namespace = 3;
 }
 
 message GetContainerStatsResp {
@@ -591,6 +760,7 @@ message ExecInit {
   bool tty = 5;
   uint32 rows = 6;
   uint32 cols = 7;
+  string namespace = 8;
 }
 
 message ExecResize {
@@ -719,6 +889,19 @@ service ControlPlaneService {
   rpc PauseDeployment(PauseDeploymentReq) returns (DeploymentResp);
   rpc ResumeDeployment(ResumeDeploymentReq) returns (DeploymentResp);
   rpc DeleteDeployment(DeleteDeploymentReq) returns (DeploymentResp);
+  rpc CreateNamespace(CreateNamespaceReq) returns (NamespaceResp);
+  rpc GetNamespace(GetNamespaceReq) returns (NamespaceResp);
+  rpc ListNamespaces(ListNamespacesReq) returns (ListNamespacesResp);
+  rpc UpdateNamespaceQuota(UpdateNamespaceQuotaReq) returns (NamespaceResp);
+  rpc DeleteNamespace(DeleteNamespaceReq) returns (NamespaceResp);
+  rpc ApplyRole(ApplyRoleReq) returns (RoleResp);
+  rpc GetRole(GetRoleReq) returns (RoleResp);
+  rpc ListRoles(ListRolesReq) returns (ListRolesResp);
+  rpc DeleteRole(DeleteRoleReq) returns (AckResp);
+  rpc ApplyRoleBinding(ApplyRoleBindingReq) returns (RoleBindingResp);
+  rpc GetRoleBinding(GetRoleBindingReq) returns (RoleBindingResp);
+  rpc ListRoleBindings(ListRoleBindingsReq) returns (ListRoleBindingsResp);
+  rpc DeleteRoleBinding(DeleteRoleBindingReq) returns (AckResp);
 }
 
 // RaftService 由控制面节点间内部调用，开启 mTLS 时仅放行持有 OU=master 证书的对端。

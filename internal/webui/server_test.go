@@ -95,6 +95,10 @@ func (m *mockInspector) SnapshotEvents(filter store.EventFilter) []domain.EventR
 	}
 
 	match := func(ev domain.EventRecord) bool {
+		// 与 store.Engine 保持精确匹配：按租户查询时排除空 Namespace 的集群级事件。
+		if filter.Namespace != "" && ev.Namespace != filter.Namespace {
+			return false
+		}
 		if filter.ResourceKind != "" && ev.ResourceKind != filter.ResourceKind {
 			return false
 		}
@@ -1828,6 +1832,624 @@ func TestWebUIIndexHTMLContainsReadOnlyDeploymentsSection(t *testing.T) {
 	} {
 		if strings.Contains(lowerHTML, forbidden) {
 			t.Fatalf("dashboard HTML contains forbidden write pattern %q", forbidden)
+		}
+	}
+}
+
+type namespaceMockInspector struct {
+	*mockInspector
+	namespaces  []domain.NamespaceRecord
+	deployments []domain.DeploymentRecord
+}
+
+func (n *namespaceMockInspector) ListNamespaces() []domain.NamespaceRecord {
+	if n.namespaces == nil {
+		return nil
+	}
+	out := make([]domain.NamespaceRecord, len(n.namespaces))
+	copy(out, n.namespaces)
+	return out
+}
+
+func (n *namespaceMockInspector) ListDeployments() []domain.DeploymentRecord {
+	if n.deployments == nil {
+		return nil
+	}
+	out := make([]domain.DeploymentRecord, len(n.deployments))
+	copy(out, n.deployments)
+	return out
+}
+
+func TestWebUIOverviewNamespaceFilter(t *testing.T) {
+	now := time.Date(2027, 1, 2, 14, 0, 0, 0, time.UTC)
+	base := newMockInspector()
+	base.nodes = []domain.NodeRecord{
+		{
+			ID:            "node-1",
+			Address:       "10.0.0.1:9091",
+			Connectivity:  domain.NodeReady,
+			Capacity:      domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 8192, DiskMB: 40960},
+			Allocated:     domain.ResourceSpec{CPUMillis: 1200, MemoryMB: 2048, DiskMB: 4096},
+			LastHeartbeat: now,
+		},
+	}
+	base.containers = []domain.ContainerRecord{
+		{
+			ID:           "ctr-a1",
+			Namespace:    "team-a",
+			Name:         "api-a",
+			NodeID:       "node-1",
+			DesiredState: domain.DesiredRunning,
+			ActualState:  domain.ActualRunning,
+			Ready:        true,
+			RestartCount: 2,
+		},
+		{
+			ID:           "ctr-a2",
+			Namespace:    "team-a",
+			Name:         "job-a",
+			NodeID:       "node-1",
+			DesiredState: domain.DesiredRunning,
+			ActualState:  domain.ActualPending,
+			Ready:        false,
+			RestartCount: 1,
+		},
+		{
+			ID:           "ctr-b1",
+			Namespace:    "team-b",
+			Name:         "web-b",
+			NodeID:       "node-1",
+			DesiredState: domain.DesiredRunning,
+			ActualState:  domain.ActualFailed,
+			Ready:        false,
+			RestartCount: 5,
+		},
+		{
+			ID:           "ctr-legacy",
+			Namespace:    "",
+			Name:         "legacy-default",
+			NodeID:       "node-1",
+			DesiredState: domain.DesiredRunning,
+			ActualState:  domain.ActualRunning,
+			Ready:        true,
+			RestartCount: 0,
+		},
+	}
+	base.stats["ctr-a1"] = domain.ContainerStats{ContainerID: "ctr-a1", CPUPercent: 12.5, MemoryBytes: 1024}
+	base.stats["ctr-b1"] = domain.ContainerStats{ContainerID: "ctr-b1", CPUPercent: 55.0, MemoryBytes: 4096}
+	base.events = []domain.EventRecord{
+		{ID: "ev-1", Seq: 1, Timestamp: now, Type: domain.EventNormal, Reason: "NodeRegistered", ResourceKind: "Node", ResourceID: "node-1", Namespace: ""},
+		{ID: "ev-2", Seq: 2, Timestamp: now, Type: domain.EventNormal, Reason: "Created", ResourceKind: "Container", ResourceID: "ctr-a1", Namespace: "team-a"},
+		{ID: "ev-3", Seq: 3, Timestamp: now, Type: domain.EventWarning, Reason: "Failed", ResourceKind: "Container", ResourceID: "ctr-b1", Namespace: "team-b"},
+		{ID: "ev-4", Seq: 4, Timestamp: now, Type: domain.EventNormal, Reason: "Started", ResourceKind: "Container", ResourceID: "ctr-legacy", Namespace: "default"},
+	}
+
+	mock := &namespaceMockInspector{
+		mockInspector: base,
+		namespaces: []domain.NamespaceRecord{
+			{Name: "team-b", Version: 1, CreatedAt: now, UpdatedAt: now},
+			{Name: "default", Version: 1, CreatedAt: now, UpdatedAt: now},
+			{
+				Name:    "team-a",
+				Version: 2,
+				HardQuota: &domain.ResourceQuotaSpec{
+					CPUMillis:     2000,
+					MemoryMB:      4096,
+					MaxContainers: 10,
+				},
+				CreatedAt: now,
+				UpdatedAt: now,
+			},
+		},
+		deployments: []domain.DeploymentRecord{
+			{ID: "dep-b", Namespace: "team-b", Name: "web-b", Replicas: 1},
+			{ID: "dep-a", Namespace: "team-a", Name: "api-a", Replicas: 2},
+			{ID: "dep-legacy", Namespace: "", Name: "legacy-dep", Replicas: 1},
+		},
+	}
+
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	// 1. 无筛选返回全部资源与按 Name 排序的 namespaces。
+	t.Run("unfiltered overview includes sorted namespaces", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/v1/overview?namespace=")
+		if err != nil {
+			t.Fatalf("GET unfiltered overview: %v", err)
+		}
+		defer resp.Body.Close()
+		var ov webui.OverviewResponse
+		if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
+			t.Fatalf("decode overview: %v", err)
+		}
+		if len(ov.Namespaces) != 3 || ov.Namespaces[0].Name != "default" || ov.Namespaces[1].Name != "team-a" || ov.Namespaces[2].Name != "team-b" {
+			t.Fatalf("namespaces not sorted by name: %+v", ov.Namespaces)
+		}
+		if ov.Summary.ContainersTotal != 4 || ov.Summary.DeploymentsTotal != 3 || ov.Summary.TotalRestarts != 8 || len(ov.Events) != 4 {
+			t.Fatalf("unexpected unfiltered summary/events: summary=%+v events=%d", ov.Summary, len(ov.Events))
+		}
+	})
+
+	// 2. ?namespace=team-a 精确过滤工作负载、KPI 与事件，同时保留全局 Nodes 与完整 Namespaces 列表。
+	t.Run("namespace=team-a filters workloads kpis and events while keeping nodes and namespaces", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/v1/overview?namespace=team-a")
+		if err != nil {
+			t.Fatalf("GET team-a overview: %v", err)
+		}
+		defer resp.Body.Close()
+		var ov webui.OverviewResponse
+		if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
+			t.Fatalf("decode team-a overview: %v", err)
+		}
+		if len(ov.Namespaces) != 3 {
+			t.Fatalf("expected full namespaces list preserved, got %+v", ov.Namespaces)
+		}
+		if ov.Summary.NodesTotal != 1 || ov.Summary.NodesReady != 1 || ov.Summary.CPUCapacityMillis != 4000 || ov.Summary.CPUAllocatedMillis != 1200 {
+			t.Fatalf("nodes KPI must stay cluster-wide: %+v", ov.Summary)
+		}
+		if ov.Summary.ContainersTotal != 2 || ov.Summary.ContainersRunning != 1 || ov.Summary.ContainersReady != 1 ||
+			ov.Summary.ContainersPending != 1 || ov.Summary.ContainersFailed != 0 || ov.Summary.TotalRestarts != 3 || ov.Summary.DeploymentsTotal != 1 {
+			t.Fatalf("unexpected team-a container/deployment KPIs: %+v", ov.Summary)
+		}
+		if len(ov.Containers) != 2 || ov.Containers[0].ID != "ctr-a1" || ov.Containers[1].ID != "ctr-a2" {
+			t.Fatalf("unexpected filtered containers: %+v", ov.Containers)
+		}
+		if len(ov.Deployments) != 1 || ov.Deployments[0].ID != "dep-a" {
+			t.Fatalf("unexpected filtered deployments: %+v", ov.Deployments)
+		}
+		if len(ov.Events) != 1 || ov.Events[0].ID != "ev-2" || ov.LatestSeq != 2 {
+			t.Fatalf("expected only team-a event ev-2, got events=%+v latest_seq=%d", ov.Events, ov.LatestSeq)
+		}
+		if _, leaked := ov.Stats["ctr-b1"]; leaked {
+			t.Fatalf("expected team-b stats excluded when filtering team-a, got %+v", ov.Stats)
+		}
+		if ov.Stats["ctr-a1"].CPUPercent != 12.5 {
+			t.Fatalf("expected team-a stats preserved, got %+v", ov.Stats)
+		}
+	})
+
+	// 3. ?namespace=default 匹配空 Namespace 的历史容器/Deployment，但排除空 Namespace 集群级事件。
+	t.Run("namespace=default normalizes workloads and excludes empty-namespace cluster events", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/v1/overview?namespace=default")
+		if err != nil {
+			t.Fatalf("GET default overview: %v", err)
+		}
+		defer resp.Body.Close()
+		var ov webui.OverviewResponse
+		if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
+			t.Fatalf("decode default overview: %v", err)
+		}
+		if len(ov.Containers) != 1 || ov.Containers[0].ID != "ctr-legacy" {
+			t.Fatalf("expected legacy container matched under default, got %+v", ov.Containers)
+		}
+		if len(ov.Deployments) != 1 || ov.Deployments[0].ID != "dep-legacy" {
+			t.Fatalf("expected legacy deployment matched under default, got %+v", ov.Deployments)
+		}
+		if len(ov.Events) != 1 || ov.Events[0].ID != "ev-4" {
+			t.Fatalf("expected cluster event ev-1 excluded from default, got %+v", ov.Events)
+		}
+	})
+
+	// 4. 不存在的 Namespace 返回非 nil 空数组 []。
+	t.Run("unknown namespace returns empty non-null arrays", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/v1/overview?namespace=no-such-ns")
+		if err != nil {
+			t.Fatalf("GET unknown ns overview: %v", err)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read unknown ns overview: %v", err)
+		}
+		rawStr := string(raw)
+		for _, want := range []string{`"containers":[]`, `"deployments":[]`, `"events":[]`} {
+			if !strings.Contains(rawStr, want) {
+				t.Fatalf("expected %s in JSON, got %s", want, rawStr)
+			}
+		}
+	})
+
+	// 5. 未实现 NamespaceInspector 的旧桩返回 "namespaces":[]。
+	t.Run("inspector without NamespaceInspector degrades to empty namespaces array", func(t *testing.T) {
+		plainTS := httptest.NewServer(webui.NewHandler(newMockInspector()))
+		defer plainTS.Close()
+		resp, err := http.Get(plainTS.URL + "/api/v1/overview")
+		if err != nil {
+			t.Fatalf("GET plain overview: %v", err)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read plain overview: %v", err)
+		}
+		if !strings.Contains(string(raw), `"namespaces":[]`) {
+			t.Fatalf("expected non-null empty namespaces array, got %s", string(raw))
+		}
+	})
+}
+
+func TestWebUIEventsNamespaceFilterAndSSE(t *testing.T) {
+	now := time.Date(2027, 1, 2, 14, 30, 0, 0, time.UTC)
+	mock := newMockInspector()
+	mock.events = []domain.EventRecord{
+		{ID: "ev-cluster", Seq: 1, Timestamp: now, Type: domain.EventNormal, Reason: "LeaderElected", ResourceKind: "Cluster", ResourceID: "raft", Namespace: ""},
+		{ID: "ev-a-1", Seq: 2, Timestamp: now, Type: domain.EventNormal, Reason: "Created", ResourceKind: "Container", ResourceID: "c-a", Namespace: "team-a"},
+		{ID: "ev-b-1", Seq: 3, Timestamp: now, Type: domain.EventWarning, Reason: "Failed", ResourceKind: "Container", ResourceID: "c-b", Namespace: "team-b"},
+		{ID: "ev-def", Seq: 4, Timestamp: now, Type: domain.EventNormal, Reason: "Started", ResourceKind: "Container", ResourceID: "c-d", Namespace: "default"},
+	}
+
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	// 1. 快照接口按 namespace=team-a 精确过滤。
+	resp, err := http.Get(ts.URL + "/api/v1/events?namespace=team-a")
+	if err != nil {
+		t.Fatalf("GET events?namespace=team-a: %v", err)
+	}
+	var snap struct {
+		Events    []domain.EventRecord `json:"events"`
+		LatestSeq uint64               `json:"latest_seq"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode events snapshot: %v", err)
+	}
+	resp.Body.Close()
+	if len(snap.Events) != 1 || snap.Events[0].ID != "ev-a-1" || snap.LatestSeq != 2 {
+		t.Fatalf("unexpected team-a events snapshot: %+v", snap)
+	}
+
+	// 2. SSE follow=1&namespace=team-a&since_seq=0 仅回放与推送 team-a，排除 team-b 与空 Namespace 集群事件。
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events?follow=1&namespace=team-a&since_seq=0", nil)
+	if err != nil {
+		t.Fatalf("new sse request: %v", err)
+	}
+	sseResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET events sse namespace=team-a: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	reader := bufio.NewReader(sseResp.Body)
+	gotReplay := readNextSSEEvent(t, reader)
+	if gotReplay.ID != "ev-a-1" || gotReplay.Namespace != "team-a" {
+		t.Fatalf("unexpected replayed SSE event: %+v", gotReplay)
+	}
+
+	// 先发布空 Namespace 集群事件与其他租户事件，再发布目标租户事件；流中只能收到 seq=7 的 team-a 事件。
+	mock.publishEvent(domain.EventRecord{ID: "ev-cluster-live", Seq: 5, Timestamp: now, Type: domain.EventNormal, Reason: "NodeHeartbeat", ResourceKind: "Node", ResourceID: "n1", Namespace: ""})
+	mock.publishEvent(domain.EventRecord{ID: "ev-b-live", Seq: 6, Timestamp: now, Type: domain.EventNormal, Reason: "Started", ResourceKind: "Container", ResourceID: "c-b", Namespace: "team-b"})
+	mock.publishEvent(domain.EventRecord{ID: "ev-a-live", Seq: 7, Timestamp: now, Type: domain.EventNormal, Reason: "ReadinessPassed", ResourceKind: "Container", ResourceID: "c-a", Namespace: "team-a"})
+
+	gotLive := readNextSSEEvent(t, reader)
+	if gotLive.ID != "ev-a-live" || gotLive.Seq != 7 {
+		t.Fatalf("expected only team-a live event seq=7, got %+v", gotLive)
+	}
+
+	// 3. namespace=default SSE 同样必须排除空 Namespace 的集群级事件。
+	ctxDef, cancelDef := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelDef()
+	reqDef, err := http.NewRequestWithContext(ctxDef, http.MethodGet, ts.URL+"/api/v1/events?follow=1&namespace=default", nil)
+	if err != nil {
+		t.Fatalf("new default sse request: %v", err)
+	}
+	sseDefResp, err := http.DefaultClient.Do(reqDef)
+	if err != nil {
+		t.Fatalf("GET events sse namespace=default: %v", err)
+	}
+	defer sseDefResp.Body.Close()
+
+	defReader := bufio.NewReader(sseDefResp.Body)
+	mock.publishEvent(domain.EventRecord{ID: "ev-cluster-def", Seq: 8, Timestamp: now, Type: domain.EventNormal, Reason: "LeaderTick", ResourceKind: "Cluster", ResourceID: "raft", Namespace: ""})
+	mock.publishEvent(domain.EventRecord{ID: "ev-def-live", Seq: 9, Timestamp: now, Type: domain.EventNormal, Reason: "Started", ResourceKind: "Container", ResourceID: "c-d", Namespace: "default"})
+
+	gotDefLive := readNextSSEEvent(t, defReader)
+	if gotDefLive.ID != "ev-def-live" || gotDefLive.Seq != 9 {
+		t.Fatalf("expected empty-namespace cluster event excluded for default SSE, got %+v", gotDefLive)
+	}
+}
+
+func TestWebUIMetricsNamespaceGaugesBackwardCompatible(t *testing.T) {
+	now := time.Date(2027, 1, 2, 15, 0, 0, 0, time.UTC)
+	weirdNS := "ns-\"q\n\\x"
+	escapedWeirdNS := `ns-\"q\n\\x`
+	base := newMockInspector()
+	base.containers = []domain.ContainerRecord{
+		{ID: "c-1", Namespace: "team-a", Name: "api", NodeID: "n1", DesiredState: domain.DesiredRunning, ActualState: domain.ActualRunning, Ready: true, RestartCount: 1},
+		{ID: "c-2", Namespace: "team-a", Name: "worker", NodeID: "n1", DesiredState: domain.DesiredRunning, ActualState: domain.ActualRunning, Ready: true},
+		{ID: "c-3", Namespace: "", Name: "legacy", NodeID: "n1", DesiredState: domain.DesiredRunning, ActualState: domain.ActualRunning, Ready: true},
+		{ID: "c-4", Namespace: weirdNS, Name: "special", NodeID: "n1", DesiredState: domain.DesiredRunning, ActualState: domain.ActualRunning, Ready: true},
+	}
+	base.stats["c-1"] = domain.ContainerStats{ContainerID: "c-1", CPUPercent: 10.0, MemoryBytes: 2048}
+	base.events = []domain.EventRecord{
+		{ID: "ev-1", Seq: 1, Timestamp: now, Type: domain.EventNormal, Reason: "Created", ResourceKind: "Container", ResourceID: "c-1", Namespace: "team-a"},
+	}
+
+	mock := &namespaceMockInspector{
+		mockInspector: base,
+		namespaces: []domain.NamespaceRecord{
+			{Name: "team-a", HardQuota: &domain.ResourceQuotaSpec{CPUMillis: 1500, MemoryMB: 2048, MaxContainers: 0}},
+			{Name: "team-empty"},
+			{Name: weirdNS, HardQuota: &domain.ResourceQuotaSpec{CPUMillis: 500, MemoryMB: 1024, MaxContainers: 4}},
+		},
+		deployments: []domain.DeploymentRecord{
+			{ID: "dep-1", Namespace: "team-a", Name: "api", Replicas: 2},
+			{ID: "dep-2", Namespace: "", Name: "legacy-dep", Replicas: 1},
+		},
+	}
+
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /metrics: %v", err)
+	}
+	body := string(raw)
+
+	for _, want := range []string{
+		// 既有指标标签集合保持向后兼容，绝不添加 namespace 标签破坏既有告警。
+		`rail_container_cpu_percent{container_id="c-1",name="api",node_id="n1"} 10`,
+		`rail_events_total{reason="Created",type="Normal"} 1`,
+		`rail_deployment_replicas_desired{deployment_id="dep-1",name="api"} 2`,
+		// 新增多租户指标。
+		"# TYPE rail_namespaces_total gauge\nrail_namespaces_total 3\n",
+		`rail_namespace_containers_total{namespace="default"} 1`,
+		`rail_namespace_containers_total{namespace="team-a"} 2`,
+		`rail_namespace_containers_total{namespace="team-empty"} 0`,
+		fmt.Sprintf(`rail_namespace_containers_total{namespace="%s"} 1`, escapedWeirdNS),
+		`rail_namespace_deployments_total{namespace="default"} 1`,
+		`rail_namespace_deployments_total{namespace="team-a"} 1`,
+		`rail_namespace_deployments_total{namespace="team-empty"} 0`,
+		fmt.Sprintf(`rail_namespace_deployments_total{namespace="%s"} 0`, escapedWeirdNS),
+		`rail_namespace_quota_cpu_millis{namespace="team-a"} 1500`,
+		`rail_namespace_quota_memory_mb{namespace="team-a"} 2048`,
+		`rail_namespace_quota_max_containers{namespace="team-a"} 0`,
+		fmt.Sprintf(`rail_namespace_quota_cpu_millis{namespace="%s"} 500`, escapedWeirdNS),
+		fmt.Sprintf(`rail_namespace_quota_memory_mb{namespace="%s"} 1024`, escapedWeirdNS),
+		fmt.Sprintf(`rail_namespace_quota_max_containers{namespace="%s"} 4`, escapedWeirdNS),
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q\nfull output:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, `rail_namespace_quota_cpu_millis{namespace="team-empty"}`) {
+		t.Fatalf("namespace without HardQuota must not emit quota metrics:\n%s", body)
+	}
+	// 验证按转义后的 namespace 字典序输出：'d' (default) < 'n' (ns-...) < 't' (team-a) < 't' (team-empty)。
+	idxDef := strings.Index(body, `rail_namespace_containers_total{namespace="default"}`)
+	idxWeird := strings.Index(body, fmt.Sprintf(`rail_namespace_containers_total{namespace="%s"}`, escapedWeirdNS))
+	idxA := strings.Index(body, `rail_namespace_containers_total{namespace="team-a"}`)
+	idxE := strings.Index(body, `rail_namespace_containers_total{namespace="team-empty"}`)
+	if !(idxDef < idxWeird && idxWeird < idxA && idxA < idxE) {
+		t.Fatalf("namespace container metrics not sorted deterministically: def=%d weird=%d team-a=%d team-empty=%d", idxDef, idxWeird, idxA, idxE)
+	}
+	qWeird := strings.Index(body, fmt.Sprintf(`rail_namespace_quota_cpu_millis{namespace="%s"}`, escapedWeirdNS))
+	qA := strings.Index(body, `rail_namespace_quota_cpu_millis{namespace="team-a"}`)
+	if !(qWeird >= 0 && qA > qWeird) {
+		t.Fatalf("namespace quota metrics not sorted deterministically: weird=%d team-a=%d", qWeird, qA)
+	}
+}
+
+func TestControlPlaneAdapterListNamespacesLeaderAndFollower(t *testing.T) {
+	// 编译期断言 ControlPlaneAdapter 实现可选 NamespaceInspector 接口，且 nil 实例安全降级。
+	var _ webui.NamespaceInspector = (*webui.ControlPlaneAdapter)(nil)
+	if got := webui.NewControlPlaneAdapter(nil).ListNamespaces(); got != nil {
+		t.Fatalf("nil adapter ListNamespaces() = %v, want nil", got)
+	}
+
+	t.Run("single-node leader", func(t *testing.T) {
+		srv, err := controlplane.New(controlplane.Config{DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("controlplane.New: %v", err)
+		}
+		defer srv.Stop()
+
+		_, err = srv.CreateNamespace(context.Background(), &apiv1.CreateNamespaceReq{
+			Name:      "team-alpha",
+			HardQuota: &domain.ResourceQuotaSpec{CPUMillis: 2000, MemoryMB: 4096, MaxContainers: 5},
+		})
+		if err != nil {
+			t.Fatalf("CreateNamespace: %v", err)
+		}
+		adapter := webui.NewControlPlaneAdapter(srv)
+		nsList := adapter.ListNamespaces()
+		if len(nsList) < 2 || nsList[0].Name != "default" || nsList[1].Name != "team-alpha" {
+			t.Fatalf("unexpected leader namespaces: %+v", nsList)
+		}
+		if nsList[1].HardQuota == nil || nsList[1].HardQuota.CPUMillis != 2000 {
+			t.Fatalf("expected team-alpha HardQuota preserved: %+v", nsList[1])
+		}
+	})
+
+	t.Run("raft follower reads replicated namespaces locally", func(t *testing.T) {
+		ids := []string{"m1", "m2", "m3"}
+		listeners := make([]net.Listener, len(ids))
+		peers := make([]raft.Peer, len(ids))
+		for i, id := range ids {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen %s: %v", id, err)
+			}
+			listeners[i] = lis
+			peers[i] = raft.Peer{ID: id, Address: lis.Addr().String()}
+		}
+
+		type node struct {
+			id     string
+			srv    *controlplane.Server
+			cancel context.CancelFunc
+			done   chan error
+		}
+		nodes := make([]*node, len(ids))
+		t.Cleanup(func() {
+			for _, n := range nodes {
+				if n == nil {
+					continue
+				}
+				n.cancel()
+				n.srv.Stop()
+				select {
+				case <-n.done:
+				case <-time.After(5 * time.Second):
+				}
+			}
+		})
+
+		for i, id := range ids {
+			srv, err := controlplane.New(controlplane.Config{
+				NodeID:                id,
+				Peers:                 peers,
+				ListenAddr:            listeners[i].Addr().String(),
+				DataDir:               t.TempDir(),
+				Strategy:              domain.StrategyBinPack,
+				HeartbeatInterval:     100 * time.Millisecond,
+				LeaseTTL:              5 * time.Second,
+				ReconcileInterval:     100 * time.Millisecond,
+				SnapshotThreshold:     64,
+				RaftElectionTimeout:   600 * time.Millisecond,
+				RaftHeartbeatInterval: 100 * time.Millisecond,
+			})
+			if err != nil {
+				for j := i; j < len(listeners); j++ {
+					_ = listeners[j].Close()
+				}
+				t.Fatalf("controlplane.New(%s): %v", id, err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func(s *controlplane.Server, l net.Listener) {
+				done <- s.ServeListener(ctx, l)
+			}(srv, listeners[i])
+			nodes[i] = &node{id: id, srv: srv, cancel: cancel, done: done}
+		}
+
+		var leader, follower *node
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			var candLeader, candFollower *node
+			for _, n := range nodes {
+				st := n.srv.RaftStatus()
+				if st.Role == raft.RoleLeader {
+					candLeader = n
+				} else if st.LeaderAddr != "" && st.LeaderID != "" {
+					candFollower = n
+				}
+			}
+			if candLeader != nil && candFollower != nil && candLeader.id == candFollower.srv.RaftStatus().LeaderID {
+				if _, err := candLeader.srv.ListNodes(context.Background(), &apiv1.ListNodesReq{}); err == nil {
+					leader, follower = candLeader, candFollower
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if leader == nil || follower == nil {
+			t.Fatalf("cluster did not elect activated leader + follower in time")
+		}
+
+		_, err := leader.srv.CreateNamespace(context.Background(), &apiv1.CreateNamespaceReq{
+			Name:      "team-raft",
+			HardQuota: &domain.ResourceQuotaSpec{CPUMillis: 1000, MemoryMB: 2048, MaxContainers: 3},
+		})
+		if err != nil {
+			t.Fatalf("leader CreateNamespace: %v", err)
+		}
+
+		followerAdapter := webui.NewControlPlaneAdapter(follower.srv)
+		syncDeadline := time.Now().Add(10 * time.Second)
+		found := false
+		for time.Now().Before(syncDeadline) {
+			for _, ns := range followerAdapter.ListNamespaces() {
+				if ns.Name == "team-raft" && ns.HardQuota != nil && ns.HardQuota.MaxContainers == 3 {
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !found {
+			t.Fatalf("follower ListNamespaces did not observe replicated team-raft: %+v", followerAdapter.ListNamespaces())
+		}
+	})
+}
+
+func TestWebUIIndexHTMLNamespaceControlsAndReadOnly(t *testing.T) {
+	mock := newMockInspector()
+	ts := httptest.NewServer(webui.NewHandler(mock))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /: %v", err)
+	}
+	html := string(raw)
+
+	if got := strings.Count(html, `id="namespace-select"`); got != 1 {
+		t.Fatalf("expected exactly 1 #namespace-select control, got %d", got)
+	}
+	if got := strings.Count(html, "</form>"); got != 1 {
+		t.Fatalf("expected only 1 read-only filter </form>, got %d", got)
+	}
+	if got := strings.Count(html, "<th>Namespace</th>"); got != 3 {
+		t.Fatalf("expected 3 Namespace table headers (Deployments/Containers/Events), got %d", got)
+	}
+	for _, want := range []string{
+		`aria-label="Namespace 筛选"`,
+		`全部 Namespace`,
+		"selectedNamespace",
+		"renderNamespaceOptions",
+		"eventsReqSeq",
+		"if (state.eventsReqSeq !== evReqSeq) return false;",
+		"const applied = await fetchFilteredEvents();",
+		`if (!applied || state.overviewReqSeq !== reqSeq) return;`,
+		`if (!applied) return;`,
+		"state.eventsReqSeq += 1;",
+		"state.overviewSeq = 0;",
+		`makeEmptyRow(6,`,
+		`makeEmptyRow(12,`,
+		`makeEmptyRow(8,`,
+		`if (filter.namespace && (ev.namespace || "") !== filter.namespace) return false;`,
+		`encodeURIComponent(state.selectedNamespace)`,
+		`dep.namespace || "default"`,
+		`c.namespace || "default"`,
+		`ev.namespace || "-"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("dashboard HTML missing namespace marker %q", want)
+		}
+	}
+	lowerHTML := strings.ToLower(html)
+	for _, forbidden := range []string{
+		"innerhtml",
+		"outerhtml",
+		"document.write",
+		"/api/v1/namespaces",
+		"createnamespace",
+		"deletenamespace",
+		"updatenamespace",
+		`method: "post"`,
+		`method: "put"`,
+		`method: "delete"`,
+		`method: "patch"`,
+	} {
+		if strings.Contains(lowerHTML, forbidden) {
+			t.Fatalf("dashboard HTML contains forbidden marker %q", forbidden)
 		}
 	}
 }

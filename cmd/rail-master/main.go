@@ -44,6 +44,8 @@ type masterConfig struct {
 	RaftHeartbeatInterval time.Duration
 	RaftElectionTimeout   time.Duration
 	TLS                   *tlsx.Config
+	RBACEnabled           bool
+	RBACAdmins            []string
 	AgentServerName       string
 	HTTPTLSConfig         *tls.Config
 	HTTPTLSClientCA       string
@@ -69,7 +71,11 @@ func main() {
 		RaftHeartbeatInterval: cfg.RaftHeartbeatInterval,
 		RaftElectionTimeout:   cfg.RaftElectionTimeout,
 		TLS:                   cfg.TLS,
-		AgentServerName:       cfg.AgentServerName,
+		RBAC: controlplane.RBACConfig{
+			Enabled:                cfg.RBACEnabled,
+			BootstrapClusterAdmins: cfg.RBACAdmins,
+		},
+		AgentServerName: cfg.AgentServerName,
 	})
 	if err != nil {
 		log.Fatalf("rail-master: init failed: %v", err)
@@ -109,11 +115,11 @@ func main() {
 			httpLis.Addr().String(), cfg.HTTPTLSConfig != nil, cfg.HTTPTLSClientCA != "")
 	}
 
-	log.Printf("rail-master: starting (node_id=%s, peers=%d, listen=%s, http_listen=%s, data_dir=%s, strategy=%s, heartbeat=%s, lease_ttl=%s, reconcile=%s, compact_threshold=%d, raft_snapshot=%d, raft_hb=%s, raft_election=%s, tls=%v, http_tls=%v, http_mtls=%v)",
+	log.Printf("rail-master: starting (node_id=%s, peers=%d, listen=%s, http_listen=%s, data_dir=%s, strategy=%s, heartbeat=%s, lease_ttl=%s, reconcile=%s, compact_threshold=%d, raft_snapshot=%d, raft_hb=%s, raft_election=%s, tls=%v, rbac_enabled=%v, http_tls=%v, http_mtls=%v)",
 		cfg.NodeID, len(cfg.Peers), cfg.ListenAddr, cfg.HTTPListenAddr, cfg.DataDir, cfg.Strategy,
 		cfg.HeartbeatInterval, cfg.LeaseTTL, cfg.ReconcileInterval, cfg.CompactThreshold,
 		cfg.RaftSnapshotThreshold, cfg.RaftHeartbeatInterval, cfg.RaftElectionTimeout,
-		cfg.TLS != nil, cfg.HTTPTLSConfig != nil, cfg.HTTPTLSClientCA != "")
+		cfg.TLS != nil, cfg.RBACEnabled, cfg.HTTPTLSConfig != nil, cfg.HTTPTLSClientCA != "")
 
 	serveErr := srv.Start(ctx)
 	// 先取消并等待 HTTP/SSE 全部退出，再关闭底层 Store，避免在途监控请求访问已关闭的 WAL。
@@ -154,6 +160,8 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 	tlsKeyFlag := fs.String("tls-key", "", "gRPC 与 Raft mTLS 私钥文件路径")
 	tlsServerNameFlag := fs.String("tls-server-name", "", "可选覆盖 Raft Peer 连接的证书 SAN 校验名")
 	tlsAgentServerNameFlag := fs.String("tls-agent-server-name", "", "可选覆盖回连 Agent NodeAgentService 的证书 SAN 校验名")
+	rbacEnabledFlag := fs.Bool("rbac-enabled", false, "启用基于 mTLS Principal 与 Namespace Role/RoleBinding 的多租户 RBAC 鉴权")
+	rbacAdminsFlag := fs.String("rbac-admins", "", "逗号分隔的初始集群管理员证书 CommonName（CN）白名单")
 	httpTLSCertFlag := fs.String("http-tls-cert", "", "HTTPS 监控看板服务端证书文件路径")
 	httpTLSKeyFlag := fs.String("http-tls-key", "", "HTTPS 监控看板服务端私钥文件路径")
 	httpTLSClientCAFlag := fs.String("http-tls-client-ca", "", "HTTP mTLS 客户端 CA 证书文件路径（配置后仅放行 cli/master OU）")
@@ -226,6 +234,19 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 		}
 	}
 
+	// 开启 RBAC 却未开启 gRPC mTLS 时服务端无法提取经过 CA 校验的证书 Principal，所有请求均会返回 Unauthenticated；
+	// 在启动阶段 fail-closed 拦截，防止误配置上线。
+	if *rbacEnabledFlag && tlsCfg == nil {
+		return masterConfig{}, errors.New("-rbac-enabled requires gRPC mTLS (-tls-ca, -tls-cert, -tls-key)")
+	}
+	var rbacAdmins []string
+	if strings.TrimSpace(*rbacAdminsFlag) != "" {
+		rbacAdmins, err = parseRBACAdmins(*rbacAdminsFlag)
+		if err != nil {
+			return masterConfig{}, err
+		}
+	}
+
 	httpTLSCert := strings.TrimSpace(*httpTLSCertFlag)
 	httpTLSKey := strings.TrimSpace(*httpTLSKeyFlag)
 	httpTLSClientCA := strings.TrimSpace(*httpTLSClientCAFlag)
@@ -256,6 +277,8 @@ func parseMasterFlags(args []string) (masterConfig, error) {
 		RaftHeartbeatInterval: *raftHeartbeatInterval,
 		RaftElectionTimeout:   *raftElectionTimeout,
 		TLS:                   tlsCfg,
+		RBACEnabled:           *rbacEnabledFlag,
+		RBACAdmins:            rbacAdmins,
 		AgentServerName:       agentServerName,
 		HTTPTLSConfig:         httpTLSCfg,
 		HTTPTLSClientCA:       httpTLSClientCA,
@@ -288,6 +311,27 @@ func parsePeers(raw string) ([]raft.Peer, error) {
 		return nil, fmt.Errorf("invalid -peers %q: no peers specified", raw)
 	}
 	return peers, nil
+}
+
+// parseRBACAdmins 解析逗号分隔的初始集群管理员证书 CN 白名单。
+// 与 parsePeers 一致对空片段执行 fail-closed 拒绝，避免 "alice,,bob" 或尾随逗号静默吞掉配置错误；
+// 重复 CN 则保序去重，避免同一管理员被重复登记。
+func parseRBACAdmins(raw string) ([]string, error) {
+	items := strings.Split(raw, ",")
+	admins := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		cn := strings.TrimSpace(item)
+		if cn == "" {
+			return nil, fmt.Errorf("invalid -rbac-admins %q: empty admin CN entry", raw)
+		}
+		if _, dup := seen[cn]; dup {
+			continue
+		}
+		seen[cn] = struct{}{}
+		admins = append(admins, cn)
+	}
+	return admins, nil
 }
 
 // serveHTTP 在已绑定 listener 上托管看板与指标接口，并在 ctx 取消后优雅排空退出。

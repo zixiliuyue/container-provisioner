@@ -16,11 +16,14 @@ const (
 
 // StateSnapshot 描述控制面全量状态的持久化快照，用于加速重启恢复与截断旧 WAL。
 type StateSnapshot struct {
-	LastSeq     uint64                              `json:"last_seq"`
-	Nodes       map[string]domain.NodeRecord        `json:"nodes"`
-	Containers  map[string]domain.ContainerRecord   `json:"containers"`
-	Deployments map[string]domain.DeploymentRecord  `json:"deployments,omitempty"`
-	Idempotency map[string]domain.IdempotencyRecord `json:"idempotency"`
+	LastSeq      uint64                              `json:"last_seq"`
+	Nodes        map[string]domain.NodeRecord        `json:"nodes"`
+	Containers   map[string]domain.ContainerRecord   `json:"containers"`
+	Deployments  map[string]domain.DeploymentRecord  `json:"deployments,omitempty"`
+	Namespaces   map[string]domain.NamespaceRecord   `json:"namespaces,omitempty"`
+	Roles        map[string]domain.RoleRecord        `json:"roles,omitempty"`
+	RoleBindings map[string]domain.RoleBindingRecord `json:"role_bindings,omitempty"`
+	Idempotency  map[string]domain.IdempotencyRecord `json:"idempotency"`
 	// Events 持久化经 MaxEvents 容量裁剪后的最近集群事件切片（按 Seq 升序）。
 	Events []domain.EventRecord `json:"events,omitempty"`
 }
@@ -28,10 +31,13 @@ type StateSnapshot struct {
 // newEmptySnapshot 构造所有 map 均已初始化的空快照，避免恢复后对 nil map 写入触发 panic。
 func newEmptySnapshot() StateSnapshot {
 	return StateSnapshot{
-		Nodes:       make(map[string]domain.NodeRecord),
-		Containers:  make(map[string]domain.ContainerRecord),
-		Deployments: make(map[string]domain.DeploymentRecord),
-		Idempotency: make(map[string]domain.IdempotencyRecord),
+		Nodes:        make(map[string]domain.NodeRecord),
+		Containers:   make(map[string]domain.ContainerRecord),
+		Deployments:  make(map[string]domain.DeploymentRecord),
+		Namespaces:   make(map[string]domain.NamespaceRecord),
+		Roles:        make(map[string]domain.RoleRecord),
+		RoleBindings: make(map[string]domain.RoleBindingRecord),
+		Idempotency:  make(map[string]domain.IdempotencyRecord),
 	}
 }
 
@@ -58,6 +64,15 @@ func loadSnapshot(path string) (StateSnapshot, error) {
 	}
 	if snap.Deployments == nil {
 		snap.Deployments = make(map[string]domain.DeploymentRecord)
+	}
+	if snap.Namespaces == nil {
+		snap.Namespaces = make(map[string]domain.NamespaceRecord)
+	}
+	if snap.Roles == nil {
+		snap.Roles = make(map[string]domain.RoleRecord)
+	}
+	if snap.RoleBindings == nil {
+		snap.RoleBindings = make(map[string]domain.RoleBindingRecord)
 	}
 	if snap.Idempotency == nil {
 		snap.Idempotency = make(map[string]domain.IdempotencyRecord)
