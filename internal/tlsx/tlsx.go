@@ -59,7 +59,8 @@ func (c Config) Enabled() bool {
 }
 
 // Validate 对 TLS/mTLS 配置执行 fail-closed 校验：
-// 空配置允许明文模式；一旦配置任意字段，则校验成对性、CA 必填约束、OU 非空与 PEM 可解析性。
+// 空配置允许明文模式；一旦配置任意字段，则校验成对性、CA/RequireClientCert/AllowedClientOUs 约束、
+// 禁止仅配 ServerName 回退系统根 CA，并校验 PEM 可解析性。
 func (c Config) Validate() error {
 	if !c.Enabled() {
 		return nil
@@ -67,6 +68,7 @@ func (c Config) Validate() error {
 	certFile := strings.TrimSpace(c.CertFile)
 	keyFile := strings.TrimSpace(c.KeyFile)
 	caFile := strings.TrimSpace(c.CAFile)
+	serverName := strings.TrimSpace(c.ServerName)
 
 	// 证书与私钥必须同时提供，防止半配置启动后运行期握手失败或误以为已启用 TLS。
 	if (certFile == "") != (keyFile == "") {
@@ -75,8 +77,17 @@ func (c Config) Validate() error {
 	if c.RequireClientCert && caFile == "" {
 		return errors.New("tlsx: 启用 RequireClientCert 时必须配置 ca_file")
 	}
-	if _, err := normalizeOUs(c.AllowedClientOUs); err != nil {
+	allowedOUs, err := normalizeOUs(c.AllowedClientOUs)
+	if err != nil {
 		return err
+	}
+	// 上移到 Validate()，防止仅调用 Validate() 或客户端路径静默忽略 AllowedClientOUs。
+	if len(allowedOUs) > 0 && !c.RequireClientCert {
+		return errors.New("tlsx: 配置 AllowedClientOUs 时必须启用 RequireClientCert")
+	}
+	// 私有 CA 模型下禁止仅设置 ServerName 而缺失全部证书/CA 路径，防止静默回退到系统根 CA。
+	if serverName != "" && caFile == "" && certFile == "" && keyFile == "" {
+		return errors.New("tlsx: 仅配置 ServerName 而未提供 ca_file/cert_file/key_file")
 	}
 	if caFile != "" {
 		if _, err := loadCertPool(caFile); err != nil {
@@ -108,10 +119,6 @@ func NewServerTLSConfig(cfg Config) (*tls.Config, error) {
 	allowedOUs, err := normalizeOUs(cfg.AllowedClientOUs)
 	if err != nil {
 		return nil, err
-	}
-	// 防止调用方误以为仅设置 AllowedClientOUs 就会生效而实际未要求客户端证书。
-	if len(allowedOUs) > 0 && !cfg.RequireClientCert {
-		return nil, errors.New("tlsx: 配置 AllowedClientOUs 时必须启用 RequireClientCert")
 	}
 
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
@@ -389,7 +396,7 @@ func CertHasAnyOU(cert *x509.Certificate, allowed ...string) bool {
 	return false
 }
 
-// CertMatchesIdentity 判断证书是否精确匹配指定身份（CN 严格区分大小写，DNS SAN 大小写不敏感，IP SAN 按值比较）。
+// CertMatchesIdentity 判断证书是否精确匹配指定身份（CN 严格区分大小写，DNS SAN 大小写不敏感，IP SAN 按值比较，URI SAN 全串精确匹配）。
 func CertMatchesIdentity(cert *x509.Certificate, identity string) bool {
 	if cert == nil {
 		return false
@@ -411,6 +418,12 @@ func CertMatchesIdentity(cert *x509.Certificate, identity string) bool {
 			if ip.Equal(certIP) {
 				return true
 			}
+		}
+	}
+	// URI SAN 必须全串精确相等，严禁按路径后缀或子串匹配以防跨命名空间身份绕过。
+	for _, u := range cert.URIs {
+		if u != nil && u.String() == id {
+			return true
 		}
 	}
 	return false

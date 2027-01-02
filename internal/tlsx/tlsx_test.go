@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -139,6 +140,10 @@ func TestConfigValidationFailClosed(t *testing.T) {
 		{name: "missing-cert-file", cfg: Config{CertFile: filepath.Join(badPEMDir, "missing.crt"), KeyFile: master.KeyPath}},
 		{name: "invalid-ca-pem", cfg: Config{CAFile: badCAPath}},
 		{name: "invalid-cert-key-pem", cfg: Config{CertFile: badCertPath, KeyFile: badKeyPath}},
+		{name: "allowed-ous-without-require-client", cfg: Config{CAFile: pki.CACertPath, CertFile: master.CertPath, KeyFile: master.KeyPath, AllowedClientOUs: []string{RoleMaster}}},
+		{name: "allowed-ous-with-ca-only", cfg: Config{CAFile: pki.CACertPath, AllowedClientOUs: []string{RoleMaster}}},
+		{name: "allowed-ous-blank-entry", cfg: Config{CAFile: pki.CACertPath, CertFile: master.CertPath, KeyFile: master.KeyPath, RequireClientCert: true, AllowedClientOUs: []string{" "}}},
+		{name: "server-name-only", cfg: Config{ServerName: "foo.local"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -637,6 +642,30 @@ func TestIdentityHelpersAndGenerateTestPKI(t *testing.T) {
 	}
 	if CertMatchesIdentity(mCert, "node-10") || CertMatchesIdentity(mCert, "") || CertMatchesIdentity(nil, "node-1") {
 		t.Fatalf("CertMatchesIdentity 不应允许前缀或空值匹配")
+	}
+
+	// 验证 URI SAN 精确匹配（含 nil 条目防御、禁止路径后缀/前缀/跨命名空间模糊匹配）。
+	spiffeURI, err := url.Parse("spiffe://cluster.local/ns/prod/node/agent-7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uriCert := &x509.Certificate{
+		Subject: pkix.Name{OrganizationalUnit: []string{RoleAgent}},
+		URIs:    []*url.URL{nil, spiffeURI},
+	}
+	if !CertMatchesIdentity(uriCert, "spiffe://cluster.local/ns/prod/node/agent-7") {
+		t.Fatalf("CertMatchesIdentity 应精确匹配 URI SAN")
+	}
+	for _, badID := range []string{
+		"agent-7",
+		"spiffe://cluster.local/ns/prod",
+		"spiffe://cluster.local/ns/dev/node/agent-7",
+		"spiffe://cluster.local/ns/prod/node/agent-70",
+		"SPIFFE://cluster.local/ns/prod/node/agent-7",
+	} {
+		if CertMatchesIdentity(uriCert, badID) {
+			t.Fatalf("CertMatchesIdentity 不应模糊匹配 URI SAN: %q", badID)
+		}
 	}
 	hasServer, hasClient := false, false
 	for _, u := range mCert.ExtKeyUsage {
