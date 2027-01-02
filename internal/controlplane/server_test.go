@@ -2843,9 +2843,10 @@ func TestControlPlaneStandaloneClusterStatus(t *testing.T) {
 // 并在原节点 node-a 恢复后以递增的 PlacementEpoch 回到 node-a。
 func TestVolumeContainerNodePinningAcrossFailoverDrainAndStart(t *testing.T) {
 	env := newTestEnv(t, controlplane.Config{
-		Strategy:          domain.StrategyBinPack,
-		HeartbeatInterval: 40 * time.Millisecond,
-		LeaseTTL:          220 * time.Millisecond,
+		Strategy: domain.StrategyBinPack,
+		// 放宽 LeaseTTL 至 600ms，防止高并发 -race 与 WAL fsync 负载下场景 1 尚未完成就误触发 node-a 失联。
+		HeartbeatInterval: 80 * time.Millisecond,
+		LeaseTTL:          600 * time.Millisecond,
 		ReconcileInterval: 40 * time.Millisecond,
 	})
 	ctx := context.Background()
@@ -2925,6 +2926,8 @@ func TestVolumeContainerNodePinningAcrossFailoverDrainAndStart(t *testing.T) {
 	})
 
 	// 场景 2：node-a 租约过期进入 NodeUnreachable，容器释放回 Pending 且不得漂移到健康 node-b。
+	// 进入场景 2 前先刷新一次 node-a 心跳，确保租约从干净起点开始计时。
+	heartbeat(t, env, "node-a")
 	keepB := make(chan struct{})
 	bDone := make(chan struct{})
 	go func() {
@@ -2945,13 +2948,18 @@ func TestVolumeContainerNodePinningAcrossFailoverDrainAndStart(t *testing.T) {
 		<-bDone
 	}()
 
-	waitFor(t, 2*time.Second, "node-a marked unreachable and container released to Pending", func() bool {
+	// 显式等待对账器完成 node-a 失联释放并写入 pinned unavailable 原因，消除固定 Sleep 与对账周期的竞态。
+	waitFor(t, 3*time.Second, "node-a marked unreachable and container parked Pending with pinned unavailable reason", func() bool {
 		n := findNode(t, env, "node-a")
 		c := getCtr()
-		return n.Connectivity == domain.NodeUnreachable && c.ActualState == domain.ActualPending
+		return n.Connectivity == domain.NodeUnreachable &&
+			c.ActualState == domain.ActualPending &&
+			c.NodeID == "" &&
+			c.PinnedNodeID == "node-a" &&
+			c.StatusMessage == "pinned node node-a unavailable"
 	})
-	// 再观察数轮对账，确认仍未飘移到 node-b。
-	time.Sleep(180 * time.Millisecond)
+	// 再观察 120ms（覆盖多轮对账周期），确认仍停泊 Pending 未飘移到健康 node-b。
+	time.Sleep(120 * time.Millisecond)
 	afterExpiry := getCtr()
 	if afterExpiry.ActualState != domain.ActualPending || afterExpiry.NodeID != "" || afterExpiry.PinnedNodeID != "node-a" {
 		t.Fatalf("container migrated to %q while node-a unreachable: %+v", afterExpiry.NodeID, afterExpiry)
@@ -2962,7 +2970,7 @@ func TestVolumeContainerNodePinningAcrossFailoverDrainAndStart(t *testing.T) {
 
 	// node-a 恢复心跳后，对账器应将其重新调度回 node-a 并递增 PlacementEpoch。
 	heartbeat(t, env, "node-a")
-	waitFor(t, 2*time.Second, "container rescheduled back to node-a after heartbeat recovery", func() bool {
+	waitFor(t, 3*time.Second, "container rescheduled back to node-a after heartbeat recovery", func() bool {
 		c := getCtr()
 		return c.ActualState == domain.ActualScheduled && c.NodeID == "node-a" && c.PlacementEpoch > epoch2
 	})

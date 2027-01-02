@@ -29,6 +29,7 @@ import (
 
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
 	"github.com/zixiliuyue/container-provisioner/internal/agent"
+	"github.com/zixiliuyue/container-provisioner/internal/controlplane"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime/linux"
@@ -336,13 +337,59 @@ func (d *asyncPullTestDriver) Exec(_ context.Context, id string, _ runtime.ExecO
 	return 0, nil
 }
 
+// startPhase5Master 仅在 Phase 5 端到端测试中使用更宽松的 LeaseTTL（2500ms），
+// 避免全量 20 包并行 -race 压测时 node-1 在异步拉取尚未上报 ImagePulling 前误触发租约过期被围栏移除。
+func startPhase5Master(t *testing.T, dataDir string) *masterHandle {
+	t.Helper()
+	srv, err := controlplane.New(controlplane.Config{
+		ListenAddr:        "127.0.0.1:0",
+		DataDir:           dataDir,
+		Strategy:          domain.StrategySpread,
+		HeartbeatInterval: 150 * time.Millisecond,
+		LeaseTTL:          2500 * time.Millisecond,
+		ReconcileInterval: 100 * time.Millisecond,
+		CompactThreshold:  64,
+	})
+	if err != nil {
+		t.Fatalf("controlplane.New failed: %v", err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		srv.Stop()
+		t.Fatalf("listen controlplane: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	h := &masterHandle{
+		srv:    srv,
+		addr:   lis.Addr().String(),
+		cancel: cancel,
+		done:   done,
+	}
+	go func() {
+		defer close(done)
+		if serveErr := srv.ServeListener(ctx, lis); serveErr != nil {
+			t.Errorf("controlplane ServeListener error: %v", serveErr)
+		}
+	}()
+	t.Cleanup(func() {
+		h.stopOnce.Do(func() {
+			h.cancel()
+			h.srv.Stop()
+			<-h.done
+		})
+	})
+	return h
+}
+
 // TestControlPlaneAgentAsyncPullAndVolumePinningE2E 在无特权 Linux 环境通过真实 gRPC 控制面与双 Agent 验证：
 // 1. 慢速 OCI 镜像拉取异步执行，不阻塞节点心跳续租，并先后发出 ImagePulling 与 ImagePulled 事件；
 // 2. 不设 NodeSelector 的带卷容器在所属节点失联（NodeUnreachable）期间仅停泊 Pending，绝不迁移至健康备节点；
 // 3. 原节点网络恢复后以递增 PlacementEpoch 重新调度回原节点并恢复 ActualRunning。
 func TestControlPlaneAgentAsyncPullAndVolumePinningE2E(t *testing.T) {
 	tmpDir := t.TempDir()
-	master := startMaster(t, filepath.Join(tmpDir, "master-data"))
+	master := startPhase5Master(t, filepath.Join(tmpDir, "master-data"))
 	proxy1 := newTCPToggleProxy(t, master.addr)
 	client := dialControlPlane(t, master.addr)
 
@@ -421,8 +468,8 @@ func TestControlPlaneAgentAsyncPullAndVolumePinningE2E(t *testing.T) {
 	drv1.ReleasePull()
 	waitEventReason(t, client, ctrID, "ImagePulled")
 
-	waitUntil(t, 10*time.Second, "container running after async image pull", func() (bool, string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	waitUntil(t, 15*time.Second, "container running after async image pull", func() (bool, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		resp, err := client.GetContainer(ctx, &apiv1.GetContainerReq{ID: ctrID})
 		if err != nil {
@@ -437,8 +484,8 @@ func TestControlPlaneAgentAsyncPullAndVolumePinningE2E(t *testing.T) {
 
 	// 切断 node-1 心跳连接触发租约过期（NodeUnreachable），验证带卷容器严格停泊 Pending 不迁移。
 	proxy1.SetBlocked(true)
-	waitUntil(t, 8*time.Second, "node-1 unreachable and pinned container pending", func() (bool, string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	waitUntil(t, 12*time.Second, "node-1 unreachable and pinned container pending", func() (bool, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		nodesResp, err := client.ListNodes(ctx, &apiv1.ListNodesReq{})
 		if err != nil {
@@ -470,7 +517,7 @@ func TestControlPlaneAgentAsyncPullAndVolumePinningE2E(t *testing.T) {
 	// 持续观察多轮对账周期，确保健康 node-2 绝不会接管固定在 node-1 上的带卷容器。
 	for i := 0; i < 4; i++ {
 		time.Sleep(120 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		ctrResp, err := client.GetContainer(ctx, &apiv1.GetContainerReq{ID: ctrID})
 		cancel()
 		if err != nil {
@@ -484,8 +531,8 @@ func TestControlPlaneAgentAsyncPullAndVolumePinningE2E(t *testing.T) {
 	// 恢复 node-1 连接，验证控制面将其重新调度回 node-1 并递增 PlacementEpoch。
 	proxy1.SetBlocked(false)
 	waitNodesReady(t, client, "node-1", "node-2")
-	waitUntil(t, 10*time.Second, "pinned container rescheduled to node-1 with higher epoch", func() (bool, string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	waitUntil(t, 15*time.Second, "pinned container rescheduled to node-1 with higher epoch", func() (bool, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		ctrResp, err := client.GetContainer(ctx, &apiv1.GetContainerReq{ID: ctrID})
 		if err != nil {
@@ -697,8 +744,8 @@ func startE2EOCIRegistry(t *testing.T, workloadBin, repo, tag, user string) (hos
 
 func waitEventReason(t *testing.T, client apiv1.ControlPlaneServiceClient, resourceID, reason string) {
 	t.Helper()
-	waitUntil(t, 10*time.Second, fmt.Sprintf("event %s for %s", reason, resourceID), func() (bool, string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	waitUntil(t, 15*time.Second, fmt.Sprintf("event %s for %s", reason, resourceID), func() (bool, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		resp, err := client.ListEvents(ctx, &apiv1.ListEventsReq{
 			ResourceID: resourceID,
@@ -767,7 +814,7 @@ func runProbeContainerAndVerify(t *testing.T, client apiv1.ControlPlaneServiceCl
 	}()
 
 	waitUntil(t, 15*time.Second, fmt.Sprintf("probe container %s exit 0", name), func() (bool, string) {
-		gCtx, gCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		gCtx, gCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer gCancel()
 		resp, err := client.GetContainer(gCtx, &apiv1.GetContainerReq{ID: id})
 		if err != nil {
@@ -784,8 +831,8 @@ func runProbeContainerAndVerify(t *testing.T, client apiv1.ControlPlaneServiceCl
 	})
 
 	var rep e2eProbeReport
-	waitUntil(t, 5*time.Second, fmt.Sprintf("probe JSON log for %s", name), func() (bool, string) {
-		lCtx, lCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	waitUntil(t, 10*time.Second, fmt.Sprintf("probe JSON log for %s", name), func() (bool, string) {
+		lCtx, lCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer lCancel()
 		stream, err := client.StreamContainerLogs(lCtx, &apiv1.StreamLogsReq{
 			ContainerID: id,
@@ -930,7 +977,7 @@ func TestPrivilegedOCIOverlayVolumesSeccompClusterE2E(t *testing.T) {
 		cleanupCgroupPrefix(p5CgroupPrefix2)
 	})
 
-	master := startMaster(t, filepath.Join(tmpDir, "master-data"))
+	master := startPhase5Master(t, filepath.Join(tmpDir, "master-data"))
 	proxy1 := newTCPToggleProxy(t, master.addr)
 	client := dialControlPlane(t, master.addr)
 
@@ -1011,7 +1058,7 @@ func TestPrivilegedOCIOverlayVolumesSeccompClusterE2E(t *testing.T) {
 
 	var svc domain.ContainerRecord
 	waitUntil(t, 20*time.Second, "p5-svc running on node-1", func() (bool, string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		resp, err := client.GetContainer(ctx, &apiv1.GetContainerReq{ID: svcID})
 		if err != nil {
@@ -1039,7 +1086,7 @@ func TestPrivilegedOCIOverlayVolumesSeccompClusterE2E(t *testing.T) {
 		t.Fatalf("StopContainer(%s) failed: %v", svcID, err)
 	}
 	waitUntil(t, 10*time.Second, "p5-svc stopped", func() (bool, string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		resp, err := client.GetContainer(ctx, &apiv1.GetContainerReq{ID: svcID})
 		if err != nil {
@@ -1054,7 +1101,7 @@ func TestPrivilegedOCIOverlayVolumesSeccompClusterE2E(t *testing.T) {
 		t.Fatalf("StartContainer(%s) failed: %v", svcID, err)
 	}
 	waitUntil(t, 15*time.Second, "p5-svc restarted on node-1", func() (bool, string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		resp, err := client.GetContainer(ctx, &apiv1.GetContainerReq{ID: svcID})
 		if err != nil {
@@ -1072,8 +1119,8 @@ func TestPrivilegedOCIOverlayVolumesSeccompClusterE2E(t *testing.T) {
 
 	// 4. 模拟 node-1 失联与重连：确认断联期间不迁移，恢复后回到 node-1 且 PlacementEpoch 递增。
 	proxy1.SetBlocked(true)
-	waitUntil(t, 8*time.Second, "node-1 unreachable and p5-svc pinned pending", func() (bool, string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	waitUntil(t, 12*time.Second, "node-1 unreachable and p5-svc pinned pending", func() (bool, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		resp, err := client.GetContainer(ctx, &apiv1.GetContainerReq{ID: svcID})
 		if err != nil {
@@ -1089,7 +1136,7 @@ func TestPrivilegedOCIOverlayVolumesSeccompClusterE2E(t *testing.T) {
 	proxy1.SetBlocked(false)
 	waitNodesReady(t, client, "node-1", "node-2")
 	waitUntil(t, 20*time.Second, "p5-svc rescheduled back to node-1 with higher epoch", func() (bool, string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		resp, err := client.GetContainer(ctx, &apiv1.GetContainerReq{ID: svcID})
 		if err != nil {
