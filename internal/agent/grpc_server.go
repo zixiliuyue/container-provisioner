@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"sort"
@@ -13,6 +14,8 @@ import (
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime"
+	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -22,6 +25,36 @@ var _ apiv1.NodeAgentServiceServer = (*grpcServer)(nil)
 
 type grpcServer struct {
 	agent *Agent
+}
+
+// newGRPCServer 构建 Agent 入站 NodeAgentService 的 gRPC 服务端。
+// 当启用 ServerTLS 时强制挂载 TLS 凭据与 AuthInterceptor，限定仅持有 master OU 的证书可访问
+// /provisioner.v1.NodeAgentService/ 及兜底 "/" 前缀，并把 TLS/鉴权选项置后以防被外部 ServerOpts 覆盖降级。
+func (a *Agent) newGRPCServer() (*grpc.Server, error) {
+	opts := append([]grpc.ServerOption(nil), a.cfg.ServerOpts...)
+	if a.cfg.ServerTLS != nil && a.cfg.ServerTLS.Enabled() {
+		tlsOpt, err := tlsx.NewGRPCServerOption(*a.cfg.ServerTLS)
+		if err != nil {
+			return nil, fmt.Errorf("agent build server tls option: %w", err)
+		}
+		unaryAuth, streamAuth := tlsx.NewAuthInterceptors([]tlsx.MethodAuthRule{
+			{
+				Prefix:     "/provisioner.v1.NodeAgentService/",
+				AllowedOUs: []string{tlsx.RoleMaster},
+			},
+			{
+				// 默认拒绝所有未登记服务前缀的非 master 证书，保持 fail-closed 安全边界。
+				Prefix:     "/",
+				AllowedOUs: []string{tlsx.RoleMaster},
+			},
+		})
+		opts = append(opts,
+			tlsOpt,
+			grpc.ChainUnaryInterceptor(unaryAuth),
+			grpc.ChainStreamInterceptor(streamAuth),
+		)
+	}
+	return apiv1.NewServer(opts...), nil
 }
 
 // DispatchContainer 接收控制面主动推送的容器分配，按 Epoch 幂等接管并立即尝试拉起。

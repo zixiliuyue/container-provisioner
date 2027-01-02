@@ -21,9 +21,11 @@ import (
 	"github.com/zixiliuyue/container-provisioner/internal/agent"
 	"github.com/zixiliuyue/container-provisioner/internal/controlplane"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/raft"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime/proc"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime/sim"
+	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -3599,4 +3601,794 @@ func runDeferredFenceCase(t *testing.T, fenceEpoch uint64) {
 		t.Fatalf("pending FenceStop must suppress LivenessFailed/Restarting, got events=%+v", master.allEvents())
 	}
 	master.assertNoInvalidState(t)
+}
+
+// redirectFakeMaster 模拟多 Master 集群中的单节点，可按需返回 FailedPrecondition+LeaderHint 或 Unavailable。
+type redirectFakeMaster struct {
+	id         string
+	mu         sync.Mutex
+	hbInterval time.Duration
+	leaseTTL   time.Duration
+
+	redirectToID   string
+	redirectToAddr string
+	unavailable    int
+	failBeforeOK   int
+
+	registerCalls int
+	hbCalls       int
+	deregCalls    int
+	desired       []apiv1.ContainerAssignment
+	events        []apiv1.AgentEvent
+}
+
+func (m *redirectFakeMaster) setRedirect(id, addr string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.redirectToID = id
+	m.redirectToAddr = addr
+}
+
+func (m *redirectFakeMaster) setUnavailable(count int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.unavailable = count
+}
+
+func (m *redirectFakeMaster) setFailEventsBeforeOK(count int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failBeforeOK = count
+}
+
+func (m *redirectFakeMaster) setDesired(assignments ...apiv1.ContainerAssignment) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.desired = append([]apiv1.ContainerAssignment(nil), assignments...)
+}
+
+func (m *redirectFakeMaster) allEvents() []apiv1.AgentEvent {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]apiv1.AgentEvent(nil), m.events...)
+}
+
+func (m *redirectFakeMaster) counts() (reg, hb, dereg int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.registerCalls, m.hbCalls, m.deregCalls
+}
+
+func (m *redirectFakeMaster) checkRedirectLocked(ctx context.Context) error {
+	if m.unavailable > 0 {
+		m.unavailable--
+		return status.Error(codes.Unavailable, "raft leader election in progress")
+	}
+	if m.redirectToAddr != "" {
+		apiv1.AttachLeaderHint(ctx, m.redirectToID, m.redirectToAddr)
+		return apiv1.NewNotLeaderError(m.redirectToID, m.redirectToAddr)
+	}
+	return nil
+}
+
+func (m *redirectFakeMaster) RegisterNode(ctx context.Context, req *apiv1.RegisterNodeReq) (*apiv1.RegisterNodeResp, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.registerCalls++
+	if err := m.checkRedirectLocked(ctx); err != nil {
+		return nil, err
+	}
+	return &apiv1.RegisterNodeResp{
+		Node: domain.NodeRecord{
+			ID:           req.NodeID,
+			Address:      req.Address,
+			Connectivity: domain.NodeReady,
+			Capacity:     req.Capacity,
+		},
+		HeartbeatIntervalMs: m.hbInterval.Milliseconds(),
+		LeaseTTLMs:          m.leaseTTL.Milliseconds(),
+	}, nil
+}
+
+func (m *redirectFakeMaster) Heartbeat(ctx context.Context, req *apiv1.HeartbeatReq) (*apiv1.HeartbeatResp, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hbCalls++
+	if err := m.checkRedirectLocked(ctx); err != nil {
+		return nil, err
+	}
+	if m.failBeforeOK > 0 && len(req.Events) > 0 {
+		m.failBeforeOK--
+		return nil, status.Error(codes.Unavailable, "leader stepped down mid-heartbeat")
+	}
+	m.events = append(m.events, req.Events...)
+	return &apiv1.HeartbeatResp{
+		DesiredAssignments: append([]apiv1.ContainerAssignment(nil), m.desired...),
+		LeaseExpiresAt:     time.Now().UTC().Add(m.leaseTTL),
+	}, nil
+}
+
+func (m *redirectFakeMaster) DeregisterNode(ctx context.Context, req *apiv1.DeregisterNodeReq) (*apiv1.DeregisterNodeResp, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deregCalls++
+	if err := m.checkRedirectLocked(ctx); err != nil {
+		return nil, err
+	}
+	return &apiv1.DeregisterNodeResp{Accepted: true}, nil
+}
+
+// TestAgentLeaderPoolFailoverKeepsEventsOnFailedPrecondition 使用 3 个 bufconn 伪造 Master 验证：
+// 1. Agent 命中 Follower 的 FailedPrecondition + x-rail-leader-addr 后定向重定向至 Leader；
+// 2. 在携事件 Heartbeat 途中遭遇 FailedPrecondition 与 Unavailable 重试时，不丢弃 pendingEvents 且不误重启运行中容器；
+// 3. 优雅退出时的 DeregisterNode 也经由 LeaderPool 重定向至最新 Leader。
+func TestAgentLeaderPoolFailoverKeepsEventsOnFailedPrecondition(t *testing.T) {
+	m1 := &redirectFakeMaster{id: "m1", hbInterval: 25 * time.Millisecond, leaseTTL: 5 * time.Second}
+	m2 := &redirectFakeMaster{id: "m2", hbInterval: 25 * time.Millisecond, leaseTTL: 5 * time.Second}
+	m3 := &redirectFakeMaster{id: "m3", hbInterval: 25 * time.Millisecond, leaseTTL: 5 * time.Second}
+
+	m1.setRedirect("m2", "m2")
+	m3.setRedirect("m2", "m2")
+
+	listeners := make(map[string]*bufconn.Listener, 3)
+	for _, item := range []struct {
+		addr string
+		srv  *redirectFakeMaster
+	}{
+		{"m1", m1},
+		{"m2", m2},
+		{"m3", m3},
+	} {
+		lis := bufconn.Listen(testBufSize)
+		gs := apiv1.NewServer()
+		apiv1.RegisterAgentControlServiceServer(gs, item.srv)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = gs.Serve(lis)
+		}()
+		listeners[item.addr] = lis
+		t.Cleanup(func() {
+			gs.Stop()
+			_ = lis.Close()
+			<-done
+		})
+	}
+
+	dialer := func(ctx context.Context, addr string) (*grpc.ClientConn, error) {
+		lis, ok := listeners[addr]
+		if !ok {
+			return nil, fmt.Errorf("unknown bufconn master %q", addr)
+		}
+		return apiv1.Dial(ctx, "passthrough:///"+addr,
+			grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+				return lis.Dial()
+			}),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+	}
+
+	const (
+		keepID = "ctr-keep"
+		evID   = "ctr-ev"
+	)
+	probeGate := make(chan struct{})
+	var probeGateOnce sync.Once
+	simDrv := sim.NewDriver(sim.SimConfig{})
+	drv := &gatedDriver{
+		Driver: simDrv,
+		onProbe: func(_ context.Context, id, kind string, _ domain.ProbeSpec) (bool, error) {
+			if id != evID || kind != "liveness" {
+				return true, nil
+			}
+			<-probeGate
+			return true, errors.New("edge boom")
+		},
+	}
+
+	ag, err := agent.New(agent.Config{
+		NodeID:      "node-failover",
+		MasterAddrs: []string{"m1", "m2", "m3"},
+		Capacity:    domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+		BackoffBase: 20 * time.Millisecond,
+		BackoffMax:  80 * time.Millisecond,
+		Dialer:      dialer,
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	keepSpec := baseSpec("app:keep", domain.RestartOnFailure, 2)
+	evSpec := baseSpec("app:ev", domain.RestartNever, 0)
+	evSpec.LivenessProbe = &domain.ProbeSpec{
+		Type: domain.ProbeTCP, Port: 8080, Period: 15 * time.Millisecond, Timeout: 200 * time.Millisecond, FailureThreshold: 1, SuccessThreshold: 1,
+	}
+	m2.setDesired(
+		apiv1.ContainerAssignment{ContainerID: keepID, Epoch: 1, Spec: keepSpec},
+		apiv1.ContainerAssignment{ContainerID: evID, Epoch: 1, Spec: evSpec},
+	)
+	m3.setDesired(
+		apiv1.ContainerAssignment{ContainerID: keepID, Epoch: 1, Spec: keepSpec},
+		apiv1.ContainerAssignment{ContainerID: evID, Epoch: 1, Spec: evSpec},
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- ag.Run(ctx) }()
+
+	waitFor(t, 3*time.Second, "both containers running via redirected leader m2", func() bool {
+		return simDrv.StartCount(keepID) == 1 && simDrv.StartCount(evID) == 1
+	})
+	if reg1, _, _ := m1.counts(); reg1 == 0 {
+		t.Fatalf("expected initial register attempt to hit follower m1 and redirect to m2")
+	}
+
+	// 模拟切主：m2 开始向 m3 返回 FailedPrecondition+LeaderHint，m3 首次携事件心跳返回 Unavailable，随后接管。
+	m3.setRedirect("", "")
+	m3.setFailEventsBeforeOK(1)
+	m2.setRedirect("m3", "m3")
+	closeOnce(probeGate, &probeGateOnce)
+
+	waitFor(t, 3*time.Second, "m3 received buffered edge events after FailedPrecondition and Unavailable", func() bool {
+		var sawLiveness, sawFailed bool
+		for _, ev := range m3.allEvents() {
+			if ev.ContainerID == evID && ev.Reason == "LivenessFailed" {
+				sawLiveness = true
+			}
+			if ev.ContainerID == evID && ev.Reason == "Failed" {
+				sawFailed = true
+			}
+		}
+		return sawLiveness && sawFailed
+	})
+
+	if got := simDrv.StartCount(keepID); got != 1 {
+		t.Fatalf("expected %s StartCount to stay 1 across leader failover, got %d", keepID, got)
+	}
+
+	cancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("agent.Run failed: %v", err)
+	}
+	if _, _, dereg3 := m3.counts(); dereg3 == 0 {
+		t.Fatalf("expected DeregisterNode to be sent to active leader m3")
+	}
+}
+
+type testMasterNode struct {
+	id     string
+	addr   string
+	lis    net.Listener
+	srv    *controlplane.Server
+	cancel context.CancelFunc
+	done   chan error
+	stopMu sync.Mutex
+	closed bool
+}
+
+func (n *testMasterNode) stop() {
+	n.stopMu.Lock()
+	if n.closed {
+		n.stopMu.Unlock()
+		return
+	}
+	n.closed = true
+	n.stopMu.Unlock()
+	if n.cancel != nil {
+		n.cancel()
+	}
+	if n.srv != nil {
+		n.srv.Stop()
+	}
+	if n.lis != nil {
+		_ = n.lis.Close()
+	}
+	if n.done != nil {
+		select {
+		case <-n.done:
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+// TestAgentFollowsLeaderHintAndPreservesEvents 在真实 3 节点 Raft HA + mTLS 控制面集群上验证：
+// Agent 连接时首个候选为 Follower 也会经 LeaderHint 找到 Leader；Leader 在边缘事件产生前被强杀后，
+// Agent 自动故障转移到新 Leader，不误重启运行中容器，且将故障期间积压的事件完整送达新 Leader。
+func TestAgentFollowsLeaderHintAndPreservesEvents(t *testing.T) {
+	masterIDs := []string{"m1", "m2", "m3"}
+	pki := tlsx.GenerateTestPKI(t, masterIDs, []string{"node-1"}, []string{"127.0.0.1"})
+
+	listeners := make([]net.Listener, len(masterIDs))
+	peers := make([]raft.Peer, len(masterIDs))
+	for i, id := range masterIDs {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen %s: %v", id, err)
+		}
+		listeners[i] = lis
+		peers[i] = raft.Peer{ID: id, Address: lis.Addr().String()}
+	}
+
+	nodes := make([]*testMasterNode, len(masterIDs))
+	t.Cleanup(func() {
+		for _, n := range nodes {
+			if n != nil {
+				n.stop()
+			}
+		}
+	})
+	for i, id := range masterIDs {
+		pair := pki.MasterCerts[id]
+		srv, err := controlplane.New(controlplane.Config{
+			NodeID:                id,
+			Peers:                 peers,
+			ListenAddr:            listeners[i].Addr().String(),
+			DataDir:               t.TempDir(),
+			Strategy:              domain.StrategyBinPack,
+			HeartbeatInterval:     50 * time.Millisecond,
+			LeaseTTL:              5 * time.Second,
+			ReconcileInterval:     80 * time.Millisecond,
+			SnapshotThreshold:     64,
+			RaftElectionTimeout:   300 * time.Millisecond,
+			RaftHeartbeatInterval: 75 * time.Millisecond,
+			TLS: &tlsx.Config{
+				CAFile:            pki.CACertPath,
+				CertFile:          pair.CertPath,
+				KeyFile:           pair.KeyPath,
+				RequireClientCert: true,
+				AllowedClientOUs:  []string{tlsx.RoleMaster, tlsx.RoleAgent, tlsx.RoleCLI},
+			},
+		})
+		if err != nil {
+			t.Fatalf("controlplane.New(%s) failed: %v", id, err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func(s *controlplane.Server, l net.Listener) {
+			done <- s.ServeListener(ctx, l)
+		}(srv, listeners[i])
+		nodes[i] = &testMasterNode{
+			id:     id,
+			addr:   listeners[i].Addr().String(),
+			lis:    listeners[i],
+			srv:    srv,
+			cancel: cancel,
+			done:   done,
+		}
+	}
+
+	waitLeader := func(excludeID string) *testMasterNode {
+		t.Helper()
+		var found *testMasterNode
+		waitFor(t, 10*time.Second, "raft leader elected excluding "+excludeID, func() bool {
+			for _, n := range nodes {
+				if n == nil || n.id == excludeID {
+					continue
+				}
+				if n.srv.RaftStatus().Role == raft.RoleLeader {
+					found = n
+					return true
+				}
+			}
+			return false
+		})
+		return found
+	}
+
+	dialCLI := func(addr string) apiv1.ControlPlaneServiceClient {
+		t.Helper()
+		opt, err := tlsx.NewGRPCDialOption(tlsx.Config{
+			CAFile:   pki.CACertPath,
+			CertFile: pki.CLICert.CertPath,
+			KeyFile:  pki.CLICert.KeyPath,
+		}, addr)
+		if err != nil {
+			t.Fatalf("NewGRPCDialOption(%s): %v", addr, err)
+		}
+		dCtx, dCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dCancel()
+		cc, err := apiv1.Dial(dCtx, addr, opt, grpc.WithBlock())
+		if err != nil {
+			t.Fatalf("Dial(%s): %v", addr, err)
+		}
+		t.Cleanup(func() { _ = cc.Close() })
+		return apiv1.NewControlPlaneServiceClient(cc)
+	}
+
+	oldLeader := waitLeader("")
+	// 将 Follower 排在 MasterAddrs 首位，保证 Agent 首次连接即触发 FailedPrecondition + LeaderHint 定向跳转。
+	orderedAddrs := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if n.id != oldLeader.id {
+			orderedAddrs = append(orderedAddrs, n.addr)
+		}
+	}
+	orderedAddrs = append(orderedAddrs, oldLeader.addr)
+
+	probeGate := make(chan struct{})
+	var probeGateOnce sync.Once
+	simDrv := sim.NewDriver(sim.SimConfig{})
+	var evCtrID atomic.Value
+	evCtrID.Store("")
+	drv := &gatedDriver{
+		Driver: simDrv,
+		onProbe: func(_ context.Context, id, kind string, _ domain.ProbeSpec) (bool, error) {
+			if target, _ := evCtrID.Load().(string); target == "" || id != target || kind != "liveness" {
+				return true, nil
+			}
+			<-probeGate
+			return true, errors.New("leader down probe boom")
+		},
+	}
+
+	agentPair := pki.AgentCerts["node-1"]
+	ag, err := agent.New(agent.Config{
+		NodeID:      "node-1",
+		MasterAddrs: orderedAddrs,
+		ListenAddr:  "127.0.0.1:0",
+		Capacity:    domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4096},
+		BackoffBase: 30 * time.Millisecond,
+		BackoffMax:  120 * time.Millisecond,
+		ServerTLS: &tlsx.Config{
+			CAFile:            pki.CACertPath,
+			CertFile:          agentPair.CertPath,
+			KeyFile:           agentPair.KeyPath,
+			RequireClientCert: true,
+			AllowedClientOUs:  []string{tlsx.RoleMaster},
+		},
+		ClientTLS: &tlsx.Config{
+			CAFile:   pki.CACertPath,
+			CertFile: agentPair.CertPath,
+			KeyFile:  agentPair.KeyPath,
+		},
+	}, drv)
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+
+	agCtx, agCancel := context.WithCancel(context.Background())
+	agDone := make(chan error, 1)
+	go func() { agDone <- ag.Run(agCtx) }()
+	t.Cleanup(func() {
+		closeOnce(probeGate, &probeGateOnce)
+		agCancel()
+		if err := <-agDone; err != nil {
+			t.Errorf("agent.Run failed: %v", err)
+		}
+	})
+
+	cli := dialCLI(oldLeader.addr)
+	rpcCtx := context.Background()
+	waitFor(t, 10*time.Second, "node-1 registered on oldLeader via follower hint", func() bool {
+		resp, err := cli.ListNodes(rpcCtx, &apiv1.ListNodesReq{})
+		if err != nil {
+			return false
+		}
+		for _, n := range resp.Nodes {
+			if n.ID == "node-1" && n.Connectivity == domain.NodeReady {
+				return true
+			}
+		}
+		return false
+	})
+
+	keepResp, err := cli.CreateContainer(rpcCtx, &apiv1.CreateContainerReq{
+		IdempotencyKey: "k-ha-keep",
+		Name:           "ctr-ha-keep",
+		Spec:           baseSpec("app:keep", domain.RestartOnFailure, 2),
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer keep failed: %v", err)
+	}
+	evSpec := baseSpec("app:ev", domain.RestartNever, 0)
+	evSpec.LivenessProbe = &domain.ProbeSpec{
+		Type: domain.ProbeTCP, Port: 8080, Period: 20 * time.Millisecond, Timeout: 200 * time.Millisecond, FailureThreshold: 1, SuccessThreshold: 1,
+	}
+	evResp, err := cli.CreateContainer(rpcCtx, &apiv1.CreateContainerReq{
+		IdempotencyKey: "k-ha-ev",
+		Name:           "ctr-ha-ev",
+		Spec:           evSpec,
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer ev failed: %v", err)
+	}
+	evCtrID.Store(evResp.Container.ID)
+
+	waitFor(t, 10*time.Second, "both containers running before leader crash", func() bool {
+		return simDrv.StartCount(keepResp.Container.ID) == 1 && simDrv.StartCount(evResp.Container.ID) == 1
+	})
+
+	// 先强杀旧 Leader，再放行存活探针失败，确保 LivenessFailed 与 Failed 事件在无 Leader 期间写入 Agent pendingEvents。
+	oldLeader.stop()
+	closeOnce(probeGate, &probeGateOnce)
+	waitFor(t, 3*time.Second, "ev container exited and edge events buffered while leader down", func() bool {
+		st, err := simDrv.Inspect(context.Background(), evResp.Container.ID)
+		return err == nil && st.State == runtime.StateExited
+	})
+
+	newLeader := waitLeader(oldLeader.id)
+	newCLI := dialCLI(newLeader.addr)
+	waitFor(t, 10*time.Second, "buffered edge events delivered to new leader", func() bool {
+		evList, err := newCLI.ListEvents(rpcCtx, &apiv1.ListEventsReq{ResourceID: evResp.Container.ID})
+		if err != nil {
+			return false
+		}
+		var sawLiveness, sawFailed bool
+		for _, ev := range evList.Events {
+			if ev.Reason == "LivenessFailed" {
+				sawLiveness = true
+			}
+			if ev.Reason == "Failed" {
+				sawFailed = true
+			}
+		}
+		return sawLiveness && sawFailed
+	})
+
+	keepState, err := newCLI.GetContainer(rpcCtx, &apiv1.GetContainerReq{ID: keepResp.Container.ID})
+	if err != nil {
+		t.Fatalf("GetContainer(keep) on new leader failed: %v", err)
+	}
+	if keepState.Container.ActualState != domain.ActualRunning {
+		t.Fatalf("expected keep container Running on new leader, got %s", keepState.Container.ActualState)
+	}
+	if got := simDrv.StartCount(keepResp.Container.ID); got != 1 {
+		t.Fatalf("expected keep container StartCount=1 (no false restart), got %d", got)
+	}
+}
+
+// TestAgentInboundMTLSRejectsNonMasterCert 验证 Agent 入站 NodeAgentService mTLS 双层防线：
+// 1. gRPC AuthInterceptor 层放行 master OU，并对 cli/其他 agent/自身 agent 及未登记服务前缀返回 PermissionDenied；
+// 2. 开启 AllowedClientOUs=[master] 时 TLS 握手层直接拦截非 master 证书；
+// 3. agent.New 对半配置 ServerTLS/ClientTLS 执行 fail-closed 校验。
+func TestAgentInboundMTLSRejectsNonMasterCert(t *testing.T) {
+	pki := tlsx.GenerateTestPKI(t, []string{"m1"}, []string{"node-1", "node-2"}, []string{"127.0.0.1"})
+	node1Pair := pki.AgentCerts["node-1"]
+	node2Pair := pki.AgentCerts["node-2"]
+	masterPair := pki.MasterCerts["m1"]
+
+	t.Run("invalid_tls_fail_closed", func(t *testing.T) {
+		drv := sim.NewDriver(sim.SimConfig{})
+		cases := []struct {
+			name string
+			cfg  agent.Config
+		}{
+			{
+				name: "server_cert_without_key",
+				cfg: agent.Config{
+					NodeID:     "node-1",
+					MasterAddr: "127.0.0.1:9090",
+					ServerTLS:  &tlsx.Config{CertFile: node1Pair.CertPath},
+				},
+			},
+			{
+				name: "server_ca_without_cert_key",
+				cfg: agent.Config{
+					NodeID:     "node-1",
+					MasterAddr: "127.0.0.1:9090",
+					ServerTLS:  &tlsx.Config{CAFile: pki.CACertPath, RequireClientCert: true},
+				},
+			},
+			{
+				name: "client_cert_without_key",
+				cfg: agent.Config{
+					NodeID:     "node-1",
+					MasterAddr: "127.0.0.1:9090",
+					ClientTLS:  &tlsx.Config{CertFile: node1Pair.CertPath},
+				},
+			},
+			{
+				name: "client_server_name_only",
+				cfg: agent.Config{
+					NodeID:     "node-1",
+					MasterAddr: "127.0.0.1:9090",
+					ClientTLS:  &tlsx.Config{ServerName: "master.local"},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := agent.New(tc.cfg, drv); err == nil {
+					t.Fatalf("expected agent.New to fail closed for %s", tc.name)
+				}
+			})
+		}
+	})
+
+	startMTLSAgent := func(t *testing.T, allowedOUs []string) (string, *sim.Driver) {
+		t.Helper()
+		master := newFakeMaster(25 * time.Millisecond)
+		masterLis, _, stopMaster := startBufconnServer(t, func(gs *grpc.Server) {
+			apiv1.RegisterAgentControlServiceServer(gs, master)
+		})
+		t.Cleanup(stopMaster)
+
+		// 预占临时端口以确定监听地址，随后释放并交由 Agent.Run 绑定；或等待 RegisterNode 上报真实地址。
+		drv := sim.NewDriver(sim.SimConfig{})
+		ag, err := agent.New(agent.Config{
+			NodeID:     "node-1",
+			MasterAddr: "bufconn",
+			ListenAddr: "127.0.0.1:0",
+			Capacity:   domain.ResourceSpec{CPUMillis: 2000, MemoryMB: 2048, DiskMB: 2048},
+			ServerTLS: &tlsx.Config{
+				CAFile:            pki.CACertPath,
+				CertFile:          node1Pair.CertPath,
+				KeyFile:           node1Pair.KeyPath,
+				RequireClientCert: true,
+				AllowedClientOUs:  allowedOUs,
+			},
+			Dialer: func(ctx context.Context, _ string) (*grpc.ClientConn, error) {
+				return apiv1.Dial(ctx, "passthrough:///bufconn",
+					grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+						return masterLis.Dial()
+					}),
+					grpc.WithTransportCredentials(insecure.NewCredentials()),
+				)
+			},
+		}, drv)
+		if err != nil {
+			t.Fatalf("agent.New failed: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- ag.Run(ctx) }()
+		t.Cleanup(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("agent.Run failed: %v", err)
+			}
+		})
+
+		var addr string
+		waitFor(t, 3*time.Second, "agent registered with dynamic listen address", func() bool {
+			reg, ok := master.firstRegister()
+			if !ok || reg.Address == "" {
+				return false
+			}
+			addr = reg.Address
+			return true
+		})
+		return addr, drv
+	}
+
+	dialWithCert := func(t *testing.T, addr string, pair tlsx.CertKeyPair) *grpc.ClientConn {
+		t.Helper()
+		opt, err := tlsx.NewGRPCDialOption(tlsx.Config{
+			CAFile:   pki.CACertPath,
+			CertFile: pair.CertPath,
+			KeyFile:  pair.KeyPath,
+		}, addr)
+		if err != nil {
+			t.Fatalf("NewGRPCDialOption: %v", err)
+		}
+		dCtx, dCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer dCancel()
+		cc, err := apiv1.Dial(dCtx, addr, opt, grpc.WithBlock())
+		if err != nil {
+			t.Fatalf("Dial(%s): %v", addr, err)
+		}
+		t.Cleanup(func() { _ = cc.Close() })
+		return cc
+	}
+
+	t.Run("interceptor_permission_denied", func(t *testing.T) {
+		addr, drv := startMTLSAgent(t, nil)
+		ctx := context.Background()
+
+		// 合法 master 证书应正常调用 GetStats 与 DispatchContainer。
+		masterClient := apiv1.NewNodeAgentServiceClient(dialWithCert(t, addr, masterPair))
+		if _, err := masterClient.GetStats(ctx, &apiv1.GetStatsReq{}); err != nil {
+			t.Fatalf("master GetStats failed: %v", err)
+		}
+		ack, err := masterClient.DispatchContainer(ctx, &apiv1.DispatchReq{
+			Assignment: apiv1.ContainerAssignment{
+				ContainerID: "ctr-mtls-ok",
+				Epoch:       1,
+				Spec:        baseSpec("app:ok", domain.RestartNever, 0),
+			},
+		})
+		if err != nil || !ack.Accepted {
+			t.Fatalf("master DispatchContainer failed: ack=%+v err=%v", ack, err)
+		}
+
+		// cli、sibling agent(node-2)、自身 agent(node-1) 均须被拒绝并返回 PermissionDenied。
+		for _, bad := range []struct {
+			name string
+			pair tlsx.CertKeyPair
+		}{
+			{"cli", pki.CLICert},
+			{"sibling_agent", node2Pair},
+			{"self_agent", node1Pair},
+		} {
+			conn := dialWithCert(t, addr, bad.pair)
+			cli := apiv1.NewNodeAgentServiceClient(conn)
+			if _, err := cli.GetStats(ctx, &apiv1.GetStatsReq{}); status.Code(err) != codes.PermissionDenied {
+				t.Fatalf("%s GetStats expected PermissionDenied, got %v", bad.name, err)
+			}
+			if _, err := cli.DispatchContainer(ctx, &apiv1.DispatchReq{
+				Assignment: apiv1.ContainerAssignment{
+					ContainerID: "ctr-blocked-" + bad.name,
+					Epoch:       1,
+					Spec:        baseSpec("app:bad", domain.RestartNever, 0),
+				},
+			}); status.Code(err) != codes.PermissionDenied {
+				t.Fatalf("%s DispatchContainer expected PermissionDenied, got %v", bad.name, err)
+			}
+			// 验证流式 RPC（StreamLogs）同样受 streamAuth 拦截器保护并返回 PermissionDenied。
+			logStream, streamErr := cli.StreamLogs(ctx, &apiv1.StreamLogsReq{ContainerID: "ctr-mtls-ok"})
+			if streamErr == nil {
+				_, streamErr = logStream.Recv()
+			}
+			if status.Code(streamErr) != codes.PermissionDenied {
+				t.Fatalf("%s StreamLogs expected PermissionDenied, got %v", bad.name, streamErr)
+			}
+			// gRPC 对未注册服务直接返回 Unimplemented（不进入一元拦截器），确保无法越权探测控制面接口。
+			cpCli := apiv1.NewControlPlaneServiceClient(conn)
+			if _, err := cpCli.ListNodes(ctx, &apiv1.ListNodesReq{}); status.Code(err) != codes.Unimplemented && status.Code(err) != codes.PermissionDenied {
+				t.Fatalf("%s unknown service expected Unimplemented or PermissionDenied, got %v", bad.name, err)
+			}
+			if got := drv.StartCount("ctr-blocked-" + bad.name); got != 0 {
+				t.Fatalf("blocked container %s must not start, got StartCount=%d", bad.name, got)
+			}
+		}
+
+		// 明文客户端无法接入 mTLS 端口。
+		plainCtx, plainCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer plainCancel()
+		plainConn, err := apiv1.Dial(plainCtx, addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return
+		}
+		defer func() { _ = plainConn.Close() }()
+		if _, err := apiv1.NewNodeAgentServiceClient(plainConn).GetStats(plainCtx, &apiv1.GetStatsReq{}); err == nil {
+			t.Fatal("plaintext GetStats must fail against mTLS agent")
+		}
+	})
+
+	t.Run("tls_ou_handshake_defense_in_depth", func(t *testing.T) {
+		addr, drv := startMTLSAgent(t, []string{tlsx.RoleMaster})
+		ctx := context.Background()
+
+		masterClient := apiv1.NewNodeAgentServiceClient(dialWithCert(t, addr, masterPair))
+		if _, err := masterClient.GetStats(ctx, &apiv1.GetStatsReq{}); err != nil {
+			t.Fatalf("master GetStats failed: %v", err)
+		}
+
+		for _, bad := range []struct {
+			name string
+			pair tlsx.CertKeyPair
+		}{
+			{"cli", pki.CLICert},
+			{"sibling_agent", node2Pair},
+		} {
+			opt, err := tlsx.NewGRPCDialOption(tlsx.Config{
+				CAFile:   pki.CACertPath,
+				CertFile: bad.pair.CertPath,
+				KeyFile:  bad.pair.KeyPath,
+			}, addr)
+			if err != nil {
+				t.Fatalf("NewGRPCDialOption(%s): %v", bad.name, err)
+			}
+			callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			cc, err := apiv1.Dial(callCtx, addr, opt)
+			if err == nil {
+				_, err = apiv1.NewNodeAgentServiceClient(cc).DispatchContainer(callCtx, &apiv1.DispatchReq{
+					Assignment: apiv1.ContainerAssignment{
+						ContainerID: "ctr-handshake-blocked-" + bad.name,
+						Epoch:       1,
+						Spec:        baseSpec("app:bad", domain.RestartNever, 0),
+					},
+				})
+				_ = cc.Close()
+			}
+			cancel()
+			if err == nil {
+				t.Fatalf("%s call must be rejected when AllowedClientOUs=[master]", bad.name)
+			}
+			if got := drv.StartCount("ctr-handshake-blocked-" + bad.name); got != 0 {
+				t.Fatalf("blocked container must not start, got StartCount=%d", got)
+			}
+		}
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,9 +15,10 @@ import (
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
 	"github.com/zixiliuyue/container-provisioner/internal/runtime"
+	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -34,10 +36,11 @@ const (
 	statsSampleTimeout       = 500 * time.Millisecond
 )
 
-// Config 定义 Node Agent 的身份、控制面地址、可选监听/通告地址、容量端口账本与本地退避重启参数。
+// Config 定义 Node Agent 的身份、控制面地址列表、可选监听/通告地址、mTLS 策略、容量端口账本与本地退避重启参数。
 type Config struct {
 	NodeID         string
 	MasterAddr     string
+	MasterAddrs    []string
 	ListenAddr     string
 	AdvertiseAddr  string
 	Capacity       domain.ResourceSpec
@@ -47,6 +50,10 @@ type Config struct {
 	BackoffBase    time.Duration
 	BackoffMax     time.Duration
 	DialOpts       []grpc.DialOption
+	ServerOpts     []grpc.ServerOption
+	ServerTLS      *tlsx.Config
+	ClientTLS      *tlsx.Config
+	Dialer         apiv1.LeaderDialFunc
 }
 
 // managedContainer 记录 Agent 本地纳管的单个容器运行态、Epoch 围栏与指数退避重试上下文。
@@ -117,8 +124,9 @@ func New(cfg Config, drv runtime.RuntimeDriver) (*Agent, error) {
 	if cfg.NodeID == "" {
 		return nil, errors.New("agent node_id must not be empty")
 	}
-	if cfg.MasterAddr == "" {
-		return nil, errors.New("agent master_addr must not be empty")
+	masterAddrs, err := resolveMasterAddrs(cfg.MasterAddr, cfg.MasterAddrs)
+	if err != nil {
+		return nil, err
 	}
 	if drv == nil {
 		return nil, errors.New("agent runtime driver must not be nil")
@@ -139,12 +147,32 @@ func New(cfg Config, drv runtime.RuntimeDriver) (*Agent, error) {
 	if cfg.PortRangeEnd < cfg.PortRangeStart {
 		return nil, fmt.Errorf("invalid port range [%d, %d]", cfg.PortRangeStart, cfg.PortRangeEnd)
 	}
+	if cfg.ServerTLS != nil {
+		cfg.ServerTLS = cloneTLSConfig(cfg.ServerTLS)
+		if err := cfg.ServerTLS.Validate(); err != nil {
+			return nil, fmt.Errorf("agent invalid server_tls: %w", err)
+		}
+		if cfg.ServerTLS.Enabled() {
+			// 在构造阶段即校验服务端证书/私钥可用性，避免监听端口后才 fail-closed 退出。
+			if _, err := tlsx.NewGRPCServerOption(*cfg.ServerTLS); err != nil {
+				return nil, fmt.Errorf("agent build server_tls option: %w", err)
+			}
+		}
+	}
+	if cfg.ClientTLS != nil {
+		cfg.ClientTLS = cloneTLSConfig(cfg.ClientTLS)
+		if err := cfg.ClientTLS.Validate(); err != nil {
+			return nil, fmt.Errorf("agent invalid client_tls: %w", err)
+		}
+	}
+	cfg.MasterAddrs = masterAddrs
 	cfg.Labels = cloneStringMap(cfg.Labels)
-	if len(cfg.DialOpts) == 0 {
-		cfg.DialOpts = []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
-	} else {
-		// 深拷贝切片，防止调用方后续修改引发并发数据竞争。
+	if len(cfg.DialOpts) > 0 {
+		// 深拷贝切片，防止调用方后续修改引发并发数据竞争；空切片留给 LeaderPool 按 ClientTLS/insecure 策略填充。
 		cfg.DialOpts = append([]grpc.DialOption(nil), cfg.DialOpts...)
+	}
+	if len(cfg.ServerOpts) > 0 {
+		cfg.ServerOpts = append([]grpc.ServerOption(nil), cfg.ServerOpts...)
 	}
 
 	return &Agent{
@@ -176,13 +204,17 @@ func (a *Agent) Run(ctx context.Context) error {
 	)
 	if a.cfg.ListenAddr != "" {
 		var err error
+		// 先构建服务端（含 mTLS 与鉴权拦截器）再绑定端口，配置异常时 fail-fast 不占用监听端口。
+		gs, err = a.newGRPCServer()
+		if err != nil {
+			return err
+		}
 		lis, err = net.Listen("tcp", a.cfg.ListenAddr)
 		if err != nil {
 			return fmt.Errorf("agent listen %s: %w", a.cfg.ListenAddr, err)
 		}
 		// 若使用 :0 动态端口，必须在 RegisterNode 前用真实监听端口回填通告地址，确保控制面可拨号回连。
 		a.setAdvertiseAddr(resolveAdvertiseAddr(a.cfg.AdvertiseAddr, lis.Addr().String()))
-		gs = apiv1.NewServer()
 		a.RegisterOnGRPC(gs)
 		serveDone = make(chan struct{})
 		go func() {
@@ -217,7 +249,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		return nil
 	}
 
-	conn, err := apiv1.Dial(ctx, a.cfg.MasterAddr, a.cfg.DialOpts...)
+	pool, err := apiv1.NewLeaderPool(a.cfg.MasterAddrs, a.cfg.ClientTLS, a.cfg.DialOpts, a.cfg.Dialer)
 	if err != nil {
 		a.markStopping()
 		stopInternalGRPC()
@@ -225,12 +257,11 @@ func (a *Agent) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		return fmt.Errorf("agent dial master %s: %w", a.cfg.MasterAddr, err)
+		return fmt.Errorf("agent init leader pool %v: %w", a.cfg.MasterAddrs, err)
 	}
-	client := apiv1.NewAgentControlServiceClient(conn)
 
-	log.Printf("agent[%s]: started (master=%s, advertise=%s, driver=%s)",
-		a.cfg.NodeID, a.cfg.MasterAddr, a.getAdvertiseAddr(), a.drv.Name())
+	log.Printf("agent[%s]: started (masters=%v, advertise=%s, driver=%s)",
+		a.cfg.NodeID, a.cfg.MasterAddrs, a.getAdvertiseAddr(), a.drv.Name())
 
 	// 将耗时的容器对账/启停/退避重启拆分为独立 reconcileWorker 协程，
 	// 使心跳发送循环仅短锁 a.mu 读取快照并准时续租，绝不会因慢 Stop(SIGTERM->SIGKILL) 突破 LeaseTTL。
@@ -258,13 +289,13 @@ loop:
 		}
 
 		if !registered {
-			interval, regErr := a.registerOnce(ctx, client)
+			interval, regErr := a.registerOnce(ctx, pool)
 			if regErr != nil {
 				if ctx.Err() != nil {
 					break loop
 				}
-				log.Printf("agent[%s]: register to %s failed: %v (retrying in %s)",
-					a.cfg.NodeID, a.cfg.MasterAddr, regErr, defaultRetryInterval)
+				log.Printf("agent[%s]: register to %v failed: %v (retrying in %s)",
+					a.cfg.NodeID, a.cfg.MasterAddrs, regErr, defaultRetryInterval)
 				if !sleepWithContext(ctx, defaultRetryInterval) {
 					break loop
 				}
@@ -283,15 +314,15 @@ loop:
 		case <-ctx.Done():
 			break loop
 		case <-hbTimer.C:
-			hbErr := a.heartbeatOnce(ctx, client)
+			hbErr := a.heartbeatOnce(ctx, pool)
 			if hbErr != nil {
 				if ctx.Err() != nil {
 					break loop
 				}
 				log.Printf("agent[%s]: heartbeat failed: %v", a.cfg.NodeID, hbErr)
 				code := status.Code(hbErr)
-				// 控制面重启丢内存、节点优雅下线拒收心跳或失联重建时，重新执行幂等 RegisterNode 以恢复节点记录。
-				if code == codes.NotFound || code == codes.Unavailable {
+				// 控制面重启丢内存、选主空档切主或节点失联重建时，重新执行幂等 RegisterNode 以恢复节点记录。
+				if code == codes.NotFound || code == codes.Unavailable || code == codes.FailedPrecondition {
 					registered = false
 				}
 				resetHeartbeatTimer(defaultRetryInterval)
@@ -302,14 +333,14 @@ loop:
 	}
 
 	// 优雅退出顺序：先置 stopping -> 关闭入站 gRPC 阻止新 Dispatch/StreamLogs ->
-	// 取消并等待 reconcileWorker 退出 -> 并发停止全部托管容器 -> best-effort DeregisterNode -> 关闭连接。
+	// 取消并等待 reconcileWorker 退出 -> 并发停止全部托管容器 -> best-effort DeregisterNode -> 关闭连接池。
 	a.markStopping()
 	stopInternalGRPC()
 	workerCancel()
 	<-workerDone
 	a.stopAllManaged()
-	a.deregisterBestEffort(client)
-	_ = conn.Close()
+	a.deregisterBestEffort(pool)
+	_ = pool.Close()
 	log.Printf("agent[%s]: stopped gracefully", a.cfg.NodeID)
 	return nil
 }
@@ -387,28 +418,34 @@ func (a *Agent) reconcilePendingHeartbeat(ctx context.Context, pending pendingHe
 	a.handleLivenessFailuresLocked(ctx)
 }
 
-func (a *Agent) registerOnce(ctx context.Context, client apiv1.AgentControlServiceClient) (time.Duration, error) {
-	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-	defer cancel()
-
-	resp, err := client.RegisterNode(rpcCtx, &apiv1.RegisterNodeReq{
-		NodeID:         a.cfg.NodeID,
-		Address:        a.getAdvertiseAddr(),
-		Capacity:       a.cfg.Capacity,
-		PortRangeStart: a.cfg.PortRangeStart,
-		PortRangeEnd:   a.cfg.PortRangeEnd,
-		Labels:         cloneStringMap(a.cfg.Labels),
+func (a *Agent) registerOnce(ctx context.Context, pool *apiv1.LeaderPool) (time.Duration, error) {
+	var resp *apiv1.RegisterNodeResp
+	err := pool.Invoke(ctx, true, func(callCtx context.Context, cc *grpc.ClientConn, setHeaderTrailer func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+		// 每次故障转移尝试独立分配 RPC 超时，避免首个卡死节点耗尽后续候选的拨号预算。
+		rpcCtx, cancel := context.WithTimeout(callCtx, defaultRPCTimeout)
+		defer cancel()
+		var header, trailer metadata.MD
+		var rpcErr error
+		resp, rpcErr = apiv1.NewAgentControlServiceClient(cc).RegisterNode(rpcCtx, &apiv1.RegisterNodeReq{
+			NodeID:         a.cfg.NodeID,
+			Address:        a.getAdvertiseAddr(),
+			Capacity:       a.cfg.Capacity,
+			PortRangeStart: a.cfg.PortRangeStart,
+			PortRangeEnd:   a.cfg.PortRangeEnd,
+			Labels:         cloneStringMap(a.cfg.Labels),
+		}, setHeaderTrailer(&header, &trailer)...)
+		return rpcErr
 	})
 	if err != nil {
 		return 0, err
 	}
-	if resp.HeartbeatIntervalMs > 0 {
+	if resp != nil && resp.HeartbeatIntervalMs > 0 {
 		return time.Duration(resp.HeartbeatIntervalMs) * time.Millisecond, nil
 	}
 	return defaultHeartbeatInterval, nil
 }
 
-func (a *Agent) heartbeatOnce(ctx context.Context, client apiv1.AgentControlServiceClient) error {
+func (a *Agent) heartbeatOnce(ctx context.Context, pool *apiv1.LeaderPool) error {
 	// 仅短锁 a.mu 读取上报快照、待发送事件批次与变更序号，完全不触碰 reconcileMu 或在锁内执行 RuntimeDriver I/O，
 	// 确保即使其他容器正在执行长耗时 SIGTERM->SIGKILL 或启停操作，心跳仍能准时续租。
 	hbSeq, reports, runningTargets, events, dropBase, sentCount := a.snapshotHeartbeatLocked()
@@ -422,19 +459,25 @@ func (a *Agent) heartbeatOnce(ctx context.Context, client apiv1.AgentControlServ
 		return ctx.Err()
 	}
 
-	rpcCtx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-	defer cancel()
-
-	resp, err := client.Heartbeat(rpcCtx, &apiv1.HeartbeatReq{
-		NodeID:     a.cfg.NodeID,
-		Containers: reports,
-		Events:     events,
+	var resp *apiv1.HeartbeatResp
+	err := pool.Invoke(ctx, true, func(callCtx context.Context, cc *grpc.ClientConn, setHeaderTrailer func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+		// 心跳携稳定 AgentEvent.ID 且服务端按 ID 去重，允许切主期间跨候选重试。
+		rpcCtx, cancel := context.WithTimeout(callCtx, defaultRPCTimeout)
+		defer cancel()
+		var header, trailer metadata.MD
+		var rpcErr error
+		resp, rpcErr = apiv1.NewAgentControlServiceClient(cc).Heartbeat(rpcCtx, &apiv1.HeartbeatReq{
+			NodeID:     a.cfg.NodeID,
+			Containers: reports,
+			Events:     events,
+		}, setHeaderTrailer(&header, &trailer)...)
+		return rpcErr
 	})
 	if err != nil {
 		return err
 	}
 
-	// 仅在 Heartbeat RPC 成功返回后精确清除已发送前缀，保证控制面瞬时不可达时事件不丢失。
+	// 仅在 Heartbeat RPC 成功返回后精确清除已发送前缀，保证切主、FailedPrecondition 或 Unavailable 时事件不丢失。
 	if sentCount > 0 {
 		a.mu.Lock()
 		a.ackPendingEventsLocked(dropBase, sentCount)
@@ -1283,14 +1326,20 @@ func (a *Agent) stopAllManaged() {
 	wg.Wait()
 }
 
-func (a *Agent) deregisterBestEffort(client apiv1.AgentControlServiceClient) {
+func (a *Agent) deregisterBestEffort(pool *apiv1.LeaderPool) {
 	ctx, cancel := context.WithTimeout(context.Background(), deregisterTimeout)
 	defer cancel()
 
-	if _, err := client.DeregisterNode(ctx, &apiv1.DeregisterNodeReq{NodeID: a.cfg.NodeID}); err != nil {
-		if status.Code(err) != codes.NotFound {
-			log.Printf("agent[%s]: deregister failed: %v", a.cfg.NodeID, err)
-		}
+	// 注销为幂等操作，启用 retryOnUnavailable 以在退出瞬间遇切主时尽量告知新 Leader 下线节点。
+	err := pool.Invoke(ctx, true, func(callCtx context.Context, cc *grpc.ClientConn, setHeaderTrailer func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
+		var header, trailer metadata.MD
+		_, rpcErr := apiv1.NewAgentControlServiceClient(cc).DeregisterNode(callCtx, &apiv1.DeregisterNodeReq{
+			NodeID: a.cfg.NodeID,
+		}, setHeaderTrailer(&header, &trailer)...)
+		return rpcErr
+	})
+	if err != nil && status.Code(err) != codes.NotFound {
+		log.Printf("agent[%s]: deregister failed: %v", a.cfg.NodeID, err)
 	}
 }
 
@@ -1473,4 +1522,26 @@ func clonePorts(in []domain.PortMapping) []domain.PortMapping {
 	out := make([]domain.PortMapping, len(in))
 	copy(out, in)
 	return out
+}
+
+// resolveMasterAddrs 优先使用 MasterAddrs，否则按逗号拆分 MasterAddr，并做空白裁剪与去重。
+func resolveMasterAddrs(masterAddr string, masterAddrs []string) ([]string, error) {
+	if len(masterAddrs) > 0 {
+		return apiv1.ParseMasterAddrs(strings.Join(masterAddrs, ","))
+	}
+	if strings.TrimSpace(masterAddr) == "" {
+		return nil, errors.New("agent master_addr must not be empty")
+	}
+	return apiv1.ParseMasterAddrs(masterAddr)
+}
+
+func cloneTLSConfig(in *tlsx.Config) *tlsx.Config {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if len(in.AllowedClientOUs) > 0 {
+		cp.AllowedClientOUs = append([]string(nil), in.AllowedClientOUs...)
+	}
+	return &cp
 }
