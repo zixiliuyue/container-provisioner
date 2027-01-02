@@ -39,7 +39,16 @@ const (
 	// Linux capability 位偏移（定义于 linux/capability.h）。
 	capNetAdminBit   = 12
 	capSysAdminBit   = 21
-	requiredCapsMask = (uint64(1) << capNetAdminBit) | (uint64(1) << capSysAdminBit)
+	capSysAdminMask  = uint64(1) << capSysAdminBit
+	requiredCapsMask = (uint64(1) << capNetAdminBit) | capSysAdminMask
+
+	// RequirePrivilegedEnv 控制特权测试在缺少内核能力时的行为：
+	// 设为 1/true/yes 时强制 Fatalf（防止特权 CI 静默 SKIP 形成假绿灯），
+	// 未设置或设为 0/false/no 时回退为 Skip。
+	RequirePrivilegedEnv = "RAIL_REQUIRE_PRIVILEGED"
+	// TestWorkloadBinEnv 允许离线特权主机直接指定预编译静态 testworkload 路径，
+	// 避免运行 ./bin/linux_e2e.test 或 ./bin/linux_runtime.test 时依赖本地 go 工具链。
+	TestWorkloadBinEnv = "RAIL_TESTWORKLOAD_BIN"
 
 	maxInitErrorBytes    = 4096
 	defaultContainerPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -145,6 +154,15 @@ func (p *execPipes) closeAll() {
 	closeIfNotNil(p.readyW)
 }
 
+// TestingFatalSkipper 抽象 testing.TB 所需的最小子集，
+// 避免在 init_linux.go 等非测试生产文件中引入 "testing" 包依赖，
+// 防止 rail-agent 二进制沾染测试包或意外暴露 -test.* 命令行参数。
+type TestingFatalSkipper interface {
+	Helper()
+	Skip(args ...any)
+	Fatalf(format string, args ...any)
+}
+
 // HasContainerPrivileges 实时解析 /proc/self/status 的 CapEff 位掩码，
 // 同时校验 CAP_SYS_ADMIN（mount/pivot_root/namespace）与 CAP_NET_ADMIN（网桥/veth/路由）均已生效。
 func HasContainerPrivileges() bool {
@@ -155,7 +173,19 @@ func HasContainerPrivileges() bool {
 	return parseCapEffHasPrivileges(string(raw))
 }
 
-func parseCapEffHasPrivileges(status string) bool {
+// HasCapSysAdmin 实时解析 /proc/self/status 的 CapEff 位掩码，仅校验 CAP_SYS_ADMIN（bit 21），
+// 供仅需要 mount/pivot_root/namespace 而无需 netlink 的测试复用，避免重复实现 CapEff 解析。
+func HasCapSysAdmin() bool {
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return false
+	}
+	return parseCapEffHasCapSysAdmin(string(raw))
+}
+
+// parseCapEffMask 统一解析 /proc/self/status 中的 CapEff 十六进制掩码，
+// 缺失行或格式非法时返回 (0, false) 以确保能力判定 fail-closed。
+func parseCapEffMask(status string) (uint64, bool) {
 	for _, line := range strings.Split(status, "\n") {
 		if !strings.HasPrefix(line, "CapEff:") {
 			continue
@@ -163,11 +193,131 @@ func parseCapEffHasPrivileges(status string) bool {
 		hexVal := strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
 		caps, err := strconv.ParseUint(hexVal, 16, 64)
 		if err != nil {
-			return false
+			return 0, false
 		}
-		return (caps & requiredCapsMask) == requiredCapsMask
+		return caps, true
 	}
-	return false
+	return 0, false
+}
+
+func parseCapEffHasCapSysAdmin(status string) bool {
+	caps, ok := parseCapEffMask(status)
+	return ok && (caps&capSysAdminMask) != 0
+}
+
+func parseCapEffHasPrivileges(status string) bool {
+	caps, ok := parseCapEffMask(status)
+	return ok && (caps&requiredCapsMask) == requiredCapsMask
+}
+
+// parseRequirePrivilegedEnv 解析 RAIL_REQUIRE_PRIVILEGED 门禁开关，
+// 对拼写错误等非法取值显式返回 error 供调用方 fail-closed 处理。
+func parseRequirePrivilegedEnv(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "0", "false", "no":
+		return false, nil
+	case "1", "true", "yes":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s=%q (expected 1/true/yes or 0/false/no)", RequirePrivilegedEnv, raw)
+	}
+}
+
+// RequirePrivilegedTestsEnabled 判断是否开启严格特权零跳过门禁；
+// 当环境变量取值非法时按 fail-closed 返回 true，防止 CI 配置错误退化为静默 SKIP。
+func RequirePrivilegedTestsEnabled() bool {
+	enabled, err := parseRequirePrivilegedEnv(os.Getenv(RequirePrivilegedEnv))
+	return enabled || err != nil
+}
+
+// RequirePrivilegedOrSkip 统一执行特权测试门禁判定：
+//  1. 环境变量取值非法时立即 Fatalf（即使宿主机已具备特权也能及时暴露 CI 配置错误）；
+//  2. hasPriv 为 true 时直接放行；
+//  3. hasPriv 为 false 且严格门禁开启时强制 Fatalf（禁止静默 Skip 造成假绿灯）；
+//  4. 默认非特权开发机下调用 Skip。
+func RequirePrivilegedOrSkip(tb TestingFatalSkipper, hasPriv bool, reason string) {
+	tb.Helper()
+	enabled, err := parseRequirePrivilegedEnv(os.Getenv(RequirePrivilegedEnv))
+	if err != nil {
+		tb.Fatalf("invalid %v: %s", err, reason)
+		return
+	}
+	if hasPriv {
+		return
+	}
+	if enabled {
+		tb.Fatalf("%s=1: %s", RequirePrivilegedEnv, reason)
+		return
+	}
+	tb.Skip(reason)
+}
+
+// RequireContainerPrivilegesOrSkip 校验同时具备 CAP_SYS_ADMIN 与 CAP_NET_ADMIN，
+// 缺权时按 RAIL_REQUIRE_PRIVILEGED 策略决定 Fatalf 或 Skip。
+func RequireContainerPrivilegesOrSkip(tb TestingFatalSkipper, reason string) {
+	tb.Helper()
+	RequirePrivilegedOrSkip(tb, HasContainerPrivileges(), reason)
+}
+
+// ResolveTestWorkloadBinary 按优先级解析静态测试靶程序 testworkload：
+//  1. 环境变量 RAIL_TESTWORKLOAD_BIN（若显式非空则必须指向可执行普通文件，否则立即报错不静默回退）；
+//  2. 仓库 <repoRoot>/bin/testworkload 或当前测试二进制同目录 testworkload（存在且可执行时复用）；
+//  3. 回退到 CGO_ENABLED=0 go build -o <fallbackDir>/testworkload ./cmd/testworkload。
+func ResolveTestWorkloadBinary(repoRoot, fallbackDir string) (string, error) {
+	if raw, ok := os.LookupEnv(TestWorkloadBinEnv); ok && raw != "" {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return "", fmt.Errorf("invalid %s: blank value", TestWorkloadBinEnv)
+		}
+		if err := checkRegularExecutableFile(trimmed); err != nil {
+			return "", fmt.Errorf("invalid %s=%q: %w", TestWorkloadBinEnv, raw, err)
+		}
+		return filepath.Abs(trimmed)
+	}
+
+	candidates := make([]string, 0, 2)
+	if strings.TrimSpace(repoRoot) != "" {
+		candidates = append(candidates, filepath.Join(repoRoot, "bin", "testworkload"))
+	}
+	if selfExe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(selfExe), "testworkload"))
+	}
+	for _, candidate := range candidates {
+		if err := checkRegularExecutableFile(candidate); err == nil {
+			return filepath.Abs(candidate)
+		}
+	}
+
+	if strings.TrimSpace(repoRoot) == "" {
+		return "", fmt.Errorf("prebuilt testworkload not found and repoRoot is empty")
+	}
+	if strings.TrimSpace(fallbackDir) == "" {
+		return "", fmt.Errorf("prebuilt testworkload not found and fallbackDir is empty")
+	}
+	workloadBin := filepath.Join(fallbackDir, "testworkload")
+	cmd := exec.Command("go", "build", "-o", workloadBin, "./cmd/testworkload")
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build testworkload failed: %w\n%s", err, string(out))
+	}
+	return workloadBin, nil
+}
+
+// checkRegularExecutableFile 校验路径为可执行普通文件（os.Stat 会跟随符号链接），
+// 拒绝目录、FIFO、设备节点等不可直接拷贝进最小 rootfs 的对象。
+func checkRegularExecutableFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("not a regular file")
+	}
+	if info.Mode()&0o111 == 0 {
+		return fmt.Errorf("permission denied (not executable)")
+	}
+	return nil
 }
 
 // RunContainerInit 接管处于新建命名空间（UTS/PID/Mount/IPC/Net）中的子进程自举流程，永不返回：

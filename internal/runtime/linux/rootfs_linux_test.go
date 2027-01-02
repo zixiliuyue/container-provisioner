@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -476,30 +475,9 @@ func TestCleanupRootfsIdempotent(t *testing.T) {
 	}
 }
 
-func hasCapSysAdminForTest() bool {
-	data, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if !strings.HasPrefix(line, "CapEff:") {
-			continue
-		}
-		hexVal := strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
-		mask, err := strconv.ParseUint(hexVal, 16, 64)
-		if err != nil {
-			return false
-		}
-		// CAP_SYS_ADMIN 对应 Linux capability bit 21。
-		return (mask & (1 << 21)) != 0
-	}
-	return false
-}
-
 func TestPivotRootAndMountPrivileged(t *testing.T) {
-	if !hasCapSysAdminForTest() {
-		t.Skip("requires CAP_SYS_ADMIN")
-	}
+	// pivot_root 与独立 mount namespace 仅依赖 CAP_SYS_ADMIN，无需 CAP_NET_ADMIN。
+	RequirePrivilegedOrSkip(t, HasCapSysAdmin(), "requires CAP_SYS_ADMIN")
 
 	// 特权环境下通过独立 mount namespace 子进程验证，避免 pivot_root 切换测试进程自身根目录。
 	if os.Getenv("TEST_PIVOT_CHILD") == "1" {

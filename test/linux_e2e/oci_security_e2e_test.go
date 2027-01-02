@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"sort"
@@ -591,18 +590,16 @@ type e2eProbeReport struct {
 	SeccompError string              `json:"seccomp_error,omitempty"`
 }
 
+// buildStaticTestWorkload 优先复用 RAIL_TESTWORKLOAD_BIN 或预编译 ./bin/testworkload，缺失时回退为静态编译。
 func buildStaticTestWorkload(t *testing.T) string {
 	t.Helper()
-	workloadBin := filepath.Join(t.TempDir(), "testworkload")
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
 	}
-	cmd := exec.Command("go", "build", "-o", workloadBin, "./cmd/testworkload")
-	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build testworkload failed: %v\n%s", err, string(out))
+	workloadBin, err := linux.ResolveTestWorkloadBinary(repoRoot, t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve testworkload failed: %v", err)
 	}
 	return workloadBin
 }
@@ -947,9 +944,7 @@ func runProbeContainerAndVerify(t *testing.T, client apiv1.ControlPlaneServiceCl
 // 只读 Bind 卷 EROFS、可写命名卷跨 Stop/Start 及 Delete/Create 持久化、
 // ReadOnlyRootfs + 默认 Seccomp EPERM + UID/GID 1000:1000，以及断连/重连场景下的节点固定与 PlacementEpoch 递增。
 func TestPrivilegedOCIOverlayVolumesSeccompClusterE2E(t *testing.T) {
-	if !linux.HasContainerPrivileges() {
-		t.Skip("requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
-	}
+	linux.RequireContainerPrivilegesOrSkip(t, "requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
 
 	tmpDir := t.TempDir()
 	workloadBin := buildStaticTestWorkload(t)

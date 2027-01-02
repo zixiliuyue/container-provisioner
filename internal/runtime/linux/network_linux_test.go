@@ -842,26 +842,6 @@ func (l *blockingCloseListener) Close() error {
 	return l.Listener.Close()
 }
 
-func hasRequiredNetCapsForTest() bool {
-	data, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if !strings.HasPrefix(line, "CapEff:") {
-			continue
-		}
-		hexVal := strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
-		mask, err := strconv.ParseUint(hexVal, 16, 64)
-		if err != nil {
-			return false
-		}
-		// CAP_SYS_ADMIN 对应 bit 21，CAP_NET_ADMIN 对应 bit 12。
-		return (mask&(1<<21)) != 0 && (mask&(1<<12)) != 0
-	}
-	return false
-}
-
 func TestNetworkSetupPrivileged(t *testing.T) {
 	// 子进程仅占位并持有独立 CLONE_NEWNET，直到父进程关闭 stdin 后退出。
 	if os.Getenv("TEST_NETNS_CHILD") == "1" {
@@ -869,9 +849,7 @@ func TestNetworkSetupPrivileged(t *testing.T) {
 		return
 	}
 
-	if !hasRequiredNetCapsForTest() {
-		t.Skip("requires CAP_SYS_ADMIN")
-	}
+	RequireContainerPrivilegesOrSkip(t, "requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
 
 	bridgeName := fmt.Sprintf("rlt%d", os.Getpid()%100000)
 	containerID := fmt.Sprintf("net-test-%d", os.Getpid())

@@ -1,0 +1,58 @@
+name: Privileged Linux E2E
+
+# 该工作流与常规非特权 ci.yml 解耦，仅在手动触发或自托管 rootful Linux Runner 上执行严格零跳过验收。
+# 注意：ubuntu-latest 为完整 VM（sudo -E 具备 CAP_SYS_ADMIN/CAP_NET_ADMIN 与 /sys/fs/cgroup）；
+# 若切换至容器化自托管 Runner 且宿主机剥离 CapBnd，脚本 preflight 会显式失败而不会静默 SKIP。
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label (e.g. ubuntu-latest or self-hosted rootful Linux label)"
+        required: false
+        default: "ubuntu-latest"
+        type: string
+      test_filter:
+        description: "Optional -run regex filter applied to both privileged suites"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  privileged-e2e:
+    name: Strict Privileged Linux E2E (0 SKIP)
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Pre-check non-privileged race tests
+        run: go test -race -p 2 -count=1 ./internal/runtime/linux/... ./test/linux_e2e/...
+
+      - name: Build static workload and test binaries
+        run: make build-linux-e2e
+
+      - name: Run strict privileged Linux E2E suite
+        env:
+          TEST_FILTER: ${{ inputs.test_filter }}
+        run: |
+          # 通过 env 显式透传 PATH 与预编译 testworkload 路径，避免 sudo 重置 PATH 后找不到 go 工具链。
+          args=(--strict)
+          if [ -n "$TEST_FILTER" ]; then
+            args+=(-run "$TEST_FILTER")
+          fi
+          sudo -E env \
+            "PATH=$PATH" \
+            "RAIL_REQUIRE_PRIVILEGED=1" \
+            "RAIL_TESTWORKLOAD_BIN=$PWD/bin/testworkload" \
+            "BIN_DIR=$PWD/bin" \
+            ./scripts/run-privileged-e2e.sh "${args[@]}"
