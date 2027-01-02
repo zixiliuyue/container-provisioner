@@ -142,7 +142,9 @@ const (
 
 // EventRecord 表示控制面事件账本中的单条持久化事件，Seq 在集群维度单调递增用于游标分页与流式补发。
 type EventRecord struct {
-	ID           string    `json:"id"`
+	ID string `json:"id"`
+	// Namespace 标记事件所属租户命名空间；omitempty 保持历史事件 JSON 兼容，空值语义上等价于 default。
+	Namespace    string    `json:"namespace,omitempty"`
 	Seq          uint64    `json:"seq"`
 	Timestamp    time.Time `json:"timestamp"`
 	Type         EventType `json:"type"`
@@ -310,10 +312,12 @@ type NodeRecord struct {
 // ContainerRecord 表示控制面持久化的容器完整状态与调度围栏信息。
 // PlacementEpoch 在每次新调度或迁移至新节点时单调递增，用于拦截失联旧节点重连后的僵尸心跳。
 type ContainerRecord struct {
-	ID     string        `json:"id"`
-	Name   string        `json:"name,omitempty"`
-	Spec   ContainerSpec `json:"spec"`
-	NodeID string        `json:"node_id,omitempty"`
+	ID string `json:"id"`
+	// Namespace 标记容器所属租户命名空间（不写入 ContainerSpec 以保持 SpecHash 稳定）；omitempty 兼容历史 JSON。
+	Namespace string        `json:"namespace,omitempty"`
+	Name      string        `json:"name,omitempty"`
+	Spec      ContainerSpec `json:"spec"`
+	NodeID    string        `json:"node_id,omitempty"`
 	// PinnedNodeID 在带卷容器首次调度时固定为落点节点，防止节点排空/失联后跨节点漂移导致卷数据丢失。
 	PinnedNodeID       string        `json:"pinned_node_id,omitempty"`
 	DesiredState       DesiredState  `json:"desired_state"`
