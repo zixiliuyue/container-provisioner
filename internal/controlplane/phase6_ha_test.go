@@ -1429,6 +1429,8 @@ func TestHeartbeatNeverStarvesAdminNodeMutations(t *testing.T) {
 
 	hbCtx, hbCancel := context.WithCancel(context.Background())
 	var hbCount atomic.Int64
+	var hbErrMu sync.Mutex
+	var hbErrs []error
 	var hbWG sync.WaitGroup
 	hbWG.Add(1)
 	go func() {
@@ -1437,7 +1439,8 @@ func TestHeartbeatNeverStarvesAdminNodeMutations(t *testing.T) {
 			if hbCtx.Err() != nil {
 				return
 			}
-			callCtx, cancel := context.WithTimeout(hbCtx, time.Second)
+			// 单次超时与集群 LeaseTTL(5s) 对齐，避免 -race 下并发 Raft fsync 排队超过 1s 误报 DeadlineExceeded。
+			callCtx, cancel := context.WithTimeout(hbCtx, 5*time.Second)
 			err := agentPool.Invoke(callCtx, true, func(c context.Context, cc *grpc.ClientConn, setHT func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
 				var hdr, trl metadata.MD
 				_, e := apiv1.NewAgentControlServiceClient(cc).Heartbeat(c, &apiv1.HeartbeatReq{
@@ -1448,6 +1451,16 @@ func TestHeartbeatNeverStarvesAdminNodeMutations(t *testing.T) {
 			cancel()
 			if err == nil {
 				hbCount.Add(1)
+			} else if hbCtx.Err() == nil {
+				// 切主期间允许瞬态 not leader / Unavailable，其余持久错误必须记录并在收尾时失败。
+				st, ok := status.FromError(err)
+				isNotLeader := ok && st.Code() == codes.FailedPrecondition && strings.Contains(st.Message(), "not leader")
+				isUnavailable := ok && st.Code() == codes.Unavailable
+				if !isNotLeader && !isUnavailable {
+					hbErrMu.Lock()
+					hbErrs = append(hbErrs, fmt.Errorf("heartbeat failed (code=%s): %w", status.Code(err), err))
+					hbErrMu.Unlock()
+				}
 			}
 			// 保持 1ms 极短间隔持续施压，复现旧版共用 Version 时的 CAS 饥饿窗口。
 			select {
@@ -1529,8 +1542,22 @@ func TestHeartbeatNeverStarvesAdminNodeMutations(t *testing.T) {
 
 	wg.Wait()
 	close(errCh)
+
+	// 确认 12 个管理面写全部结束后，高频心跳协程仍能继续推进提交，再停止心跳循环。
+	hbAfterAdmin := hbCount.Load()
+	waitPhase6(t, 3*time.Second, "heartbeat advances after admin mutations", func() bool {
+		return hbCount.Load() > hbAfterAdmin
+	})
+
 	hbCancel()
 	hbWG.Wait()
+
+	hbErrMu.Lock()
+	gotHBErrs := append([]error(nil), hbErrs...)
+	hbErrMu.Unlock()
+	if len(gotHBErrs) > 0 {
+		t.Fatalf("unexpected permanent heartbeat errors (hb=%d): %v", hbCount.Load(), gotHBErrs)
+	}
 
 	var errs []error
 	for e := range errCh {
@@ -1566,8 +1593,16 @@ func TestHeartbeatNeverStarvesAdminNodeMutations(t *testing.T) {
 			t.Fatalf("missing or mismatched taint %s=%s in %+v", wantK, wantV, afterNode.Taints)
 		}
 	}
-	if afterNode.LeaseVersion <= afterNode.Version {
-		t.Fatalf("expected LeaseVersion (%d) > Version (%d) after %d heartbeats (before=%+v)",
-			afterNode.LeaseVersion, afterNode.Version, hbCount.Load(), beforeNode)
+	wantVersion := beforeNode.Version + uint64(taintWorkers+2)
+	if afterNode.Version != wantVersion {
+		t.Fatalf("expected exact admin Version=%d (before=%d + %d mutations, zero heartbeat bumps), got %d",
+			wantVersion, beforeNode.Version, taintWorkers+2, afterNode.Version)
+	}
+	if afterNode.LeaseVersion <= beforeNode.LeaseVersion {
+		t.Fatalf("expected LeaseVersion (%d) > before LeaseVersion (%d) after %d heartbeats",
+			afterNode.LeaseVersion, beforeNode.LeaseVersion, hbCount.Load())
+	}
+	if afterNode.Draining {
+		t.Fatalf("expected node Draining=false after DrainNode+UncordonNode, got %+v", afterNode)
 	}
 }

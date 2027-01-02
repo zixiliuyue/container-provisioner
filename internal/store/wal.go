@@ -26,16 +26,17 @@ const (
 type walRecordType string
 
 const (
-	walOpUpsertNode        walRecordType = "upsert_node"
-	walOpHeartbeatNode     walRecordType = "heartbeat_node"
-	walOpCreateContainer   walRecordType = "create_container"
-	walOpUpdateContainer   walRecordType = "update_container"
-	walOpDeleteContainer   walRecordType = "delete_container"
-	walOpRollbackContainer walRecordType = "rollback_container"
-	walOpCreateDeployment  walRecordType = "create_deployment"
-	walOpUpdateDeployment  walRecordType = "update_deployment"
-	walOpDeleteDeployment  walRecordType = "delete_deployment"
-	walOpAppendEvent       walRecordType = "append_event"
+	walOpUpsertNode          walRecordType = "upsert_node"
+	walOpHeartbeatNode       walRecordType = "heartbeat_node"
+	walOpMarkNodeUnreachable walRecordType = "mark_node_unreachable"
+	walOpCreateContainer     walRecordType = "create_container"
+	walOpUpdateContainer     walRecordType = "update_container"
+	walOpDeleteContainer     walRecordType = "delete_container"
+	walOpRollbackContainer   walRecordType = "rollback_container"
+	walOpCreateDeployment    walRecordType = "create_deployment"
+	walOpUpdateDeployment    walRecordType = "update_deployment"
+	walOpDeleteDeployment    walRecordType = "delete_deployment"
+	walOpAppendEvent         walRecordType = "append_event"
 )
 
 // walRecord 记录单次事务提交后的完整实体快照，确保回放与快照压缩结果 100% 幂等一致。

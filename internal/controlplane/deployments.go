@@ -71,7 +71,7 @@ func (s *Server) SetNodeTaints(ctx context.Context, req *apiv1.SetNodeTaintsReq)
 	if req.ExpectedVersion > 0 {
 		node, changed, err = s.updateNodeWithExpectedVersion(req.NodeID, req.ExpectedVersion, mutate)
 	} else {
-		node, changed, err = s.updateNodeCAS(req.NodeID, mutate)
+		node, changed, err = s.updateNodeCAS(ctx, req.NodeID, mutate)
 	}
 	if err != nil {
 		return nil, s.mapDeploymentErr(ctx, err, "set node taints", req.NodeID)
@@ -624,6 +624,8 @@ func (s *Server) reconcileNoExecuteTaintsLocked(ctx context.Context, now time.Ti
 // setOrTightenTaintEvictDeadlineLocked 统一处理 NoExecute 截止时间的首次写入与向前收紧，
 // 并发路径若已写入更早或相同的截止时间则短路为 errNoOp，避免向后推迟驱逐窗口或重复告警。
 func (s *Server) setOrTightenTaintEvictDeadlineLocked(c domain.ContainerRecord, nodeID string, desiredDeadline time.Time, msg string) error {
+	// 与 evictContainerForTaintLocked 一致，在 CAS 回调内捕获最新 PlacementEpoch 供告警事件使用。
+	updatedEpoch := c.PlacementEpoch
 	_, updated, err := s.updateContainerCAS(c.ID, func(cur *domain.ContainerRecord) error {
 		if cur.NodeID != nodeID || cur.DesiredState != domain.DesiredRunning || !isReleasableActualState(cur.ActualState) {
 			return errNoOp
@@ -631,6 +633,7 @@ func (s *Server) setOrTightenTaintEvictDeadlineLocked(c domain.ContainerRecord, 
 		if cur.TaintEvictAfter != nil && !desiredDeadline.Before(*cur.TaintEvictAfter) {
 			return errNoOp
 		}
+		updatedEpoch = cur.PlacementEpoch
 		dl := desiredDeadline
 		cur.TaintEvictAfter = &dl
 		return nil
@@ -651,7 +654,7 @@ func (s *Server) setOrTightenTaintEvictDeadlineLocked(c domain.ContainerRecord, 
 			ResourceKind: "Container",
 			ResourceID:   c.ID,
 			NodeID:       nodeID,
-			Epoch:        c.PlacementEpoch,
+			Epoch:        updatedEpoch,
 			Message:      msg,
 		})
 	}

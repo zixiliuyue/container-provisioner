@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync/atomic"
@@ -1220,5 +1221,225 @@ func TestReconcilerClearsTaintEvictAfterOnStoppedContainerAndStopsOnCanceledCtx(
 	untouched, _ := srv.store.GetContainer(unCtxCtr.Container.ID)
 	if untouched.TaintEvictAfter != nil || untouched.ActualState != domain.ActualRunning {
 		t.Fatalf("expected canceled ctx not to mutate running container, got %+v", untouched)
+	}
+}
+
+type conflictNodeStore struct {
+	store.Backend
+	attempts   atomic.Int32
+	onConflict func(attempt int32)
+}
+
+func (c *conflictNodeStore) UpdateNode(_ string, _ uint64, _ func(*domain.NodeRecord) error) (domain.NodeRecord, error) {
+	n := c.attempts.Add(1)
+	if c.onConflict != nil {
+		c.onConflict(n)
+	}
+	return domain.NodeRecord{}, store.ErrVersionConflict
+}
+
+// TestUpdateNodeCASCanceledContext 验证 updateNodeCAS 在预取消与退避等待期间均立即响应 ctx 取消，
+// 不再空耗剩余重试次数，且 mapMutationErr/mapDeploymentErr 能将原始及包装后的上下文错误映射为正确 gRPC 状态码。
+func TestUpdateNodeCASCanceledContext(t *testing.T) {
+	t.Run("pre-canceled context aborts before UpdateNode", func(t *testing.T) {
+		srv := newWhiteBoxServer(t, nil)
+		base := srv.store
+		if _, err := base.UpsertNode(domain.NodeRecord{
+			ID:           "n-cas",
+			Connectivity: domain.NodeReady,
+		}); err != nil {
+			t.Fatalf("UpsertNode failed: %v", err)
+		}
+		stub := &conflictNodeStore{Backend: base}
+		srv.store = stub
+		t.Cleanup(func() { srv.store = base })
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, changed, err := srv.updateNodeCAS(canceledCtx, "n-cas", func(n *domain.NodeRecord) error {
+			n.Draining = true
+			return nil
+		})
+		if changed || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected (false, context.Canceled), got (%v, %v)", changed, err)
+		}
+		if got := stub.attempts.Load(); got != 0 {
+			t.Fatalf("expected 0 UpdateNode attempts on pre-canceled ctx, got %d", got)
+		}
+	})
+
+	t.Run("cancel during backoff exits after first conflict", func(t *testing.T) {
+		srv := newWhiteBoxServer(t, nil)
+		base := srv.store
+		if _, err := base.UpsertNode(domain.NodeRecord{
+			ID:           "n-cas-backoff",
+			Connectivity: domain.NodeReady,
+		}); err != nil {
+			t.Fatalf("UpsertNode failed: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		stub := &conflictNodeStore{
+			Backend: base,
+			onConflict: func(attempt int32) {
+				if attempt == 1 {
+					go func() {
+						time.Sleep(time.Millisecond)
+						cancel()
+					}()
+				}
+			},
+		}
+		srv.store = stub
+		t.Cleanup(func() { srv.store = base })
+
+		start := time.Now()
+		_, changed, err := srv.updateNodeCAS(ctx, "n-cas-backoff", func(n *domain.NodeRecord) error {
+			n.Draining = true
+			return nil
+		})
+		elapsed := time.Since(start)
+		if changed || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected (false, context.Canceled), got (%v, %v)", changed, err)
+		}
+		if got := stub.attempts.Load(); got != 1 {
+			t.Fatalf("expected immediate stop after 1 conflict attempt, got %d", got)
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("expected prompt backoff cancellation, took %v", elapsed)
+		}
+	})
+
+	t.Run("deadline exceeded during backoff stops promptly", func(t *testing.T) {
+		srv := newWhiteBoxServer(t, nil)
+		base := srv.store
+		if _, err := base.UpsertNode(domain.NodeRecord{
+			ID:           "n-cas-deadline",
+			Connectivity: domain.NodeReady,
+		}); err != nil {
+			t.Fatalf("UpsertNode failed: %v", err)
+		}
+		stub := &conflictNodeStore{Backend: base}
+		srv.store = stub
+		t.Cleanup(func() { srv.store = base })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
+		defer cancel()
+
+		_, changed, err := srv.updateNodeCAS(ctx, "n-cas-deadline", func(n *domain.NodeRecord) error {
+			n.Draining = true
+			return nil
+		})
+		if changed || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected (false, context.DeadlineExceeded), got (%v, %v)", changed, err)
+		}
+		if got := stub.attempts.Load(); got != 1 {
+			t.Fatalf("expected 1 attempt before deadline fired during backoff, got %d", got)
+		}
+	})
+
+	t.Run("mapMutationErr and mapDeploymentErr preserve context error codes", func(t *testing.T) {
+		srv := newWhiteBoxServer(t, nil)
+		ctx := context.Background()
+		cases := []struct {
+			name string
+			err  error
+			want codes.Code
+		}{
+			{name: "raw canceled", err: context.Canceled, want: codes.Canceled},
+			{name: "wrapped canceled", err: fmt.Errorf("wrap: %w", context.Canceled), want: codes.Canceled},
+			{name: "raw deadline", err: context.DeadlineExceeded, want: codes.DeadlineExceeded},
+			{name: "wrapped deadline", err: fmt.Errorf("wrap: %w", context.DeadlineExceeded), want: codes.DeadlineExceeded},
+		}
+		for _, tc := range cases {
+			if got := status.Code(srv.mapMutationErr(ctx, tc.err, "op", "target")); got != tc.want {
+				t.Fatalf("mapMutationErr(%s): got code %s, want %s", tc.name, got, tc.want)
+			}
+			if got := status.Code(srv.mapDeploymentErr(ctx, tc.err, "op", "target")); got != tc.want {
+				t.Fatalf("mapDeploymentErr(%s): got code %s, want %s", tc.name, got, tc.want)
+			}
+		}
+	})
+}
+
+// TestSetOrTightenTaintEvictDeadlineUsesLatestEpoch 验证并发推进容器 PlacementEpoch 后，
+// TaintEvictScheduled 事件上报的是 CAS 回调内读取到的最新 Epoch，而非调用前持有的旧快照。
+func TestSetOrTightenTaintEvictDeadlineUsesLatestEpoch(t *testing.T) {
+	ctx := context.Background()
+	fakeNow := time.Date(2027, 1, 2, 15, 0, 0, 0, time.UTC)
+	srv := newWhiteBoxServer(t, &fakeNow)
+
+	if _, err := srv.RegisterNode(ctx, &apiv1.RegisterNodeReq{
+		NodeID:   "node-1",
+		Address:  "127.0.0.1:0",
+		Capacity: domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 4096},
+	}); err != nil {
+		t.Fatalf("RegisterNode failed: %v", err)
+	}
+	resp, err := srv.CreateContainer(ctx, &apiv1.CreateContainerReq{
+		Name: "ctr-epoch",
+		Spec: domain.ContainerSpec{
+			Image:     "busybox:1",
+			Command:   []string{"sleep", "60"},
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 128, DiskMB: 128},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+	staleCtr := resp.Container
+	if _, err := srv.store.UpdateContainerState(staleCtr.ID, staleCtr.Version, func(cur *domain.ContainerRecord) error {
+		cur.PlacementEpoch = staleCtr.PlacementEpoch + 1
+		return nil
+	}); err != nil {
+		t.Fatalf("bump PlacementEpoch failed: %v", err)
+	}
+
+	srv.reconcileMu.Lock()
+	err = srv.setOrTightenTaintEvictDeadlineLocked(staleCtr, staleCtr.NodeID, fakeNow.Add(30*time.Second), "tightened")
+	srv.reconcileMu.Unlock()
+	if err != nil {
+		t.Fatalf("setOrTightenTaintEvictDeadlineLocked failed: %v", err)
+	}
+	evs := srv.store.ListEvents(store.EventFilter{ResourceID: staleCtr.ID, Reason: "TaintEvictScheduled", Limit: 10})
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 TaintEvictScheduled event, got %+v", evs)
+	}
+	wantEpoch := staleCtr.PlacementEpoch + 1
+	if evs[0].Epoch != wantEpoch {
+		t.Fatalf("expected event Epoch=%d (latest), got %d", wantEpoch, evs[0].Epoch)
+	}
+}
+
+// TestRegisterNodeStaleDoesNotEmitNodeRecovered 验证当落后的 RegisterNode 被状态机保留为 NodeUnreachable 时，
+// 控制面不得误发 NodeRecovered 恢复事件。
+func TestRegisterNodeStaleDoesNotEmitNodeRecovered(t *testing.T) {
+	ctx := context.Background()
+	srv := newWhiteBoxServer(t, nil)
+	future := time.Now().UTC().Add(time.Minute)
+	if _, err := srv.store.UpsertNode(domain.NodeRecord{
+		ID:             "n-stale",
+		Address:        "127.0.0.1:0",
+		Connectivity:   domain.NodeUnreachable,
+		Capacity:       domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 1024},
+		LastHeartbeat:  future,
+		LeaseExpiresAt: future.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("UpsertNode failed: %v", err)
+	}
+
+	resp, err := srv.RegisterNode(ctx, &apiv1.RegisterNodeReq{
+		NodeID:   "n-stale",
+		Address:  "127.0.0.1:0",
+		Capacity: domain.ResourceSpec{CPUMillis: 1000, MemoryMB: 1024, DiskMB: 1024},
+	})
+	if err != nil {
+		t.Fatalf("RegisterNode failed: %v", err)
+	}
+	if resp.Node.Connectivity != domain.NodeUnreachable {
+		t.Fatalf("expected stale register to keep NodeUnreachable, got %s", resp.Node.Connectivity)
+	}
+	if got := countEventsByReason(srv, "n-stale", "NodeRecovered"); got != 0 {
+		t.Fatalf("expected 0 NodeRecovered events for stale register, got %d", got)
 	}
 }

@@ -1252,7 +1252,7 @@ func (s *Server) DrainNode(ctx context.Context, req *apiv1.DrainNodeReq) (*apiv1
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
 	}
-	node, changed, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
+	node, changed, err := s.updateNodeCAS(ctx, req.NodeID, func(n *domain.NodeRecord) error {
 		if n.Draining {
 			return errNoOp
 		}
@@ -1291,7 +1291,7 @@ func (s *Server) UncordonNode(ctx context.Context, req *apiv1.UncordonNodeReq) (
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
 	}
-	node, changed, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
+	node, changed, err := s.updateNodeCAS(ctx, req.NodeID, func(n *domain.NodeRecord) error {
 		if !n.Draining {
 			return errNoOp
 		}
@@ -1666,7 +1666,7 @@ func (s *Server) RegisterNode(ctx context.Context, req *apiv1.RegisterNodeReq) (
 	leaseExp := now.Add(s.cfg.LeaseTTL)
 
 	var prevConnectivity domain.NodeConnectivity
-	node, _, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
+	node, _, err := s.updateNodeCAS(ctx, req.NodeID, func(n *domain.NodeRecord) error {
 		prevConnectivity = n.Connectivity
 		n.Address = req.Address
 		n.Capacity = req.Capacity
@@ -1718,7 +1718,9 @@ func (s *Server) RegisterNode(ctx context.Context, req *apiv1.RegisterNodeReq) (
 		return nil, s.mapMutationErr(ctx, err, "register node", req.NodeID)
 	} else {
 		s.markNodeRefreshed(req.NodeID)
-		if prevConnectivity == domain.NodeUnreachable {
+		// 仅当本次注册确实将节点从 NodeUnreachable 恢复至 NodeReady 时才发 NodeRecovered，
+		// 避免时间戳落后的并发 RegisterNode 在状态机保留失联态后误报恢复事件。
+		if prevConnectivity == domain.NodeUnreachable && node.Connectivity == domain.NodeReady {
 			s.emitEvent(domain.EventRecord{
 				Type:         domain.EventNormal,
 				Reason:       "NodeRecovered",
@@ -2093,7 +2095,7 @@ func (s *Server) DeregisterNode(ctx context.Context, req *apiv1.DeregisterNodeRe
 	if req == nil || req.NodeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id must not be empty")
 	}
-	_, changed, err := s.updateNodeCAS(req.NodeID, func(n *domain.NodeRecord) error {
+	_, changed, err := s.updateNodeCAS(ctx, req.NodeID, func(n *domain.NodeRecord) error {
 		if n.Connectivity == domain.NodeOffline {
 			return errNoOp
 		}
@@ -2299,8 +2301,12 @@ func (s *Server) updateContainerCAS(id string, mutate func(*domain.ContainerReco
 	return domain.ContainerRecord{}, false, fmt.Errorf("%w: update container %s", store.ErrVersionConflict, id)
 }
 
-func (s *Server) updateNodeCAS(id string, mutate func(*domain.NodeRecord) error) (domain.NodeRecord, bool, error) {
+func (s *Server) updateNodeCAS(ctx context.Context, id string, mutate func(*domain.NodeRecord) error) (domain.NodeRecord, bool, error) {
 	for i := 0; i < maxNodeCASRetries; i++ {
+		// 每轮读取与重试前检查调用方上下文，避免已取消或超时请求继续打存储层。
+		if err := ctx.Err(); err != nil {
+			return domain.NodeRecord{}, false, err
+		}
 		cur, err := s.store.GetNode(id)
 		if err != nil {
 			return domain.NodeRecord{}, false, err
@@ -2318,9 +2324,20 @@ func (s *Server) updateNodeCAS(id string, mutate func(*domain.NodeRecord) error)
 		}
 		if errors.Is(err, store.ErrVersionConflict) {
 			// 在并发运维写（Drain/Uncordon/SetNodeTaints）争用同一管理 Version 时加入 5~25ms 抖动退避，
-			// 避免多协程齐步重试反复撞车耗尽重试次数。
+			// 避免多协程齐步重试反复撞车耗尽重试次数；退避期间响应 ctx 取消并安全排空定时器通道。
 			if i < maxNodeCASRetries-1 {
-				time.Sleep(nodeCASBackoffMin + randv2.N(nodeCASBackoffMax-nodeCASBackoffMin+1))
+				timer := time.NewTimer(nodeCASBackoffMin + randv2.N(nodeCASBackoffMax-nodeCASBackoffMin+1))
+				select {
+				case <-ctx.Done():
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					return domain.NodeRecord{}, false, ctx.Err()
+				case <-timer.C:
+				}
 			}
 			continue
 		}
@@ -2794,8 +2811,11 @@ func (s *Server) mapMutationErr(ctx context.Context, err error, action, target s
 		return status.Error(codes.DeadlineExceeded, err.Error())
 	case errors.Is(err, raft.ErrStopped):
 		return status.Error(codes.Unavailable, err.Error())
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		return status.FromContextError(err).Err()
+	case errors.Is(err, context.DeadlineExceeded):
+		// 显式映射而非 status.FromContextError，防止被 %w 包装后的上下文错误退化为 codes.Unknown。
+		return status.Error(codes.DeadlineExceeded, err.Error())
+	case errors.Is(err, context.Canceled):
+		return status.Error(codes.Canceled, err.Error())
 	case errors.Is(err, store.ErrNotFound):
 		return status.Errorf(codes.NotFound, "%s %s not found", action, target)
 	case errors.Is(err, errPrecondition):

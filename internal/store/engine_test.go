@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -1173,8 +1174,8 @@ func TestEngineAssignEnforcesHardConstraintsAndClearsTaintEvictAfter(t *testing.
 // 1. 不含 lease_version 字段的历史快照可无损反序列化为 0；
 // 2. OpHeartbeatNode 仅推进 LeaseVersion、保持 Version 不变，具备时钟回退保护、Offline 拒绝及 Unreachable 恢复（保留 Draining）；
 // 3. OpUpdateNode 持心跳前的旧 Version 仍可提交，且不覆盖并发心跳/失联判定写入的租约字段与连通性；
-// 4. OpMarkNodeUnreachable 严格校验 ExpectedLeaseVersion，且不修改管理版本 Version；
-// 5. WAL 回放 walOpHeartbeatNode 后 LeaseVersion 与 Version 在重启后保持一致。
+// 4. OpMarkNodeUnreachable 严格校验 ExpectedLeaseVersion，发出独立 walOpMarkNodeUnreachable 审计类型且不修改管理版本 Version；
+// 5. WAL 回放 walOpHeartbeatNode 与 walOpMarkNodeUnreachable 后，连通性、LeaseVersion 与 Version 在重启后保持一致。
 func TestStoreMigrateLegacyNodeLeaseAndDecoupledCAS(t *testing.T) {
 	base := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
 
@@ -1311,12 +1312,15 @@ func TestStoreMigrateLegacyNodeLeaseAndDecoupledCAS(t *testing.T) {
 	}); err != nil || !noOp {
 		t.Fatalf("expected noOp when lease not yet expired, got noOp=%v err=%v", noOp, err)
 	}
-	unreachRes, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+	unreachRes, unreachWAL, noOp, err := eng.ApplyCommand(nextSeq(), Command{
 		Op: OpMarkNodeUnreachable, Now: hb1Exp.Add(time.Second),
 		NodeID: "node-legacy", ExpectedLeaseVersion: &curLeaseVer,
 	})
 	if err != nil || noOp {
 		t.Fatalf("mark node unreachable failed: noOp=%v err=%v", noOp, err)
+	}
+	if unreachWAL.Type != walOpMarkNodeUnreachable {
+		t.Fatalf("expected wal record type %q, got %q", walOpMarkNodeUnreachable, unreachWAL.Type)
 	}
 	if unreachRes.Node.Connectivity != domain.NodeUnreachable || unreachRes.Node.Version != admRes.Node.Version || unreachRes.Node.LeaseVersion != curLeaseVer+1 {
 		t.Fatalf("unexpected unreachable node: conn=%s v=%d (want %d) l=%d (want %d)",
@@ -1418,8 +1422,39 @@ func TestStoreMigrateLegacyNodeLeaseAndDecoupledCAS(t *testing.T) {
 		t.Fatalf("store HeartbeatNode unexpected versions: before=(%d,%d) after=(%d,%d)",
 			n.Version, n.LeaseVersion, nHB.Version, nHB.LeaseVersion)
 	}
+	nUnreach, changed, err := st.MarkNodeUnreachable("w-wal", nHB.LeaseVersion, base.Add(8*time.Second))
+	if err != nil || !changed {
+		t.Fatalf("store MarkNodeUnreachable failed: changed=%v err=%v", changed, err)
+	}
+	if nUnreach.Connectivity != domain.NodeUnreachable || nUnreach.Version != n.Version || nUnreach.LeaseVersion != nHB.LeaseVersion+1 {
+		t.Fatalf("store MarkNodeUnreachable unexpected state: conn=%s versions=(%d,%d) want=(%s,%d,%d)",
+			nUnreach.Connectivity, nUnreach.Version, nUnreach.LeaseVersion, domain.NodeUnreachable, n.Version, nHB.LeaseVersion+1)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close store: %v", err)
+	}
+	// 核验磁盘 WAL 中确实落盘了独立的 walOpMarkNodeUnreachable 记录类型，便于后续排障审计。
+	wl, err := openWAL(filepath.Join(dir, walFileName))
+	if err != nil {
+		t.Fatalf("openWAL for audit check: %v", err)
+	}
+	walRecs, err := wl.replay()
+	_ = wl.close()
+	if err != nil {
+		t.Fatalf("replay WAL for audit check: %v", err)
+	}
+	var sawHeartbeat, sawMarkUnreachable bool
+	for _, r := range walRecs {
+		if r.Type == walOpHeartbeatNode {
+			sawHeartbeat = true
+		}
+		if r.Type == walOpMarkNodeUnreachable {
+			sawMarkUnreachable = true
+		}
+	}
+	if !sawHeartbeat || !sawMarkUnreachable {
+		t.Fatalf("expected both %q and %q in WAL, got heartbeat=%v mark_unreachable=%v",
+			walOpHeartbeatNode, walOpMarkNodeUnreachable, sawHeartbeat, sawMarkUnreachable)
 	}
 	st2, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 64})
 	if err != nil {
@@ -1430,9 +1465,9 @@ func TestStoreMigrateLegacyNodeLeaseAndDecoupledCAS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetNode after reopen: %v", err)
 	}
-	if got.Version != nHB.Version || got.LeaseVersion != nHB.LeaseVersion {
-		t.Fatalf("replayed node versions mismatch: got=(%d,%d) want=(%d,%d)",
-			got.Version, got.LeaseVersion, nHB.Version, nHB.LeaseVersion)
+	if got.Connectivity != domain.NodeUnreachable || got.Version != n.Version || got.LeaseVersion != nUnreach.LeaseVersion {
+		t.Fatalf("replayed node state mismatch: got=(%s,%d,%d) want=(%s,%d,%d)",
+			got.Connectivity, got.Version, got.LeaseVersion, domain.NodeUnreachable, n.Version, nUnreach.LeaseVersion)
 	}
 }
 

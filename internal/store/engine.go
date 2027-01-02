@@ -802,7 +802,7 @@ func (e *StateEngine) prepareUpdateNode(seq uint64, cmd Command) (ApplyResult, w
 	if !nextN.LastHeartbeat.After(oldN.LastHeartbeat) {
 		// 调用方未推进心跳（如 Drain/Uncordon/SetNodeTaints，或并发落后的 RegisterNode）：
 		// 保留在途 OpHeartbeatNode / OpMarkNodeUnreachable 写入的租约字段、LeaseVersion 及连通性跃迁，
-		// 防止运维管理写基于旧快照静默回滚心跳续期或失联判定。
+		// 避免无心跳推进权限的普通运维写覆写并发心跳或失联判定更新后的租约状态。
 		nextN.LastHeartbeat = oldN.LastHeartbeat
 		if oldN.LeaseExpiresAt.After(nextN.LeaseExpiresAt) {
 			nextN.LeaseExpiresAt = oldN.LeaseExpiresAt
@@ -890,7 +890,7 @@ func (e *StateEngine) prepareMarkNodeUnreachable(seq uint64, cmd Command) (Apply
 
 	walRec := walRecord{
 		Seq:   seq,
-		Type:  walOpHeartbeatNode,
+		Type:  walOpMarkNodeUnreachable,
 		Nodes: []domain.NodeRecord{cloneNode(nextN)},
 	}
 	return ApplyResult{Node: cloneNode(nextN)}, walRec, false, nil
