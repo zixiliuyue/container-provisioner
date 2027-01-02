@@ -18,9 +18,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
+	"github.com/zixiliuyue/container-provisioner/internal/domain"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -692,5 +694,276 @@ func TestIdentityHelpersAndGenerateTestPKI(t *testing.T) {
 	noChainCtx := peer.NewContext(context.Background(), &peer.Peer{AuthInfo: credentials.TLSInfo{}})
 	if _, err := PeerCert(noChainCtx); err == nil {
 		t.Fatalf("空 VerifiedChains PeerCert 应报错")
+	}
+}
+
+func readTestCertFile(t *testing.T, path string) *x509.Certificate {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取测试证书 %s 失败: %v", path, err)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		t.Fatalf("解码测试证书 PEM 失败: %s", path)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("解析测试证书 %s 失败: %v", path, err)
+	}
+	return cert
+}
+
+type fakeInsecureAuthInfo struct{}
+
+func (fakeInsecureAuthInfo) AuthType() string { return "insecure" }
+
+func TestPrincipalFromCertAndExtractPrincipal(t *testing.T) {
+	// 1. nil 与空/纯空白主题证书必须返回 false，避免构造出空主体。
+	if p, ok := PrincipalFromCert(nil); ok || p.Name != "" || len(p.OUs) != 0 || len(p.Groups) != 0 {
+		t.Fatalf("nil 证书预期 (零值, false)，实际 (%+v, %v)", p, ok)
+	}
+	if p, ok := PrincipalFromCert(&x509.Certificate{}); ok {
+		t.Fatalf("空 Subject 证书预期 false，实际 (%+v, %v)", p, ok)
+	}
+	blankCert := &x509.Certificate{
+		Subject: pkix.Name{
+			CommonName:         "  \t ",
+			Organization:       []string{"", "   "},
+			OrganizationalUnit: []string{"\n", " "},
+		},
+	}
+	if p, ok := PrincipalFromCert(blankCert); ok {
+		t.Fatalf("纯空白 Subject 证书预期 false，实际 (%+v, %v)", p, ok)
+	}
+
+	// 2. 提取时需裁剪首尾空白、剔除空项、保序去重，并保持大小写敏感。
+	richCert := &x509.Certificate{
+		Subject: pkix.Name{
+			CommonName:         "  alice  ",
+			Organization:       []string{" team-a ", "", "team-a", "platform", "Team-A"},
+			OrganizationalUnit: []string{" cli ", "cli", "reader", " "},
+		},
+	}
+	gotRich, ok := PrincipalFromCert(richCert)
+	wantRich := domain.Principal{
+		Name:   "alice",
+		Groups: []string{"team-a", "platform", "Team-A"},
+		OUs:    []string{"cli", "reader"},
+	}
+	if !ok || !reflect.DeepEqual(gotRich, wantRich) {
+		t.Fatalf("richCert 提取结果不符: got=(%+v, %v), want=(%+v, true)", gotRich, ok, wantRich)
+	}
+
+	// 3. 仅有 Group 或仅有 OU 的证书仍视为有效主体。
+	groupOnly, ok := PrincipalFromCert(&x509.Certificate{
+		Subject: pkix.Name{Organization: []string{"team-a"}},
+	})
+	if !ok || groupOnly.Name != "" || !reflect.DeepEqual(groupOnly.Groups, []string{"team-a"}) || len(groupOnly.OUs) != 0 {
+		t.Fatalf("groupOnly 证书提取结果不符: (%+v, %v)", groupOnly, ok)
+	}
+
+	// 4. 历史证书无 O 字段时，Groups 应保持为 nil，Name 与 OUs 正常提取。
+	pki := GenerateTestPKI(t, []string{"master-1"}, nil, nil)
+	legacyCert := readTestCertFile(t, pki.CLICert.CertPath)
+	gotLegacy, ok := PrincipalFromCert(legacyCert)
+	if !ok || gotLegacy.Name != "cli" || !reflect.DeepEqual(gotLegacy.OUs, []string{RoleCLI}) || gotLegacy.Groups != nil {
+		t.Fatalf("legacy cli 证书提取结果不符: (%+v, %v)", gotLegacy, ok)
+	}
+
+	// 5. ExtractPrincipal 在明文/无 peer/仅 PeerCertificates 无 VerifiedChains 时必须返回 false。
+	if _, ok := ExtractPrincipal(context.Background()); ok {
+		t.Fatalf("空 context ExtractPrincipal 应返回 false")
+	}
+	insecureCtx := peer.NewContext(context.Background(), &peer.Peer{
+		AuthInfo: fakeInsecureAuthInfo{},
+	})
+	if _, ok := ExtractPrincipal(insecureCtx); ok {
+		t.Fatalf("insecure peer ExtractPrincipal 应返回 false")
+	}
+	unverifiedCtx := peer.NewContext(context.Background(), &peer.Peer{
+		AuthInfo: credentials.TLSInfo{
+			State: tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{richCert},
+			},
+		},
+	})
+	if _, ok := ExtractPrincipal(unverifiedCtx); ok {
+		t.Fatalf("仅含未校验 PeerCertificates 时 ExtractPrincipal 必须返回 false")
+	}
+
+	// 6. VerifiedChains[0][0] 有效时正常提取 Principal。
+	verifiedCtx := peer.NewContext(context.Background(), &peer.Peer{
+		AuthInfo: credentials.TLSInfo{
+			State: tls.ConnectionState{
+				VerifiedChains: [][]*x509.Certificate{{richCert}},
+			},
+		},
+	})
+	gotCtx, ok := ExtractPrincipal(verifiedCtx)
+	if !ok || !reflect.DeepEqual(gotCtx, wantRich) {
+		t.Fatalf("已验证 mTLS context 提取结果不符: got=(%+v, %v), want=(%+v, true)", gotCtx, ok, wantRich)
+	}
+}
+
+func TestIssueTenantTestCertWithGRPCAuthInterceptors(t *testing.T) {
+	pki := GenerateTestPKI(t, []string{"master-1"}, nil, nil)
+	aliceCertFile, aliceKeyFile := IssueTenantTestCert(
+		t, pki, "alice", []string{"team-a", "platform"}, []string{RoleCLI}, "alice.local", "10.0.0.9",
+	)
+	aliceCert := readTestCertFile(t, aliceCertFile)
+	if !CertMatchesIdentity(aliceCert, "alice") ||
+		!CertMatchesIdentity(aliceCert, "alice.local") ||
+		!CertMatchesIdentity(aliceCert, "10.0.0.9") ||
+		!CertMatchesIdentity(aliceCert, "127.0.0.1") ||
+		!CertMatchesIdentity(aliceCert, "localhost") {
+		t.Fatalf("租户证书 SAN 匹配失败: CN=%s DNS=%v IPs=%v", aliceCert.Subject.CommonName, aliceCert.DNSNames, aliceCert.IPAddresses)
+	}
+	keyInfo, err := os.Stat(aliceKeyFile)
+	if err != nil {
+		t.Fatalf("读取私钥文件状态失败: %v", err)
+	}
+	if keyInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("租户私钥权限预期 0600，实际 %o", keyInfo.Mode().Perm())
+	}
+
+	// 同名主体再次签发必须相互隔离，不得覆盖先前证书。
+	aliceBFile, _ := IssueTenantTestCert(t, pki, "alice", []string{"team-b"}, []string{RoleCLI})
+	if p, ok := PrincipalFromCert(readTestCertFile(t, aliceCertFile)); !ok || !reflect.DeepEqual(p.Groups, []string{"team-a", "platform"}) {
+		t.Fatalf("原 alice 证书被覆盖: (%+v, %v)", p, ok)
+	}
+	if p, ok := PrincipalFromCert(readTestCertFile(t, aliceBFile)); !ok || !reflect.DeepEqual(p.Groups, []string{"team-b"}) {
+		t.Fatalf("新 alice 证书组错误: (%+v, %v)", p, ok)
+	}
+
+	// 空 Subject 租户证书可安全落盘且 PrincipalFromCert 返回 false。
+	emptyCertFile, _ := IssueTenantTestCert(t, pki, "", nil, nil)
+	if p, ok := PrincipalFromCert(readTestCertFile(t, emptyCertFile)); ok {
+		t.Fatalf("空 Subject 租户证书预期 false，实际 (%+v, %v)", p, ok)
+	}
+
+	type principalResp struct {
+		OK        bool             `json:"ok"`
+		Principal domain.Principal `json:"principal"`
+	}
+
+	startPrincipalServer := func(serverOpts ...grpc.ServerOption) string {
+		t.Helper()
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("监听端口失败: %v", err)
+		}
+		opts := append([]grpc.ServerOption{grpc.ForceServerCodec(testJSONCodec{})}, serverOpts...)
+		srv := grpc.NewServer(opts...)
+		makeHandler := func(fullMethod string) func(any, context.Context, func(any) error, grpc.UnaryServerInterceptor) (any, error) {
+			return func(s any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+				req := new(testNodeReq)
+				if err := dec(req); err != nil {
+					return nil, err
+				}
+				handler := func(ctx context.Context, _ any) (any, error) {
+					p, ok := ExtractPrincipal(ctx)
+					return &principalResp{OK: ok, Principal: p}, nil
+				}
+				if interceptor == nil {
+					return handler(ctx, req)
+				}
+				return interceptor(ctx, req, &grpc.UnaryServerInfo{Server: s, FullMethod: fullMethod}, handler)
+			}
+		}
+		srv.RegisterService(&grpc.ServiceDesc{
+			ServiceName: "provisioner.v1.ControlPlaneService",
+			HandlerType: (*any)(nil),
+			Methods: []grpc.MethodDesc{
+				{MethodName: "Ping", Handler: makeHandler("/provisioner.v1.ControlPlaneService/Ping")},
+			},
+		}, struct{}{})
+		srv.RegisterService(&grpc.ServiceDesc{
+			ServiceName: "provisioner.v1.RaftService",
+			HandlerType: (*any)(nil),
+			Methods: []grpc.MethodDesc{
+				{MethodName: "AppendEntries", Handler: makeHandler("/provisioner.v1.RaftService/AppendEntries")},
+			},
+		}, struct{}{})
+		go func() { _ = srv.Serve(lis) }()
+		t.Cleanup(func() {
+			srv.Stop()
+			_ = lis.Close()
+		})
+		return lis.Addr().String()
+	}
+
+	serverCred, err := NewGRPCServerOption(Config{
+		CAFile:            pki.CACertPath,
+		CertFile:          pki.MasterCerts["master-1"].CertPath,
+		KeyFile:           pki.MasterCerts["master-1"].KeyPath,
+		RequireClientCert: true,
+	})
+	if err != nil {
+		t.Fatalf("NewGRPCServerOption 失败: %v", err)
+	}
+	unaryInt, streamInt := NewAuthInterceptors([]MethodAuthRule{
+		{Prefix: "/provisioner.v1.RaftService/", AllowedOUs: []string{RoleMaster}},
+		{Prefix: "/provisioner.v1.ControlPlaneService/", AllowedOUs: []string{RoleMaster, RoleCLI}},
+	})
+	addr := startPrincipalServer(serverCred, grpc.UnaryInterceptor(unaryInt), grpc.StreamInterceptor(streamInt))
+
+	dialAs := func(certFile, keyFile string) *grpc.ClientConn {
+		t.Helper()
+		opt, err := NewGRPCDialOption(Config{
+			CAFile:   pki.CACertPath,
+			CertFile: certFile,
+			KeyFile:  keyFile,
+		}, addr)
+		if err != nil {
+			t.Fatalf("NewGRPCDialOption 失败: %v", err)
+		}
+		return dialTestGRPC(t, addr, opt)
+	}
+
+	ctx := context.Background()
+	aliceConn := dialAs(aliceCertFile, aliceKeyFile)
+	var aliceResp principalResp
+	if err := aliceConn.Invoke(ctx, "/provisioner.v1.ControlPlaneService/Ping", &testNodeReq{}, &aliceResp); err != nil {
+		t.Fatalf("alice 调用 ControlPlaneService 预期成功，实际: %v", err)
+	}
+	wantAlice := domain.Principal{
+		Name:   "alice",
+		Groups: []string{"team-a", "platform"},
+		OUs:    []string{RoleCLI},
+	}
+	if !aliceResp.OK || !reflect.DeepEqual(aliceResp.Principal, wantAlice) {
+		t.Fatalf("handler 内 ExtractPrincipal 结果不符: got=(%+v, %v), want=(%+v, true)", aliceResp.Principal, aliceResp.OK, wantAlice)
+	}
+	if err := aliceConn.Invoke(ctx, "/provisioner.v1.RaftService/AppendEntries", &testNodeReq{}, &aliceResp); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("alice(cli) 调用 RaftService 预期 PermissionDenied，实际: %v", err)
+	}
+
+	// 仅持有 agent OU 的租户证书不得访问 ControlPlaneService。
+	agentTenantCert, agentTenantKey := IssueTenantTestCert(t, pki, "bob", []string{"team-a"}, []string{RoleAgent})
+	agentConn := dialAs(agentTenantCert, agentTenantKey)
+	if err := agentConn.Invoke(ctx, "/provisioner.v1.ControlPlaneService/Ping", &testNodeReq{}, &aliceResp); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("bob(agent) 调用 ControlPlaneService 预期 PermissionDenied，实际: %v", err)
+	}
+
+	// 历史 cli 证书（无 O）仍正常通过且 Groups 为空。
+	cliConn := dialAs(pki.CLICert.CertPath, pki.CLICert.KeyPath)
+	var cliResp principalResp
+	if err := cliConn.Invoke(ctx, "/provisioner.v1.ControlPlaneService/Ping", &testNodeReq{}, &cliResp); err != nil {
+		t.Fatalf("legacy cli 调用 ControlPlaneService 失败: %v", err)
+	}
+	if !cliResp.OK || cliResp.Principal.Name != "cli" || !reflect.DeepEqual(cliResp.Principal.OUs, []string{RoleCLI}) || len(cliResp.Principal.Groups) != 0 {
+		t.Fatalf("legacy cli ExtractPrincipal 结果不符: (%+v, %v)", cliResp.Principal, cliResp.OK)
+	}
+
+	// 明文连接下 ExtractPrincipal 必须返回 false。
+	plainAddr := startPrincipalServer(grpc.UnaryInterceptor(unaryInt), grpc.StreamInterceptor(streamInt))
+	plainConn := dialTestGRPC(t, plainAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	var plainResp principalResp
+	if err := plainConn.Invoke(ctx, "/provisioner.v1.ControlPlaneService/Ping", &testNodeReq{}, &plainResp); err != nil {
+		t.Fatalf("plaintext 调用 ControlPlaneService 失败: %v", err)
+	}
+	if plainResp.OK {
+		t.Fatalf("明文连接 ExtractPrincipal 预期 false，实际 %+v", plainResp)
 	}
 }
