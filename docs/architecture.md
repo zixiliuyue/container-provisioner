@@ -38,14 +38,15 @@ By decoupling these layers strictly behind a single [`RuntimeDriver`](../interna
 
 ```text
 [CLI: railctl]
-      │  gRPC (ControlPlaneService: Create/Start/Stop/Get/List/DeleteContainer, StreamLogs, ListNodes, DrainNode, UncordonNode)
+      │  gRPC (ControlPlaneService: Container/Node/Event/Stats/Exec/Cluster/SetNodeTaints/Deployment RPCs)
       ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Control Plane (cmd/rail-master -> internal/controlplane)                │
 │  ├─ API Server        Validation, IdempotencyKey/Tombstone, Status map  │
-│  ├─ Store             CRC32 WAL + Snapshot + CAS Version transactions   │
-│  ├─ Scheduler         Filter(Ready/!Draining/Resources/Ports/Labels)    │
-│  └─ Reconciler        Reconciliation, lease failover, Drain, Fencing    │
+│  ├─ Store             CRC32 WAL / RaftStore + Snapshot + CAS Version    │
+│  ├─ Scheduler         Filter(Ready/!Draining/Resources/Ports/Labels/    │
+│  │                    Taints/Affinity/AntiAffinity) + Layered Scoring   │
+│  └─ Reconciler        Lease failover, NoExecute, Deployments, Fencing   │
 └──────────────▲────────────────────────────────────▲─────────────────────┘
                │ gRPC (AgentControlService)         │ gRPC (NodeAgentService)
      Register / Heartbeat / Deregister       Dispatch / Stop / StreamLogs
@@ -85,6 +86,11 @@ By decoupling these layers strictly behind a single [`RuntimeDriver`](../interna
 ### 4.4 Idempotency Tombstones
 - `CreateContainer` deduplicates requests via `IdempotencyKey + SpecHash`.
 - Once an agent confirms deletion (or its node is `Offline`), the active container record and `DiskMB` reservation are purged, while an `IdempotencyRecord{Deleted: true}` tombstone remains in WAL/snapshots. Late retries with a deleted key receive `codes.FailedPrecondition` instead of resurrecting deleted workloads.
+
+### 4.5 Phase 6 Deployment & Taint State Summary
+- `DeploymentRecord` embeds bounded `Revisions` (`RevisionHistoryLimit` default `10`, range `[2, 50]`) and directly manages child `ContainerRecord` instances linked via `DeploymentID`, `DeploymentRevision`, and `DeploymentSpecHash`, without introducing a persistent `ReplicaSet` layer.
+- `NodeRecord.Taints` is independently persisted and preserved across `RegisterNode` heartbeats/reconnects (`domain.CloneTaints`).
+- `ContainerRecord.TaintEvictAfter` records a crash-safe `NoExecute` grace deadline across Raft Leader failover and is cleared unconditionally on assignment or reset to `ActualPending` (see §11).
 
 ---
 
@@ -267,3 +273,93 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
   - **Phase 5 CLI 参数汇总**：
     - `rail-agent`：`-storage-driver`（`auto|overlay|vfs`）、`-volume-allowed-prefixes`、`-oci-insecure-registries`、`-oci-tls-ca`、`-oci-auth-file`。
     - `railctl create`：`-volume`、`-seccomp`（`default|unconfined`）、`-read-only-rootfs`、`-user`（`uid` 或 `uid:gid`）、`-cap-drop`、`-cap-add`、`-no-new-privs`。
+
+---
+
+## 11. Phase 6：多副本 Deployment、亲和/反亲和与节点污点容忍编排引擎
+
+### 11.1 领域模型、归一化与共享匹配原语 (`internal/domain/orchestration.go`, `types.go`)
+- **节点污点与容器容忍度**：
+  - `TaintEffect` 支持 `NoSchedule`、`PreferNoSchedule` 与 `NoExecute`；`Taint{Key, Value, Effect}` 在同一节点内以 `(Key, Effect)` 唯一，`ApplyNodeTaints` 按“先 `Remove` 后 `Upsert`”原子合并并按 `(Key, Effect)` 字典序排序以保证 Raft 回放确定性（`Remove` 中 `Effect == ""` 清空该 `Key` 下全部污点）。
+  - `Toleration{Key, Operator, Value, Effect, TolerationSeconds}`：`Operator` 为空规范化为 `Equal`；`Key == ""` 仅允许配合 `Exists` 通配全部污点键；`Exists` 禁止携带非空 `Value`；`TolerationSeconds != nil` 要求 `>= 0` 且仅允许在 `Effect == ""` 或 `NoExecute` 时设置。
+  - `NodeRecord.Taints`（`json:"taints,omitempty"`）在 `RegisterNode` 重连/心跳时通过 `domain.CloneTaints(n.Taints)` 显式保留，不会被节点上报清空或覆盖。
+- **亲和与反亲和**：
+  - `LabelSelectorOperator` 支持 `In`、`NotIn`、`Exists`、`DoesNotExist`；缺失标签语义对齐 Kubernetes（`In`/`Exists` 返回 `false`，`NotIn`/`DoesNotExist` 返回 `true`）。
+  - `AffinitySpec` 组合 `NodeAffinity`（`NodeAffinitySpec`）、`ContainerAffinity` 与 `ContainerAntiAffinity`（`ContainerAffinityRule`）；所有 `PreferredDuringScheduling` 项要求 `Weight ∈ [1, 100]`；`ContainerAffinityTerm` 要求 `TopologyKey` 非空且 `MatchLabels`/`MatchExpressions` 至少指定其一。
+  - `ContainerSpec` 新增 `Labels`、`Affinity`、`Tolerations`（全部 `omitempty`，保持 Phase 1–5 零值 JSON 与 `SpecHash` 完全向后兼容）；`ContainerRecord` 新增 `DeploymentID`、`DeploymentRevision`、`DeploymentSpecHash`、`TaintEvictAfter`。
+- **一等公民 `DeploymentRecord` 与有界 `Revisions`**：
+  - 不引入独立 `ReplicaSet` 中间对象，由 `DeploymentRecord` 直接纳管带 `DeploymentID` 的托管 `ContainerRecord`，内嵌 `Revisions []DeploymentRevision`（`Revision`、`SpecHash`、`Template`、`ChangeReason`、`CreatedAt`）。
+  - `DeploymentStrategyType` 支持 `RollingUpdate`（默认）与 `Recreate`：`RollingUpdateStrategy` 均未设时补默认 `MaxUnavailable=1, MaxSurge=1`；仅设 `MaxUnavailable=0` 时自动补 `MaxSurge=1`；仅设另一项时缺省补 `0`；显式同时传 `0` 与 `0` 校验拒绝。
+  - `RevisionHistoryLimit`：`0` 默认 `DefaultDeploymentRevisionHistoryLimit` (`10`)，非零合法范围 `[2, 50]`（`MinDeploymentRevisionHistoryLimit`..`MaxDeploymentRevisionHistoryLimit`）。
+  - 模板默认值与哈希隔离：`ValidateDeploymentCreate` / `ValidateDeploymentUpdate` 在 `Normalized` 之前执行 `ValidateContainerSpec`；Deployment 模板 `RestartPolicy == ""` 补全为 `RestartAlways`（`MaxRestarts=0`），`Labels["app"] == ""` 自动补填 `dep.Name`。`DeploymentRecord.SpecHash` 仅覆盖归一化 `Template`（因此 `Scale`/`Pause`/`Strategy`/`RevisionHistoryLimit` 调整不递增 `CurrentRevision`；回滚至历史 `SpecHash` 时递增新代次并复用 `DeploymentSpecHash == dep.SpecHash` 的存活健康副本）；而 `CreateDeployment` 的存储幂等哈希 `deploymentCreateHashPayload` 覆盖全部不可变建参（`Name`、`Replicas`、`Strategy`、`RevisionHistoryLimit`、`TemplateSpecHash`）。
+  - **`DeploymentStatus` 口径**：
+    - `ObservedRevision`：当前 `dep.CurrentRevision`；
+    - `Replicas`：全部非 `DesiredDeleted` 的活跃托管副本数；
+    - `UpdatedReplicas`：匹配当前 `dep.SpecHash` 且非 `DesiredDeleted` 的活跃副本数；
+    - `ReadyReplicas` / `AvailableReplicas`：均统计**跨修订的全部活跃** `DesiredRunning && ActualRunning && Ready` 副本数（滚动期间含健康旧版与新版，对齐 Kubernetes `AvailableReplicas` 语义）；
+    - `UnavailableReplicas`：`max(0, max(dep.Replicas, Replicas) - ReadyReplicas)`，避免 `Recreate` 空窗或初始缺额时误报为 `0`。
+- **共享纯函数**：`ValidateTaint`、`ApplyNodeTaints`、`NormalizeDeploymentRevisionLimit`、`NormalizeDeploymentTemplate`、`ValidateDeploymentUpdate`、`ValidateDeploymentCreate`、`IsActivePlacementState`、`MatchLabelSelector`、`MatchNodeAffinityRequired`、`ScoreNodeAffinityPreferred`、`NodeTopologyValue`、`MatchContainerAffinityTerm`、`MatchNodeTaintsForSchedule`、`EvaluateNoExecuteTaints`、`CloneTaints`、`CloneTolerations`、`CloneAffinitySpec`、`CloneDeploymentRecord`。
+
+### 11.2 调度器过滤、分层打分与双保险互斥 (`internal/scheduler`, `internal/controlplane`, `internal/store`)
+- **硬过滤链路 (`FilterNodes`)**：在既有 `PinnedNodeID`、`Connectivity == NodeReady && !Draining`、`ResourceFits`、静态端口冲突、`matchesNodeSelector` 基础上追加：
+  1. `MatchNodeTaintsForSchedule`：拦截未容忍的 `NoSchedule` / `NoExecute` 污点；若某 `NoExecute` 污点的最宽松匹配容忍项为 `*TolerationSeconds == 0`，同样在调度阶段直接拒绝，防止容器落地即被秒驱逐引发调度活锁；`*TolerationSeconds > 0` 或 `nil` 允许调度。
+     - **生产排空配对约定**：由于 `*TolerationSeconds > 0` 允许调度，若仅打 `NoExecute` 污点，容器在宽限到期被驱逐后可能因软亲和偏好或 `NodeID` 字典序靠前再次被调度回原污点节点；排空节点或禁止重新落点时应同时配置同键值的 `NoSchedule` 与 `NoExecute`（`NoSchedule` 不驱逐已在运行实例但阻止重调度；`NoExecute` 持久化 `TaintEvictAfter` 并驱动宽限到期驱逐）。
+  2. `MatchNodeAffinityRequired`：`NodeSelectorTerm` 之间为 OR，Term 内 `MatchExpressions` 为 AND。
+  3. `MatchContainerAffinityTerm`：`NodeTopologyValue` 对 `topoKey` 为 `"node"` 或 `"hostname"` 且缺失同名标签时回退为 `node.ID`，其余自定义键缺失时严格返回 `false`；`activePeers` 经 `filterActivePeers` / `sanitizeActivePeers` 仅保留排除自身且满足 `IsActivePlacementState`（`Scheduled`、`Starting`、`Running`、`Stopping`）的占位容器。
+- **分层排序与评分 (`rankCandidates`, `ScoreCandidate`, `ScoreNode`)**：
+  - `rankCandidates` 排序主键依次为：`(untoleratedPrefer 升序, totalScore 降序, preferHome, node.ID 升序)`，确保无未容忍 `PreferNoSchedule` 的节点永远严格胜过带软污点的节点。
+  - `ScoreCandidate` 返回 `(untoleratedPrefer, resScore + prefScore)`：无任何软偏好时 `prefScore = 0`（精确保持 `[0, 100]`）；声明任意 `NodeAffinity` / `ContainerAffinity` / `ContainerAntiAffinity` `Preferred` 规则时，按全部声明权重总和归一化为 `[0, 100]`（总分 `[0, 200]`）。兼容旧接口 `ScoreNode(c, n)` 仅纳入 `NodeAffinity.Preferred` 与 `-1000 * float64(untoleratedPrefer)`。
+- **并发双保险**：`controlplane.Server.schedMu`（锁序严格为 `reconcileMu -> schedMu`，严禁持锁执行远程 gRPC 推送）经 `scheduleOneSerialized` 串行化调度选点与绑定；`StateEngine.prepareAssignContainer` 同步原子验证 `PinnedNodeID`、`NodeReady && !Draining`、`MatchNodeTaintsForSchedule`、`MatchNodeAffinityRequired` 与 `MatchContainerAffinityTerm`（违例返回 `ErrNodeNotSchedulable`）。
+
+### 11.3 统一存储扩展与引用完整性 (`internal/store`)
+- `Backend` 接口新增 `CreateDeployment`、`UpdateDeployment`、`FinalizeDeleteDeployment`、`GetDeployment(idOrName)`、`ListDeployments`；`ContainerFilter` 新增可选字段 `DeploymentID`。`*Store` 与 `*RaftStore` 统一复用 `StateEngine`。
+- WAL/Snapshot 扩展：`walOpCreateDeployment`、`walOpUpdateDeployment`、`walOpDeleteDeployment`，`walRecord.Deployment` / `DeleteDeploymentID`，`StateSnapshot.Deployments`（`json:"deployments,omitempty"`），保持旧 WAL/快照向前兼容。
+- 命名空间与唯一性：`deploymentIdempotencyPrefix = "dep:"` 隔离 Deployment 与单容器幂等键（单容器 `CreateContainer` 显式拒绝 `"dep:"` 前缀；`FinalizeDeleteDeployment` 仅墓碑化归属该 Deployment 的 `"dep:"` 键）；活跃名称唯一索引冲突返回 `ErrDuplicateName`。
+- 引用完整性与状态机不变量：`prepareCreateContainer` 在 `DeploymentID != ""` 且 `dep.Deleting` 时返回 `ErrDeploymentDeleting`；`prepareFinalizeDeleteDeployment` 校验不存在残留引用容器；`prepareAssignContainer` 与 `prepareUpdateContainer`（进入 `ActualPending` 时）一律清零 `TaintEvictAfter = nil`；所有克隆函数完整深拷贝 `Taints`、`Tolerations`、`Affinity`、`TaintEvictAfter` 与 `DeploymentRecord`。
+
+### 11.4 控制面确定性 5 步对账 (`internal/controlplane/reconciler.go`, `deployments.go`)
+在 `reconcileOnceWithContext`（持有 `reconcileMu`）内按固定顺序执行：
+1. **节点租约超时探测与失联释放**（尊重切主宽限窗口）；
+2. **`reconcileNoExecuteTaintsLocked`**：调用 `EvaluateNoExecuteTaints` 评估活跃已绑定容器——不被容忍或最严 `*TolerationSeconds == 0` 立即释放回 `ActualPending`（保留 `PinnedNodeID` 与 `PlacementEpoch`）并记 `TaintEvicted`；`*TolerationSeconds > 0` 仅在首次匹配或被更短宽限收紧时 CAS 写入 `TaintEvictAfter` 并记 `TaintEvictScheduled`，到期后驱逐并清零；污点撤销或无限容忍时仅在非空时 CAS 清零一次，避免空转写放大；
+3. **`finalizeDeleteIfUnreachable`**：兜底终结失联/未绑定节点上的 `DesiredDeleted` 容器；
+4. **`reconcileDeploymentsLocked`**：按 Deployment ID 升序遍历：
+   - **Status 同步**：仅当 `computeDeploymentStatus` 结果变化时 CAS 回写 `dep.Status`；
+   - **`Deleting` 级联删除**：内部标记停删全部子容器（失联/未绑定直接终结），归属容器数量归零后调用 `FinalizeDeleteDeployment` 并记 `DeploymentDeleted`；
+   - **`Paused` 暂停**：冻结扩缩容与滚动替换，仅维持 `Status` 更新；
+   - **`Recreate`**：必须等 `oldActive` 与 `oldTerminating`（含仍在 `DesiredDeleted/ActualStopping` 的在途旧副本）全部摘除后才串行创建新版；
+   - **`RollingUpdate`**：`maxTotal = desired + maxSurge`，`minAvailable = max(0, desired - maxUnavailable)`。阶段 1 将全部在途 `DesiredDeleted` 副本计入 `totalExisting` 防超配，经 `createAndScheduleReplicaLocked` 严格串行“入库 `Pending` -> `schedMu` 同步调度 -> 锁外 `dispatchAsync`”确保同批副本反亲和立即可见；阶段 2 重读最新快照，旧版按“失败/已停 -> 其他未就绪 -> 就绪”顺序淘汰，触及 `minAvailable` 下限即停；新版 `Failed`/`Stopped` 保留现状占槽位（便于排障且卡住健康旧版淘汰）；无旧版且 `newCount > desired` 时缩容（优先失败/未就绪，其次最新创建）；
+5. **`schedulePendingBestEffort`**：持续调度剩余 `DesiredRunning && ActualPending` 副本与单容器。
+- **关键事件 Reason**：`NodeTaintsUpdated`、`TaintEvictScheduled`、`TaintEvicted`、`DeploymentCreated`、`DeploymentUpdated`、`DeploymentScaled`、`DeploymentRolledBack`、`DeploymentPaused`、`DeploymentResumed`、`DeploymentDeleting`、`DeploymentDeleted`。
+
+### 11.5 `ControlPlaneService` RPC 扩展与 `LeaderPool` 重试矩阵 (`api/v1`)
+所有新增 RPC 均注册在 `/provisioner.v1.ControlPlaneService/` 前缀下，自动受现有 mTLS 角色拦截器保护（仅允许 `OU=cli` 或 `OU=master`）。提交成功后 `triggerReconcileAsync()` 仅作非阻塞尽力唤醒，不会因 Raft 切主误返回 `FailedPrecondition` + LeaderHint 触发重复提交。
+
+| RPC | 请求 / 响应 | `LeaderPool` `retryOnUnavailable` | 语义说明 |
+| --- | --- | --- | --- |
+| `SetNodeTaints` | `SetNodeTaintsReq -> NodeResp` | `true` | 原子“先 `Remove` 后 `Upsert`”，支持可选 `ExpectedVersion` CAS |
+| `CreateDeployment` | `CreateDeploymentReq -> DeploymentResp` | 条件：`strings.TrimSpace(IdempotencyKey) != ""` | 初始 `Revision=1`；`Replayed` 不带 `omitempty` |
+| `GetDeployment` | `GetDeploymentReq -> DeploymentResp` | `true` | 优先按 `ID` 匹配，未命中回退按活跃 `Name` 查询 |
+| `ListDeployments` | `ListDeploymentsReq -> ListDeploymentsResp` | `true` | 按 ID 升序返回全部 Deployment |
+| `UpdateDeployment` | `UpdateDeploymentReq -> DeploymentResp` | 条件：`ExpectedVersion > 0` | `Strategy == nil` 保留原策略；仅模板哈希变化递增 `CurrentRevision` |
+| `ScaleDeployment` | `ScaleDeploymentReq -> DeploymentResp` | `true` | 仅改绝对目标 `Replicas`，不变更 `SpecHash` 或 `CurrentRevision` |
+| `RollbackDeployment` | `RollbackDeploymentReq -> DeploymentResp` | 条件：`ExpectedVersion > 0` | `Revision == 0` 回退至上一历史修订；递增生成新代次 |
+| `PauseDeployment` | `PauseDeploymentReq -> DeploymentResp` | `true` | 幂等冻结对账扩缩/滚动替换 |
+| `ResumeDeployment` | `ResumeDeploymentReq -> DeploymentResp` | `true` | 幂等恢复对账收敛 |
+| `DeleteDeployment` | `DeleteDeploymentReq -> DeploymentResp` | `true` | 幂等置位 `Deleting=true` 触发级联删除 |
+
+### 11.6 `railctl` CLI 与只读 WebUI / Prometheus 观测 (`cmd/railctl/deploy.go`, `internal/webui`)
+- **`railctl taint [-output json|table] <node-id> <expr>...`**：
+  - 语法：`<key>=<val>:<Effect>`、`<key>:<Effect>`（空 value）、`<key>-`（清空该 `key` 全部 effect）、`<key>:<Effect>-`（精确移除 `(key, effect)`）；支持将 `-output` 置于 `<node-id>` 前或表达式后。同条命令内拒绝重复 `upsert` 或对同键/同污点的矛盾增删组合。
+- **`railctl deploy <subcommand>`**：
+  - 子命令：`create`、`get`、`list`、`update`、`scale`、`pause`、`resume`、`history`、`rollback`、`delete`。
+  - `create` 未传 `-idempotency-key` 时自动生成 UUIDv4；默认重启策略留空交服务端补全 `Always`；复用容器模板公共旗标（`-image`、`-cmd`、`-cpu`、`-mem`、`-disk`、`-port`、`-volume`、`-seccomp`、`-read-only-rootfs`、`-user`、`-cap-drop`、`-cap-add`、`-no-new-privs`、`-restart`、`-max-restarts`、`-selector`、探针旗标）并新增 `-name`、`-replicas`、`-strategy`、`-max-surge`、`-max-unavailable`、`-revision-history-limit`、`-idempotency-key`、`-label`、`-node-affinity`、`-affinity`、`-anti-affinity`、`-toleration`、`-output`。
+  - `update` 先 `GetDeployment` 读取最新 `Version`，仅把 `fs.Visit` 命中的旗标局部合入旧模板并携带 `ExpectedVersion=dep.Version` 执行 CAS（显式拒绝 `-replicas` 并提示改用 `scale`；另增 `-change-reason`、`-clear-affinity`、`-clear-tolerations`）；`rollback` 同样先查询 `Version` 再携带 `ExpectedVersion` CAS 回滚（支持 `-revision N`）。
+  - **调度表达式语法**：
+    - `-node-affinity`：`[required|preferred:<weight>:]<key> <In|NotIn|Exists|DoesNotExist>[ <v1,v2>]`（多条 `required` 合并为单个 `NodeSelectorTerm` 的 AND 条件）；
+    - `-affinity` / `-anti-affinity`：`[required|preferred:<weight>:]<topoKey>:<k1=v1,k2=v2>`；
+    - `-toleration`：`*[:Effect][:tolSec]`（通配 `Key=""` + `Exists`）、`key=val[:Effect][:tolSec]`（`Equal`）、`key[:Effect][:tolSec]`（`Exists`）。
+- **只读 WebUI 与 Prometheus 指标 (`internal/webui`)**：
+  - 定义可选接口 `DeploymentInspector { ListDeployments() []domain.DeploymentRecord }`，由 `ControlPlaneAdapter` 委托 `controlplane.Server.SnapshotDeployments()`（直接读取本地状态机视图，不阻塞 Follower 面板）。
+  - `/api/v1/overview` 新增 `deployments` 列表与 `summary.deployments_total`，`nodes` 自动携带 `taints`。
+  - `/metrics` 新增 4 项 `gauge`（无 Deployment 时仍输出 `rail_deployments_total 0` 及指标头）：`rail_deployments_total`、`rail_deployment_replicas_desired`、`rail_deployment_replicas_ready`、`rail_deployment_replicas_updated`。
+  - `static/index.html` 新增 `Deployments` KPI 卡片（含 `Paused`/`Deleting` 计数）、节点表 `污点` 徽章列（`NoExecute` 红、`NoSchedule` 黄、其他默认）及只读 `Deployments` 表格（`Name`、`Strategy`、`Revision`、`Ready / Updated / Desired`、`状态`：`Deleting`/`Paused`/`Active`/`Progressing`），不提供任何写表单或冗余操作按钮。

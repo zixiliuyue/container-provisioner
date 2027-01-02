@@ -13,6 +13,7 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 - **Phase 3 — Observability, Health Probes, Stats & Interactive Exec**: `http`/`tcp`/`exec` `LivenessProbe` and `ReadinessProbe`, bounded cluster `EventRecord` ledger (`ListEvents` / `StreamEvents`), live CPU/Memory/PID `Stats` across `Sim`/`Proc`/`Linux` drivers (`GetContainerStats` + heartbeat telemetry cache), bidirectional streaming `Exec` (PTY + CGO `nsexec` / `!cgo` `nsenter`), opt-in embedded Web dashboard & Prometheus `/metrics` (`-http-listen`), and `railctl` `events` / `exec` / `top` / `-output table` extensions.
 - **Phase 4 — Multi-Master Raft HA & Full-Link mTLS**: Pure-Go Raft consensus (`PreVote`, `CheckQuorum`, `ReadIndex`, CRC32 WAL, chunked snapshots) via `store.RaftStore`, leader lease grace window, `GetClusterStatus` + `x-rail-leader-addr` failover hints, `api/v1.LeaderPool`, end-to-end mTLS with role/NodeID binding (`internal/tlsx`), Follower HTTP `409 Conflict` log guarding & HTTPS/mTLS Web UI (`-http-tls-*`), `railctl cluster` / auto-UUID `create` / reconnecting `events -follow` / non-replaying `exec` disconnect, and 3-node mTLS failover + `PreVote` chaos tests.
 - **Phase 5 — Pure-Go OCI Pull, OverlayFS, Volumes & Seccomp-BPF Isolation**: Pure-Go OCI Distribution v2 client (`internal/oci`) with TLS/CA/`auth.json`/Bearer challenge, local CAS cache (`images/blobs`, `layers/<hex>.meta.json` whiteouts, `refs`), single-flight pull & `ImageConfig` inheritance; Agent `ImageDriver` async pull outside `reconcileMu` with `domain.ErrPermanent` fast-fail; OverlayFS (`-storage-driver=auto|overlay|vfs`) without silent VFS fallback, allowlisted bind mounts (`-volume-allowed-prefixes`) & persistent named volumes (`PinnedNodeID` scheduling affinity), `ReadOnlyRootfs`; and pure-Go cBPF Seccomp-BPF (`amd64`/`arm64`), curated capability drop/ambient chain & `SimDriver`/`ProcDriver` fail-closed guards.
+- **Phase 6 — Multi-Replica Deployments, Affinity/Anti-Affinity & Node Taints/Tolerations**: First-class `DeploymentRecord` with bounded `Revisions` (`RollingUpdate` / `Recreate`, `MaxSurge`/`MaxUnavailable`, `Paused`, `Deleting`, `SpecHash` reuse on rollback), `Node.Taints` / `ContainerSpec.Tolerations` (`NoSchedule`, `PreferNoSchedule`, `NoExecute` with crash-safe `TaintEvictAfter`), `NodeAffinity` / `ContainerAffinity` / `ContainerAntiAffinity` (custom `TopologyKey` & `node`/`hostname` fallback), `schedMu` + `StateEngine` hard-constraint double-check, `ControlPlaneService` RPCs & `LeaderPool` retry matrix, `railctl deploy` / `railctl taint`, read-only Web UI & Prometheus `rail_deployment*` metrics, and 3-node Raft HA + mTLS failover integration tests.
 
 ---
 
@@ -25,11 +26,11 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Control Plane (cmd/rail-master -> internal/controlplane + webui)        │
 │  ├─ API Server   Create/Get/List/Start/Stop/Delete/Logs/Nodes/Drain     │
-│  │               Events(List/Stream), GetContainerStats, ExecContainer  │
-│  ├─ Store        CRC32 WAL + atomic snapshot + bounded EventRecord log  │
+│  │               Events/Stats/Exec/Cluster, SetNodeTaints, Deployments  │
+│  ├─ Store        CRC32 WAL / RaftStore + snapshot + EventRecord ledger  │
 │  ├─ Telemetry    In-memory Stats cache (zero WAL write amplification)   │
-│  ├─ Scheduler    Filter(Ready/!Draining/Resources/Ports/Labels)         │
-│  ├─ Reconciler   Reconciliation, lease failover, Drain, Fencing         │
+│  ├─ Scheduler    Resources/Ports/Labels/Taints/Affinity/AntiAffinity    │
+│  ├─ Reconciler   Lease failover, NoExecute, Deployments, Drain, Fence   │
 │  └─ Web UI       go:embed dashboard, SSE /api/v1/events & logs, /metrics│
 └──────────────▲──────────────────────────────────▲───────────────────────┘
                │ gRPC (AgentControlService)       │ gRPC (NodeAgentService)
@@ -54,21 +55,21 @@ A distributed **Container Provisioning Engine** written in pure Go and gRPC, sep
 | `api/proto/v1`, `api/v1` | Canonical `.proto` IDL + zero-`protoc` HTTP/2 JSON gRPC codec & `ServiceDesc` |
 | `cmd/rail-master` | Control Plane daemon entrypoint (optional `-http-listen` dashboard & `/metrics`) |
 | `cmd/rail-agent` | Node Agent entrypoint (`-driver=sim\|proc\|linux`, init/exec sentinels) |
-| `cmd/railctl` | CLI for containers, probes, logs, events, interactive exec, top, nodes, drain, uncordon & `cluster` |
+| `cmd/railctl` | CLI for containers, `deploy`, `taint`, probes, logs, events, interactive exec, top, nodes, drain, uncordon & `cluster` |
 | `cmd/testworkload` | Zero-CGO static test workload (`info`, `serve`, `exit`, `alloc`, `echo`) |
-| `internal/domain` | Core types (`ProbeSpec`, `EventRecord`, `ContainerStats`, `VolumeMount`, `SecuritySpec`, `ErrPermanent`), dual state machine & rules |
+| `internal/domain` | Core types (`DeploymentRecord`, `Taint`, `Toleration`, `AffinitySpec`, `ProbeSpec`, `EventRecord`, `ContainerStats`, `VolumeMount`, `SecuritySpec`, `ErrPermanent`), matchers & dual state machine |
 | `internal/oci` | Pure-Go OCI Distribution v2 client, reference parser, local CAS cache, single-flight pull, `.wh.*` whiteout & `ImageConfig` resolution |
 | `internal/raft` | Pure-Go Raft engine (`PreVote`, `CheckQuorum`, `ReadIndex`, CRC32 WAL, chunked snapshots) |
 | `internal/tlsx` | Zero-dependency TLS 1.2+ / mTLS builders, role/NodeID gRPC interceptors & `GenerateTestPKI` |
-| `internal/store` | `StateEngine`, `Backend` interface, standalone WAL store, `RaftStore` & bounded event ledger |
-| `internal/scheduler` | `BinPack` / `Spread` placement, port & label filtering |
-| `internal/controlplane` | gRPC API handlers, reconciler, event stream, stats cache, bidi `Exec` proxy |
+| `internal/store` | `StateEngine`, `Backend` interface, standalone WAL store, `RaftStore`, Deployments/Taints & bounded event ledger |
+| `internal/scheduler` | `BinPack` / `Spread` placement, port/label/taint/affinity filtering & layered scoring |
+| `internal/controlplane` | gRPC API handlers, `Deployment` & `NoExecute` reconciler, `schedMu`, event stream, stats cache, bidi `Exec` proxy |
 | `internal/agent` | Heartbeat/reconcile loops, probe runner, stats sampler, event buffer, `Exec` server |
-| `internal/webui` | Embedded zero-build HTML/CSS/JS dashboard, JSON/SSE APIs & Prometheus `/metrics` |
+| `internal/webui` | Embedded zero-build HTML/CSS/JS dashboard (incl. read-only Deployments & Node Taints), JSON/SSE APIs & Prometheus `/metrics` |
 | `internal/runtime/...` | `RuntimeDriver` (`Stats`/`Exec`/`ImageDriver`), `PortAllocator`, `pty_linux`, `sim`, `proc`, `linux` (OverlayFS, Volumes, Seccomp-BPF) |
 | `test/chaos` | Oversubscription, partition fencing, WAL recovery, CLI smoke, Phase 3 & Phase 4 Raft HA/mTLS failover chaos tests |
 | `test/linux_e2e` | Full-stack `LinuxDriver` E2E test suite incl. `Exec` & cgroup stats (auto-skips unprivileged) |
-| `docs/architecture.md` | Full architecture, WAL format, probes/events/exec/webui, Raft HA & Phase 5 OCI/OverlayFS/Seccomp-BPF design |
+| `docs/architecture.md` | Full architecture, WAL format, probes/events/exec/webui, Raft HA, Phase 5 OCI/OverlayFS/Seccomp-BPF & Phase 6 Deployment/Affinity/Taints design |
 
 For deep dives on dual-state separation, WAL frame layout, and `PlacementEpoch` fencing semantics, see [`docs/architecture.md`](docs/architecture.md).
 
@@ -166,11 +167,11 @@ For `LinuxDriver` Phase 5 workloads (`Spec.Security` stays `nil` unless any secu
 
 When `rail-master` is started with `-http-listen 127.0.0.1:8080` (disabled by default when empty):
 
-- `GET /` — zero-build embedded single-page dashboard (`go:embed`) showing cluster KPIs, nodes, container readiness & live CPU/Mem/PID stats, filterable events, and container log tailing.
-- `GET /api/v1/overview` — consolidated JSON snapshot (`summary`, `nodes`, `containers`, `stats`, `events`, `latest_seq`, and `raft` cluster summary).
+- `GET /` — zero-build embedded single-page dashboard (`go:embed`) showing cluster KPIs (incl. `Deployments`), nodes with taint badges, read-only `Deployments` table, container readiness & live CPU/Mem/PID stats, filterable events, and container log tailing.
+- `GET /api/v1/overview` — consolidated JSON snapshot (`summary` incl. `deployments_total`, `nodes` incl. `taints`, `containers`, `deployments`, `stats`, `events`, `latest_seq`, and `raft` cluster summary).
 - `GET /api/v1/events` — query parameters `resource_kind`, `resource_id`, `node_id`, `reason`, `since_seq`, `limit`, and SSE `?follow=1`.
 - `GET /api/v1/containers/{id}/logs` — query parameters `tail` and SSE `?follow=1` (returns HTTP `409 Conflict` JSON with `leader_id`/`leader_addr` when queried on a Raft Follower).
-- `GET /metrics` — Prometheus text v0.0.4 metrics (`rail_nodes_total`, `rail_node_{cpu,memory,disk}_{capacity,allocated}_*`, `rail_containers_total`, `rail_container_cpu_percent`, `rail_container_memory_bytes`, `rail_container_restarts_total`, `rail_events_total`, `rail_raft_role`, `rail_raft_term`, `rail_raft_commit_index`, `rail_raft_applied_index`).
+- `GET /metrics` — Prometheus text v0.0.4 metrics (`rail_nodes_total`, `rail_node_{cpu,memory,disk}_{capacity,allocated}_*`, `rail_containers_total`, `rail_container_cpu_percent`, `rail_container_memory_bytes`, `rail_container_restarts_total`, `rail_events_total`, `rail_deployments_total`, `rail_deployment_replicas_{desired,ready,updated}`, `rail_raft_role`, `rail_raft_term`, `rail_raft_commit_index`, `rail_raft_applied_index`).
 
 ### Multi-Master Raft HA & Full-Link mTLS (`Phase 4`)
 
@@ -202,6 +203,53 @@ Key flags & safety rules:
 - `rail-master`: `-node-id`, `-peers`, `-raft-snapshot-threshold`, `-raft-heartbeat-interval`, `-raft-election-timeout`, `-tls-ca`, `-tls-cert`, `-tls-key`, `-tls-server-name`, `-tls-agent-server-name`, `-http-tls-cert`, `-http-tls-key`, `-http-tls-client-ca`. Passing any `-tls-*` flag requires `-tls-ca`, `-tls-cert`, and `-tls-key`; HTTP mTLS restricts access to `cli` and `master` OUs (valid CA `agent` certs receive HTTP `403 Forbidden`).
 - `rail-agent`: comma-separated `-master`, plus `-tls-ca`, `-tls-cert`, `-tls-key`, `-tls-server-name`.
 - `railctl`: comma-separated `-master`, fail-closed `-tls-ca`/`-tls-cert`/`-tls-key`/`-tls-server-name`, `cluster -output table|json`, automatic per-invocation UUIDv4 in `create` when `-idempotency-key` is omitted, seamless `events -follow` reconnect with `SinceSeq=lastSeq`, and explicit `exec` disconnect message on leader loss without silent command replay.
+
+### Deployments, Affinity & Taints (`Phase 6`)
+
+```bash
+# Manage node taints (atomic Remove-then-Upsert; rejects conflicting duplicate ops in one command)
+./bin/railctl -master "$MASTERS" taint node-3 gpu=true:NoSchedule -output table
+./bin/railctl -master "$MASTERS" taint node-3 drain=true:NoSchedule drain=true:NoExecute
+./bin/railctl -master "$MASTERS" taint node-3 gpu:NoSchedule-   # remove exact (key, effect)
+./bin/railctl -master "$MASTERS" taint node-3 drain-            # remove all effects on key
+
+# Create a 3-replica Deployment with anti-affinity, node affinity, and tolerations
+./bin/railctl -master "$MASTERS" deploy create \
+  -name web \
+  -image busybox \
+  -cmd "/bin/sh -c 'echo web-v1; sleep 300'" \
+  -replicas 3 \
+  -strategy RollingUpdate -max-surge 1 -max-unavailable 0 \
+  -revision-history-limit 10 \
+  -label tier=frontend \
+  -node-affinity "required:zone In a,b" \
+  -node-affinity "preferred:80:disk Exists" \
+  -anti-affinity "required:node:app=web" \
+  -toleration "gpu=true:NoSchedule" \
+  -toleration "drain=true:NoExecute:30" \
+  -output table
+
+# Day-2 lifecycle (ID or unique active name)
+./bin/railctl -master "$MASTERS" deploy list -output table
+./bin/railctl -master "$MASTERS" deploy get web -output table
+./bin/railctl -master "$MASTERS" deploy update web -cmd "/bin/sh -c 'echo web-v2; sleep 300'" -change-reason "upgrade v2"
+./bin/railctl -master "$MASTERS" deploy scale web -replicas 4
+./bin/railctl -master "$MASTERS" deploy pause web
+./bin/railctl -master "$MASTERS" deploy resume web
+./bin/railctl -master "$MASTERS" deploy history web -output table
+./bin/railctl -master "$MASTERS" deploy rollback web -revision 1
+./bin/railctl -master "$MASTERS" deploy delete web
+```
+
+Key CLI & scheduling semantics:
+- **Subcommands**: `railctl deploy` supports `create`, `get`, `list`, `update`, `scale`, `pause`, `resume`, `history`, `rollback` (`-revision 0` targets the previous revision), and `delete`. `update` fetches the current record, patches only visited flags (use `scale` instead of `-replicas`; also supports `-clear-affinity`, `-clear-tolerations`, `-change-reason`), and sends `ExpectedVersion` CAS; `rollback` likewise sends `ExpectedVersion` CAS. `create` generates a UUIDv4 `-idempotency-key` automatically when omitted and defaults empty `-restart` to `Always` server-side.
+- **Expression syntax**:
+  - `-node-affinity`: `[required|preferred:<weight>:]<key> <In|NotIn|Exists|DoesNotExist>[ <v1,v2>]` (multiple `required` expressions are AND-combined in one `NodeSelectorTerm`).
+  - `-affinity` / `-anti-affinity`: `[required|preferred:<weight>:]<topoKey>:<k1=v1,k2=v2>` (`node`/`hostname` fall back to `node.ID` when unset).
+  - `-toleration`: `*[:Effect][:tolSec]` (wildcard `Key=""`, `Exists`), `key=val[:Effect][:tolSec]` (`Equal`), or `key[:Effect][:tolSec]` (`Exists`).
+- **`TolerationSeconds` & draining**: `*TolerationSeconds == 0` blocks scheduling onto the tainted node to prevent immediate-eviction livelocks. `*TolerationSeconds > 0` permits scheduling while persisting a crash-safe `TaintEvictAfter` deadline across Leader failover; when draining or barring evicted containers from re-placing onto the tainted node, pair `key=val:NoSchedule` with `key=val:NoExecute`.
+- **`DeploymentStatus.AvailableReplicas`**: Counts all active `DesiredRunning && ActualRunning && Ready` replicas across revisions (matching Kubernetes semantics), while `UpdatedReplicas` counts active replicas matching the current `SpecHash` and `UnavailableReplicas` reports `max(0, max(desired, replicas) - ready)`.
+- **mTLS & `LeaderPool` retries**: All 10 new RPCs (`SetNodeTaints`, `CreateDeployment`, `GetDeployment`, `ListDeployments`, `UpdateDeployment`, `ScaleDeployment`, `RollbackDeployment`, `PauseDeployment`, `ResumeDeployment`, `DeleteDeployment`) live under `/provisioner.v1.ControlPlaneService/` (`OU=cli` or `OU=master`). `CreateDeployment` retries on `Unavailable` only when `IdempotencyKey` is non-empty; `UpdateDeployment` and `RollbackDeployment` retry only when `ExpectedVersion > 0`. See [`docs/architecture.md`](docs/architecture.md) §11 for the full specification.
 
 ---
 
