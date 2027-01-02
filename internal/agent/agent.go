@@ -36,26 +36,28 @@ const (
 	statsSampleTimeout       = 500 * time.Millisecond
 )
 
-// Config 定义 Node Agent 的身份、控制面地址列表、可选监听/通告地址、mTLS 策略、容量端口账本与本地退避重启参数。
+// Config 定义 Node Agent 的身份、控制面地址列表、可选监听/通告地址、mTLS 策略与热轮换周期、容量端口账本、本地退避重启及磁盘 GC 参数。
 type Config struct {
-	NodeID         string
-	MasterAddr     string
-	MasterAddrs    []string
-	ListenAddr     string
-	AdvertiseAddr  string
-	Capacity       domain.ResourceSpec
-	PortRangeStart int32
-	PortRangeEnd   int32
-	Labels         map[string]string
-	BackoffBase    time.Duration
-	BackoffMax     time.Duration
-	DialOpts       []grpc.DialOption
-	ServerOpts     []grpc.ServerOption
-	ServerTLS      *tlsx.Config
-	ClientTLS      *tlsx.Config
-	Dialer         apiv1.LeaderDialFunc
-	DNS            *DNSConfig
-	ServiceProxy   *ServiceProxyConfig
+	NodeID            string
+	MasterAddr        string
+	MasterAddrs       []string
+	ListenAddr        string
+	AdvertiseAddr     string
+	Capacity          domain.ResourceSpec
+	PortRangeStart    int32
+	PortRangeEnd      int32
+	Labels            map[string]string
+	BackoffBase       time.Duration
+	BackoffMax        time.Duration
+	DialOpts          []grpc.DialOption
+	ServerOpts        []grpc.ServerOption
+	ServerTLS         *tlsx.Config
+	ClientTLS         *tlsx.Config
+	TLSReloadInterval time.Duration
+	Dialer            apiv1.LeaderDialFunc
+	DNS               *DNSConfig
+	ServiceProxy      *ServiceProxyConfig
+	DiskPressure      NodeDiskPressureConfig
 }
 
 // managedContainer 记录 Agent 本地纳管的单个容器运行态、Epoch 围栏与指数退避重试上下文。
@@ -78,7 +80,9 @@ type managedContainer struct {
 	mutationSeq       uint64 // 单调变更序号，防止在途心跳响应误停刚刚由 DispatchContainer 下发的新容器
 	runGeneration     uint64 // 每次进入/离开 ActualRunning 时递增，隔离旧代次滞后探针结果
 	pulling           bool   // 异步镜像拉取进行中标记，期间禁止心跳或退避定时器重复触发拉取/重启
+	pullGen           uint64 // 单调拉取尝试代次，隔离已取消或旧代次 runAsyncPull 避免误释放新拉取的 pullUnpin
 	pullCancel        context.CancelFunc
+	pullUnpin         func() // 从发起异步拉取起持续持有至 cancelPullLocked 或 launchContainerLocked 完成，消除交接窗口
 	probeCancel       context.CancelFunc
 	livenessFailedGen uint64 // 非零且等于 runGeneration 时表示存活探针耗尽，交由 reconcileWorker 停机与重启
 	livenessFailedMsg string
@@ -102,10 +106,11 @@ type pendingHeartbeat struct {
 
 // Agent 管理单机容器生命周期、向控制面注册与续租心跳、执行 Fence 清理以及本地指数退避重启。
 type Agent struct {
-	cfg       Config
-	drv       runtime.RuntimeDriver
-	dnsServer *DNSServer
-	svcProxy  *ServiceProxy
+	cfg            Config
+	drv            runtime.RuntimeDriver
+	dnsServer      *DNSServer
+	svcProxy       *ServiceProxy
+	ownedReloaders []*tlsx.CertReloader // 仅记录由 agent.New 自建的 Reloader，退出时严禁 Close 调用方外部传入的 Reloader
 
 	// 锁序约定：reconcileMu -> mu。所有对 drv 的变更与对账必须持有 reconcileMu，
 	// 而 mu 仅用于保护内存字段读写，严禁在持有 mu 期间执行 gRPC 或 RuntimeDriver I/O。
@@ -114,6 +119,9 @@ type Agent struct {
 	// knownServicesRev 仅由 heartbeatOnce 与 applyServicesSnapshot 原子读写，独立于 reconcileMu/mu，
 	// 确保慢镜像拉取或容器 Stop 期间仍能即时同步集群 Service/Endpoints 快照。
 	knownServicesRev atomic.Uint64
+
+	// diskPressure 由 gcCheckOnce 更新并由 heartbeatOnce 读取，独立于 reconcileMu/mu 以免 GC 阻塞心跳。
+	diskPressure atomic.Bool
 
 	mu                   sync.Mutex
 	advertiseAddr        string
@@ -129,6 +137,8 @@ type Agent struct {
 
 	// wakeCh 用于在收到新 HeartbeatResp、DispatchContainer 或状态进入退避等待后唤醒 reconcileWorker。
 	wakeCh chan struct{}
+	// hbWakeCh 用于在磁盘压力状态翻转时立即唤醒心跳循环上报污点变更。
+	hbWakeCh chan struct{}
 }
 
 // New 校验配置、补全默认值并构造绑定指定 RuntimeDriver 的 Agent 实例。
@@ -159,6 +169,21 @@ func New(cfg Config, drv runtime.RuntimeDriver) (*Agent, error) {
 	if cfg.PortRangeEnd < cfg.PortRangeStart {
 		return nil, fmt.Errorf("invalid port range [%d, %d]", cfg.PortRangeStart, cfg.PortRangeEnd)
 	}
+	if cfg.TLSReloadInterval < 0 {
+		return nil, fmt.Errorf("agent invalid tls_reload_interval %s (must be >= 0)", cfg.TLSReloadInterval)
+	}
+	cfg.DiskPressure, err = normalizeDiskPressureConfig(cfg.DiskPressure)
+	if err != nil {
+		return nil, err
+	}
+
+	var ownedReloaders []*tlsx.CertReloader
+	closeOwnedReloaders := func() {
+		for _, r := range ownedReloaders {
+			_ = r.Close()
+		}
+	}
+
 	if cfg.ServerTLS != nil {
 		cfg.ServerTLS = cloneTLSConfig(cfg.ServerTLS)
 		if err := cfg.ServerTLS.Validate(); err != nil {
@@ -169,12 +194,34 @@ func New(cfg Config, drv runtime.RuntimeDriver) (*Agent, error) {
 			if _, err := tlsx.NewGRPCServerOption(*cfg.ServerTLS); err != nil {
 				return nil, fmt.Errorf("agent build server_tls option: %w", err)
 			}
+			// 仅当调用方未提供 Reloader 时按 ServerTLS 自身完整策略自建自有 Reloader，
+			// 保持 RequireClientCert/AllowedClientOUs 与 tlsx.Config.Validate() 100% 一致。
+			if cfg.ServerTLS.Reloader == nil {
+				r, err := tlsx.NewCertReloader(*cfg.ServerTLS)
+				if err != nil {
+					return nil, fmt.Errorf("agent init server_tls reloader: %w", err)
+				}
+				cfg.ServerTLS.Reloader = r
+				ownedReloaders = append(ownedReloaders, r)
+			}
 		}
 	}
 	if cfg.ClientTLS != nil {
 		cfg.ClientTLS = cloneTLSConfig(cfg.ClientTLS)
 		if err := cfg.ClientTLS.Validate(); err != nil {
+			closeOwnedReloaders()
 			return nil, fmt.Errorf("agent invalid client_tls: %w", err)
+		}
+		// ClientTLS 通常为 RequireClientCert=false，与 ServerTLS 策略不同，故独立创建自有 Reloader；
+		// 仅在配置了证书/私钥对时启用热轮换（纯 CA 单向 TLS 无本地证书可轮换）。
+		if cfg.ClientTLS.Enabled() && cfg.ClientTLS.Reloader == nil && strings.TrimSpace(cfg.ClientTLS.CertFile) != "" {
+			r, err := tlsx.NewCertReloader(*cfg.ClientTLS)
+			if err != nil {
+				closeOwnedReloaders()
+				return nil, fmt.Errorf("agent init client_tls reloader: %w", err)
+			}
+			cfg.ClientTLS.Reloader = r
+			ownedReloaders = append(ownedReloaders, r)
 		}
 	}
 	cfg.MasterAddrs = masterAddrs
@@ -197,6 +244,7 @@ func New(cfg Config, drv runtime.RuntimeDriver) (*Agent, error) {
 		if dnsCfg.Enabled {
 			dnsSrv, err = NewDNSServer(dnsCfg)
 			if err != nil {
+				closeOwnedReloaders()
 				return nil, fmt.Errorf("agent init dns server: %w", err)
 			}
 		}
@@ -212,6 +260,7 @@ func New(cfg Config, drv runtime.RuntimeDriver) (*Agent, error) {
 		if proxyCfg.Enabled {
 			svcProxy, err = NewServiceProxy(proxyCfg)
 			if err != nil {
+				closeOwnedReloaders()
 				return nil, fmt.Errorf("agent init service proxy: %w", err)
 			}
 		}
@@ -222,10 +271,12 @@ func New(cfg Config, drv runtime.RuntimeDriver) (*Agent, error) {
 		drv:               drv,
 		dnsServer:         dnsSrv,
 		svcProxy:          svcProxy,
+		ownedReloaders:    ownedReloaders,
 		advertiseAddr:     cfg.AdvertiseAddr,
 		managed:           make(map[string]*managedContainer),
 		removedAfterStart: make(map[string]stopFence),
 		wakeCh:            make(chan struct{}, 1),
+		hbWakeCh:          make(chan struct{}, 1),
 	}, nil
 }
 
@@ -328,11 +379,52 @@ func (a *Agent) Run(ctx context.Context) error {
 		return fmt.Errorf("agent init leader pool %v: %w", a.cfg.MasterAddrs, err)
 	}
 
+	// 先挂载热轮换回调再启动自有 Reloader 监听；退出时严格按“cancel -> Close 自有 Reloader -> 注销全部回调 -> pool.Close”收尾，
+	// 既保证外部传入的 Reloader 绝不被 Close，也防止轮换回调访问已关闭的连接池。
+	var unregReloaders []func()
+	var clientReloader *tlsx.CertReloader
+	if a.cfg.ClientTLS != nil && a.cfg.ClientTLS.Reloader != nil {
+		clientReloader = a.cfg.ClientTLS.Reloader
+		unregReloaders = append(unregReloaders, clientReloader.AddOnChange(func() {
+			if resetErr := pool.ResetConns(); resetErr != nil {
+				log.Printf("agent[%s]: reset leader pool after TLS reload failed: %v", a.cfg.NodeID, resetErr)
+				return
+			}
+			log.Printf("agent[%s]: TLS rotated, leader pool connections reset", a.cfg.NodeID)
+		}))
+		unregReloaders = append(unregReloaders, clientReloader.AddOnError(func(reloadErr error) {
+			log.Printf("agent[%s]: client TLS reload failed (keeping last-good): %v", a.cfg.NodeID, reloadErr)
+		}))
+	}
+	if a.cfg.ServerTLS != nil && a.cfg.ServerTLS.Reloader != nil && a.cfg.ServerTLS.Reloader != clientReloader {
+		unregReloaders = append(unregReloaders, a.cfg.ServerTLS.Reloader.AddOnError(func(reloadErr error) {
+			log.Printf("agent[%s]: server TLS reload failed (keeping last-good): %v", a.cfg.NodeID, reloadErr)
+		}))
+	}
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	for _, r := range a.ownedReloaders {
+		r.StartWatch(watchCtx, a.cfg.TLSReloadInterval, true)
+	}
+	var tlsStopOnce sync.Once
+	stopTLSWatch := func() {
+		tlsStopOnce.Do(func() {
+			watchCancel()
+			for _, r := range a.ownedReloaders {
+				_ = r.Close()
+			}
+			for _, unreg := range unregReloaders {
+				unreg()
+			}
+			unregReloaders = nil
+		})
+	}
+
 	if a.dnsServer != nil {
 		if err := a.dnsServer.Start(ctx); err != nil {
 			a.markStopping()
 			stopInternalGRPC()
 			a.stopAllManaged()
+			stopTLSWatch()
 			_ = pool.Close()
 			if ctx.Err() != nil {
 				return nil
@@ -346,6 +438,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			stopInternalGRPC()
 			a.stopAllManaged()
 			stopServiceDataPlane()
+			stopTLSWatch()
 			_ = pool.Close()
 			if ctx.Err() != nil {
 				return nil
@@ -365,6 +458,20 @@ func (a *Agent) Run(ctx context.Context) error {
 		defer close(workerDone)
 		a.runReconcileWorker(workerCtx)
 	}()
+
+	var (
+		gcCancel context.CancelFunc
+		gcDone   chan struct{}
+	)
+	if a.cfg.DiskPressure.Enabled {
+		var gcCtx context.Context
+		gcCtx, gcCancel = context.WithCancel(ctx)
+		gcDone = make(chan struct{})
+		go func() {
+			defer close(gcDone)
+			a.runGCLoop(gcCtx)
+		}()
+	}
 
 	hbInterval := defaultHeartbeatInterval
 	registered := false
@@ -407,6 +514,9 @@ loop:
 		select {
 		case <-ctx.Done():
 			break loop
+		case <-a.hbWakeCh:
+			// 磁盘压力状态翻转时立即触发心跳上报，缩短节点污点生效与摘除延迟。
+			resetHeartbeatTimer(0)
 		case <-hbTimer.C:
 			hbErr := a.heartbeatOnce(ctx, pool)
 			if hbErr != nil {
@@ -427,16 +537,23 @@ loop:
 	}
 
 	// 优雅退出顺序：先置 stopping -> 关闭入站 gRPC 阻止新 Dispatch/StreamLogs ->
-	// 取消并等待 reconcileWorker 退出 -> 并发停止全部托管容器 ->
+	// 取消并等待 reconcileWorker 与 GC 协程退出 -> 并发停止全部托管容器 ->
 	// 再停止 ServiceProxy 与 DNSServer（确保运行中容器退场前仍可访问 DNS/VIP）->
-	// best-effort DeregisterNode -> 关闭连接池。
+	// best-effort DeregisterNode -> 停止 TLS 监听并注销回调 -> 关闭连接池。
 	a.markStopping()
 	stopInternalGRPC()
 	workerCancel()
+	if gcCancel != nil {
+		gcCancel()
+	}
 	<-workerDone
+	if gcDone != nil {
+		<-gcDone
+	}
 	a.stopAllManaged()
 	stopServiceDataPlane()
 	a.deregisterBestEffort(pool)
+	stopTLSWatch()
 	_ = pool.Close()
 	log.Printf("agent[%s]: stopped gracefully", a.cfg.NodeID)
 	return nil
@@ -558,6 +675,16 @@ func (a *Agent) heartbeatOnce(ctx context.Context, pool *apiv1.LeaderPool) error
 
 	var resp *apiv1.HeartbeatResp
 	knownRev := a.knownServicesRev.Load()
+	var (
+		diskPressurePtr *bool
+		diskNoExecute   bool
+	)
+	// 仅在启用磁盘压力检测时携带指针字段，关闭状态下维持 nil 以保持 100% 向后兼容。
+	if a.cfg.DiskPressure.Enabled {
+		pressure := a.diskPressure.Load()
+		diskPressurePtr = &pressure
+		diskNoExecute = a.cfg.DiskPressure.EvictNoExecute
+	}
 	err := pool.Invoke(ctx, true, func(callCtx context.Context, cc *grpc.ClientConn, setHeaderTrailer func(*metadata.MD, *metadata.MD) []grpc.CallOption) error {
 		// 心跳携稳定 AgentEvent.ID 且服务端按 ID 去重，允许切主期间跨候选重试。
 		rpcCtx, cancel := context.WithTimeout(callCtx, defaultRPCTimeout)
@@ -569,6 +696,8 @@ func (a *Agent) heartbeatOnce(ctx context.Context, pool *apiv1.LeaderPool) error
 			Containers:            reports,
 			Events:                events,
 			KnownServicesRevision: knownRev,
+			DiskPressure:          diskPressurePtr,
+			DiskPressureNoExecute: diskNoExecute,
 		}, setHeaderTrailer(&header, &trailer)...)
 		return rpcErr
 	})
@@ -876,12 +1005,16 @@ func (a *Agent) applyHeartbeatRespLocked(ctx context.Context, resp *apiv1.Heartb
 		}
 		// 停机前立即失效并取消该容器探针与在途异步镜像拉取，防止停机窗口内误触发 liveness 重启、拉取复活或覆盖 Ready 状态。
 		a.mu.Lock()
+		var unpin func()
 		if a.managed[entry.ID] == entry {
-			a.cancelPullLocked(entry)
+			unpin = a.cancelPullLocked(entry)
 			a.cancelProbeLocked(entry, true)
 			entry.Ready = false
 		}
 		a.mu.Unlock()
+		if unpin != nil {
+			unpin()
+		}
 		if err := a.drv.Stop(ctx, entry.ID, defaultGracePeriod); err != nil {
 			if ctx.Err() != nil {
 				return
@@ -991,12 +1124,16 @@ func (a *Agent) executeFenceStopLocked(ctx context.Context, fs apiv1.FenceStop) 
 			return false, false
 		}
 		a.mu.Lock()
+		var unpin func()
 		if a.managed[fs.ContainerID] == entry {
-			a.cancelPullLocked(entry)
+			unpin = a.cancelPullLocked(entry)
 			a.cancelProbeLocked(entry, true)
 			entry.Ready = false
 		}
 		a.mu.Unlock()
+		if unpin != nil {
+			unpin()
+		}
 		if err := a.drv.Stop(ctx, fs.ContainerID, defaultGracePeriod); err != nil {
 			// cancelPullLocked 已复位 pulling，若 Stop 临时失败需推迟 NextRestartAt 并跳过本拍 Step C，避免立刻重拉。
 			a.deferRestartAfterStopFailure(entry)
@@ -1054,12 +1191,16 @@ func (a *Agent) startNewAssignmentLocked(ctx context.Context, assign apiv1.Conta
 	if oldEntry != nil {
 		// 替换旧 Epoch 前先取消旧代次在途镜像拉取并失效旧探针，避免旧拉取/旧探针在停机移除期间回写状态。
 		a.mu.Lock()
+		var unpin func()
 		if a.managed[assign.ContainerID] == oldEntry {
-			a.cancelPullLocked(oldEntry)
+			unpin = a.cancelPullLocked(oldEntry)
 			a.cancelProbeLocked(oldEntry, true)
 			oldEntry.Ready = false
 		}
 		a.mu.Unlock()
+		if unpin != nil {
+			unpin()
+		}
 		// 更高 Epoch 接管前先彻底停止并移除旧实例，防止端口占用冲突或旧进程残留。
 		if err := a.drv.Stop(ctx, assign.ContainerID, defaultGracePeriod); err != nil {
 			a.deferRestartAfterStopFailure(oldEntry)
@@ -1141,14 +1282,32 @@ func (a *Agent) dispatchOrPullLocked(ctx context.Context, entry *managedContaine
 		return a.launchContainerLocked(ctx, entry)
 	}
 
+	// 若驱动支持 ImagePinDriver，在发起异步拉取前（且不在 a.mu 锁内）先行 Pin 住镜像；
+	// PinImage 失败时 fail-closed，避免在无引用保护的情况下拉取镜像引发与 GC 的竞态删除。
+	var unpin func()
+	if pinDrv, ok := a.drv.(ImagePinDriver); ok {
+		var pinErr error
+		unpin, pinErr = pinDrv.PinImage(image)
+		if pinErr != nil {
+			a.handleStartErrorLocked(entry, pinErr, time.Now())
+			return pinErr.Error()
+		}
+	}
+
 	a.mu.Lock()
 	if a.managed[entry.ID] != entry || entry.PermanentFail || entry.State != domain.ActualStarting || a.stopping {
 		a.mu.Unlock()
+		if unpin != nil {
+			unpin()
+		}
 		return ""
 	}
 	if entry.pulling {
 		msg := entry.LastMessage
 		a.mu.Unlock()
+		if unpin != nil {
+			unpin()
+		}
 		return msg
 	}
 	// 拉取上下文派生自 Agent 生命周期上下文（而非单次 Dispatch RPC 或短周期 backoff ctx），
@@ -1159,25 +1318,37 @@ func (a *Agent) dispatchOrPullLocked(ctx context.Context, entry *managedContaine
 	}
 	if parentCtx.Err() != nil {
 		a.mu.Unlock()
+		if unpin != nil {
+			unpin()
+		}
 		return parentCtx.Err().Error()
 	}
 	pullCtx, pullCancel := context.WithCancel(parentCtx)
 	msg := fmt.Sprintf("pulling image %s", image)
+	// 若此前遗留了旧 pullUnpin（如镜像就绪态意外回退触发重拉），先替换再在锁外释放旧 pin，确保零空窗期。
+	oldUnpin := entry.pullUnpin
+	entry.pullGen++
+	pullGen := entry.pullGen
 	entry.pulling = true
 	entry.pullCancel = pullCancel
+	entry.pullUnpin = unpin
 	entry.NextRestartAt = time.Time{}
 	entry.LastMessage = msg
 	entry.mutationSeq = a.nextSeqLocked()
 	a.recordEventLocked(domain.EventNormal, "ImagePulling", entry.ID, entry.Epoch, msg)
 	a.mu.Unlock()
+	if oldUnpin != nil {
+		oldUnpin()
+	}
 
-	go a.runAsyncPull(pullCtx, pullCancel, imgDrv, entry, image)
+	go a.runAsyncPull(pullCtx, pullCancel, imgDrv, entry, image, pullGen)
 	return msg
 }
 
 // runAsyncPull 在锁外执行镜像拉取；返回后在单一 a.mu 临界区内完成代次/取消/停机核验与状态转移，
 // 防止与 Stop、Fence、Epoch 替换或退避定时器产生竞态。
-func (a *Agent) runAsyncPull(pullCtx context.Context, pullCancel context.CancelFunc, imgDrv runtime.ImageDriver, entry *managedContainer, image string) {
+// 拉取成功时故意保留 entry.pullUnpin 至 launchContainerLocked 完成，彻底消除拉取与启动交接间的 GC 误删窗口。
+func (a *Agent) runAsyncPull(pullCtx context.Context, pullCancel context.CancelFunc, imgDrv runtime.ImageDriver, entry *managedContainer, image string, pullGen uint64) {
 	defer pullCancel()
 
 	err := imgDrv.EnsureImage(pullCtx, image)
@@ -1188,20 +1359,38 @@ func (a *Agent) runAsyncPull(pullCtx context.Context, pullCancel context.CancelF
 	now := time.Now()
 
 	a.mu.Lock()
-	if a.managed[entry.ID] != entry || pullCtx.Err() != nil || a.stopping || entry.State != domain.ActualStarting || entry.PermanentFail {
+	if entry.pullGen != pullGen {
+		// 已被 cancelPullLocked 取消或被新一轮拉取替代，不得触碰当前代次的 pulling/pullUnpin 状态。
 		a.mu.Unlock()
+		return
+	}
+	if a.managed[entry.ID] != entry || pullCtx.Err() != nil || a.stopping || entry.State != domain.ActualStarting || entry.PermanentFail {
+		unpin := entry.pullUnpin
+		entry.pullUnpin = nil
+		entry.pulling = false
+		entry.pullCancel = nil
+		a.mu.Unlock()
+		if unpin != nil {
+			unpin()
+		}
 		return
 	}
 	entry.pulling = false
 	entry.pullCancel = nil
 	if err != nil {
+		unpin := entry.pullUnpin
+		entry.pullUnpin = nil
 		// 与清理 pulling 同临界区裁决永久/临时错误，杜绝空窗期被心跳误判为立即重拉。
 		a.handleStartErrorUnderLock(entry, err, now)
 		a.mu.Unlock()
+		if unpin != nil {
+			unpin()
+		}
 		a.signalWake()
 		return
 	}
 	// 置 NextRestartAt 为当前时刻并唤醒 reconcileWorker，使容器在无新心跳时也能立刻自动拉起进入 Running。
+	// 此处保留 entry.pullUnpin，直到 launchContainerLocked 完成 CreateAndStart 或 cancelPullLocked 取消时再释放。
 	entry.NextRestartAt = now
 	entry.LastMessage = fmt.Sprintf("image %s pulled", image)
 	entry.mutationSeq = a.nextSeqLocked()
@@ -1210,17 +1399,21 @@ func (a *Agent) runAsyncPull(pullCtx context.Context, pullCancel context.CancelF
 	a.signalWake()
 }
 
-// cancelPullLocked 在持有 a.mu 时非阻塞取消容器在途的异步镜像拉取并复位 pulling 标记。
-// 不在此等待拉取协程退出，避免卡住的 Registry 连接阻塞 reconcileMu 与优雅停机。
-func (a *Agent) cancelPullLocked(entry *managedContainer) {
+// cancelPullLocked 在持有 a.mu 时非阻塞取消容器在途的异步镜像拉取、推进 pullGen 并取回待释放的 pullUnpin。
+// 调用方必须在释放 a.mu 后执行返回的 unpin 函数，以遵守不持锁执行驱动/存储回调的约定。
+func (a *Agent) cancelPullLocked(entry *managedContainer) func() {
 	if entry == nil {
-		return
+		return nil
 	}
+	entry.pullGen++
 	if entry.pullCancel != nil {
 		entry.pullCancel()
 		entry.pullCancel = nil
 	}
 	entry.pulling = false
+	unpin := entry.pullUnpin
+	entry.pullUnpin = nil
+	return unpin
 }
 
 // deferRestartAfterStopFailure 在取消异步镜像拉取后若底层 Stop 临时失败，
@@ -1240,6 +1433,9 @@ func (a *Agent) deferRestartAfterStopFailure(entry *managedContainer) {
 
 func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContainer) string {
 	a.mu.Lock()
+	// 接管异步拉取阶段保留的 pullUnpin；reconcileMu 保证本函数执行期间不会被并发 cancelPullLocked。
+	unpin := entry.pullUnpin
+	entry.pullUnpin = nil
 	spec := runtime.ContainerSpec{
 		ID:        entry.ID,
 		Namespace: domain.NormalizeNamespace(entry.Namespace),
@@ -1255,6 +1451,21 @@ func (a *Agent) launchContainerLocked(ctx context.Context, entry *managedContain
 		Security: cloneSecuritySpec(entry.Spec.Security),
 	}
 	a.mu.Unlock()
+
+	if unpin == nil {
+		if pinDrv, ok := a.drv.(ImagePinDriver); ok {
+			p, pinErr := pinDrv.PinImage(spec.Image)
+			if pinErr != nil {
+				a.handleStartErrorLocked(entry, pinErr, time.Now())
+				return pinErr.Error()
+			}
+			unpin = p
+		}
+	}
+	if unpin != nil {
+		// 保持 pin 直至 CreateAndStart 与托管状态回写全部结束后再释放，消除镜像就绪检测至容器纳管之间的 GC 竞态。
+		defer unpin()
+	}
 
 	st, err := a.drv.CreateAndStart(ctx, spec)
 	if err != nil {
@@ -1548,15 +1759,21 @@ func (a *Agent) stopAllManaged() {
 
 	a.mu.Lock()
 	var targets []*managedContainer
+	var unpins []func()
 	for _, entry := range a.managed {
 		if entry.State == domain.ActualStarting || entry.State == domain.ActualRunning || entry.State == domain.ActualStopping {
-			a.cancelPullLocked(entry)
+			if unpin := a.cancelPullLocked(entry); unpin != nil {
+				unpins = append(unpins, unpin)
+			}
 			a.cancelProbeLocked(entry, true)
 			entry.Ready = false
 			targets = append(targets, entry)
 		}
 	}
 	a.mu.Unlock()
+	for _, unpin := range unpins {
+		unpin()
+	}
 
 	sort.Slice(targets, func(i, j int) bool {
 		return targets[i].ID < targets[j].ID
@@ -1653,6 +1870,13 @@ func (a *Agent) signalWake() {
 	}
 }
 
+func (a *Agent) signalHeartbeatWake() {
+	select {
+	case a.hbWakeCh <- struct{}{}:
+	default:
+	}
+}
+
 func (a *Agent) recordEventLocked(evType domain.EventType, reason, containerID string, epoch uint64, msg string) {
 	now := time.Now().UTC()
 	seq := a.eventSeq.Add(1)
@@ -1698,8 +1922,9 @@ func (a *Agent) ackPendingEventsLocked(dropBase uint64, sentCount int) {
 // 清空运行态与退避定时器并唤醒主循环重算 backoffTimer，既防止误重启待删/被替换实例，也保留托管记录供控制面继续重试清理。
 func (a *Agent) markStoppedOnRemoveFailure(entry *managedContainer, msg string) {
 	a.mu.Lock()
+	var unpin func()
 	if a.managed[entry.ID] == entry {
-		a.cancelPullLocked(entry)
+		unpin = a.cancelPullLocked(entry)
 		a.cancelProbeLocked(entry, true)
 		entry.State = domain.ActualStopped
 		entry.Ready = false
@@ -1712,6 +1937,9 @@ func (a *Agent) markStoppedOnRemoveFailure(entry *managedContainer, msg string) 
 		entry.mutationSeq = a.nextSeqLocked()
 	}
 	a.mu.Unlock()
+	if unpin != nil {
+		unpin()
+	}
 	a.signalWake()
 }
 

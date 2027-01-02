@@ -126,12 +126,16 @@ func (s *grpcServer) StopContainer(ctx context.Context, req *apiv1.StopReq) (*ap
 		}
 		// 停机前先失效并取消该容器探针与在途异步镜像拉取，避免宽限期停机过程中误触发 liveness 重启或拉取完成后复活。
 		a.mu.Lock()
+		var unpin func()
 		if a.managed[req.ContainerID] == entry {
-			a.cancelPullLocked(entry)
+			unpin = a.cancelPullLocked(entry)
 			a.cancelProbeLocked(entry, true)
 			entry.Ready = false
 		}
 		a.mu.Unlock()
+		if unpin != nil {
+			unpin()
+		}
 		if err := a.drv.Stop(ctx, req.ContainerID, grace); err != nil {
 			// cancelPullLocked 已复位 pulling，Stop 失败时推迟 NextRestartAt 以防紧接着的心跳立即重拉。
 			a.deferRestartAfterStopFailure(entry)

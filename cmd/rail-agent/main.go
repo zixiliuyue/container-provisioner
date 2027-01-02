@@ -49,6 +49,13 @@ type agentFlags struct {
 	BackoffMax             time.Duration
 	ServerTLS              *tlsx.Config
 	ClientTLS              *tlsx.Config
+	TLSReloadInterval      time.Duration
+	GCEnabled              bool
+	GCHighPercent          int
+	GCLowPercent           int
+	GCInterval             time.Duration
+	GCMaxUnusedBytes       int64
+	GCEvictNoExecute       bool
 	DNSEnabled             bool
 	DNSListen              string
 	DNSUpstreams           []string
@@ -95,9 +102,10 @@ func main() {
 		log.Printf("rail-agent[%s]: WARNING -service-proxy-enabled with -driver=%s does not auto-mount ClusterIP VIPs on lo; configure -service-proxy-listen-host or provision host VIPs manually", cfg.NodeID, cfg.DriverName)
 	}
 
-	log.Printf("rail-agent[%s]: starting (masters=%v, listen=%s, driver=%s, storage=%s, state_dir=%s, cpu=%d, mem=%d, disk=%d, ports=%d-%d, tls=%v, dns_enabled=%v, dns_listen=%s, svc_proxy_enabled=%v)",
+	log.Printf("rail-agent[%s]: starting (masters=%v, listen=%s, driver=%s, storage=%s, state_dir=%s, cpu=%d, mem=%d, disk=%d, ports=%d-%d, tls=%v, tls_reload_interval=%s, gc_enabled=%v, gc_high=%d%%, gc_low=%d%%, gc_interval=%s, gc_max_unused_bytes=%d, gc_no_execute=%v, dns_enabled=%v, dns_listen=%s, svc_proxy_enabled=%v)",
 		cfg.NodeID, cfg.MasterAddrs, cfg.ListenAddr, drv.Name(), cfg.StorageDriver, resolvedStateDir,
 		cfg.Capacity.CPUMillis, cfg.Capacity.MemoryMB, cfg.Capacity.DiskMB, cfg.PortStart, cfg.PortEnd, cfg.ServerTLS != nil,
+		cfg.TLSReloadInterval, cfg.GCEnabled, cfg.GCHighPercent, cfg.GCLowPercent, cfg.GCInterval, cfg.GCMaxUnusedBytes, cfg.GCEvictNoExecute,
 		cfg.DNSEnabled, cfg.DNSListen, cfg.ServiceProxyEnabled)
 
 	if err := ag.Run(ctx); err != nil {
@@ -132,6 +140,13 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 	tlsCert := fs.String("tls-cert", "", "Agent 证书文件路径（同时用于服务端与客户端 mTLS）")
 	tlsKey := fs.String("tls-key", "", "Agent 私钥文件路径")
 	tlsServerName := fs.String("tls-server-name", "", "可选覆盖连接控制面时的证书 SAN 校验名")
+	tlsReloadInterval := fs.Duration("tls-reload-interval", 5*time.Second, "mTLS 证书与 CA 热轮换轮询周期（0 表示仅依赖 SIGHUP）")
+	gcEnabled := fs.Bool("gc-enabled", false, "启用节点磁盘水位检测、OCI/容器目录 GC 与磁盘压力污点上报")
+	gcHighPercent := fs.Int("gc-high-percent", 85, "触发 GC 与磁盘压力评估的使用率高水位百分比（1-99）")
+	gcLowPercent := fs.Int("gc-low-percent", 75, "解除磁盘压力标记的使用率低水位百分比（1 <= low < high <= 99）")
+	gcInterval := fs.Duration("gc-interval", 30*time.Second, "磁盘水位检查周期（启用 -gc-enabled 时必须 > 0）")
+	gcMaxUnusedBytes := fs.Int64("gc-max-unused-bytes", 0, "GC 时保留的未引用镜像预算字节数（0 表示回收全部未引用镜像）")
+	gcEvictNoExecute := fs.Bool("gc-evict-noexecute", false, "持续磁盘压力时请求控制面附加 NoExecute 污点驱动驱逐")
 	dnsEnabledFlag := fs.Bool("dns-enabled", false, "启用节点本地 Cluster DNS 服务（UDP/TCP）")
 	dnsListenFlag := fs.String("dns-listen", "", "Cluster DNS 监听地址 ip:port（启用 -dns-enabled 且留空时默认 10.88.0.1:53）")
 	dnsUpstreamsFlag := fs.String("dns-upstreams", "", "可选的非集群域名上游 DNS 列表（逗号分隔 ip 或 ip:port）")
@@ -258,6 +273,23 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 		return agentFlags{}, fmt.Errorf("invalid -service-proxy-listen-host %q: must be a valid IP address", *serviceProxyListenHostFlag)
 	}
 
+	// 启动期对热轮换与磁盘 GC 参数执行 fail-closed 校验，避免非法阈值或负周期潜伏到运行期才失效。
+	if *tlsReloadInterval < 0 {
+		return agentFlags{}, fmt.Errorf("invalid -tls-reload-interval %s (must be >= 0)", *tlsReloadInterval)
+	}
+	if *gcLowPercent < 1 || *gcHighPercent > 99 || *gcLowPercent >= *gcHighPercent {
+		return agentFlags{}, fmt.Errorf("invalid GC thresholds low=%d high=%d (must satisfy 1 <= low < high <= 99)", *gcLowPercent, *gcHighPercent)
+	}
+	if *gcMaxUnusedBytes < 0 {
+		return agentFlags{}, fmt.Errorf("invalid -gc-max-unused-bytes %d (must be >= 0)", *gcMaxUnusedBytes)
+	}
+	if *gcInterval < 0 || (*gcEnabled && *gcInterval <= 0) {
+		return agentFlags{}, fmt.Errorf("invalid -gc-interval %s (must be > 0 when -gc-enabled is true and >= 0 otherwise)", *gcInterval)
+	}
+	if *gcEnabled && resolveAgentStateDir(*driverName, *stateDir, resolvedNodeID) == "" {
+		return agentFlags{}, fmt.Errorf("invalid GC config: -gc-enabled with -driver=%s requires explicit -state-dir", *driverName)
+	}
+
 	return agentFlags{
 		NodeID:                 resolvedNodeID,
 		MasterRaw:              *masterAddr,
@@ -279,6 +311,13 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 		BackoffMax:             *backoffMax,
 		ServerTLS:              serverTLS,
 		ClientTLS:              clientTLS,
+		TLSReloadInterval:      *tlsReloadInterval,
+		GCEnabled:              *gcEnabled,
+		GCHighPercent:          *gcHighPercent,
+		GCLowPercent:           *gcLowPercent,
+		GCInterval:             *gcInterval,
+		GCMaxUnusedBytes:       *gcMaxUnusedBytes,
+		GCEvictNoExecute:       *gcEvictNoExecute,
 		DNSEnabled:             *dnsEnabledFlag,
 		DNSListen:              dnsListen,
 		DNSUpstreams:           dnsUpstreams,
@@ -288,22 +327,49 @@ func parseAgentFlags(args []string) (agentFlags, error) {
 	}, nil
 }
 
-// buildAgentConfig 将已校验的启动参数转换为 agent.Config；仅在对应开关开启时注入 DNS / ServiceProxy 配置。
+// resolveAgentStateDir 与 buildDriver 保持一致的状态目录推导口径：
+// proc/linux 默认回退 /tmp/rail-agent-<node-id>，sim 纯内存驱动无默认落盘目录故返回空字符串。
+func resolveAgentStateDir(driverName, stateDir, nodeID string) string {
+	dir := strings.TrimSpace(stateDir)
+	if dir != "" {
+		return dir
+	}
+	switch strings.ToLower(strings.TrimSpace(driverName)) {
+	case "proc", "linux":
+		return fmt.Sprintf("/tmp/rail-agent-%s", nodeID)
+	default:
+		return ""
+	}
+}
+
+// buildAgentConfig 将已校验的启动参数转换为 agent.Config；仅在对应开关开启时注入 DNS / ServiceProxy / DiskPressure 配置。
 func buildAgentConfig(cfg agentFlags) agent.Config {
 	agCfg := agent.Config{
-		NodeID:         cfg.NodeID,
-		MasterAddr:     cfg.MasterRaw,
-		MasterAddrs:    cfg.MasterAddrs,
-		ListenAddr:     cfg.ListenAddr,
-		AdvertiseAddr:  cfg.AdvertiseAddr,
-		Capacity:       cfg.Capacity,
-		PortRangeStart: cfg.PortStart,
-		PortRangeEnd:   cfg.PortEnd,
-		Labels:         cfg.Labels,
-		BackoffBase:    cfg.BackoffBase,
-		BackoffMax:     cfg.BackoffMax,
-		ServerTLS:      cfg.ServerTLS,
-		ClientTLS:      cfg.ClientTLS,
+		NodeID:            cfg.NodeID,
+		MasterAddr:        cfg.MasterRaw,
+		MasterAddrs:       cfg.MasterAddrs,
+		ListenAddr:        cfg.ListenAddr,
+		AdvertiseAddr:     cfg.AdvertiseAddr,
+		Capacity:          cfg.Capacity,
+		PortRangeStart:    cfg.PortStart,
+		PortRangeEnd:      cfg.PortEnd,
+		Labels:            cfg.Labels,
+		BackoffBase:       cfg.BackoffBase,
+		BackoffMax:        cfg.BackoffMax,
+		ServerTLS:         cfg.ServerTLS,
+		ClientTLS:         cfg.ClientTLS,
+		TLSReloadInterval: cfg.TLSReloadInterval,
+	}
+	if cfg.GCEnabled {
+		agCfg.DiskPressure = agent.NodeDiskPressureConfig{
+			Enabled:              true,
+			HighThresholdPercent: cfg.GCHighPercent,
+			LowThresholdPercent:  cfg.GCLowPercent,
+			CheckInterval:        cfg.GCInterval,
+			MaxUnusedImageBytes:  cfg.GCMaxUnusedBytes,
+			EvictNoExecute:       cfg.GCEvictNoExecute,
+			StateDir:             resolveAgentStateDir(cfg.DriverName, cfg.StateDir, cfg.NodeID),
+		}
 	}
 	if cfg.DNSEnabled {
 		agCfg.DNS = &agent.DNSConfig{

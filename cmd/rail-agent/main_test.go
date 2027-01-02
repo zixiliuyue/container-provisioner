@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 	"github.com/zixiliuyue/container-provisioner/internal/tlsx"
@@ -413,6 +414,91 @@ func TestParseAgentFlagsDNSAndServiceProxy(t *testing.T) {
 		{"invalid_service_proxy_listen_host_enabled", []string{"-node-id", "n1", "-service-proxy-enabled", "-service-proxy-listen-host", "10.88.0.1:80"}},
 	}
 	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseAgentFlags(tc.args); err == nil {
+				t.Fatalf("expected parseAgentFlags to fail closed for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestParseAgentFlagsGCAndTLSReload(t *testing.T) {
+	// 默认值检查：TLS 热轮换周期默认 5s，GC 默认关闭且阈值为 85/75/30s/0/false。
+	defCfg, err := parseAgentFlags([]string{"-node-id", "node-def"})
+	if err != nil {
+		t.Fatalf("parseAgentFlags(default) failed: %v", err)
+	}
+	if defCfg.TLSReloadInterval != 5*time.Second ||
+		defCfg.GCEnabled ||
+		defCfg.GCHighPercent != 85 ||
+		defCfg.GCLowPercent != 75 ||
+		defCfg.GCInterval != 30*time.Second ||
+		defCfg.GCMaxUnusedBytes != 0 ||
+		defCfg.GCEvictNoExecute {
+		t.Fatalf("unexpected default GC/TLS reload flags: %+v", defCfg)
+	}
+	defAgCfg := buildAgentConfig(defCfg)
+	if defAgCfg.TLSReloadInterval != 5*time.Second || defAgCfg.DiskPressure.Enabled {
+		t.Fatalf("unexpected default agent.Config GC/TLS fields: reload=%s gc=%+v", defAgCfg.TLSReloadInterval, defAgCfg.DiskPressure)
+	}
+
+	// 全量启用参数应准确映射至 agent.Config（含 linux/proc 默认 StateDir 与显式 StateDir）。
+	stateDir := t.TempDir()
+	fullCfg, err := parseAgentFlags([]string{
+		"-node-id", "node-gc",
+		"-driver", "linux",
+		"-state-dir", stateDir,
+		"-tls-reload-interval", "2s",
+		"-gc-enabled",
+		"-gc-high-percent", "90",
+		"-gc-low-percent", "70",
+		"-gc-interval", "15s",
+		"-gc-max-unused-bytes", "1048576",
+		"-gc-evict-noexecute",
+	})
+	if err != nil {
+		t.Fatalf("parseAgentFlags(full GC/TLS) failed: %v", err)
+	}
+	agCfg := buildAgentConfig(fullCfg)
+	if agCfg.TLSReloadInterval != 2*time.Second {
+		t.Fatalf("TLSReloadInterval = %s, want 2s", agCfg.TLSReloadInterval)
+	}
+	if !agCfg.DiskPressure.Enabled ||
+		agCfg.DiskPressure.HighThresholdPercent != 90 ||
+		agCfg.DiskPressure.LowThresholdPercent != 70 ||
+		agCfg.DiskPressure.CheckInterval != 15*time.Second ||
+		agCfg.DiskPressure.MaxUnusedImageBytes != 1048576 ||
+		!agCfg.DiskPressure.EvictNoExecute ||
+		agCfg.DiskPressure.StateDir != stateDir {
+		t.Fatalf("unexpected agent.Config.DiskPressure: %+v", agCfg.DiskPressure)
+	}
+
+	// 显式启用 GC 且未传 -state-dir 时，proc/linux 应自动回填 /tmp/rail-agent-<node-id>。
+	defaultDirCfg, err := parseAgentFlags([]string{"-node-id", "node-autodir", "-driver", "linux", "-gc-enabled"})
+	if err != nil {
+		t.Fatalf("parseAgentFlags(linux default state dir with gc) failed: %v", err)
+	}
+	if got := buildAgentConfig(defaultDirCfg).DiskPressure.StateDir; got != "/tmp/rail-agent-node-autodir" {
+		t.Fatalf("DiskPressure.StateDir = %q, want /tmp/rail-agent-node-autodir", got)
+	}
+
+	// Fail-Closed 校验：拦截非法周期、越界阈值、负字节预算以及无落盘目录的 sim 驱动启用 GC。
+	failCases := []struct {
+		name string
+		args []string
+	}{
+		{"negative_tls_reload_interval", []string{"-node-id", "n1", "-tls-reload-interval", "-1s"}},
+		{"gc_low_zero", []string{"-node-id", "n1", "-gc-low-percent", "0"}},
+		{"gc_high_100", []string{"-node-id", "n1", "-gc-high-percent", "100"}},
+		{"gc_low_eq_high", []string{"-node-id", "n1", "-gc-low-percent", "85", "-gc-high-percent", "85"}},
+		{"gc_low_gt_high", []string{"-node-id", "n1", "-gc-low-percent", "90", "-gc-high-percent", "80"}},
+		{"gc_interval_zero_enabled", []string{"-node-id", "n1", "-gc-enabled", "-gc-interval", "0"}},
+		{"gc_interval_negative_enabled", []string{"-node-id", "n1", "-gc-enabled", "-gc-interval", "-5s"}},
+		{"gc_interval_negative_disabled", []string{"-node-id", "n1", "-gc-interval", "-1s"}},
+		{"gc_max_unused_negative", []string{"-node-id", "n1", "-gc-max-unused-bytes", "-1"}},
+		{"gc_enabled_with_sim_no_state_dir", []string{"-node-id", "n1", "-driver", "sim", "-gc-enabled"}},
+	}
+	for _, tc := range failCases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := parseAgentFlags(tc.args); err == nil {
 				t.Fatalf("expected parseAgentFlags to fail closed for %s", tc.name)
