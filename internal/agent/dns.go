@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	apiv1 "github.com/zixiliuyue/container-provisioner/api/v1"
@@ -22,12 +23,13 @@ import (
 )
 
 const (
-	defaultDNSRecordTTL    = 30
-	defaultDNSFwdTimeout   = 2 * time.Second
-	defaultDNSTCPTimeout   = 5 * time.Second
-	maxDNSUDPRequestBytes  = 4096
-	standardDNSUDPMaxBytes = 512
-	ednsDNSUDPMaxBytes     = 4096
+	defaultDNSRecordTTL      = 30
+	defaultDNSFwdTimeout     = 2 * time.Second
+	defaultDNSTCPTimeout     = 5 * time.Second
+	maxDNSUDPRequestBytes    = 4096
+	standardDNSUDPMaxBytes   = 512
+	ednsDNSUDPMaxBytes       = 4096
+	maxEphemeralBindAttempts = 16
 )
 
 // DNSConfig 定义节点本地纯 Go 集群 DNS 服务参数。
@@ -138,14 +140,35 @@ func (s *DNSServer) Start(ctx context.Context) error {
 		return nil
 	}
 
-	udpConn, err := net.ListenPacket("udp", s.cfg.ListenAddr)
-	if err != nil {
-		return fmt.Errorf("dns listen udp %s: %w", s.cfg.ListenAddr, err)
+	_, reqPort, _ := net.SplitHostPort(s.cfg.ListenAddr)
+	attempts := 1
+	if reqPort == "0" {
+		// Linux 内核的 UDP 与 TCP 临时端口池相互独立；传入 :0 时若 UDP 分配的端口恰好被并发 TCP 占用（或处于 TIME_WAIT），
+		// 重试双协议配对绑定最多 16 次，避免高并发测试或动态端口启动偶发 EADDRINUSE。
+		attempts = maxEphemeralBindAttempts
 	}
-	bound := udpConn.LocalAddr().String()
-	tcpLis, err := net.Listen("tcp", bound)
-	if err != nil {
+
+	var (
+		udpConn net.PacketConn
+		tcpLis  net.Listener
+		bound   string
+	)
+	for i := 0; i < attempts; i++ {
+		var err error
+		udpConn, err = net.ListenPacket("udp", s.cfg.ListenAddr)
+		if err != nil {
+			return fmt.Errorf("dns listen udp %s: %w", s.cfg.ListenAddr, err)
+		}
+		bound = udpConn.LocalAddr().String()
+		tcpLis, err = net.Listen("tcp", bound)
+		if err == nil {
+			break
+		}
 		_ = udpConn.Close()
+		udpConn = nil
+		if i+1 < attempts && errors.Is(err, syscall.EADDRINUSE) {
+			continue
+		}
 		return fmt.Errorf("dns listen tcp %s: %w", bound, err)
 	}
 

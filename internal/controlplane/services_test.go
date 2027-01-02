@@ -1018,6 +1018,20 @@ func TestHeartbeatServicesRevisionGatingAndFailover(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateService on leader1 failed: %v", err)
 		}
+		// 必须先等待 CreateService 触发的首次对账把空 EndpointsRecord（Version=1）通过 Raft 提交，
+		// 否则 hbL1 可能读到尚未落盘 Endpoints 的瞬态版本，导致停机切换后新 Leader 完成首次对账进而版本合理推进。
+		epDeadline := time.Now().Add(5 * time.Second)
+		epReady := false
+		for time.Now().Before(epDeadline) {
+			if _, epErr := srvs[l1].store.GetEndpoints(s1.Service.ID); epErr == nil {
+				epReady = true
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !epReady {
+			t.Fatalf("timed out waiting for initial reconciled Endpoints on leader1")
+		}
 		hbL1, err := srvs[l1].Heartbeat(ctx, &apiv1.HeartbeatReq{NodeID: "w1", KnownServicesRevision: 0})
 		if err != nil || len(hbL1.ClusterServices) != 1 {
 			t.Fatalf("Heartbeat on leader1 failed: resp=%+v err=%v", hbL1, err)
