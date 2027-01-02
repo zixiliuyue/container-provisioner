@@ -212,6 +212,9 @@ func (r *RaftStore) Restore(index, _ uint64, data []byte) error {
 		if snap.Containers == nil {
 			snap.Containers = make(map[string]domain.ContainerRecord)
 		}
+		if snap.Deployments == nil {
+			snap.Deployments = make(map[string]domain.DeploymentRecord)
+		}
 		if snap.Idempotency == nil {
 			snap.Idempotency = make(map[string]domain.IdempotencyRecord)
 		}
@@ -419,6 +422,95 @@ func (r *RaftStore) ListNodes() []domain.NodeRecord {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.engine.ListNodes()
+}
+
+// CreateDeployment 将创建 Deployment 命令提交至 Raft 共识层，并在 Leader 上固定时间后复制。
+func (r *RaftStore) CreateDeployment(rec domain.DeploymentRecord, idempotencyKey, specHash string) (domain.DeploymentRecord, bool, error) {
+	depCopy := cloneDeployment(rec)
+	res, _, err := r.propose(Command{
+		Op:             OpCreateDeployment,
+		Now:            time.Now().UTC(),
+		Deployment:     &depCopy,
+		IdempotencyKey: idempotencyKey,
+		SpecHash:       specHash,
+	})
+	if err != nil {
+		return domain.DeploymentRecord{}, false, err
+	}
+	return res.Deployment, res.Replayed, nil
+}
+
+// UpdateDeployment 先检查领导权并按严格 ID 读取本地状态执行 mutate，再经 Raft 复制 OpUpdateDeployment。
+// 与 UpdateContainerState/UpdateNode 一致：读取本地状态前在锁外调用 checkLeader()，避免 Follower 短路返回错误。
+func (r *RaftStore) UpdateDeployment(id string, expectedVersion uint64, mutate func(*domain.DeploymentRecord) error) (domain.DeploymentRecord, error) {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	if closed {
+		return domain.DeploymentRecord{}, errStoreClosed
+	}
+	if err := r.checkLeader(); err != nil {
+		return domain.DeploymentRecord{}, err
+	}
+
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return domain.DeploymentRecord{}, errStoreClosed
+	}
+	// 直接查 deployments map 而非 GetDeployment，防止传 Name 时误匹配并修改其他同名 ID 的记录。
+	rawOld, ok := r.engine.deployments[id]
+	if !ok {
+		r.mu.RUnlock()
+		return domain.DeploymentRecord{}, ErrNotFound
+	}
+	oldD := cloneDeployment(rawOld)
+	r.mu.RUnlock()
+	if oldD.Version != expectedVersion {
+		return domain.DeploymentRecord{}, ErrVersionConflict
+	}
+
+	nextD := oldD
+	if err := mutate(&nextD); err != nil {
+		return domain.DeploymentRecord{}, err
+	}
+
+	res, _, err := r.propose(Command{
+		Op:              OpUpdateDeployment,
+		Now:             time.Now().UTC(),
+		DeploymentID:    id,
+		ExpectedVersion: expectedVersion,
+		Deployment:      &nextD,
+	})
+	if err != nil {
+		return domain.DeploymentRecord{}, err
+	}
+	return res.Deployment, nil
+}
+
+// FinalizeDeleteDeployment 通过 Raft 原子核验无残留关联容器后删除 Deployment 并写入 "dep:" 墓碑。
+func (r *RaftStore) FinalizeDeleteDeployment(id string, expectedVersion uint64) error {
+	_, _, err := r.propose(Command{
+		Op:              OpFinalizeDeleteDeployment,
+		Now:             time.Now().UTC(),
+		DeploymentID:    id,
+		ExpectedVersion: expectedVersion,
+	})
+	return err
+}
+
+// GetDeployment 返回本地状态机中的指定 Deployment 深拷贝（ID 精确匹配优先，回退活跃名称索引）。
+func (r *RaftStore) GetDeployment(idOrName string) (domain.DeploymentRecord, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.GetDeployment(idOrName)
+}
+
+// ListDeployments 返回本地状态机中的全部 Deployment 深拷贝切片（按 ID 字典序排列）。
+func (r *RaftStore) ListDeployments() []domain.DeploymentRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine.ListDeployments()
 }
 
 // AppendEvent 清空调用方传入的 Event.ID 并固定时间戳后经 Raft 复制，

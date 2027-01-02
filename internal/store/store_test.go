@@ -1318,3 +1318,189 @@ func TestStoreAppendEventDefaultsAndCompactFailureBroadcastsAfterCommit(t *testi
 		t.Fatalf("expected 2 events recovered after ErrCompactFailed reopen, got %+v", gotAfter)
 	}
 }
+
+func TestStoreDeploymentWALReplayAndLegacySnapshotCompat(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 100})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	tolSec := int64(45)
+	evictAt := time.Date(2027, 1, 2, 15, 0, 45, 0, time.UTC)
+
+	node := makeTestNode("node-1", 4000, 4096, 10240)
+	node.Taints = []domain.Taint{
+		{Key: "dedicated", Value: "gpu", Effect: domain.TaintEffectNoSchedule},
+		{Key: "maint", Effect: domain.TaintEffectNoExecute},
+	}
+	if _, err := st.UpsertNode(node); err != nil {
+		t.Fatalf("UpsertNode failed: %v", err)
+	}
+	// 篡改入参切片不得影响存储内部污点。
+	node.Taints[0].Value = "mutated"
+
+	maxU := int32(1)
+	maxS := int32(2)
+	depIn := domain.DeploymentRecord{
+		ID:       "dep-1",
+		Name:     "web",
+		Replicas: 3,
+		Strategy: domain.DeploymentStrategy{
+			Type:          domain.StrategyRollingUpdate,
+			RollingUpdate: &domain.RollingUpdateStrategy{MaxUnavailable: &maxU, MaxSurge: &maxS},
+		},
+		Template: domain.ContainerSpec{
+			Image:     "nginx:1.25",
+			Labels:    map[string]string{"tier": "frontend"},
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 256, DiskMB: 128},
+			Affinity: &domain.AffinitySpec{
+				NodeAffinity: &domain.NodeAffinitySpec{
+					RequiredDuringScheduling: []domain.NodeSelectorTerm{{
+						MatchExpressions: []domain.LabelSelectorRequirement{{
+							Key: "zone", Operator: domain.LabelOpIn, Values: []string{"a"},
+						}},
+					}},
+				},
+			},
+			Tolerations: []domain.Toleration{
+				{Key: "dedicated", Operator: domain.TolerationOpEqual, Value: "gpu", Effect: domain.TaintEffectNoSchedule},
+				{Key: "maint", Operator: domain.TolerationOpExists, Effect: domain.TaintEffectNoExecute, TolerationSeconds: &tolSec},
+			},
+		},
+		CurrentRevision: 1,
+		SpecHash:        "spec-v1",
+		Revisions: []domain.DeploymentRevision{{
+			Revision: 1,
+			SpecHash: "spec-v1",
+			Template: domain.ContainerSpec{
+				Image:     "nginx:1.25",
+				Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 256, DiskMB: 128},
+			},
+			ChangeReason: "initial",
+			CreatedAt:    evictAt.Add(-time.Minute),
+		}},
+		Status: domain.DeploymentStatus{ObservedRevision: 1},
+	}
+	dep, replayed, err := st.CreateDeployment(depIn, "dk-1", "dh-1")
+	if err != nil || replayed {
+		t.Fatalf("CreateDeployment failed: replayed=%v err=%v", replayed, err)
+	}
+	// 篡改入参与返回值不得污染存储内部 Deployment。
+	*depIn.Strategy.RollingUpdate.MaxSurge = 99
+	depIn.Template.Labels["tier"] = "mutated"
+	*dep.Template.Tolerations[1].TolerationSeconds = 999
+	dep.Revisions[0].ChangeReason = "mutated"
+
+	cIn := makeTestContainer("ctr-1", 200, 256, 128)
+	cIn.DeploymentID = "dep-1"
+	cIn.DeploymentRevision = 1
+	cIn.DeploymentSpecHash = "spec-v1"
+	cIn.Spec.Labels = map[string]string{"app": "web", "tier": "frontend"}
+	cIn.Spec.Affinity = depIn.Template.Affinity
+	cIn.Spec.Tolerations = depIn.Template.Tolerations
+	cCreated, _, err := st.CreateContainer(cIn, "ck-1", "ch-1")
+	if err != nil {
+		t.Fatalf("CreateContainer failed: %v", err)
+	}
+	cAssigned, err := st.AssignContainer(cCreated.ID, "node-1", cCreated.Version)
+	if err != nil {
+		t.Fatalf("AssignContainer failed: %v", err)
+	}
+	cRunning, err := st.UpdateContainerState(cAssigned.ID, cAssigned.Version, func(rec *domain.ContainerRecord) error {
+		rec.ActualState = domain.ActualRunning
+		t := evictAt
+		rec.TaintEvictAfter = &t
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateContainerState running failed: %v", err)
+	}
+
+	// 1. 仅依靠 WAL 回放恢复（未压缩）。
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close #1 failed: %v", err)
+	}
+	stWAL, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 100})
+	if err != nil {
+		t.Fatalf("reopen WAL failed: %v", err)
+	}
+	assertFidelity := func(label string, s *Store, wantReplicas int32, wantPaused bool) {
+		t.Helper()
+		gotN, err := s.GetNode("node-1")
+		if err != nil || len(gotN.Taints) != 2 || gotN.Taints[0].Value != "gpu" || gotN.Taints[1].Effect != domain.TaintEffectNoExecute {
+			t.Fatalf("%s: node taints mismatch: %+v err=%v", label, gotN.Taints, err)
+		}
+		gotD, err := s.GetDeployment("web")
+		if err != nil {
+			t.Fatalf("%s: GetDeployment(web) failed: %v", label, err)
+		}
+		if gotD.ID != "dep-1" || gotD.Replicas != wantReplicas || gotD.Paused != wantPaused ||
+			*gotD.Strategy.RollingUpdate.MaxSurge != 2 || gotD.Template.Labels["tier"] != "frontend" ||
+			gotD.Template.Tolerations[1].TolerationSeconds == nil || *gotD.Template.Tolerations[1].TolerationSeconds != 45 ||
+			len(gotD.Revisions) != 1 || gotD.Revisions[0].ChangeReason != "initial" {
+			t.Fatalf("%s: deployment mismatch: %+v", label, gotD)
+		}
+		gotC, err := s.GetContainer("ctr-1")
+		if err != nil {
+			t.Fatalf("%s: GetContainer(ctr-1) failed: %v", label, err)
+		}
+		if gotC.DeploymentID != "dep-1" || gotC.Spec.Labels["app"] != "web" ||
+			gotC.Spec.Affinity == nil || gotC.Spec.Affinity.NodeAffinity == nil ||
+			gotC.Spec.Tolerations[1].TolerationSeconds == nil || *gotC.Spec.Tolerations[1].TolerationSeconds != 45 ||
+			gotC.TaintEvictAfter == nil || !gotC.TaintEvictAfter.Equal(evictAt) {
+			t.Fatalf("%s: container mismatch: %+v", label, gotC)
+		}
+	}
+	assertFidelity("wal-replay", stWAL, 3, false)
+
+	// 2. 压缩快照后再追加一次 UpdateDeployment WAL 增量，验证 Snapshot + WAL 叠加回放。
+	if err := stWAL.Compact(); err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	if _, err := stWAL.UpdateDeployment("dep-1", dep.Version, func(d *domain.DeploymentRecord) error {
+		d.Replicas = 5
+		d.Paused = true
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateDeployment after compact failed: %v", err)
+	}
+	if err := stWAL.Close(); err != nil {
+		t.Fatalf("Close #2 failed: %v", err)
+	}
+	stSnap, err := Open(StoreConfig{DataDir: dir, CompactThreshold: 100})
+	if err != nil {
+		t.Fatalf("reopen snapshot+wal failed: %v", err)
+	}
+	defer stSnap.Close()
+	assertFidelity("snapshot+wal", stSnap, 5, true)
+	if cGot, err := stSnap.GetContainer(cRunning.ID); err != nil || cGot.Version != cRunning.Version {
+		t.Fatalf("container version mismatch after snapshot+wal: %+v err=%v", cGot, err)
+	}
+
+	// 3. 兼容加载不含 "deployments" 字段的 Phase 5 旧快照 JSON。
+	legacyDir := t.TempDir()
+	legacyJSON := `{"last_seq":3,"nodes":{"n-old":{"id":"n-old","connectivity":"Ready","capacity":{"cpu_millis":1000,"memory_mb":1024,"disk_mb":512},"version":1}},"containers":{},"idempotency":{}}`
+	if err := os.WriteFile(filepath.Join(legacyDir, snapFileName), []byte(legacyJSON), 0o644); err != nil {
+		t.Fatalf("write legacy snapshot: %v", err)
+	}
+	stLegacy, err := Open(StoreConfig{DataDir: legacyDir, CompactThreshold: 100})
+	if err != nil {
+		t.Fatalf("Open legacy Phase 5 snapshot failed: %v", err)
+	}
+	defer stLegacy.Close()
+	if deps := stLegacy.ListDeployments(); len(deps) != 0 {
+		t.Fatalf("expected empty deployments from legacy snapshot, got %+v", deps)
+	}
+	if _, _, err := stLegacy.CreateDeployment(domain.DeploymentRecord{
+		ID:       "dep-legacy-new",
+		Name:     "after-upgrade",
+		Replicas: 1,
+		Template: domain.ContainerSpec{
+			Image:     "busybox:latest",
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 128, DiskMB: 64},
+		},
+	}, "dk-legacy", "dh-legacy"); err != nil {
+		t.Fatalf("CreateDeployment on legacy snapshot store failed: %v", err)
+	}
+}

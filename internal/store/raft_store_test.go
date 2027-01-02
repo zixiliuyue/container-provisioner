@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -527,5 +528,221 @@ func TestRaftStore3NodeCRUDAndSnapshotReplay(t *testing.T) {
 				t.Fatalf("UpdateNode/%s: mutate must not run on follower", tc.name)
 			}
 		}
+	})
+}
+
+// TestRaftStoreReplicatesDeploymentsAndNodeTaints 验证 3 节点 RaftStore 集群对 Deployment CRUD、
+// Node.Taints 更新、Follower 停机重启恢复及 ReadBarrier 后跨副本字节级一致复制。
+func TestRaftStoreReplicatesDeploymentsAndNodeTaints(t *testing.T) {
+	ids := []string{"m1", "m2", "m3"}
+	listeners := make([]net.Listener, len(ids))
+	peers := make([]raft.Peer, len(ids))
+	dataDirs := make([]string, len(ids))
+	for i, id := range ids {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen %s: %v", id, err)
+		}
+		listeners[i] = lis
+		peers[i] = raft.Peer{ID: id, Address: lis.Addr().String()}
+		dataDirs[i] = t.TempDir()
+	}
+
+	nodes := make([]*raftStoreClusterNode, len(ids))
+	for i, id := range ids {
+		nodes[i] = openRaftStoreTestNode(t, id, peers, dataDirs[i], listeners[i], 4)
+	}
+	t.Cleanup(func() {
+		for _, n := range nodes {
+			if n != nil {
+				n.stop()
+			}
+		}
+	})
+
+	leader := waitRaftStoreLeader(t, nodes, 10*time.Second)
+
+	// Follower 在本地读或 mutate 前必须拒绝 UpdateDeployment。
+	for _, n := range nodes {
+		if n.id == leader.id {
+			continue
+		}
+		called := false
+		_, err := n.store.UpdateDeployment("dep-1", 1, func(*domain.DeploymentRecord) error {
+			called = true
+			return nil
+		})
+		if !errors.Is(err, raft.ErrNotLeader) || called {
+			t.Fatalf("expected follower %s UpdateDeployment rejected before mutate, called=%v err=%v", n.id, called, err)
+		}
+	}
+
+	// 1. UpsertNode + UpdateNode 写入并修改 Taints。
+	nodeRec, err := leader.store.UpsertNode(domain.NodeRecord{
+		ID:           "w-1",
+		Address:      "127.0.0.1:19001",
+		Connectivity: domain.NodeReady,
+		Capacity:     domain.ResourceSpec{CPUMillis: 4000, MemoryMB: 4096, DiskMB: 8192},
+		Labels:       map[string]string{"zone": "a"},
+		Taints:       []domain.Taint{{Key: "gpu", Value: "true", Effect: domain.TaintEffectNoSchedule}},
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode w-1: %v", err)
+	}
+	nodeRec, err = leader.store.UpdateNode("w-1", nodeRec.Version, func(rec *domain.NodeRecord) error {
+		nextTaints, applyErr := domain.ApplyNodeTaints(
+			rec.Taints,
+			[]domain.Taint{{Key: "maint", Effect: domain.TaintEffectNoExecute}},
+			nil,
+		)
+		if applyErr != nil {
+			return applyErr
+		}
+		rec.Taints = nextTaints
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateNode w-1 taints: %v", err)
+	}
+
+	// 2. CreateDeployment + 幂等重放 + UpdateDeployment。
+	tolSec := int64(30)
+	maxU := int32(0)
+	maxS := int32(1)
+	depIn := domain.DeploymentRecord{
+		ID:       "dep-1",
+		Name:     "web",
+		Replicas: 2,
+		Strategy: domain.DeploymentStrategy{
+			Type:          domain.StrategyRollingUpdate,
+			RollingUpdate: &domain.RollingUpdateStrategy{MaxUnavailable: &maxU, MaxSurge: &maxS},
+		},
+		Template: domain.ContainerSpec{
+			Image:     "nginx:1.25",
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 256, DiskMB: 128},
+			Tolerations: []domain.Toleration{
+				{Key: "gpu", Operator: domain.TolerationOpEqual, Value: "true", Effect: domain.TaintEffectNoSchedule},
+				{Key: "maint", Operator: domain.TolerationOpExists, Effect: domain.TaintEffectNoExecute, TolerationSeconds: &tolSec},
+			},
+		},
+		CurrentRevision: 1,
+		SpecHash:        "hash-v1",
+		Revisions: []domain.DeploymentRevision{{
+			Revision:     1,
+			SpecHash:     "hash-v1",
+			Template:     domain.ContainerSpec{Image: "nginx:1.25", Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 256, DiskMB: 128}},
+			ChangeReason: "init",
+			CreatedAt:    time.Date(2027, 1, 2, 16, 0, 0, 0, time.UTC),
+		}},
+	}
+	createdDep, replayed, err := leader.store.CreateDeployment(depIn, "dk-raft-1", "dh-raft-1")
+	if err != nil || replayed {
+		t.Fatalf("CreateDeployment dep-1: replayed=%v err=%v", replayed, err)
+	}
+	replayDep, replayed, err := leader.store.CreateDeployment(depIn, "dk-raft-1", "dh-raft-1")
+	if err != nil || !replayed || replayDep.ID != createdDep.ID {
+		t.Fatalf("expected deployment replay, got dep=%+v replayed=%v err=%v", replayDep, replayed, err)
+	}
+	updatedDep, err := leader.store.UpdateDeployment("dep-1", createdDep.Version, func(d *domain.DeploymentRecord) error {
+		d.Replicas = 4
+		d.Paused = true
+		d.Template.Image = "nginx:1.26"
+		d.CurrentRevision = 2
+		d.SpecHash = "hash-v2"
+		d.Revisions = append(d.Revisions, domain.DeploymentRevision{
+			Revision:     2,
+			SpecHash:     "hash-v2",
+			Template:     d.Template,
+			ChangeReason: "upgrade",
+			CreatedAt:    time.Date(2027, 1, 2, 16, 1, 0, 0, time.UTC),
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateDeployment dep-1: %v", err)
+	}
+
+	// 验证 UpdateDeployment 拒绝以部署 Name 冒充 ID，避免误改同名 ID 的其他记录。
+	if _, err := leader.store.UpdateDeployment("web", updatedDep.Version, func(d *domain.DeploymentRecord) error {
+		d.Paused = false
+		return nil
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected UpdateDeployment(name) to return ErrNotFound, got %v", err)
+	}
+
+	// 停机并重启一个 Follower，验证快照 + Raft 回放一致。
+	followerIdx := -1
+	for i, n := range nodes {
+		if n.id != leader.id {
+			followerIdx = i
+			break
+		}
+	}
+	fID, fAddr, fDir := nodes[followerIdx].id, nodes[followerIdx].addr, nodes[followerIdx].dataDir
+	nodes[followerIdx].stop()
+	nodes[followerIdx] = nil
+
+	reLis, err := net.Listen("tcp", fAddr)
+	if err != nil {
+		t.Fatalf("re-listen follower %s: %v", fID, err)
+	}
+	nodes[followerIdx] = openRaftStoreTestNode(t, fID, peers, fDir, reLis, 4)
+
+	if err := leader.store.ReadBarrier(context.Background()); err != nil {
+		t.Fatalf("ReadBarrier failed: %v", err)
+	}
+
+	wantDepsJSON, err := json.Marshal(leader.store.ListDeployments())
+	if err != nil {
+		t.Fatalf("marshal leader deployments: %v", err)
+	}
+	wantNode, err := leader.store.GetNode("w-1")
+	if err != nil {
+		t.Fatalf("leader GetNode w-1: %v", err)
+	}
+	wantTaintsJSON, err := json.Marshal(wantNode.Taints)
+	if err != nil {
+		t.Fatalf("marshal leader node taints: %v", err)
+	}
+
+	waitUntilStore(t, 10*time.Second, "all nodes byte-consistent deployments & node taints", func() bool {
+		for _, n := range nodes {
+			depsJSON, err := json.Marshal(n.store.ListDeployments())
+			if err != nil || string(depsJSON) != string(wantDepsJSON) {
+				return false
+			}
+			gotD, err := n.store.GetDeployment("web")
+			if err != nil || gotD.ID != "dep-1" || gotD.Replicas != 4 || !gotD.Paused {
+				return false
+			}
+			gotN, err := n.store.GetNode("w-1")
+			if err != nil {
+				return false
+			}
+			taintsJSON, err := json.Marshal(gotN.Taints)
+			if err != nil || string(taintsJSON) != string(wantTaintsJSON) {
+				return false
+			}
+		}
+		return true
+	})
+
+	// FinalizeDeleteDeployment 后同样跨副本同步移除且墓碑拦截重放。
+	if err := leader.store.FinalizeDeleteDeployment("dep-1", updatedDep.Version); err != nil {
+		t.Fatalf("FinalizeDeleteDeployment dep-1: %v", err)
+	}
+	if _, _, err := leader.store.CreateDeployment(depIn, "dk-raft-1", "dh-raft-1"); !errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected ErrIdempotencyDeleted on replay after delete, got %v", err)
+	}
+	waitUntilStore(t, 10*time.Second, "all nodes delete deployment dep-1", func() bool {
+		for _, n := range nodes {
+			if _, err := n.store.GetDeployment("dep-1"); !errors.Is(err, ErrNotFound) {
+				return false
+			}
+			if len(n.store.ListDeployments()) != 0 {
+				return false
+			}
+		}
+		return true
 	})
 }

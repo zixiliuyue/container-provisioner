@@ -27,6 +27,12 @@ var (
 	ErrPortConflict = errors.New("host port conflict on node")
 	// ErrNodeNotSchedulable 表示目标节点处于非 Ready 或 Draining 状态，拒绝新调度分配。
 	ErrNodeNotSchedulable = errors.New("node is not schedulable")
+	// ErrDuplicateName 表示同一活跃资源命名空间内已存在相同名称的记录。
+	ErrDuplicateName = errors.New("duplicate active name")
+	// ErrDeploymentDeleting 表示目标 Deployment 已进入级联删除状态，拒绝继续创建托管容器。
+	ErrDeploymentDeleting = errors.New("deployment is deleting")
+	// ErrDeploymentHasContainers 表示目标 Deployment 仍存在未终结删除的关联容器，拒绝摘除主记录。
+	ErrDeploymentHasContainers = errors.New("deployment still has containers")
 	// ErrWALCorrupted 表示 WAL 非末尾记录或帧头校验失败，拒绝静默丢数据启动。
 	ErrWALCorrupted = errors.New("wal corrupted")
 	// ErrCompactFailed 表示业务事务已成功写入 WAL 并提交内存，仅随后的自动快照压缩失败；
@@ -67,6 +73,7 @@ type EventFilter struct {
 // ContainerFilter 定义容器列表查询的等值过滤条件；空字段表示不限制该维度。
 type ContainerFilter struct {
 	NodeID       string
+	DeploymentID string
 	DesiredState domain.DesiredState
 	ActualState  domain.ActualState
 }
@@ -388,6 +395,114 @@ func (s *Store) ListNodes() []domain.NodeRecord {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.engine.ListNodes()
+}
+
+// CreateDeployment 创建 Deployment 记录并按 "dep:" 命名空间校验/持久化幂等键。
+// 若返回 errors.Is(err, ErrCompactFailed)，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
+func (s *Store) CreateDeployment(rec domain.DeploymentRecord, idempotencyKey, specHash string) (domain.DeploymentRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.DeploymentRecord{}, false, errStoreClosed
+	}
+
+	res, walRec, noOp, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:             OpCreateDeployment,
+		Now:            time.Now().UTC(),
+		Deployment:     &rec,
+		IdempotencyKey: idempotencyKey,
+		SpecHash:       specHash,
+	})
+	if err != nil {
+		return domain.DeploymentRecord{}, false, err
+	}
+	if noOp {
+		return res.Deployment, res.Replayed, nil
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.DeploymentRecord{}, false, err
+	}
+	return res.Deployment, false, compactErr
+}
+
+// UpdateDeployment 在 CAS 乐观锁保护下执行 mutate 回调，再委托 StateEngine 校验并写入 Deployment 更新。
+// mutate 返回的自定义哨兵错误会原样透传且不会修改内存或写入 WAL。
+// 若返回 errors.Is(err, ErrCompactFailed)，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
+func (s *Store) UpdateDeployment(id string, expectedVersion uint64, mutate func(*domain.DeploymentRecord) error) (domain.DeploymentRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return domain.DeploymentRecord{}, errStoreClosed
+	}
+
+	oldD, ok := s.engine.deployments[id]
+	if !ok {
+		return domain.DeploymentRecord{}, ErrNotFound
+	}
+	if oldD.Version != expectedVersion {
+		return domain.DeploymentRecord{}, ErrVersionConflict
+	}
+
+	nextD := cloneDeployment(oldD)
+	if err := mutate(&nextD); err != nil {
+		return domain.DeploymentRecord{}, err
+	}
+
+	res, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:              OpUpdateDeployment,
+		Now:             time.Now().UTC(),
+		DeploymentID:    id,
+		ExpectedVersion: expectedVersion,
+		Deployment:      &nextD,
+	})
+	if err != nil {
+		return domain.DeploymentRecord{}, err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return domain.DeploymentRecord{}, err
+	}
+	return res.Deployment, compactErr
+}
+
+// FinalizeDeleteDeployment 在确认无残留引用容器后物理移除 Deployment 并墓碑化 "dep:" 幂等键。
+// 若返回 errors.Is(err, ErrCompactFailed)，表示事务已提交落盘，仅自动快照压缩失败，不应重试。
+func (s *Store) FinalizeDeleteDeployment(id string, expectedVersion uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errStoreClosed
+	}
+
+	_, walRec, _, err := s.engine.PrepareCommand(s.engine.LastSeq()+1, Command{
+		Op:              OpFinalizeDeleteDeployment,
+		Now:             time.Now().UTC(),
+		DeploymentID:    id,
+		ExpectedVersion: expectedVersion,
+	})
+	if err != nil {
+		return err
+	}
+	compactErr, err := s.commitWAL(walRec)
+	if err != nil {
+		return err
+	}
+	return compactErr
+}
+
+// GetDeployment 先按 ID 精确匹配，未命中时回退至唯一活跃名称索引。
+func (s *Store) GetDeployment(idOrName string) (domain.DeploymentRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.GetDeployment(idOrName)
+}
+
+// ListDeployments 返回全部 Deployment 深拷贝切片，按 ID 字典序稳定排列。
+func (s *Store) ListDeployments() []domain.DeploymentRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine.ListDeployments()
 }
 
 // AppendEvent 为事件分配单调递增的 Seq，经 WAL 同步落盘后更新有界事件账本并向订阅者非阻塞广播。

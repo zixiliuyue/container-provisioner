@@ -12,6 +12,11 @@ type Backend interface {
 	RollbackUnscheduledContainer(containerID string, expectedVersion uint64) (bool, error)
 	UpsertNode(node domain.NodeRecord) (domain.NodeRecord, error)
 	UpdateNode(nodeID string, expectedVersion uint64, mutate func(*domain.NodeRecord) error) (domain.NodeRecord, error)
+	CreateDeployment(rec domain.DeploymentRecord, idempotencyKey, specHash string) (domain.DeploymentRecord, bool, error)
+	UpdateDeployment(id string, expectedVersion uint64, mutate func(*domain.DeploymentRecord) error) (domain.DeploymentRecord, error)
+	FinalizeDeleteDeployment(id string, expectedVersion uint64) error
+	GetDeployment(idOrName string) (domain.DeploymentRecord, error)
+	ListDeployments() []domain.DeploymentRecord
 	GetContainer(id string) (domain.ContainerRecord, error)
 	ListContainers(filter ContainerFilter) []domain.ContainerRecord
 	GetNode(id string) (domain.NodeRecord, error)

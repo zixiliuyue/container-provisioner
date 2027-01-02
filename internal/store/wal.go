@@ -31,6 +31,9 @@ const (
 	walOpUpdateContainer   walRecordType = "update_container"
 	walOpDeleteContainer   walRecordType = "delete_container"
 	walOpRollbackContainer walRecordType = "rollback_container"
+	walOpCreateDeployment  walRecordType = "create_deployment"
+	walOpUpdateDeployment  walRecordType = "update_deployment"
+	walOpDeleteDeployment  walRecordType = "delete_deployment"
 	walOpAppendEvent       walRecordType = "append_event"
 )
 
@@ -42,6 +45,8 @@ type walRecord struct {
 	Nodes                 []domain.NodeRecord        `json:"nodes,omitempty"`
 	Container             *domain.ContainerRecord    `json:"container,omitempty"`
 	DeleteContainerID     string                     `json:"delete_container_id,omitempty"`
+	Deployment            *domain.DeploymentRecord   `json:"deployment,omitempty"`
+	DeleteDeploymentID    string                     `json:"delete_deployment_id,omitempty"`
 	Idempotencies         []domain.IdempotencyRecord `json:"idempotencies,omitempty"`
 	DeleteIdempotencyKeys []string                   `json:"delete_idempotency_keys,omitempty"`
 	// Event 记录集群事件追加帧；Event.Seq 使用独立于 WAL 事务 Seq 的事件单调序列号。

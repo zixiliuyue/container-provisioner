@@ -4,19 +4,26 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
 )
+
+// deploymentIdempotencyPrefix 将 Deployment 幂等键与单容器幂等键隔离在同一 idempotency 表内，
+// 防止两者使用相同原始幂等键或 ID 时相互覆盖或误写删除墓碑。
+const deploymentIdempotencyPrefix = "dep:"
 
 // StateEngine 持有控制面全部内存索引、确定性状态转移、资源/端口对账、有界事件账本与实时订阅分发。
 // 单机 *Store 与多副本 *RaftStore 复用同一 StateEngine 实现，消除领域规则重复与行为分叉。
 // 内部不读墙钟也不使用随机源，且不自带互斥锁；并发访问必须由外层（如 Store.mu / RaftStore.mu）串行保护。
 type StateEngine struct {
-	maxEvents   int
-	lastSeq     uint64
-	nodes       map[string]domain.NodeRecord
-	containers  map[string]domain.ContainerRecord
-	idempotency map[string]domain.IdempotencyRecord
+	maxEvents       int
+	lastSeq         uint64
+	nodes           map[string]domain.NodeRecord
+	containers      map[string]domain.ContainerRecord
+	deployments     map[string]domain.DeploymentRecord
+	deploymentNames map[string]string
+	idempotency     map[string]domain.IdempotencyRecord
 	// eventSeq 为独立于 WAL/Raft 事务 lastSeq 的事件单调序列号，避免节点/容器变更造成事件游标无谓跳号。
 	eventSeq    uint64
 	events      []domain.EventRecord
@@ -30,11 +37,13 @@ func NewStateEngine(maxEvents int) *StateEngine {
 		maxEvents = defaultMaxEvents
 	}
 	return &StateEngine{
-		maxEvents:   maxEvents,
-		nodes:       make(map[string]domain.NodeRecord),
-		containers:  make(map[string]domain.ContainerRecord),
-		idempotency: make(map[string]domain.IdempotencyRecord),
-		subscribers: make(map[uint64]chan domain.EventRecord),
+		maxEvents:       maxEvents,
+		nodes:           make(map[string]domain.NodeRecord),
+		containers:      make(map[string]domain.ContainerRecord),
+		deployments:     make(map[string]domain.DeploymentRecord),
+		deploymentNames: make(map[string]string),
+		idempotency:     make(map[string]domain.IdempotencyRecord),
+		subscribers:     make(map[uint64]chan domain.EventRecord),
 	}
 }
 
@@ -68,6 +77,12 @@ func (e *StateEngine) PrepareCommand(seq uint64, cmd Command) (ApplyResult, walR
 		return e.prepareUpsertNode(seq, cmd)
 	case OpUpdateNode:
 		return e.prepareUpdateNode(seq, cmd)
+	case OpCreateDeployment:
+		return e.prepareCreateDeployment(seq, cmd)
+	case OpUpdateDeployment:
+		return e.prepareUpdateDeployment(seq, cmd)
+	case OpFinalizeDeleteDeployment:
+		return e.prepareFinalizeDeleteDeployment(seq, cmd)
 	case OpAppendEvent:
 		return e.prepareAppendEvent(seq, cmd)
 	default:
@@ -100,6 +115,27 @@ func (e *StateEngine) ApplyWALRecord(rec walRecord) {
 	if rec.DeleteContainerID != "" {
 		delete(e.containers, rec.DeleteContainerID)
 	}
+	if rec.Deployment != nil {
+		nextDep := cloneDeployment(*rec.Deployment)
+		// 同步维护名称唯一索引；若记录发生更名仅在索引仍指向自身时摘除旧名。
+		if prev, exists := e.deployments[nextDep.ID]; exists && prev.Name != nextDep.Name {
+			if e.deploymentNames[prev.Name] == prev.ID {
+				delete(e.deploymentNames, prev.Name)
+			}
+		}
+		e.deployments[nextDep.ID] = nextDep
+		if nextDep.Name != "" {
+			e.deploymentNames[nextDep.Name] = nextDep.ID
+		}
+	}
+	if rec.DeleteDeploymentID != "" {
+		if prev, exists := e.deployments[rec.DeleteDeploymentID]; exists {
+			if e.deploymentNames[prev.Name] == prev.ID {
+				delete(e.deploymentNames, prev.Name)
+			}
+			delete(e.deployments, rec.DeleteDeploymentID)
+		}
+	}
 	for _, idem := range rec.Idempotencies {
 		e.idempotency[idem.Key] = idem
 	}
@@ -123,6 +159,7 @@ func (e *StateEngine) ExportSnapshot() StateSnapshot {
 		LastSeq:     e.lastSeq,
 		Nodes:       make(map[string]domain.NodeRecord, len(e.nodes)),
 		Containers:  make(map[string]domain.ContainerRecord, len(e.containers)),
+		Deployments: make(map[string]domain.DeploymentRecord, len(e.deployments)),
 		Idempotency: make(map[string]domain.IdempotencyRecord, len(e.idempotency)),
 		Events:      cloneEventsSlice(e.events),
 	}
@@ -131,6 +168,9 @@ func (e *StateEngine) ExportSnapshot() StateSnapshot {
 	}
 	for k, v := range e.containers {
 		snap.Containers[k] = cloneContainer(v)
+	}
+	for k, v := range e.deployments {
+		snap.Deployments[k] = cloneDeployment(v)
 	}
 	for k, v := range e.idempotency {
 		snap.Idempotency[k] = v
@@ -151,6 +191,21 @@ func (e *StateEngine) RestoreSnapshot(snap StateSnapshot) {
 	for k, v := range snap.Containers {
 		containers[k] = cloneContainer(v)
 	}
+	deployments := make(map[string]domain.DeploymentRecord, len(snap.Deployments))
+	deploymentNames := make(map[string]string, len(snap.Deployments))
+	// 按 ID 字典序重建名称索引，确保异常重复名快照在各副本上的索引结果完全一致。
+	depIDs := make([]string, 0, len(snap.Deployments))
+	for id := range snap.Deployments {
+		depIDs = append(depIDs, id)
+	}
+	sort.Strings(depIDs)
+	for _, id := range depIDs {
+		dep := cloneDeployment(snap.Deployments[id])
+		deployments[id] = dep
+		if dep.Name != "" {
+			deploymentNames[dep.Name] = dep.ID
+		}
+	}
 	idempotency := make(map[string]domain.IdempotencyRecord, len(snap.Idempotency))
 	for k, v := range snap.Idempotency {
 		idempotency[k] = v
@@ -159,6 +214,8 @@ func (e *StateEngine) RestoreSnapshot(snap StateSnapshot) {
 	e.lastSeq = snap.LastSeq
 	e.nodes = nodes
 	e.containers = containers
+	e.deployments = deployments
+	e.deploymentNames = deploymentNames
 	e.idempotency = idempotency
 	e.events = cloneEventsSlice(snap.Events)
 
@@ -186,6 +243,9 @@ func (e *StateEngine) ListContainers(filter ContainerFilter) []domain.ContainerR
 	out := make([]domain.ContainerRecord, 0, len(e.containers))
 	for _, rec := range e.containers {
 		if filter.NodeID != "" && rec.NodeID != filter.NodeID {
+			continue
+		}
+		if filter.DeploymentID != "" && rec.DeploymentID != filter.DeploymentID {
 			continue
 		}
 		if filter.DesiredState != "" && rec.DesiredState != filter.DesiredState {
@@ -219,6 +279,31 @@ func (e *StateEngine) ListNodes() []domain.NodeRecord {
 	out := make([]domain.NodeRecord, 0, len(e.nodes))
 	for _, node := range e.nodes {
 		out = append(out, cloneNode(node))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// GetDeployment 先按 ID 精确匹配；未命中时回退至唯一活跃名称索引 deploymentNames。
+func (e *StateEngine) GetDeployment(idOrName string) (domain.DeploymentRecord, error) {
+	if dep, ok := e.deployments[idOrName]; ok {
+		return cloneDeployment(dep), nil
+	}
+	if id, ok := e.deploymentNames[idOrName]; ok {
+		if dep, exists := e.deployments[id]; exists {
+			return cloneDeployment(dep), nil
+		}
+	}
+	return domain.DeploymentRecord{}, ErrNotFound
+}
+
+// ListDeployments 返回全部 Deployment 深拷贝切片，按 ID 字典序稳定排序。
+func (e *StateEngine) ListDeployments() []domain.DeploymentRecord {
+	out := make([]domain.DeploymentRecord, 0, len(e.deployments))
+	for _, dep := range e.deployments {
+		out = append(out, cloneDeployment(dep))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].ID < out[j].ID
@@ -348,6 +433,16 @@ func (e *StateEngine) prepareCreateContainer(seq uint64, cmd Command) (ApplyResu
 	if rec.ActualState != "" && rec.ActualState != domain.ActualPending {
 		return ApplyResult{}, walRecord{}, false, fmt.Errorf("create container %s initial actual_state must be empty or %q, got %q", rec.ID, domain.ActualPending, rec.ActualState)
 	}
+	// 引用完整性守卫：托管容器创建时必须指向存在的非删除态 Deployment，防止与级联删除竞争遗留孤儿。
+	if rec.DeploymentID != "" {
+		dep, exists := e.deployments[rec.DeploymentID]
+		if !exists {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: deployment %s", ErrNotFound, rec.DeploymentID)
+		}
+		if dep.Deleting {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: deployment %s", ErrDeploymentDeleting, rec.DeploymentID)
+		}
+	}
 
 	// 严格使用调用方传入的确定性时间戳 cmd.Now，禁止读取系统墙钟。
 	now := cmd.Now.UTC()
@@ -412,6 +507,44 @@ func (e *StateEngine) prepareAssignContainer(seq uint64, cmd Command) (ApplyResu
 		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: node=%s connectivity=%s draining=%v",
 			ErrNodeNotSchedulable, cmd.NodeID, targetNode.Connectivity, targetNode.Draining)
 	}
+	// 状态机事务级硬约束兜底：即使多节点并发或绕过调度器直调 AssignContainer，也绝不允许违背污点与硬亲和。
+	if ok, _ := domain.MatchNodeTaintsForSchedule(targetNode.Taints, oldC.Spec.Tolerations); !ok {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: node=%s container=%s untolerated taint",
+			ErrNodeNotSchedulable, cmd.NodeID, cmd.ContainerID)
+	}
+	if aff := oldC.Spec.Affinity; aff != nil {
+		if !domain.MatchNodeAffinityRequired(aff.NodeAffinity, targetNode.Labels) {
+			return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: node=%s container=%s node affinity mismatch",
+				ErrNodeNotSchedulable, cmd.NodeID, cmd.ContainerID)
+		}
+		hasAffReq := aff.ContainerAffinity != nil && len(aff.ContainerAffinity.RequiredDuringScheduling) > 0
+		hasAntiReq := aff.ContainerAntiAffinity != nil && len(aff.ContainerAntiAffinity.RequiredDuringScheduling) > 0
+		if hasAffReq || hasAntiReq {
+			// 构建活跃占位容器列表时必须排除候选容器自身，防止迁移或同机重分配误判自我冲突。
+			activePeers := make([]domain.ContainerRecord, 0, len(e.containers))
+			for _, p := range e.containers {
+				if p.ID != oldC.ID && p.NodeID != "" && domain.IsActivePlacementState(p.ActualState) {
+					activePeers = append(activePeers, p)
+				}
+			}
+			if hasAffReq {
+				for _, term := range aff.ContainerAffinity.RequiredDuringScheduling {
+					if !domain.MatchContainerAffinityTerm(term, targetNode, activePeers, e.nodes, false) {
+						return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: node=%s container=%s container affinity mismatch",
+							ErrNodeNotSchedulable, cmd.NodeID, cmd.ContainerID)
+					}
+				}
+			}
+			if hasAntiReq {
+				for _, term := range aff.ContainerAntiAffinity.RequiredDuringScheduling {
+					if !domain.MatchContainerAffinityTerm(term, targetNode, activePeers, e.nodes, true) {
+						return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: node=%s container=%s container anti-affinity conflict",
+							ErrNodeNotSchedulable, cmd.NodeID, cmd.ContainerID)
+					}
+				}
+			}
+		}
+	}
 
 	oldHeld := containerHeldResources(oldC)
 	nextTarget := cloneNode(targetNode)
@@ -453,6 +586,8 @@ func (e *StateEngine) prepareAssignContainer(seq uint64, cmd Command) (ApplyResu
 	nextC.PlacementEpoch++
 	nextC.Version++
 	nextC.AssignedPorts = nil
+	// 重新绑定节点时无条件清零旧节点的 NoExecute 宽限截止时间，防止历史定时器污染新落点。
+	nextC.TaintEvictAfter = nil
 	nextC.StatusMessage = ""
 	nextC.Pid = 0
 	nextC.ExitCode = 0
@@ -495,6 +630,8 @@ func (e *StateEngine) prepareUpdateContainer(seq uint64, cmd Command) (ApplyResu
 	if nextC.ActualState == domain.ActualPending {
 		nextC.NodeID = ""
 		nextC.AssignedPorts = nil
+		// 脱离节点等待重调度时强制清零旧节点的 NoExecute 宽限截止时间。
+		nextC.TaintEvictAfter = nil
 	} else if nextC.ActualState == domain.ActualStopped || nextC.ActualState == domain.ActualFailed {
 		nextC.AssignedPorts = nil
 	}
@@ -544,6 +681,10 @@ func (e *StateEngine) prepareFinalizeDeleteContainer(seq uint64, cmd Command) (A
 
 	var tombstones []domain.IdempotencyRecord
 	for _, idem := range e.idempotency {
+		// 跳过 "dep:" 命名空间，避免单容器删除误墓碑化同 ID Deployment 的幂等键。
+		if strings.HasPrefix(idem.Key, deploymentIdempotencyPrefix) {
+			continue
+		}
 		if idem.ContainerID == cmd.ContainerID && !idem.Deleted {
 			idem.Deleted = true
 			tombstones = append(tombstones, idem)
@@ -583,7 +724,10 @@ func (e *StateEngine) prepareRollbackUnscheduledContainer(seq uint64, cmd Comman
 
 	var delKeys []string
 	for key, idem := range e.idempotency {
-		// 仅物理移除尚未墓碑化的关联幂等键，保持已删除历史墓碑的不变性。
+		// 跳过 "dep:" 命名空间且仅物理移除尚未墓碑化的单容器关联幂等键。
+		if strings.HasPrefix(key, deploymentIdempotencyPrefix) {
+			continue
+		}
 		if idem.ContainerID == cmd.ContainerID && !idem.Deleted {
 			delKeys = append(delKeys, key)
 		}
@@ -646,6 +790,156 @@ func (e *StateEngine) prepareUpdateNode(seq uint64, cmd Command) (ApplyResult, w
 		Nodes: []domain.NodeRecord{cloneNode(nextN)},
 	}
 	return ApplyResult{Node: cloneNode(nextN)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareCreateDeployment(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	if cmd.IdempotencyKey != "" {
+		scopedKey := deploymentIdempotencyPrefix + cmd.IdempotencyKey
+		if idem, ok := e.idempotency[scopedKey]; ok {
+			if idem.Deleted {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			if idem.SpecHash != cmd.SpecHash {
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyConflict
+			}
+			existing, exists := e.deployments[idem.ContainerID]
+			if !exists {
+				// 索引指向已清除记录时按墓碑处理，防止延迟重试误重建。
+				return ApplyResult{}, walRecord{}, false, ErrIdempotencyDeleted
+			}
+			return ApplyResult{Deployment: cloneDeployment(existing), Replayed: true}, walRecord{}, true, nil
+		}
+	}
+
+	if cmd.Deployment == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("create deployment command requires deployment")
+	}
+	rec := *cmd.Deployment
+	if rec.ID == "" {
+		return ApplyResult{}, walRecord{}, false, errors.New("deployment id must not be empty")
+	}
+	if strings.TrimSpace(rec.Name) == "" {
+		return ApplyResult{}, walRecord{}, false, errors.New("deployment name must not be empty")
+	}
+	if _, exists := e.deployments[rec.ID]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("deployment %s already exists", rec.ID)
+	}
+	if _, exists := e.deploymentNames[rec.Name]; exists {
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: deployment name %q already exists", ErrDuplicateName, rec.Name)
+	}
+
+	now := cmd.Now.UTC()
+	next := cloneDeployment(rec)
+	next.Strategy = next.Strategy.Normalized()
+	next.Template = domain.NormalizeDeploymentTemplate(next.Name, next.Template)
+	if next.RevisionHistoryLimit <= 0 {
+		next.RevisionHistoryLimit = domain.DefaultDeploymentRevisionHistoryLimit
+	}
+	if next.Version == 0 {
+		next.Version = 1
+	}
+	if next.CreatedAt.IsZero() {
+		next.CreatedAt = now
+	}
+	if next.UpdatedAt.IsZero() {
+		next.UpdatedAt = next.CreatedAt
+	}
+
+	walRec := walRecord{
+		Seq:        seq,
+		Type:       walOpCreateDeployment,
+		Deployment: ptrDeployment(cloneDeployment(next)),
+	}
+	if cmd.IdempotencyKey != "" {
+		walRec.Idempotencies = []domain.IdempotencyRecord{{
+			Key:         deploymentIdempotencyPrefix + cmd.IdempotencyKey,
+			SpecHash:    cmd.SpecHash,
+			ContainerID: next.ID,
+			Deleted:     false,
+			CreatedAt:   now,
+		}}
+	}
+	return ApplyResult{Deployment: cloneDeployment(next)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareUpdateDeployment(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldD, ok := e.deployments[cmd.DeploymentID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldD.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+	if cmd.Deployment == nil {
+		return ApplyResult{}, walRecord{}, false, errors.New("update deployment command requires deployment")
+	}
+
+	nextD := cloneDeployment(*cmd.Deployment)
+	if nextD.ID != oldD.ID {
+		return ApplyResult{}, walRecord{}, false, errors.New("deployment id is immutable")
+	}
+	if nextD.Name != oldD.Name {
+		return ApplyResult{}, walRecord{}, false, errors.New("deployment name is immutable")
+	}
+	nextD.Strategy = nextD.Strategy.Normalized()
+	nextD.Template = domain.NormalizeDeploymentTemplate(nextD.Name, nextD.Template)
+	if nextD.RevisionHistoryLimit <= 0 {
+		nextD.RevisionHistoryLimit = domain.DefaultDeploymentRevisionHistoryLimit
+	}
+	nextD.Version = oldD.Version + 1
+	if nextD.UpdatedAt.Equal(oldD.UpdatedAt) {
+		nextD.UpdatedAt = cmd.Now.UTC()
+	}
+
+	walRec := walRecord{
+		Seq:        seq,
+		Type:       walOpUpdateDeployment,
+		Deployment: ptrDeployment(cloneDeployment(nextD)),
+	}
+	return ApplyResult{Deployment: cloneDeployment(nextD)}, walRec, false, nil
+}
+
+func (e *StateEngine) prepareFinalizeDeleteDeployment(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
+	oldD, ok := e.deployments[cmd.DeploymentID]
+	if !ok {
+		return ApplyResult{}, walRecord{}, false, ErrNotFound
+	}
+	if oldD.Version != cmd.ExpectedVersion {
+		return ApplyResult{}, walRecord{}, false, ErrVersionConflict
+	}
+
+	// 原子核查仍引用该 Deployment 的容器并排序 ID，彻底封堵级联删除遗留孤儿并保持跨副本错误确定。
+	var remaining []string
+	for id, c := range e.containers {
+		if c.DeploymentID == cmd.DeploymentID {
+			remaining = append(remaining, id)
+		}
+	}
+	if len(remaining) > 0 {
+		sort.Strings(remaining)
+		return ApplyResult{}, walRecord{}, false, fmt.Errorf("%w: deployment=%s containers=%v",
+			ErrDeploymentHasContainers, cmd.DeploymentID, remaining)
+	}
+
+	var tombstones []domain.IdempotencyRecord
+	for _, idem := range e.idempotency {
+		// 仅墓碑化 "dep:" 命名空间内归属该 Deployment 的活跃幂等键，隔离单容器命名空间。
+		if strings.HasPrefix(idem.Key, deploymentIdempotencyPrefix) && idem.ContainerID == cmd.DeploymentID && !idem.Deleted {
+			idem.Deleted = true
+			tombstones = append(tombstones, idem)
+		}
+	}
+	sort.Slice(tombstones, func(i, j int) bool {
+		return tombstones[i].Key < tombstones[j].Key
+	})
+
+	walRec := walRecord{
+		Seq:                seq,
+		Type:               walOpDeleteDeployment,
+		DeleteDeploymentID: cmd.DeploymentID,
+		Idempotencies:      tombstones,
+	}
+	return ApplyResult{Deployment: cloneDeployment(oldD)}, walRec, false, nil
 }
 
 func (e *StateEngine) prepareAppendEvent(seq uint64, cmd Command) (ApplyResult, walRecord, bool, error) {
@@ -895,6 +1189,10 @@ func ptrContainer(c domain.ContainerRecord) *domain.ContainerRecord {
 	return &c
 }
 
+func ptrDeployment(d domain.DeploymentRecord) *domain.DeploymentRecord {
+	return &d
+}
+
 func ptrEvent(ev domain.EventRecord) *domain.EventRecord {
 	return &ev
 }
@@ -943,7 +1241,12 @@ func cloneNode(n domain.NodeRecord) domain.NodeRecord {
 			out.Labels[k] = v
 		}
 	}
+	out.Taints = domain.CloneTaints(n.Taints)
 	return out
+}
+
+func cloneDeployment(d domain.DeploymentRecord) domain.DeploymentRecord {
+	return domain.CloneDeploymentRecord(d)
 }
 
 func cloneContainer(c domain.ContainerRecord) domain.ContainerRecord {
@@ -975,8 +1278,20 @@ func cloneContainer(c domain.ContainerRecord) domain.ContainerRecord {
 	if c.Spec.Security != nil {
 		out.Spec.Security = cloneSecuritySpec(c.Spec.Security)
 	}
+	if c.Spec.Labels != nil {
+		out.Spec.Labels = make(map[string]string, len(c.Spec.Labels))
+		for k, v := range c.Spec.Labels {
+			out.Spec.Labels[k] = v
+		}
+	}
+	out.Spec.Affinity = domain.CloneAffinitySpec(c.Spec.Affinity)
+	out.Spec.Tolerations = domain.CloneTolerations(c.Spec.Tolerations)
 	if c.AssignedPorts != nil {
 		out.AssignedPorts = append([]domain.PortMapping(nil), c.AssignedPorts...)
+	}
+	if c.TaintEvictAfter != nil {
+		t := *c.TaintEvictAfter
+		out.TaintEvictAfter = &t
 	}
 	return out
 }

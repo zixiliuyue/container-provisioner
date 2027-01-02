@@ -24,6 +24,12 @@ const (
 	OpUpsertNode CommandOp = "upsert_node"
 	// OpUpdateNode 在 CAS 乐观锁下更新既有节点记录。
 	OpUpdateNode CommandOp = "update_node"
+	// OpCreateDeployment 创建 Deployment 记录并按 "dep:" 前缀校验/登记独立命名空间幂等键。
+	OpCreateDeployment CommandOp = "create_deployment"
+	// OpUpdateDeployment 在 CAS 乐观锁下更新既有 Deployment 记录。
+	OpUpdateDeployment CommandOp = "update_deployment"
+	// OpFinalizeDeleteDeployment 在确认无残留引用容器后物理移除 Deployment 并墓碑化 "dep:" 幂等键。
+	OpFinalizeDeleteDeployment CommandOp = "finalize_delete_deployment"
 	// OpAppendEvent 为集群事件分配单调 Seq 并追加至有界事件账本。
 	OpAppendEvent CommandOp = "append_event"
 )
@@ -32,24 +38,27 @@ const (
 // 时间戳（Now）与新容器 ID 必须由调用方或 Raft Leader 在提交前生成并填入；
 // StateEngine 禁止读取墙钟或随机源，以保证跨副本回放字节级一致。
 type Command struct {
-	Op              CommandOp               `json:"op"`
-	Now             time.Time               `json:"now"`
-	Container       *domain.ContainerRecord `json:"container,omitempty"`
-	IdempotencyKey  string                  `json:"idempotency_key,omitempty"`
-	SpecHash        string                  `json:"spec_hash,omitempty"`
-	ContainerID     string                  `json:"container_id,omitempty"`
-	NodeID          string                  `json:"node_id,omitempty"`
-	ExpectedVersion uint64                  `json:"expected_version,omitempty"`
-	NextContainer   *domain.ContainerRecord `json:"next_container,omitempty"`
-	Node            *domain.NodeRecord      `json:"node,omitempty"`
-	Event           *domain.EventRecord     `json:"event,omitempty"`
+	Op              CommandOp                `json:"op"`
+	Now             time.Time                `json:"now"`
+	Container       *domain.ContainerRecord  `json:"container,omitempty"`
+	IdempotencyKey  string                   `json:"idempotency_key,omitempty"`
+	SpecHash        string                   `json:"spec_hash,omitempty"`
+	ContainerID     string                   `json:"container_id,omitempty"`
+	NodeID          string                   `json:"node_id,omitempty"`
+	DeploymentID    string                   `json:"deployment_id,omitempty"`
+	ExpectedVersion uint64                   `json:"expected_version,omitempty"`
+	NextContainer   *domain.ContainerRecord  `json:"next_container,omitempty"`
+	Node            *domain.NodeRecord       `json:"node,omitempty"`
+	Deployment      *domain.DeploymentRecord `json:"deployment,omitempty"`
+	Event           *domain.EventRecord      `json:"event,omitempty"`
 }
 
 // ApplyResult 保存单次 Command 校验或应用后的确定性输出结果。
 type ApplyResult struct {
-	Container domain.ContainerRecord
-	Node      domain.NodeRecord
-	Event     domain.EventRecord
-	Replayed  bool
-	Reclaimed bool
+	Container  domain.ContainerRecord
+	Node       domain.NodeRecord
+	Deployment domain.DeploymentRecord
+	Event      domain.EventRecord
+	Replayed   bool
+	Reclaimed  bool
 }

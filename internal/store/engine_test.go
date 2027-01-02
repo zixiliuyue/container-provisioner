@@ -617,3 +617,527 @@ func TestCloneAndReplayContainerWithVolumesSecurityAndPinning(t *testing.T) {
 		t.Fatalf("reassigning pinned container back to node-a failed: %v", err)
 	}
 }
+
+func TestEngineDeploymentCRUDIdempotencyAndReferentialIntegrity(t *testing.T) {
+	base := time.Date(2027, 1, 2, 13, 0, 0, 0, time.UTC)
+	eng := NewStateEngine(16)
+	var seq uint64
+	nextSeq := func() uint64 {
+		seq++
+		return seq
+	}
+
+	// 1. 同一幂等键字符串 "k1" 同时用于单容器与 Deployment 时必须按 "dep:" 前缀隔离，互不冲突。
+	cPlain := makeTestContainer("shared-id", 100, 128, 64)
+	if _, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:             OpCreateContainer,
+		Now:            base,
+		Container:      &cPlain,
+		IdempotencyKey: "k1",
+		SpecHash:       "ctr-hash-1",
+	}); err != nil || noOp {
+		t.Fatalf("create container with key k1 failed: noOp=%v err=%v", noOp, err)
+	}
+
+	maxU := int32(0)
+	maxS := int32(1)
+	dep1 := domain.DeploymentRecord{
+		ID:       "shared-id",
+		Name:     "web",
+		Replicas: 2,
+		Strategy: domain.DeploymentStrategy{
+			Type:          domain.StrategyRollingUpdate,
+			RollingUpdate: &domain.RollingUpdateStrategy{MaxUnavailable: &maxU, MaxSurge: &maxS},
+		},
+		Template: domain.ContainerSpec{
+			Image:     "nginx:1.25",
+			Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 256, DiskMB: 128},
+		},
+		CurrentRevision: 1,
+		SpecHash:        "dep-spec-v1",
+		Revisions: []domain.DeploymentRevision{{
+			Revision: 1,
+			SpecHash: "dep-spec-v1",
+			Template: domain.ContainerSpec{
+				Image:     "nginx:1.25",
+				Resources: domain.ResourceSpec{CPUMillis: 200, MemoryMB: 256, DiskMB: 128},
+			},
+			ChangeReason: "init",
+			CreatedAt:    base,
+		}},
+	}
+	res1, _, noOp, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:             OpCreateDeployment,
+		Now:            base.Add(time.Second),
+		Deployment:     &dep1,
+		IdempotencyKey: "k1",
+		SpecHash:       "dep-hash-1",
+	})
+	if err != nil || noOp {
+		t.Fatalf("create deployment with key k1 failed (namespace collision?): noOp=%v err=%v", noOp, err)
+	}
+	if res1.Deployment.Version != 1 || res1.Deployment.Template.RestartPolicy != domain.RestartAlways || res1.Deployment.Template.Labels["app"] != "web" {
+		t.Fatalf("unexpected normalized deployment: %+v", res1.Deployment)
+	}
+	if res1.Deployment.RevisionHistoryLimit != domain.DefaultDeploymentRevisionHistoryLimit {
+		t.Fatalf("expected default RevisionHistoryLimit=%d, got %d",
+			domain.DefaultDeploymentRevisionHistoryLimit, res1.Deployment.RevisionHistoryLimit)
+	}
+
+	// 同幂等键 + 同 SpecHash 重放返回已存在 Deployment 且 noOp=true。
+	replayRes, _, noOp, err := eng.ApplyCommand(seq+1, Command{
+		Op:             OpCreateDeployment,
+		Now:            base.Add(2 * time.Second),
+		Deployment:     &dep1,
+		IdempotencyKey: "k1",
+		SpecHash:       "dep-hash-1",
+	})
+	if err != nil || !noOp || !replayRes.Replayed || replayRes.Deployment.ID != "shared-id" {
+		t.Fatalf("expected deployment replay, got res=%+v noOp=%v err=%v", replayRes, noOp, err)
+	}
+	// 同幂等键 + 不同 SpecHash 返回 ErrIdempotencyConflict。
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op:             OpCreateDeployment,
+		Now:            base.Add(2 * time.Second),
+		Deployment:     &dep1,
+		IdempotencyKey: "k1",
+		SpecHash:       "dep-hash-other",
+	}); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict for deployment key k1, got %v", err)
+	}
+
+	// 2. 活跃同名拒绝（ErrDuplicateName），且 GetDeployment 支持 ID 优先、回退 Name。
+	depDupName := dep1
+	depDupName.ID = "dep-dup"
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op:             OpCreateDeployment,
+		Now:            base.Add(3 * time.Second),
+		Deployment:     &depDupName,
+		IdempotencyKey: "k2",
+		SpecHash:       "dep-hash-2",
+	}); !errors.Is(err, ErrDuplicateName) {
+		t.Fatalf("expected ErrDuplicateName, got %v", err)
+	}
+	if gotByName, err := eng.GetDeployment("web"); err != nil || gotByName.ID != "shared-id" {
+		t.Fatalf("GetDeployment by name failed: got=%+v err=%v", gotByName, err)
+	}
+	// 创建 ID 恰好等于 "web" 的另一 Deployment 时，GetDeployment("web") 必须优先精确匹配 ID。
+	depShadow := domain.DeploymentRecord{
+		ID:       "web",
+		Name:     "api",
+		Replicas: 1,
+		Template: domain.ContainerSpec{
+			Image:     "api:v1",
+			Resources: domain.ResourceSpec{CPUMillis: 100, MemoryMB: 128, DiskMB: 64},
+		},
+	}
+	shadowRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:         OpCreateDeployment,
+		Now:        base.Add(3 * time.Second),
+		Deployment: &depShadow,
+	})
+	if err != nil {
+		t.Fatalf("create shadow deployment failed: %v", err)
+	}
+	if got, err := eng.GetDeployment("web"); err != nil || got.ID != "web" || got.Name != "api" {
+		t.Fatalf("expected exact ID match precedence for GetDeployment(web), got=%+v err=%v", got, err)
+	}
+	if list := eng.ListDeployments(); len(list) != 2 || list[0].ID != "shared-id" || list[1].ID != "web" {
+		t.Fatalf("expected deployments sorted by ID, got %+v", list)
+	}
+
+	// 3. 删除同名 Deployment 之外的测试：先验证单容器删除不会误墓碑化同 ID Deployment 的 "dep:k1"。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpFinalizeDeleteContainer,
+		Now:             base.Add(4 * time.Second),
+		ContainerID:     "shared-id",
+		ExpectedVersion: 1,
+	}); err != nil {
+		t.Fatalf("finalize delete container shared-id failed: %v", err)
+	}
+	if _, _, noOp, err := eng.ApplyCommand(seq+1, Command{
+		Op:             OpCreateDeployment,
+		Now:            base.Add(4 * time.Second),
+		Deployment:     &dep1,
+		IdempotencyKey: "k1",
+		SpecHash:       "dep-hash-1",
+	}); err != nil || !noOp {
+		t.Fatalf("deleting container with same ID must not tombstone dep:k1, got noOp=%v err=%v", noOp, err)
+	}
+
+	// 4. prepareCreateContainer 引用完整性：不存在或 Deleting==true 的 DeploymentID 必须拒绝。
+	cMissingDep := makeTestContainer("c-miss-dep", 100, 128, 64)
+	cMissingDep.DeploymentID = "no-such-dep"
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op:        OpCreateContainer,
+		Now:       base.Add(5 * time.Second),
+		Container: &cMissingDep,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing DeploymentID, got %v", err)
+	}
+
+	cValidDep := makeTestContainer("c-dep-1", 100, 128, 64)
+	cValidDep.DeploymentID = "shared-id"
+	cValidDep.DeploymentRevision = 1
+	cValidDep.DeploymentSpecHash = "dep-spec-v1"
+	cValidRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:        OpCreateContainer,
+		Now:       base.Add(5 * time.Second),
+		Container: &cValidDep,
+	})
+	if err != nil {
+		t.Fatalf("create container referencing active deployment failed: %v", err)
+	}
+	if filtered := eng.ListContainers(ContainerFilter{DeploymentID: "shared-id"}); len(filtered) != 1 || filtered[0].ID != "c-dep-1" {
+		t.Fatalf("expected ListContainers filtered by DeploymentID to return [c-dep-1], got %+v", filtered)
+	}
+
+	// 5. prepareFinalizeDeleteDeployment 拒绝仍有关联容器的删除，且标记 Deleting 后禁止创建新容器。
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op:              OpFinalizeDeleteDeployment,
+		Now:             base.Add(6 * time.Second),
+		DeploymentID:    "shared-id",
+		ExpectedVersion: res1.Deployment.Version,
+	}); !errors.Is(err, ErrDeploymentHasContainers) {
+		t.Fatalf("expected ErrDeploymentHasContainers while child container exists, got %v", err)
+	}
+
+	depDeleting := res1.Deployment
+	depDeleting.Deleting = true
+	updRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpUpdateDeployment,
+		Now:             base.Add(7 * time.Second),
+		DeploymentID:    "shared-id",
+		ExpectedVersion: res1.Deployment.Version,
+		Deployment:      &depDeleting,
+	})
+	if err != nil {
+		t.Fatalf("mark deployment deleting failed: %v", err)
+	}
+
+	cBlocked := makeTestContainer("c-dep-blocked", 100, 128, 64)
+	cBlocked.DeploymentID = "shared-id"
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op:        OpCreateContainer,
+		Now:       base.Add(8 * time.Second),
+		Container: &cBlocked,
+	}); !errors.Is(err, ErrDeploymentDeleting) {
+		t.Fatalf("expected ErrDeploymentDeleting for container referencing deleting deployment, got %v", err)
+	}
+
+	// 6. 移除全部子容器后 FinalizeDeleteDeployment 成功：墓碑化 "dep:k1" 且允许同名重建。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpFinalizeDeleteContainer,
+		Now:             base.Add(9 * time.Second),
+		ContainerID:     cValidRes.Container.ID,
+		ExpectedVersion: cValidRes.Container.Version,
+	}); err != nil {
+		t.Fatalf("finalize delete child container failed: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpFinalizeDeleteDeployment,
+		Now:             base.Add(10 * time.Second),
+		DeploymentID:    "shared-id",
+		ExpectedVersion: updRes.Deployment.Version,
+	}); err != nil {
+		t.Fatalf("finalize delete deployment failed: %v", err)
+	}
+	if _, err := eng.GetDeployment("shared-id"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected deleted deployment ErrNotFound, got %v", err)
+	}
+	if _, err := eng.GetDeployment("web"); err != nil {
+		t.Fatalf("shadow deployment with ID=web should remain untouched, got %v", err)
+	}
+	// 同 "dep:k1" 重放必须报 ErrIdempotencyDeleted，防止延迟重试复活。
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op:             OpCreateDeployment,
+		Now:            base.Add(11 * time.Second),
+		Deployment:     &dep1,
+		IdempotencyKey: "k1",
+		SpecHash:       "dep-hash-1",
+	}); !errors.Is(err, ErrIdempotencyDeleted) {
+		t.Fatalf("expected ErrIdempotencyDeleted after FinalizeDeleteDeployment, got %v", err)
+	}
+	// 删除后名称 "web" 可被新 Deployment 复用（使用新 ID 与新幂等键）。
+	depReuse := dep1
+	depReuse.ID = "dep-reused"
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:             OpCreateDeployment,
+		Now:            base.Add(12 * time.Second),
+		Deployment:     &depReuse,
+		IdempotencyKey: "k-reuse",
+		SpecHash:       "dep-hash-reuse",
+	}); err != nil {
+		t.Fatalf("expected name web reusable after finalize delete, got %v", err)
+	}
+	// 确认容器侧的 "k1" 幂等键仍未被 Deployment 删除误伤（仍为容器墓碑而非影响其他键，验证 dep-shadow 独立性）。
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op:              OpFinalizeDeleteDeployment,
+		Now:             base.Add(13 * time.Second),
+		DeploymentID:    shadowRes.Deployment.ID,
+		ExpectedVersion: shadowRes.Deployment.Version,
+	}); err != nil {
+		t.Fatalf("finalize delete shadow deployment failed: %v", err)
+	}
+	// 确认部署墓碑不会影响容器键 "k1" 的独立语义：容器 k1 之前已删所以是 ErrIdempotencyDeleted，再用另一容器键验证。
+	cKeyCheck := makeTestContainer("c-key-check", 100, 128, 64)
+	cKeyCheck.ID = "dep-reused" // 故意复用当前活跃 deployment 的 ID
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:             OpCreateContainer,
+		Now:            base.Add(14 * time.Second),
+		Container:      &cKeyCheck,
+		IdempotencyKey: "k-reuse",
+		SpecHash:       "ctr-reuse-hash",
+	}); err != nil {
+		t.Fatalf("container sharing id and raw key with active deployment failed: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op:              OpFinalizeDeleteDeployment,
+		Now:             base.Add(15 * time.Second),
+		DeploymentID:    "dep-reused",
+		ExpectedVersion: 1,
+	}); err != nil {
+		t.Fatalf("finalize delete dep-reused failed: %v", err)
+	}
+	// 容器侧同名键 "k-reuse" 必须仍可正常幂等重放，证明未受 "dep:k-reuse" 墓碑影响。
+	cReplay, _, noOp, err := eng.ApplyCommand(seq+1, Command{
+		Op:             OpCreateContainer,
+		Now:            base.Add(16 * time.Second),
+		Container:      &cKeyCheck,
+		IdempotencyKey: "k-reuse",
+		SpecHash:       "ctr-reuse-hash",
+	})
+	if err != nil || !noOp || !cReplay.Replayed || cReplay.Container.ID != "dep-reused" {
+		t.Fatalf("deleting deployment dep-reused must not tombstone container key k-reuse, got res=%+v noOp=%v err=%v", cReplay, noOp, err)
+	}
+}
+
+func TestEngineAssignEnforcesHardConstraintsAndClearsTaintEvictAfter(t *testing.T) {
+	base := time.Date(2027, 1, 2, 14, 0, 0, 0, time.UTC)
+	eng := NewStateEngine(16)
+	var seq uint64
+	nextSeq := func() uint64 {
+		seq++
+		return seq
+	}
+
+	mustUpsertNode := func(n domain.NodeRecord) {
+		t.Helper()
+		if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpUpsertNode, Now: base, Node: &n}); err != nil {
+			t.Fatalf("upsert node %s: %v", n.ID, err)
+		}
+	}
+
+	nNoSched := makeTestNode("n-nosched", 2000, 2048, 1024)
+	nNoSched.Taints = []domain.Taint{{Key: "gpu", Value: "true", Effect: domain.TaintEffectNoSchedule}}
+	mustUpsertNode(nNoSched)
+
+	nNoExec := makeTestNode("n-noexec", 2000, 2048, 1024)
+	nNoExec.Taints = []domain.Taint{{Key: "maint", Effect: domain.TaintEffectNoExecute}}
+	mustUpsertNode(nNoExec)
+
+	nZoneA1 := makeTestNode("n-a1", 2000, 2048, 1024)
+	nZoneA1.Labels = map[string]string{"zone": "a", "tier": "ssd"}
+	mustUpsertNode(nZoneA1)
+
+	nZoneA2 := makeTestNode("n-a2", 2000, 2048, 1024)
+	nZoneA2.Labels = map[string]string{"zone": "a", "tier": "hdd"}
+	mustUpsertNode(nZoneA2)
+
+	nZoneB := makeTestNode("n-b", 2000, 2048, 1024)
+	nZoneB.Labels = map[string]string{"zone": "b", "tier": "ssd"}
+	mustUpsertNode(nZoneB)
+
+	nNoZone := makeTestNode("n-nozone", 2000, 2048, 1024)
+	nNoZone.Labels = map[string]string{"tier": "ssd"}
+	mustUpsertNode(nNoZone)
+
+	// 1. 准备一个运行在 n-a1 的活跃 peer 容器（label app=cache）。
+	peer := makeTestContainer("peer-cache", 100, 128, 64)
+	peer.Spec.Labels = map[string]string{"app": "cache"}
+	peerRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &peer})
+	if err != nil {
+		t.Fatalf("create peer: %v", err)
+	}
+	peerRes, _, _, err = eng.ApplyCommand(nextSeq(), Command{
+		Op: OpAssignContainer, Now: base, ContainerID: peer.ID, NodeID: "n-a1", ExpectedVersion: peerRes.Container.Version,
+	})
+	if err != nil {
+		t.Fatalf("assign peer: %v", err)
+	}
+
+	// 2. 硬性污点过滤（NoSchedule / 未容忍 NoExecute / 0 秒宽限 NoExecute）。
+	zero := int64(0)
+	thirty := int64(30)
+	cTaint := makeTestContainer("c-taint", 100, 128, 64)
+	cTaint.Spec.Tolerations = []domain.Toleration{{
+		Key:               "maint",
+		Operator:          domain.TolerationOpExists,
+		Effect:            domain.TaintEffectNoExecute,
+		TolerationSeconds: &zero,
+	}}
+	cTaintRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cTaint})
+	if err != nil {
+		t.Fatalf("create c-taint: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op: OpAssignContainer, Now: base, ContainerID: cTaint.ID, NodeID: "n-nosched", ExpectedVersion: cTaintRes.Container.Version,
+	}); !errors.Is(err, ErrNodeNotSchedulable) {
+		t.Fatalf("expected ErrNodeNotSchedulable on NoSchedule taint, got %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op: OpAssignContainer, Now: base, ContainerID: cTaint.ID, NodeID: "n-noexec", ExpectedVersion: cTaintRes.Container.Version,
+	}); !errors.Is(err, ErrNodeNotSchedulable) {
+		t.Fatalf("expected ErrNodeNotSchedulable on 0s NoExecute toleration, got %v", err)
+	}
+
+	cNoExecUntol := makeTestContainer("c-noexec-untol", 100, 128, 64)
+	cNoExecRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cNoExecUntol})
+	if err != nil {
+		t.Fatalf("create c-noexec-untol: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op: OpAssignContainer, Now: base, ContainerID: cNoExecUntol.ID, NodeID: "n-noexec", ExpectedVersion: cNoExecRes.Container.Version,
+	}); !errors.Is(err, ErrNodeNotSchedulable) {
+		t.Fatalf("expected ErrNodeNotSchedulable on untolerated NoExecute taint, got %v", err)
+	}
+
+	// 3. 硬性 NodeAffinity.Required 过滤。
+	cNA := makeTestContainer("c-na", 100, 128, 64)
+	cNA.Spec.Affinity = &domain.AffinitySpec{
+		NodeAffinity: &domain.NodeAffinitySpec{
+			RequiredDuringScheduling: []domain.NodeSelectorTerm{{
+				MatchExpressions: []domain.LabelSelectorRequirement{{
+					Key: "tier", Operator: domain.LabelOpIn, Values: []string{"ssd"},
+				}},
+			}},
+		},
+	}
+	cNARes, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cNA})
+	if err != nil {
+		t.Fatalf("create c-na: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op: OpAssignContainer, Now: base, ContainerID: cNA.ID, NodeID: "n-a2", ExpectedVersion: cNARes.Container.Version,
+	}); !errors.Is(err, ErrNodeNotSchedulable) {
+		t.Fatalf("expected ErrNodeNotSchedulable on NodeAffinity mismatch, got %v", err)
+	}
+
+	// 4. 硬性 ContainerAffinity.Required（同 zone=a 且有 app=cache）。
+	cAff := makeTestContainer("c-aff", 100, 128, 64)
+	cAff.Spec.Affinity = &domain.AffinitySpec{
+		ContainerAffinity: &domain.ContainerAffinityRule{
+			RequiredDuringScheduling: []domain.ContainerAffinityTerm{{
+				TopologyKey:   "zone",
+				LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"app": "cache"}},
+			}},
+		},
+	}
+	cAffRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cAff})
+	if err != nil {
+		t.Fatalf("create c-aff: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op: OpAssignContainer, Now: base, ContainerID: cAff.ID, NodeID: "n-b", ExpectedVersion: cAffRes.Container.Version,
+	}); !errors.Is(err, ErrNodeNotSchedulable) {
+		t.Fatalf("expected ErrNodeNotSchedulable on ContainerAffinity mismatch (zone b), got %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op: OpAssignContainer, Now: base, ContainerID: cAff.ID, NodeID: "n-nozone", ExpectedVersion: cAffRes.Container.Version,
+	}); !errors.Is(err, ErrNodeNotSchedulable) {
+		t.Fatalf("expected ErrNodeNotSchedulable on missing topology key, got %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpAssignContainer, Now: base, ContainerID: cAff.ID, NodeID: "n-a2", ExpectedVersion: cAffRes.Container.Version,
+	}); err != nil {
+		t.Fatalf("expected ContainerAffinity match on n-a2 (zone a), got %v", err)
+	}
+
+	// 5. 硬性 ContainerAntiAffinity.Required（排斥同 zone 的 app=cache，同时迁移时排除候选容器自身）。
+	cAnti := makeTestContainer("c-anti", 100, 128, 64)
+	cAnti.Spec.Labels = map[string]string{"app": "cache"}
+	cAnti.Spec.Affinity = &domain.AffinitySpec{
+		ContainerAntiAffinity: &domain.ContainerAffinityRule{
+			RequiredDuringScheduling: []domain.ContainerAffinityTerm{{
+				TopologyKey:   "zone",
+				LabelSelector: domain.LabelSelector{MatchLabels: map[string]string{"app": "cache"}},
+			}},
+		},
+	}
+	cAntiRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cAnti})
+	if err != nil {
+		t.Fatalf("create c-anti: %v", err)
+	}
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op: OpAssignContainer, Now: base, ContainerID: cAnti.ID, NodeID: "n-a2", ExpectedVersion: cAntiRes.Container.Version,
+	}); !errors.Is(err, ErrNodeNotSchedulable) {
+		t.Fatalf("expected ErrNodeNotSchedulable on ContainerAntiAffinity conflict (zone a), got %v", err)
+	}
+	cAntiRes, _, _, err = eng.ApplyCommand(nextSeq(), Command{
+		Op: OpAssignContainer, Now: base, ContainerID: cAnti.ID, NodeID: "n-b", ExpectedVersion: cAntiRes.Container.Version,
+	})
+	if err != nil {
+		t.Fatalf("expected ContainerAntiAffinity pass on n-b (zone b), got %v", err)
+	}
+	// 同节点重分配时必须排除 c-anti 自身，不得误判自己与自己冲突。
+	if _, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpAssignContainer, Now: base, ContainerID: cAnti.ID, NodeID: "n-b", ExpectedVersion: cAntiRes.Container.Version,
+	}); err != nil {
+		t.Fatalf("self must be excluded in ContainerAntiAffinity on reassign, got %v", err)
+	}
+
+	// 6. TaintEvictAfter 清零不变量：经 prepareAssignContainer 或 prepareUpdateContainer(->Pending) 均自动置 nil。
+	evictAt := base.Add(30 * time.Second)
+	cEvict := makeTestContainer("c-evict", 100, 128, 64)
+	cEvict.Spec.Tolerations = []domain.Toleration{{
+		Key:               "maint",
+		Operator:          domain.TolerationOpExists,
+		Effect:            domain.TaintEffectNoExecute,
+		TolerationSeconds: &thirty,
+	}}
+	cEvictRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{Op: OpCreateContainer, Now: base, Container: &cEvict})
+	if err != nil {
+		t.Fatalf("create c-evict: %v", err)
+	}
+	cEvictRes, _, _, err = eng.ApplyCommand(nextSeq(), Command{
+		Op: OpAssignContainer, Now: base, ContainerID: cEvict.ID, NodeID: "n-noexec", ExpectedVersion: cEvictRes.Container.Version,
+	})
+	if err != nil {
+		t.Fatalf("assign c-evict with 30s toleration failed: %v", err)
+	}
+	cWithTimer := cloneContainer(cEvictRes.Container)
+	cWithTimer.ActualState = domain.ActualRunning
+	cWithTimer.TaintEvictAfter = &evictAt
+	cEvictRes, _, _, err = eng.ApplyCommand(nextSeq(), Command{
+		Op: OpUpdateContainer, Now: base, ContainerID: cEvict.ID, ExpectedVersion: cEvictRes.Container.Version, NextContainer: &cWithTimer,
+	})
+	if err != nil || cEvictRes.Container.TaintEvictAfter == nil {
+		t.Fatalf("expected TaintEvictAfter stored, got %+v err=%v", cEvictRes.Container.TaintEvictAfter, err)
+	}
+	// 路径 A：经 prepareAssignContainer 直接迁移到新节点 -> TaintEvictAfter 必须清零。
+	cMigrated, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpAssignContainer, Now: base.Add(time.Second), ContainerID: cEvict.ID, NodeID: "n-b", ExpectedVersion: cEvictRes.Container.Version,
+	})
+	if err != nil || cMigrated.Container.TaintEvictAfter != nil {
+		t.Fatalf("expected TaintEvictAfter cleared by prepareAssignContainer, got %v err=%v", cMigrated.Container.TaintEvictAfter, err)
+	}
+	// 路径 B：再次写入 TaintEvictAfter 后经 prepareUpdateContainer 转为 ActualPending -> 必须清零。
+	cWithTimer2 := cloneContainer(cMigrated.Container)
+	cWithTimer2.ActualState = domain.ActualRunning
+	cWithTimer2.TaintEvictAfter = &evictAt
+	cRunAgain, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpUpdateContainer, Now: base.Add(2 * time.Second), ContainerID: cEvict.ID, ExpectedVersion: cMigrated.Container.Version, NextContainer: &cWithTimer2,
+	})
+	if err != nil || cRunAgain.Container.TaintEvictAfter == nil {
+		t.Fatalf("expected TaintEvictAfter set again, got %v err=%v", cRunAgain.Container.TaintEvictAfter, err)
+	}
+	cPending := cloneContainer(cRunAgain.Container)
+	cPending.ActualState = domain.ActualPending
+	cPendingRes, _, _, err := eng.ApplyCommand(nextSeq(), Command{
+		Op: OpUpdateContainer, Now: base.Add(3 * time.Second), ContainerID: cEvict.ID, ExpectedVersion: cRunAgain.Container.Version, NextContainer: &cPending,
+	})
+	if err != nil || cPendingRes.Container.TaintEvictAfter != nil || cPendingRes.Container.NodeID != "" {
+		t.Fatalf("expected Pending transition to clear NodeID and TaintEvictAfter, got node=%q evict=%v err=%v",
+			cPendingRes.Container.NodeID, cPendingRes.Container.TaintEvictAfter, err)
+	}
+}
