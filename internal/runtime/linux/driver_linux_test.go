@@ -3,18 +3,25 @@
 package linux
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1855,4 +1862,416 @@ func TestExecCancelAfterReapSkipsSignalAndRespectsWaitIDError(t *testing.T) {
 			t.Fatal("expected SIGKILL to be delivered while exec was running")
 		}
 	})
+}
+
+type ociTarEntry struct {
+	name  string
+	isDir bool
+	mode  int64
+	body  []byte
+}
+
+type testProbeFileCheck struct {
+	Path   string `json:"path"`
+	Exists bool   `json:"exists"`
+	Data   string `json:"data,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+type testProbeWriteCheck struct {
+	Path    string `json:"path"`
+	OK      bool   `json:"ok"`
+	Errno   string `json:"errno,omitempty"`
+	IsEROFS bool   `json:"is_erofs,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+type testProbeReport struct {
+	PID          int                  `json:"pid"`
+	UID          int                  `json:"uid"`
+	GID          int                  `json:"gid"`
+	EUID         int                  `json:"euid"`
+	EGID         int                  `json:"egid"`
+	ROWrite      *testProbeWriteCheck `json:"ro_write,omitempty"`
+	TmpWriteOK   bool                 `json:"tmp_write_ok"`
+	TmpData      string               `json:"tmp_data,omitempty"`
+	TmpError     string               `json:"tmp_error,omitempty"`
+	ROVolWrite   *testProbeWriteCheck `json:"ro_vol_write,omitempty"`
+	RWVolWrite   *testProbeWriteCheck `json:"rw_vol_write,omitempty"`
+	RWVolRead    *testProbeFileCheck  `json:"rw_vol_read,omitempty"`
+	Absent       []testProbeFileCheck `json:"absent,omitempty"`
+	Present      []testProbeFileCheck `json:"present,omitempty"`
+	UnshareErrno string               `json:"unshare_errno,omitempty"`
+	UnshareEPERM bool                 `json:"unshare_eperm"`
+	UnshareError string               `json:"unshare_error,omitempty"`
+}
+
+// buildTestWorkloadBinary 以 CGO_ENABLED=0 静态编译测试靶程序，确保可放入无动态库的最小 rootfs/OCI 层。
+func buildTestWorkloadBinary(t *testing.T) string {
+	t.Helper()
+	workloadBin := filepath.Join(t.TempDir(), "testworkload")
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	cmd := exec.Command("go", "build", "-o", workloadBin, "./cmd/testworkload")
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build testworkload failed: %v\n%s", err, string(out))
+	}
+	return workloadBin
+}
+
+func buildTestTarGzLayer(t *testing.T, entries []ociTarEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	for _, e := range entries {
+		hdr := &tar.Header{
+			Name: e.name,
+			Mode: e.mode,
+		}
+		if e.isDir {
+			hdr.Typeflag = tar.TypeDir
+		} else {
+			hdr.Typeflag = tar.TypeReg
+			hdr.Size = int64(len(e.body))
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("write tar header %s: %v", e.name, err)
+		}
+		if !e.isDir && len(e.body) > 0 {
+			if _, err := tw.Write(e.body); err != nil {
+				t.Fatalf("write tar body %s: %v", e.name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("close gzip writer: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func sha256Digest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// startTwoLayerOCIRegistry 启动内存 HTTP OCI Distribution v2 模拟仓库，
+// 提供包含 /bin/app（0755）、普通 .wh.removed.txt 删除标记及 .wh..wh..opq 不透明目录的双层 gzip 镜像。
+func startTwoLayerOCIRegistry(t *testing.T, workloadBin, repo, tag, user string) (host, ref string) {
+	t.Helper()
+	binBytes, err := os.ReadFile(workloadBin)
+	if err != nil {
+		t.Fatalf("read workload binary: %v", err)
+	}
+	// 所有父目录显式设为 0755、/bin/app 为 0755、/tmp 为 1777，避免 UID 1000 非 root 进程无法遍历或执行。
+	layer0 := buildTestTarGzLayer(t, []ociTarEntry{
+		{name: "bin/", isDir: true, mode: 0o755},
+		{name: "bin/app", mode: 0o755, body: binBytes},
+		{name: "etc/", isDir: true, mode: 0o755},
+		{name: "etc/hosts", mode: 0o644, body: []byte("127.0.0.1 localhost\n")},
+		{name: "etc/hostname", mode: 0o644, body: []byte("oci-container\n")},
+		{name: "proc/", isDir: true, mode: 0o755},
+		{name: "sys/", isDir: true, mode: 0o755},
+		{name: "dev/", isDir: true, mode: 0o755},
+		{name: "tmp/", isDir: true, mode: 0o1777},
+		{name: "app/", isDir: true, mode: 0o755},
+		{name: "app/keep.txt", mode: 0o644, body: []byte("from-base")},
+		{name: "app/removed.txt", mode: 0o644, body: []byte("should-be-deleted")},
+		{name: "app/opaque/", isDir: true, mode: 0o755},
+		{name: "app/opaque/old.txt", mode: 0o644, body: []byte("old-opaque-file")},
+		{name: "data/", isDir: true, mode: 0o755},
+		{name: "ro-bind/", isDir: true, mode: 0o755},
+	})
+	layer1 := buildTestTarGzLayer(t, []ociTarEntry{
+		{name: "app/", isDir: true, mode: 0o755},
+		{name: "app/.wh.removed.txt", mode: 0o644},
+		{name: "app/opaque/", isDir: true, mode: 0o755},
+		{name: "app/opaque/.wh..wh..opq", mode: 0o644},
+		{name: "app/opaque/new.txt", mode: 0o644, body: []byte("new-opaque-file")},
+		{name: "app/upper.txt", mode: 0o644, body: []byte("from-upper")},
+	})
+
+	configBytes, err := json.Marshal(map[string]any{
+		"architecture": goruntime.GOARCH,
+		"os":           "linux",
+		"config": map[string]any{
+			"Entrypoint": []string{"/bin/app"},
+			"Env":        []string{"OCI_BASE=yes"},
+			"WorkingDir": "/app",
+			"User":       user,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal oci config: %v", err)
+	}
+	l0Digest := sha256Digest(layer0)
+	l1Digest := sha256Digest(layer1)
+	cfgDigest := sha256Digest(configBytes)
+
+	manifestBytes, err := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     "application/vnd.oci.image.manifest.v1+json",
+		"config": map[string]any{
+			"mediaType": "application/vnd.oci.image.config.v1+json",
+			"digest":    cfgDigest,
+			"size":      len(configBytes),
+		},
+		"layers": []map[string]any{
+			{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": l0Digest, "size": len(layer0)},
+			{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": l1Digest, "size": len(layer1)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal oci manifest: %v", err)
+	}
+	manifestDigest := sha256Digest(manifestBytes)
+
+	blobs := map[string][]byte{
+		cfgDigest: configBytes,
+		l0Digest:  layer0,
+		l1Digest:  layer1,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/"+repo+"/manifests/"+tag, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+		w.Header().Set("Docker-Content-Digest", manifestDigest)
+		_, _ = w.Write(manifestBytes)
+	})
+	mux.HandleFunc("/v2/"+repo+"/blobs/", func(w http.ResponseWriter, r *http.Request) {
+		digest := strings.TrimPrefix(r.URL.Path, "/v2/"+repo+"/blobs/")
+		blob, ok := blobs[digest]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Docker-Content-Digest", digest)
+		_, _ = w.Write(blob)
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	host = srv.Listener.Addr().String()
+	ref = fmt.Sprintf("%s/%s:%s", host, repo, tag)
+	return host, ref
+}
+
+func waitContainerExitZero(t *testing.T, ctx context.Context, drv *Driver, id string) testProbeReport {
+	t.Helper()
+	logCh, err := drv.StreamLogs(ctx, id, true)
+	if err != nil {
+		t.Fatalf("StreamLogs(%s) failed: %v", id, err)
+	}
+	var lines []string
+	for line := range logCh {
+		lines = append(lines, line.Line)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := drv.Inspect(ctx, id)
+		if err != nil {
+			t.Fatalf("Inspect(%s) failed: %v", id, err)
+		}
+		if st.State == runtime.StateExited {
+			if st.ExitCode != 0 {
+				t.Fatalf("container %s exitCode=%d msg=%s logs=%q", id, st.ExitCode, st.Message, strings.Join(lines, "\n"))
+			}
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	for _, line := range lines {
+		var rep testProbeReport
+		if err := json.Unmarshal([]byte(line), &rep); err == nil && rep.PID > 0 {
+			return rep
+		}
+	}
+	t.Fatalf("ProbeReport JSON not found in logs for %s: %q", id, strings.Join(lines, "\n"))
+	return testProbeReport{}
+}
+
+// TestLinuxDriverPrivilegedOCIWhiteoutOverlayVolumesAndSeccomp 在特权 Linux 主机上端到端验证：
+// 双层 OCI 镜像拉取、OverlayFS whiteout/opaque 目录物化、ReadOnlyRootfs + 可写 /tmp tmpfs、
+// 只读 Bind 卷 EROFS、可写命名卷跨 Stop/Remove/CreateAndStart 持久化、UID/GID 1000:1000 与默认 Seccomp EPERM。
+func TestLinuxDriverPrivilegedOCIWhiteoutOverlayVolumesAndSeccomp(t *testing.T) {
+	if !HasContainerPrivileges() {
+		t.Skip("requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
+	}
+
+	tmpDir := t.TempDir()
+	workloadBin := buildTestWorkloadBinary(t)
+	regHost, imgRef := startTwoLayerOCIRegistry(t, workloadBin, "demo/phase5", "v1", "1000:1000")
+
+	allowedDir := filepath.Join(tmpDir, "allowed")
+	roSrcDir := filepath.Join(allowedDir, "ro-src")
+	if err := os.MkdirAll(roSrcDir, 0o755); err != nil {
+		t.Fatalf("mkdir roSrcDir: %v", err)
+	}
+	// 显式 chmod 保证非 root UID 1000 可读目录与文件，确保写失败由挂载只读属性触发 EROFS 而非 DAC EACCES。
+	if err := os.Chmod(allowedDir, 0o755); err != nil {
+		t.Fatalf("chmod allowedDir: %v", err)
+	}
+	if err := os.Chmod(roSrcDir, 0o755); err != nil {
+		t.Fatalf("chmod roSrcDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(roSrcDir, "hello.txt"), []byte("ro-bind-content"), 0o644); err != nil {
+		t.Fatalf("write ro-bind hello.txt: %v", err)
+	}
+
+	bridgeName := fmt.Sprintf("rp%d", os.Getpid()%100000)
+	defer func() {
+		_ = deleteLinkIfExists(bridgeName)
+	}()
+
+	drv, err := NewDriver(Config{
+		StateDir:              filepath.Join(tmpDir, "state"),
+		BridgeName:            bridgeName,
+		BridgeCIDR:            "10.195.0.0/24",
+		CgroupPrefix:          fmt.Sprintf("rail-p5-%d", os.Getpid()),
+		PortAllocator:         runtime.NewPortAllocator(38200, 38300, true),
+		PidsMax:               128,
+		StorageDriver:         StorageDriverOverlay,
+		VolumeAllowedPrefixes: []string{allowedDir},
+		OCIInsecureRegistries: []string{regHost},
+	})
+	if err != nil {
+		t.Fatalf("NewDriver failed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err := drv.EnsureImage(ctx, imgRef); err != nil {
+		t.Fatalf("EnsureImage(%s) failed: %v", imgRef, err)
+	}
+	if !drv.IsImageReady(imgRef) {
+		t.Fatalf("expected IsImageReady(%s) == true after EnsureImage", imgRef)
+	}
+
+	noNewPrivs := true
+	sec := &domain.SecuritySpec{
+		User:           "1000:1000",
+		NoNewPrivs:     &noNewPrivs,
+		CapDrop:        []string{"ALL"},
+		SeccompProfile: domain.SeccompDefault,
+		ReadOnlyRootfs: true,
+	}
+	vols := []domain.VolumeMount{
+		{Type: domain.VolumeTypeVolume, Name: "persist-vol", Target: "/data"},
+		{Type: domain.VolumeTypeBind, Source: roSrcDir, Target: "/ro-bind", ReadOnly: true},
+	}
+
+	// 第 1 个容器：以 PID 1 直接验证安全降权、whiteout、RO 根、RO bind、Seccomp 并写入命名卷。
+	const c1ID = "p5-oci-c1"
+	if _, err := drv.CreateAndStart(ctx, runtime.ContainerSpec{
+		ID:    c1ID,
+		Epoch: 1,
+		Image: imgRef,
+		Args: []string{
+			"-mode=probe",
+			"-probe-ro-path=/probe-ro-test",
+			"-probe-tmp-path=/tmp/tmpfs-probe.txt",
+			"-probe-check-absent=/app/removed.txt,/app/opaque/old.txt",
+			"-probe-check-present=/app/keep.txt,/app/upper.txt,/app/opaque/new.txt,/ro-bind/hello.txt",
+			"-probe-ro-vol=/ro-bind/write-deny.txt",
+			"-probe-rw-vol=/data/persist.txt",
+			"-probe-write-data=phase5-persisted-v1",
+			"-probe-seccomp=true",
+		},
+		Resources: domain.ResourceSpec{CPUMillis: 500, MemoryMB: 128, DiskMB: 32},
+		Volumes:   vols,
+		Security:  sec,
+	}); err != nil {
+		t.Fatalf("CreateAndStart(%s) failed: %v", c1ID, err)
+	}
+
+	rep1 := waitContainerExitZero(t, ctx, drv, c1ID)
+	assertPhase5ProbeReport(t, rep1, "phase5-persisted-v1", true)
+	if err := drv.Stop(ctx, c1ID, 2*time.Second); err != nil {
+		t.Fatalf("Stop(%s) failed: %v", c1ID, err)
+	}
+	if err := drv.Remove(ctx, c1ID); err != nil {
+		t.Fatalf("Remove(%s) failed: %v", c1ID, err)
+	}
+
+	// 第 2 个容器：销毁重建后复用同一命名卷 persist-vol（不再写入），确认数据跨容器生命周期持久化。
+	const c2ID = "p5-oci-c2"
+	if _, err := drv.CreateAndStart(ctx, runtime.ContainerSpec{
+		ID:    c2ID,
+		Epoch: 2,
+		Image: imgRef,
+		Args: []string{
+			"-mode=probe",
+			"-probe-ro-path=/probe-ro-test",
+			"-probe-tmp-path=/tmp/tmpfs-probe.txt",
+			"-probe-check-absent=/app/removed.txt,/app/opaque/old.txt",
+			"-probe-check-present=/app/keep.txt,/app/upper.txt,/app/opaque/new.txt,/ro-bind/hello.txt",
+			"-probe-ro-vol=/ro-bind/write-deny.txt",
+			"-probe-rw-vol=/data/persist.txt",
+			"-probe-seccomp=true",
+		},
+		Resources: domain.ResourceSpec{CPUMillis: 500, MemoryMB: 128, DiskMB: 32},
+		Volumes:   vols,
+		Security:  sec,
+	}); err != nil {
+		t.Fatalf("CreateAndStart(%s) failed: %v", c2ID, err)
+	}
+
+	rep2 := waitContainerExitZero(t, ctx, drv, c2ID)
+	assertPhase5ProbeReport(t, rep2, "phase5-persisted-v1", false)
+	if err := drv.Stop(ctx, c2ID, 2*time.Second); err != nil {
+		t.Fatalf("Stop(%s) failed: %v", c2ID, err)
+	}
+	if err := drv.Remove(ctx, c2ID); err != nil {
+		t.Fatalf("Remove(%s) failed: %v", c2ID, err)
+	}
+}
+
+func assertPhase5ProbeReport(t *testing.T, rep testProbeReport, wantPersist string, expectWrite bool) {
+	t.Helper()
+	if rep.PID != 1 || rep.UID != 1000 || rep.GID != 1000 || rep.EUID != 1000 || rep.EGID != 1000 {
+		t.Fatalf("unexpected container PID/UID/GID: %+v", rep)
+	}
+	if rep.ROWrite == nil || !rep.ROWrite.IsEROFS {
+		t.Fatalf("expected EROFS writing to RO rootfs, got %+v", rep.ROWrite)
+	}
+	if !rep.TmpWriteOK {
+		t.Fatalf("expected writable /tmp tmpfs under ReadOnlyRootfs, got data=%q err=%q", rep.TmpData, rep.TmpError)
+	}
+	if rep.ROVolWrite == nil || !rep.ROVolWrite.IsEROFS {
+		t.Fatalf("expected EROFS writing to RO bind mount, got %+v", rep.ROVolWrite)
+	}
+	if expectWrite && (rep.RWVolWrite == nil || !rep.RWVolWrite.OK) {
+		t.Fatalf("expected writable named volume, got %+v", rep.RWVolWrite)
+	}
+	if rep.RWVolRead == nil || !rep.RWVolRead.Exists || rep.RWVolRead.Data != wantPersist {
+		t.Fatalf("expected named volume content %q, got %+v", wantPersist, rep.RWVolRead)
+	}
+	for _, a := range rep.Absent {
+		if a.Exists || a.Error != "" {
+			t.Fatalf("expected whiteout path %s to be absent, got %+v", a.Path, a)
+		}
+	}
+	wantPresent := map[string]string{
+		"/app/keep.txt":       "from-base",
+		"/app/upper.txt":      "from-upper",
+		"/app/opaque/new.txt": "new-opaque-file",
+		"/ro-bind/hello.txt":  "ro-bind-content",
+	}
+	for _, p := range rep.Present {
+		if !p.Exists || p.Data != wantPresent[p.Path] {
+			t.Fatalf("present check %s mismatch: got %+v want %q", p.Path, p, wantPresent[p.Path])
+		}
+	}
+	if !rep.UnshareEPERM {
+		t.Fatalf("expected unshare(CLONE_NEWNS) blocked with EPERM by default seccomp, got errno=%q err=%q", rep.UnshareErrno, rep.UnshareError)
+	}
 }

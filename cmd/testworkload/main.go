@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -24,11 +26,19 @@ const (
 )
 
 func main() {
-	mode := flag.String("mode", "info", "运行模式：info | serve | exit | alloc | echo")
+	mode := flag.String("mode", "info", "运行模式：info | serve | exit | alloc | echo | probe")
 	addr := flag.String("addr", ":8080", "serve 模式监听地址")
 	code := flag.Int("code", 0, "exit / echo 模式退出码")
 	mb := flag.Int64("mb", 0, "alloc 模式申请并触碰的内存大小（MiB）")
 	envKeys := flag.String("env", "", "echo 模式输出的环境变量键列表（逗号分隔）")
+	probeROPath := flag.String("probe-ro-path", "/probe-ro-test", "probe 模式只读根文件系统写入探测路径")
+	probeTmpPath := flag.String("probe-tmp-path", "/tmp/tmpfs-probe.txt", "probe 模式可写 tmpfs 探测路径")
+	probeROVol := flag.String("probe-ro-vol", "", "probe 模式只读卷写入探测文件路径")
+	probeRWVol := flag.String("probe-rw-vol", "", "probe 模式可写命名卷读写探测文件路径")
+	probeWriteData := flag.String("probe-write-data", "", "probe 模式写入可写命名卷的探测内容")
+	probeAbsent := flag.String("probe-check-absent", "", "probe 模式断言不存在的路径列表（逗号分隔）")
+	probePresent := flag.String("probe-check-present", "", "probe 模式断言存在并读取内容的路径列表（逗号分隔）")
+	probeSeccomp := flag.Bool("probe-seccomp", true, "probe 模式是否调用 unshare(CLONE_NEWNS) 验证默认 seccomp 拦截")
 	flag.Parse()
 
 	if *mode == "echo" {
@@ -40,6 +50,26 @@ func main() {
 		if exitCode != 0 {
 			os.Exit(exitCode)
 		}
+		return
+	}
+
+	if *mode == "probe" {
+		report := runProbe(probeConfig{
+			roPath:       *probeROPath,
+			tmpPath:      *probeTmpPath,
+			roVolPath:    *probeROVol,
+			rwVolPath:    *probeRWVol,
+			writeData:    *probeWriteData,
+			checkAbsent:  parseEnvKeys(*probeAbsent),
+			checkPresent: parseEnvKeys(*probePresent),
+			checkSeccomp: *probeSeccomp,
+		}, defaultProbeOps())
+		enc, err := json.Marshal(report)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "testworkload error: marshal probe report: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(string(enc))
 		return
 	}
 
@@ -61,8 +91,187 @@ func run(mode, addr string, code int, mb int64) error {
 	case "alloc":
 		return runAlloc(mb)
 	default:
-		return fmt.Errorf("unsupported mode %q (expected info, serve, exit, alloc, echo)", mode)
+		return fmt.Errorf("unsupported mode %q (expected info, serve, exit, alloc, echo, probe)", mode)
 	}
+}
+
+// FileCheck 记录单个文件存在性或读取结果，用于验证 OverlayFS whiteout 删除与卷内容持久化。
+type FileCheck struct {
+	Path   string `json:"path"`
+	Exists bool   `json:"exists"`
+	Data   string `json:"data,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+// WriteCheck 记录只读/可写路径写入探测结果及底层 errno，供测试精确区分 EROFS 与其他权限错误。
+type WriteCheck struct {
+	Path    string `json:"path"`
+	OK      bool   `json:"ok"`
+	Errno   string `json:"errno,omitempty"`
+	IsEROFS bool   `json:"is_erofs,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// ProbeReport 汇总容器内的身份降权、只读根、tmpfs、卷权限、whiteout 与 seccomp 探测结果，以单行 JSON 输出。
+type ProbeReport struct {
+	PID          int         `json:"pid"`
+	UID          int         `json:"uid"`
+	GID          int         `json:"gid"`
+	EUID         int         `json:"euid"`
+	EGID         int         `json:"egid"`
+	ROWrite      *WriteCheck `json:"ro_write,omitempty"`
+	TmpWriteOK   bool        `json:"tmp_write_ok"`
+	TmpData      string      `json:"tmp_data,omitempty"`
+	TmpError     string      `json:"tmp_error,omitempty"`
+	ROVolWrite   *WriteCheck `json:"ro_vol_write,omitempty"`
+	RWVolWrite   *WriteCheck `json:"rw_vol_write,omitempty"`
+	RWVolRead    *FileCheck  `json:"rw_vol_read,omitempty"`
+	Absent       []FileCheck `json:"absent,omitempty"`
+	Present      []FileCheck `json:"present,omitempty"`
+	UnshareErrno string      `json:"unshare_errno,omitempty"`
+	UnshareEPERM bool        `json:"unshare_eperm"`
+	UnshareError string      `json:"unshare_error,omitempty"`
+}
+
+type probeConfig struct {
+	roPath       string
+	tmpPath      string
+	roVolPath    string
+	rwVolPath    string
+	writeData    string
+	checkAbsent  []string
+	checkPresent []string
+	checkSeccomp bool
+}
+
+// probeOps 隔离系统调用与文件操作，便于无特权单测确定性验证探测逻辑而不触碰宿主机根路径或命名空间。
+type probeOps struct {
+	getpid    func() int
+	getuid    func() int
+	getgid    func() int
+	geteuid   func() int
+	getegid   func() int
+	writeFile func(path string, data []byte, perm os.FileMode) error
+	readFile  func(path string) ([]byte, error)
+	stat      func(path string) (os.FileInfo, error)
+	unshare   func(flags int) error
+}
+
+func defaultProbeOps() probeOps {
+	return probeOps{
+		getpid:    os.Getpid,
+		getuid:    os.Getuid,
+		getgid:    os.Getgid,
+		geteuid:   os.Geteuid,
+		getegid:   os.Getegid,
+		writeFile: os.WriteFile,
+		readFile:  os.ReadFile,
+		stat:      os.Stat,
+		unshare:   syscall.Unshare,
+	}
+}
+
+func probeWrite(path string, data []byte, ops probeOps) *WriteCheck {
+	err := ops.writeFile(path, data, 0o644)
+	if err == nil {
+		return &WriteCheck{Path: path, OK: true}
+	}
+	return &WriteCheck{
+		Path:    path,
+		OK:      false,
+		Errno:   errnoName(err),
+		IsEROFS: errors.Is(err, syscall.EROFS),
+		Error:   err.Error(),
+	}
+}
+
+func probeRead(path string, ops probeOps) *FileCheck {
+	raw, err := ops.readFile(path)
+	if err != nil {
+		if os.IsNotExist(err) || errors.Is(err, syscall.ENOENT) {
+			return &FileCheck{Path: path, Exists: false}
+		}
+		return &FileCheck{Path: path, Exists: false, Error: err.Error()}
+	}
+	return &FileCheck{Path: path, Exists: true, Data: string(raw)}
+}
+
+func errnoName(err error) string {
+	var en syscall.Errno
+	if !errors.As(err, &en) {
+		return ""
+	}
+	switch en {
+	case syscall.EPERM:
+		return "EPERM"
+	case syscall.EROFS:
+		return "EROFS"
+	case syscall.EACCES:
+		return "EACCES"
+	case syscall.ENOENT:
+		return "ENOENT"
+	case syscall.EINVAL:
+		return "EINVAL"
+	default:
+		return en.Error()
+	}
+}
+
+// runProbe 依次执行身份、只读根、/tmp、RO/RW 卷、whiteout 存在性及 unshare(CLONE_NEWNS) 探测。
+// 所有失败均如实记录进报告而非直接 os.Exit(1)，由调用方断言具体字段与 errno（如预期 EROFS/EPERM）。
+func runProbe(cfg probeConfig, ops probeOps) ProbeReport {
+	report := ProbeReport{
+		PID:  ops.getpid(),
+		UID:  ops.getuid(),
+		GID:  ops.getgid(),
+		EUID: ops.geteuid(),
+		EGID: ops.getegid(),
+	}
+	if cfg.roPath != "" {
+		report.ROWrite = probeWrite(cfg.roPath, []byte("ro-check"), ops)
+	}
+	if cfg.tmpPath != "" {
+		const marker = "tmpfs-probe-ok"
+		if err := ops.writeFile(cfg.tmpPath, []byte(marker), 0o644); err != nil {
+			report.TmpError = err.Error()
+		} else if got, err := ops.readFile(cfg.tmpPath); err != nil {
+			report.TmpError = err.Error()
+		} else {
+			report.TmpWriteOK = string(got) == marker
+			report.TmpData = string(got)
+		}
+	}
+	if cfg.roVolPath != "" {
+		report.ROVolWrite = probeWrite(cfg.roVolPath, []byte("ro-vol-check"), ops)
+	}
+	if cfg.rwVolPath != "" {
+		if cfg.writeData != "" {
+			report.RWVolWrite = probeWrite(cfg.rwVolPath, []byte(cfg.writeData), ops)
+		}
+		report.RWVolRead = probeRead(cfg.rwVolPath, ops)
+	}
+	for _, p := range cfg.checkAbsent {
+		_, err := ops.stat(p)
+		if err == nil {
+			report.Absent = append(report.Absent, FileCheck{Path: p, Exists: true})
+		} else if os.IsNotExist(err) || errors.Is(err, syscall.ENOENT) {
+			report.Absent = append(report.Absent, FileCheck{Path: p, Exists: false})
+		} else {
+			report.Absent = append(report.Absent, FileCheck{Path: p, Exists: false, Error: err.Error()})
+		}
+	}
+	for _, p := range cfg.checkPresent {
+		report.Present = append(report.Present, *probeRead(p, ops))
+	}
+	if cfg.checkSeccomp {
+		// 默认 seccomp 白名单拦截 unshare(CLONE_NEWNS) 并返回 EPERM；即便未开 seccomp 也仅影响当前短命探针进程。
+		if err := ops.unshare(syscall.CLONE_NEWNS); err != nil {
+			report.UnshareErrno = errnoName(err)
+			report.UnshareEPERM = errors.Is(err, syscall.EPERM)
+			report.UnshareError = err.Error()
+		}
+	}
+	return report
 }
 
 func parseEnvKeys(raw string) []string {

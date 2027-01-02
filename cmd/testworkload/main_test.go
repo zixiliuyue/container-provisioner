@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -99,5 +102,134 @@ func TestRunEcho(t *testing.T) {
 	want := "ECHO:ping-exec\nECHO:last-line\nENV:ECHO_TEST_KEY=echo-value\n"
 	if out.String() != want {
 		t.Fatalf("runEcho output:\n got: %q\nwant: %q", out.String(), want)
+	}
+}
+
+func TestRunProbe(t *testing.T) {
+	files := map[string]string{
+		"/app/keep.txt":     "from-base",
+		"/app/upper.txt":    "from-upper",
+		"/ro-bind/base.txt": "ro-data",
+	}
+
+	ops := probeOps{
+		getpid:  func() int { return 1 },
+		getuid:  func() int { return 1000 },
+		getgid:  func() int { return 1000 },
+		geteuid: func() int { return 1000 },
+		getegid: func() int { return 1000 },
+		writeFile: func(path string, data []byte, _ os.FileMode) error {
+			switch path {
+			case "/probe-ro-test", "/ro-bind/deny.txt":
+				return &os.PathError{Op: "open", Path: path, Err: syscall.EROFS}
+			default:
+				files[path] = string(data)
+				return nil
+			}
+		},
+		readFile: func(path string) ([]byte, error) {
+			v, ok := files[path]
+			if !ok {
+				return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ENOENT}
+			}
+			return []byte(v), nil
+		},
+		stat: func(path string) (os.FileInfo, error) {
+			if _, ok := files[path]; !ok {
+				return nil, &os.PathError{Op: "stat", Path: path, Err: syscall.ENOENT}
+			}
+			return nil, nil
+		},
+		unshare: func(flags int) error {
+			if flags != syscall.CLONE_NEWNS {
+				t.Fatalf("unexpected unshare flags: %d", flags)
+			}
+			return syscall.EPERM
+		},
+	}
+
+	report := runProbe(probeConfig{
+		roPath:       "/probe-ro-test",
+		tmpPath:      "/tmp/tmpfs-probe.txt",
+		roVolPath:    "/ro-bind/deny.txt",
+		rwVolPath:    "/data/persist.txt",
+		writeData:    "persisted-123",
+		checkAbsent:  []string{"/app/removed.txt", "/app/opaque/old.txt"},
+		checkPresent: []string{"/app/keep.txt", "/app/upper.txt", "/ro-bind/base.txt"},
+		checkSeccomp: true,
+	}, ops)
+
+	if report.PID != 1 || report.UID != 1000 || report.GID != 1000 || report.EUID != 1000 || report.EGID != 1000 {
+		t.Fatalf("unexpected identity fields: %+v", report)
+	}
+	if report.ROWrite == nil || report.ROWrite.OK || !report.ROWrite.IsEROFS || report.ROWrite.Errno != "EROFS" {
+		t.Fatalf("expected EROFS for RO rootfs write, got %+v", report.ROWrite)
+	}
+	if !report.TmpWriteOK || report.TmpData == "" {
+		t.Fatalf("expected writable /tmp probe, got ok=%v data=%q err=%q", report.TmpWriteOK, report.TmpData, report.TmpError)
+	}
+	if report.ROVolWrite == nil || report.ROVolWrite.OK || !report.ROVolWrite.IsEROFS || report.ROVolWrite.Errno != "EROFS" {
+		t.Fatalf("expected EROFS for RO bind write, got %+v", report.ROVolWrite)
+	}
+	if report.RWVolWrite == nil || !report.RWVolWrite.OK {
+		t.Fatalf("expected writable named volume, got %+v", report.RWVolWrite)
+	}
+	if report.RWVolRead == nil || !report.RWVolRead.Exists || report.RWVolRead.Data != "persisted-123" {
+		t.Fatalf("expected persisted data readback, got %+v", report.RWVolRead)
+	}
+	if len(report.Absent) != 2 || report.Absent[0].Exists || report.Absent[1].Exists {
+		t.Fatalf("expected absent entries to not exist, got %+v", report.Absent)
+	}
+	if len(report.Present) != 3 || !report.Present[0].Exists || report.Present[0].Data != "from-base" {
+		t.Fatalf("expected present entries with contents, got %+v", report.Present)
+	}
+	if !report.UnshareEPERM || report.UnshareErrno != "EPERM" {
+		t.Fatalf("expected unshare EPERM, got %+v", report)
+	}
+
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal ProbeReport failed: %v", err)
+	}
+	var roundtrip ProbeReport
+	if err := json.Unmarshal(raw, &roundtrip); err != nil {
+		t.Fatalf("unmarshal ProbeReport failed: %v", err)
+	}
+	if !roundtrip.UnshareEPERM || roundtrip.UID != 1000 {
+		t.Fatalf("roundtrip mismatch: %+v", roundtrip)
+	}
+}
+
+func TestRunProbeSeccompDisabledAndMissingRead(t *testing.T) {
+	calledUnshare := false
+	ops := probeOps{
+		getpid:    func() int { return 2 },
+		getuid:    func() int { return 0 },
+		getgid:    func() int { return 0 },
+		geteuid:   func() int { return 0 },
+		getegid:   func() int { return 0 },
+		writeFile: func(string, []byte, os.FileMode) error { return nil },
+		readFile: func(path string) ([]byte, error) {
+			if path == "/tmp/ok" {
+				return []byte("tmp-probe-ok"), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		stat:    func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		unshare: func(int) error { calledUnshare = true; return nil },
+	}
+	report := runProbe(probeConfig{
+		tmpPath:      "/tmp/ok",
+		rwVolPath:    "/data/missing.txt",
+		checkSeccomp: false,
+	}, ops)
+	if calledUnshare {
+		t.Fatal("unshare must not be called when checkSeccomp=false")
+	}
+	if report.RWVolWrite != nil {
+		t.Fatalf("RWVolWrite must be nil when writeData is empty, got %+v", report.RWVolWrite)
+	}
+	if report.RWVolRead == nil || report.RWVolRead.Exists {
+		t.Fatalf("expected missing RWVolRead, got %+v", report.RWVolRead)
 	}
 }

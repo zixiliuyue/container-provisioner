@@ -3,14 +3,20 @@
 package linux
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zixiliuyue/container-provisioner/internal/domain"
+	"github.com/zixiliuyue/container-provisioner/internal/runtime"
 )
 
 func TestCGONsexecEnvValidationUsesCopiedBuffers(t *testing.T) {
@@ -122,5 +128,99 @@ func TestBuildExecPlanWithSecuritySerializesConfig(t *testing.T) {
 	}
 	if decoded.WorkDir != "/app" || decoded.Env["FOO"] != "bar" {
 		t.Fatalf("unexpected execConfig fields: %+v", decoded)
+	}
+}
+
+// TestLinuxDriverPrivilegedCGOExecInheritsSecurity 验证默认 CGO nsexec 路径下的 Exec 子进程
+// 严格继承容器主进程的 UID/GID 1000:1000、ReadOnlyRootfs（/ 写入 EROFS 且 /tmp tmpfs 可写）及默认 Seccomp EPERM 策略。
+func TestLinuxDriverPrivilegedCGOExecInheritsSecurity(t *testing.T) {
+	if !HasContainerPrivileges() {
+		t.Skip("requires CAP_SYS_ADMIN and CAP_NET_ADMIN capabilities")
+	}
+
+	tmpDir := t.TempDir()
+	workloadBin := buildTestWorkloadBinary(t)
+	imgDir := filepath.Join(tmpDir, "image")
+	if err := BuildMinimalRootfs(imgDir, workloadBin); err != nil {
+		t.Fatalf("BuildMinimalRootfs failed: %v", err)
+	}
+
+	bridgeName := fmt.Sprintf("re%d", os.Getpid()%100000)
+	defer func() {
+		_ = deleteLinkIfExists(bridgeName)
+	}()
+
+	drv, err := NewDriver(Config{
+		StateDir:      filepath.Join(tmpDir, "state"),
+		BridgeName:    bridgeName,
+		BridgeCIDR:    "10.194.0.0/24",
+		CgroupPrefix:  fmt.Sprintf("rail-exsec-%d", os.Getpid()),
+		PortAllocator: runtime.NewPortAllocator(38301, 38350, true),
+		PidsMax:       128,
+	})
+	if err != nil {
+		t.Fatalf("NewDriver failed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	noNewPrivs := true
+	const ctrID = "cgo-exec-sec"
+	if _, err := drv.CreateAndStart(ctx, runtime.ContainerSpec{
+		ID:        ctrID,
+		Epoch:     1,
+		Image:     imgDir,
+		Command:   []string{"/bin/app", "-mode=serve", "-addr=:8080"},
+		Resources: domain.ResourceSpec{CPUMillis: 500, MemoryMB: 128, DiskMB: 32},
+		Security: &domain.SecuritySpec{
+			User:           "1000:1000",
+			NoNewPrivs:     &noNewPrivs,
+			CapDrop:        []string{"ALL"},
+			SeccompProfile: domain.SeccompDefault,
+			ReadOnlyRootfs: true,
+		},
+	}); err != nil {
+		t.Fatalf("CreateAndStart(%s) failed: %v", ctrID, err)
+	}
+	defer func() {
+		_ = drv.Stop(context.Background(), ctrID, 2*time.Second)
+		_ = drv.Remove(context.Background(), ctrID)
+	}()
+
+	var stdout, stderr bytes.Buffer
+	code, err := drv.Exec(ctx, ctrID, runtime.ExecOptions{
+		Command: []string{
+			"/bin/app",
+			"-mode=probe",
+			"-probe-ro-path=/probe-ro-exec",
+			"-probe-tmp-path=/tmp/exec-tmp.txt",
+			"-probe-seccomp=true",
+		},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		t.Fatalf("Exec failed: %v (stderr=%q)", err, stderr.String())
+	}
+	if code != 0 {
+		t.Fatalf("Exec exitCode=%d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+
+	var rep testProbeReport
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &rep); err != nil {
+		t.Fatalf("unmarshal exec probe report failed: %v (raw=%q)", err, stdout.String())
+	}
+	if rep.UID != 1000 || rep.GID != 1000 || rep.EUID != 1000 || rep.EGID != 1000 {
+		t.Fatalf("exec did not inherit UID/GID 1000:1000: %+v", rep)
+	}
+	if rep.ROWrite == nil || !rep.ROWrite.IsEROFS {
+		t.Fatalf("exec did not inherit ReadOnlyRootfs (expected EROFS): %+v", rep.ROWrite)
+	}
+	if !rep.TmpWriteOK {
+		t.Fatalf("expected writable /tmp tmpfs inside exec: data=%q err=%q", rep.TmpData, rep.TmpError)
+	}
+	if !rep.UnshareEPERM {
+		t.Fatalf("exec did not inherit default seccomp (expected unshare EPERM): errno=%q err=%q", rep.UnshareErrno, rep.UnshareError)
 	}
 }
