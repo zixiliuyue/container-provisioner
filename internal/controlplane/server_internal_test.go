@@ -626,8 +626,8 @@ func TestDeploymentRollingUpdateSurgeZeroUnavailableAndFailedV2Stall(t *testing.
 	if err != nil {
 		t.Fatalf("GetDeployment by name failed: %v", err)
 	}
-	if gotDep.Deployment.Status.AvailableReplicas != 3 || gotDep.Deployment.Status.ReadyReplicas != 3 {
-		t.Fatalf("expected AvailableReplicas=3 ReadyReplicas=3, got %+v", gotDep.Deployment.Status)
+	if gotDep.Deployment.Status.AvailableReplicas != 3 || gotDep.Deployment.Status.ReadyReplicas != 3 || gotDep.Deployment.Status.UnavailableReplicas != 0 {
+		t.Fatalf("expected AvailableReplicas=3 ReadyReplicas=3 UnavailableReplicas=0, got %+v", gotDep.Deployment.Status)
 	}
 
 	// 仅修改 RevisionHistoryLimit（模板未变）不得递增 CurrentRevision。
@@ -696,8 +696,10 @@ func TestDeploymentRollingUpdateSurgeZeroUnavailableAndFailedV2Stall(t *testing.
 		t.Fatalf("expected failed V2 preserved and all 3 V1 alive, foundV2Failed=%v v1Alive=%d", foundV2Failed, v1Alive)
 	}
 	depAfterV2, _ := srv.store.GetDeployment(dep.ID)
-	if depAfterV2.Status.AvailableReplicas != 3 {
-		t.Fatalf("expected AvailableReplicas kept at 3 on broken V2, got %+v", depAfterV2.Status)
+	// 激增期间 replicas(4) > dep.Replicas(3)，UnavailableReplicas 须按 max(dep.Replicas, replicas)-ready = 1 计算，
+	// 避免误按 dep.Replicas-ready 算成 0 而掩盖失败的 V2 副本。
+	if depAfterV2.Status.Replicas != 4 || depAfterV2.Status.AvailableReplicas != 3 || depAfterV2.Status.UnavailableReplicas != 1 {
+		t.Fatalf("expected Replicas=4 AvailableReplicas=3 UnavailableReplicas=1 on broken V2 surge, got %+v", depAfterV2.Status)
 	}
 
 	// 修复为 V3 并逐个滚动，校验在途 DesiredDeleted 计入 totalExisting 且全程 AvailableReplicas >= 3。
@@ -877,7 +879,8 @@ func TestDeploymentRecreateWaitsForTerminatingOldReplicas(t *testing.T) {
 	}
 	v2Hash := updResp.Deployment.SpecHash
 
-	// 首拍标记旧 V1 为 DesiredDeleted + ActualStopping，不创建 V2。
+	// 首拍标记旧 V1 为 DesiredDeleted + ActualStopping，不创建 V2；
+	// 此时活跃副本为 0 但期望副本数为 2，UnavailableReplicas 必须如实反映停机缺额 2 而非 0。
 	srv.reconcileOnce()
 	all := srv.store.ListContainers(store.ContainerFilter{DeploymentID: dep.ID})
 	if len(all) != 2 {
@@ -890,6 +893,13 @@ func TestDeploymentRecreateWaitsForTerminatingOldReplicas(t *testing.T) {
 		if c.DesiredState != domain.DesiredDeleted || c.ActualState != domain.ActualStopping {
 			t.Fatalf("expected V1 DesiredDeleted+ActualStopping, got %+v", c)
 		}
+	}
+	depGap, err := srv.store.GetDeployment(dep.ID)
+	if err != nil {
+		t.Fatalf("GetDeployment during recreate gap failed: %v", err)
+	}
+	if depGap.Status.Replicas != 0 || depGap.Status.AvailableReplicas != 0 || depGap.Status.UnavailableReplicas != 2 {
+		t.Fatalf("expected Replicas=0 AvailableReplicas=0 UnavailableReplicas=2 during recreate downtime gap, got %+v", depGap.Status)
 	}
 
 	// 再执行一拍对账（旧 V1 仍在停止中）仍不得创建任何 V2；仅确认 1 个移除时仍需继续等待。

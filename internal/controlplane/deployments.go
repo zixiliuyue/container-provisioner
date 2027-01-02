@@ -1191,6 +1191,8 @@ func partitionDeploymentContainers(specHash string, all []domain.ContainerRecord
 // computeDeploymentStatus 统计活跃托管副本实时状态：
 // AvailableReplicas 统计全部活跃且 Ready 的副本（含滚动期间的健康旧版本与新版本），
 // 以准确反映零中断滚动升级的对外可用副本数（对齐 Kubernetes AvailableReplicas 语义）。
+// UnavailableReplicas 基于 max(dep.Replicas, replicas)-ready 计算（下限 0），
+// 避免 Recreate 停旧建新空窗期或初始/扩缩容创建缺额时错误汇报为 0，同时保留激增超额副本的未就绪计数。
 func computeDeploymentStatus(dep domain.DeploymentRecord, active, newActive []domain.ContainerRecord) domain.DeploymentStatus {
 	ready := int32(0)
 	for _, c := range active {
@@ -1199,7 +1201,7 @@ func computeDeploymentStatus(dep domain.DeploymentRecord, active, newActive []do
 		}
 	}
 	replicas := int32(len(active))
-	unavailable := replicas - ready
+	unavailable := max(dep.Replicas, replicas) - ready
 	if unavailable < 0 {
 		unavailable = 0
 	}
