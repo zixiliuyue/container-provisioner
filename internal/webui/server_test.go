@@ -1794,6 +1794,8 @@ func TestWebUIIndexHTMLContainsReadOnlyDeploymentsSection(t *testing.T) {
 		"Ready / Updated / Desired",
 		"Strategy",
 		"Revision",
+		"observed >= (dep.current_revision || 0) && replicas === desired && ready >= desired && updated >= desired",
+		`effect ? ":" + effect : ""`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("dashboard HTML missing marker %q", want)

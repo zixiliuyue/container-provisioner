@@ -792,6 +792,33 @@ func TestEngineDeploymentCRUDIdempotencyAndReferentialIntegrity(t *testing.T) {
 		t.Fatalf("expected ListContainers filtered by DeploymentID to return [c-dep-1], got %+v", filtered)
 	}
 
+	// 4b. OpUpdateContainer 不允许修改既有容器的 DeploymentID（防止跨 Deployment 越界归属或脱离级联删除）。
+	cMutateDep := cloneContainer(cValidRes.Container)
+	cMutateDep.DeploymentID = "other-dep"
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op:              OpUpdateContainer,
+		Now:             base.Add(5500 * time.Millisecond),
+		ContainerID:     cValidRes.Container.ID,
+		ExpectedVersion: cValidRes.Container.Version,
+		NextContainer:   &cMutateDep,
+	}); err == nil || err.Error() != "container deployment_id is immutable" {
+		t.Fatalf("expected immutable deployment_id error, got %v", err)
+	}
+	cUnbindDep := cloneContainer(cValidRes.Container)
+	cUnbindDep.DeploymentID = ""
+	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
+		Op:              OpUpdateContainer,
+		Now:             base.Add(5600 * time.Millisecond),
+		ContainerID:     cValidRes.Container.ID,
+		ExpectedVersion: cValidRes.Container.Version,
+		NextContainer:   &cUnbindDep,
+	}); err == nil || err.Error() != "container deployment_id is immutable" {
+		t.Fatalf("expected immutable deployment_id error when clearing, got %v", err)
+	}
+	if cur, err := eng.GetContainer(cValidRes.Container.ID); err != nil || cur.DeploymentID != "shared-id" || cur.Version != cValidRes.Container.Version {
+		t.Fatalf("container mutated after rejected deployment_id change: err=%v cur=%+v", err, cur)
+	}
+
 	// 5. prepareFinalizeDeleteDeployment 拒绝仍有关联容器的删除，且标记 Deleting 后禁止创建新容器。
 	if _, _, _, err := eng.ApplyCommand(seq+1, Command{
 		Op:              OpFinalizeDeleteDeployment,

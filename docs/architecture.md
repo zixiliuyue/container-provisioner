@@ -314,7 +314,7 @@ Optional driver extension: `ProbeExecutor` (`ExecuteProbe(ctx, containerID, kind
 ### 11.3 统一存储扩展与引用完整性 (`internal/store`)
 - `Backend` 接口新增 `CreateDeployment`、`UpdateDeployment`、`FinalizeDeleteDeployment`、`GetDeployment(idOrName)`、`ListDeployments`；`ContainerFilter` 新增可选字段 `DeploymentID`。`*Store` 与 `*RaftStore` 统一复用 `StateEngine`。
 - WAL/Snapshot 扩展：`walOpCreateDeployment`、`walOpUpdateDeployment`、`walOpDeleteDeployment`，`walRecord.Deployment` / `DeleteDeploymentID`，`StateSnapshot.Deployments`（`json:"deployments,omitempty"`），保持旧 WAL/快照向前兼容。
-- 命名空间与唯一性：`deploymentIdempotencyPrefix = "dep:"` 隔离 Deployment 与单容器幂等键（单容器 `CreateContainer` 显式拒绝 `"dep:"` 前缀；`FinalizeDeleteDeployment` 仅墓碑化归属该 Deployment 的 `"dep:"` 键）；活跃名称唯一索引冲突返回 `ErrDuplicateName`。
+- 命名空间与唯一性：`deploymentIdempotencyPrefix = "dep:"` 隔离 Deployment 与单容器幂等键（控制面 `Server.CreateContainer` 显式拒绝 `"dep:"` 前缀，`store` 层负责 `"dep:"` 命名空间隔离；`FinalizeDeleteDeployment` 仅墓碑化归属该 Deployment 的 `"dep:"` 键）；活跃名称唯一索引冲突返回 `ErrDuplicateName`。
 - 引用完整性与状态机不变量：`prepareCreateContainer` 在 `DeploymentID != ""` 且 `dep.Deleting` 时返回 `ErrDeploymentDeleting`；`prepareFinalizeDeleteDeployment` 校验不存在残留引用容器；`prepareAssignContainer` 与 `prepareUpdateContainer`（进入 `ActualPending` 时）一律清零 `TaintEvictAfter = nil`；所有克隆函数完整深拷贝 `Taints`、`Tolerations`、`Affinity`、`TaintEvictAfter` 与 `DeploymentRecord`。
 
 ### 11.4 控制面确定性 5 步对账 (`internal/controlplane/reconciler.go`, `deployments.go`)

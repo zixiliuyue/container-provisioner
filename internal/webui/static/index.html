@@ -863,9 +863,11 @@
           for (const taint of taints) {
             if (!taint || !taint.key) continue;
             const effect = taint.effect || "";
+            // effect 为空时省略尾随冒号，避免渲染出 "key:" 或 "key=val:" 畸形标签。
+            const effectSuffix = effect ? ":" + effect : "";
             const label = taint.value
-              ? taint.key + "=" + taint.value + ":" + effect
-              : taint.key + ":" + effect;
+              ? taint.key + "=" + taint.value + effectSuffix
+              : taint.key + effectSuffix;
             const variant =
               effect === "NoExecute" ? "badge-err" :
               effect === "NoSchedule" ? "badge-warn" : "";
@@ -926,6 +928,8 @@
           const ready = status.ready_replicas || 0;
           const updated = status.updated_replicas || 0;
           const desired = dep.replicas || 0;
+          const observed = status.observed_revision || 0;
+          const replicas = status.replicas || 0;
           tr.appendChild(makeCell(ready + " / " + updated + " / " + desired, "num"));
 
           const stateTd = document.createElement("td");
@@ -933,7 +937,8 @@
             stateTd.appendChild(makeBadge("Deleting", "badge-err"));
           } else if (dep.paused) {
             stateTd.appendChild(makeBadge("Paused", "badge-warn"));
-          } else if (ready >= desired && updated >= desired) {
+          // 仅当控制面已观测最新修订且总副本数与期望完全一致时才标记 Active，避免扩缩容/滚动升级尚未收敛时误报就绪。
+          } else if (observed >= (dep.current_revision || 0) && replicas === desired && ready >= desired && updated >= desired) {
             stateTd.appendChild(makeBadge("Active", "badge-ok"));
           } else {
             stateTd.appendChild(makeBadge("Progressing", "badge-warn"));

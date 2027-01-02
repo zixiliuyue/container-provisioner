@@ -618,6 +618,10 @@ func (e *StateEngine) prepareUpdateContainer(seq uint64, cmd Command) (ApplyResu
 	if nextC.ID != oldC.ID {
 		return ApplyResult{}, walRecord{}, false, errors.New("container id is immutable")
 	}
+	// 禁止原地变更容器归属的 DeploymentID，防止跨 Deployment 越界篡改或绕过级联删除引用计数检查。
+	if nextC.DeploymentID != oldC.DeploymentID {
+		return ApplyResult{}, walRecord{}, false, errors.New("container deployment_id is immutable")
+	}
 	// 在状态机入口统一守卫双状态机合法跃迁，防止跨副本或直接调用绕过控制面校验产生非法状态跳变。
 	if nextC.ActualState != oldC.ActualState && !domain.CanTransitionActual(oldC.ActualState, nextC.ActualState) {
 		return ApplyResult{}, walRecord{}, false, fmt.Errorf("invalid container state transition %q -> %q for %s",

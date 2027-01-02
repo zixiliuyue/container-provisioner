@@ -1334,10 +1334,10 @@ func TestSchedulerContainerAffinityAndAntiAffinity(t *testing.T) {
 		sched := New(st, domain.StrategySpread)
 		// 即使传入未过滤的 peers（含自身 c），ScoreCandidate 也应排除自身。
 		unfilteredPeers := []domain.ContainerRecord{peerCache, peerBad, {
-			ID:           c.ID,
-			NodeID:       nBest.ID,
-			ActualState:  domain.ActualRunning,
-			Spec:         domain.ContainerSpec{Labels: map[string]string{"app": "noisy"}},
+			ID:          c.ID,
+			NodeID:      nBest.ID,
+			ActualState: domain.ActualRunning,
+			Spec:        domain.ContainerSpec{Labels: map[string]string{"app": "noisy"}},
 		}}
 		nodesByID := map[string]domain.NodeRecord{
 			nBest.ID:    nBest,

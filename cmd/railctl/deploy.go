@@ -1043,6 +1043,10 @@ func cmdDeployCreate(ctx context.Context, dial poolDialer, args []string, stdout
 	visited := collectVisitedFlags(fs)
 	strategy := domain.DeploymentStrategy{Type: strategyType}
 	if visited["max-surge"] || visited["max-unavailable"] {
+		// Recreate 不使用滚动配额参数，拨号前直接拒绝以免静默忽略用户输入。
+		if strategyType == domain.StrategyRecreate {
+			return errors.New("-max-surge and -max-unavailable are only valid for RollingUpdate strategy")
+		}
 		ru := &domain.RollingUpdateStrategy{}
 		if visited["max-surge"] {
 			v, vErr := validateNonNegInt32Flag("max-surge", *maxSurge)
@@ -1332,6 +1336,10 @@ func cmdDeployUpdate(ctx context.Context, dial poolDialer, args []string, stdout
 		parsedRevLimit, err = validateNonNegInt32Flag("revision-history-limit", *revLimit)
 		if err != nil {
 			return err
+		}
+		// 未传该旗标时 0 表示保留服务端现有上限；显式传入 0 必须拦截，防止被静默忽略。
+		if parsedRevLimit == 0 {
+			return fmt.Errorf("invalid -revision-history-limit 0 (must be in [%d, %d])", domain.MinDeploymentRevisionHistoryLimit, domain.MaxDeploymentRevisionHistoryLimit)
 		}
 	}
 
