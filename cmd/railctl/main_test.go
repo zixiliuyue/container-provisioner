@@ -3208,10 +3208,10 @@ func TestRailctlNamespaceFlagPropagation(t *testing.T) {
 		}
 	}
 
-	// 验证 printUsage 包含 ns/role/rolebinding 与 -n/-namespace。
+	// 验证 printUsage 包含 ns/role/rolebinding 与 Phase 11 工作负载子命令及 -n/-namespace。
 	var usageBuf bytes.Buffer
 	printUsage(&usageBuf)
-	for _, want := range []string{"ns", "role", "rolebinding", "-n", "-namespace"} {
+	for _, want := range []string{"ns", "role", "rolebinding", "hpa", "ds", "job", "cronjob", "sts", "-n", "-namespace"} {
 		if !strings.Contains(usageBuf.String(), want) {
 			t.Fatalf("printUsage missing %q:\n%s", want, usageBuf.String())
 		}

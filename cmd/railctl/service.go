@@ -93,8 +93,8 @@ func cmdSvcCreate(ctx context.Context, dial poolDialer, args []string, stdout, s
 		return fmt.Errorf("parse -selector: %w", err)
 	}
 	idemKey := strings.TrimSpace(*idempotencyKey)
-	if isReservedCLIIdempotencyPrefix(idemKey) {
-		return errors.New("idempotency_key must not start with reserved prefix \"dep:\", \"ns:\" or \"svc:\"")
+	if err := validateCLIIdempotencyKey(idemKey); err != nil {
+		return err
 	}
 
 	// 直接携带原始 *nameFlag、*clusterIP 与 *sessionAffinity 进入领域校验，
@@ -405,13 +405,6 @@ func validateOptionalNamespace(raw string) (string, error) {
 		return "", fmt.Errorf("invalid namespace: %w", err)
 	}
 	return raw, nil
-}
-
-// isReservedCLIIdempotencyPrefix 与控制面保持一致，拨号前即拒绝 "dep:"/"ns:"/"svc:" 内部幂等分桶前缀。
-func isReservedCLIIdempotencyPrefix(key string) bool {
-	return strings.HasPrefix(key, "dep:") ||
-		strings.HasPrefix(key, "ns:") ||
-		strings.HasPrefix(key, "svc:")
 }
 
 // parseServicePorts 解析可重复及逗号分隔的 [name:]port[:targetPort][/tcp|udp] 端口规格。

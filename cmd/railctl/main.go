@@ -181,6 +181,16 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return cmdRoleBinding(ctx, buildPool, subArgs, stdout, stderr)
 	case "svc", "service":
 		return cmdSvc(ctx, buildPool, subArgs, stdout, stderr)
+	case "hpa":
+		return cmdHPA(ctx, buildPool, subArgs, stdout, stderr)
+	case "ds", "daemonset":
+		return cmdDaemonSet(ctx, buildPool, subArgs, stdout, stderr)
+	case "job":
+		return cmdJob(ctx, buildPool, subArgs, stdout, stderr)
+	case "cronjob", "cj":
+		return cmdCronJob(ctx, buildPool, subArgs, stdout, stderr)
+	case "sts", "statefulset":
+		return cmdStatefulSet(ctx, buildPool, subArgs, stdout, stderr)
 	default:
 		printUsage(stderr)
 		return fmt.Errorf("unknown subcommand %q", sub)
@@ -224,7 +234,39 @@ func withControlPlanePool(dial poolDialer, fn func(*apiv1.LeaderPool) error) err
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "用法: railctl [-master host1:port,host2:port] [-tls-ca ca -tls-cert cert -tls-key key] <subcommand> [flags/args]")
-	fmt.Fprintln(w, "子命令: create（支持卷挂载与安全策略）, get, list, stop, start, delete, logs, nodes, drain, uncordon, taint, deploy, events, exec, top, cluster, ns, role, rolebinding, svc（工作负载与可观测性子命令支持 -n/-namespace）")
+	fmt.Fprintln(w, "子命令: create（支持卷挂载与安全策略）, get, list, stop, start, delete, logs, nodes, drain, uncordon, taint, deploy, events, exec, top, cluster, ns, role, rolebinding, svc, hpa, ds, job, cronjob, sts（工作负载与可观测性子命令支持 -n/-namespace）")
+}
+
+// reservedCLIIdempotencyPrefixes 与控制面 internal/store/engine.go 保持严格一致，
+// 在拨号前拦截所有内部幂等分桶前缀，避免用户键撞入系统键或触发跨资源墓碑误伤。
+var reservedCLIIdempotencyPrefixes = []string{
+	"dep:",
+	"ns:",
+	"svc:",
+	"hpa:",
+	"ds:",
+	"job:",
+	"cj:",
+	"sts:",
+	"cjslot:",
+}
+
+// isReservedCLIIdempotencyPrefix 判断客户端显式传入的幂等键是否命中控制面内部保留前缀。
+func isReservedCLIIdempotencyPrefix(key string) bool {
+	for _, prefix := range reservedCLIIdempotencyPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateCLIIdempotencyKey 在拨号与读取 TLS 证书前拒绝保留前缀，并返回完整的受限前缀列表。
+func validateCLIIdempotencyKey(key string) error {
+	if isReservedCLIIdempotencyPrefix(key) {
+		return errors.New(`idempotency_key must not start with reserved prefix "dep:", "ns:", "svc:", "hpa:", "ds:", "job:", "cj:", "sts:", or "cjslot:"`)
+	}
+	return nil
 }
 
 // registerNamespaceFlag 同时注册 -namespace 与简写 -n 绑定至 dst，
